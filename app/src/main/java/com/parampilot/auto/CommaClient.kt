@@ -1631,6 +1631,15 @@ class CommaClient(private val context: Context) {
      */
     private fun maybeFlushQueuedDestination() {
         if (!NavStateManager.isSgGalaxy) return
+        // The two background replays never run at once: both drive
+        // NavigationManager actions whose outcome is read back
+        // through the shared lastSendCode/lastSendError, so an
+        // interleaved post could hand one replay the other's
+        // result. Both triggers fire sequentially on the poll
+        // thread and each sets its flag before its worker starts,
+        // so a plain check is enough; skipping costs nothing (no
+        // failure is noted) and the next poll retries.
+        if (placesSyncInFlight.get()) return
         val entry = DestinationQueue.loadEntry(context)
         if (!DestinationQueue.shouldFlush(commaFound = true, hasQueued = entry != null, lastFailureAtMs = DestinationQueue.lastFlushFailureAtMs)) return
         if (!queueFlushInFlight.compareAndSet(false, true)) return
@@ -1698,6 +1707,13 @@ class CommaClient(private val context: Context) {
      */
     private fun maybeSyncPendingPlaces() {
         if (!NavStateManager.isSgGalaxy) return
+        // Never concurrent with the destination-queue flush (see
+        // maybeFlushQueuedDestination): the shared lastSendCode
+        // must belong to this replay alone, or a transport-dead
+        // post could be misread as an answered refusal and the op
+        // dropped. Skipping notes no failure; the next poll (1 s)
+        // retries once the flush has finished.
+        if (queueFlushInFlight.get()) return
         if (!PendingPlaces.shouldSync(
                 hasPending = PendingPlaces.loadOps(context).isNotEmpty(),
                 lastFailureAtMs = PendingPlaces.lastSyncFailureAtMs

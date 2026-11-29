@@ -375,6 +375,13 @@ object PendingPlaces {
 
     // ---- Persistence ----
 
+    /** Serializes the outbox's read-modify-write cycles: recordOp
+     *  runs on UI/send threads while the sync thread drops resolved
+     *  ops, and an unsynchronized interleave could overwrite a
+     *  just-recorded save with the sync's stale list (or resurrect
+     *  a dropped op). */
+    private val storeLock = Any()
+
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -399,19 +406,23 @@ object PendingPlaces {
         } else {
             op
         }
-        val next = record(loadOps(context), stamped)
-        lastSyncFailureAtMs = 0L
-        saveOps(context, next)
-        return next
+        synchronized(storeLock) {
+            val next = record(loadOps(context), stamped)
+            lastSyncFailureAtMs = 0L
+            saveOps(context, next)
+            return next
+        }
     }
 
     /** Drops one op the sync has resolved (confirmed, posted, or
      *  refused); the rest of the outbox is untouched. */
     fun dropOp(context: Context, op: Op): List<Op> {
-        val current = loadOps(context)
-        val next = current - op
-        if (next.size != current.size) saveOps(context, next)
-        return next
+        synchronized(storeLock) {
+            val current = loadOps(context)
+            val next = current - op
+            if (next.size != current.size) saveOps(context, next)
+            return next
+        }
     }
 
     /** Reloads the NavStateManager cache from storage (startup). */

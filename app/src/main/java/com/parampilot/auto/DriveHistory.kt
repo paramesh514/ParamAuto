@@ -332,6 +332,13 @@ object DriveHistory {
     private val DATE_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}$")
     private const val MAX_SEGMENTS = 10_000
 
+    /** Cap on collected analysis failures: the failures block is
+     *  parsed leniently (never fatal), but it is still bounded like
+     *  every other list in the payload — the dialog renders one row
+     *  per failure, so an unbounded list from a corrupt or runaway
+     *  analysis store could hang the UI. */
+    private const val MAX_FAILURES = 100
+
     /** GET path for the stats snapshot in the phone's timezone. */
     fun statsPath(timezone: String): String =
         "/api/drives/stats?timezone=" + URLEncoder.encode(timezone, "UTF-8")
@@ -611,6 +618,7 @@ object DriveHistory {
         val failuresJson = obj.optJSONArray("failures")
         if (failuresJson != null) {
             for (i in 0 until failuresJson.length()) {
+                if (failures.size >= MAX_FAILURES) break
                 val entry = failuresJson.optJSONObject(i) ?: continue
                 val routeId = entry.opt("routeId")
                 val reason = entry.opt("reason")
