@@ -1299,6 +1299,10 @@ class NavigationManager {
         val isConfirmationRecent = (now - lastConfirmedAtMs) < 5000L
         if (isConfirmedSameDest && isConfirmedSameTarget && isConfirmationRecent) {
             Log.d(TAG, "Suppressed duplicate SG destination send to $baseUrl for '${dest.name}' (already confirmed by comma)")
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "duplicate send of '${dest.name}' suppressed — comma already confirmed it"
+            )
             return true
         }
 
@@ -1309,6 +1313,10 @@ class NavigationManager {
             val address = dest.placeName
             if (address.isNotBlank() && address != dest.name) put("address", address)
         }
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "sending destination '${dest.name}' to the comma"
+        )
         val (code, resp) = postNavActionWithRetry(SgGalaxyClient(baseUrl), revision) { rev ->
             JSONObject().apply {
                 put("action", "select")
@@ -1318,6 +1326,12 @@ class NavigationManager {
         }
         lastSendCode = code
         if (code != 200) {
+            val serverReason = resp?.optString("error", "")?.ifEmpty { null }
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "comma did not accept '${dest.name}' — HTTP $code" +
+                    (serverReason?.let { ": $it" } ?: " (no reason given)")
+            )
             lastSendError = if (code == 401) {
                 "comma refused the request (HTTP 401) — Galaxy sign-in/password needed for this connection"
             } else {
@@ -1345,6 +1359,10 @@ class NavigationManager {
         lastSentRouteId = dest.routeId
         lastSentTimeMs = System.currentTimeMillis()
         Log.i(TAG, "SG destination sent to $baseUrl: ${dest.name}")
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "comma accepted '${dest.name}' (HTTP 200)"
+        )
         return true
     }
 
@@ -1820,6 +1838,27 @@ class NavigationManager {
             NavStateManager.reroutingAtMs = System.currentTimeMillis()
         }
 
+        // Navigation logging: one NAV line when the comma's own status
+        // starts showing a destination, and one when it stops — so a
+        // sent destination can be followed all the way to what the
+        // comma actually holds, and a silent drop is visible.
+        if (destKey != null) {
+            if (lastNavTracedDestKey != destKey) {
+                lastNavTracedDestKey = destKey
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "comma status confirms destination '${parsed.destination?.name ?: ""}'"
+                )
+            }
+        } else if (lastNavTracedDestKey != null) {
+            lastNavTracedDestKey = null
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                if (navEnded) "comma status: navigation ended"
+                else "comma status no longer shows the destination — it was dropped"
+            )
+        }
+
         if (hasValidDest && !navEnded) {
             applySnapshotDestination(parsed)
         } else if (navEnded) {
@@ -2083,6 +2122,12 @@ class NavigationManager {
         }
         /** Shared reroute detector (Feature 9); see [RouteChangeTracker]. */
         private val routeChangeTracker = RouteChangeTracker()
+
+        /** Navigation logging: the destination key last traced to the
+         *  journal as comma-confirmed, so the NAV trace emits one line
+         *  per destination change instead of one per snapshot. */
+        @Volatile
+        private var lastNavTracedDestKey: String? = null
 
         /**
          * No-op: the separate 1-second navigation refresh loop while navigating

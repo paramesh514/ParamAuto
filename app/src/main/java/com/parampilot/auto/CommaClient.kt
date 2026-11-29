@@ -1650,6 +1650,10 @@ class CommaClient(private val context: Context) {
                 // refresh the pending grace so the clear guard's
                 // backstop measures from the last try, not the tap.
                 NavStateManager.refreshDestinationPending(queued.displayDestination())
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "sending queued destination '${queued.name}' to the comma"
+                )
                 val endpoint = getEffectiveNavigationEndpoint()
                 val baseUrl = SgGalaxyClient.baseUrlFor(endpoint)
                 val ok = when (queued.kind) {
@@ -1664,6 +1668,10 @@ class CommaClient(private val context: Context) {
                     NavStateManager.queuedDestination = null
                     NavStateManager.queuedOutOfSync = false
                     NavStateManager.notifyChanged()
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "queued destination '${queued.name}' delivered — comma accepted it"
+                    )
                     notifyDiagnostic("Queued destination sent to comma: ${queued.name}")
                 } else {
                     DestinationQueue.noteFlushFailure()
@@ -1684,6 +1692,15 @@ class CommaClient(private val context: Context) {
                         Log.d(TAG, "Networks refresh for the sync message failed: ${e.message}")
                     }
                     NavStateManager.notifyChanged()
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "queued destination '${queued.name}' not accepted — " +
+                            if (DestinationQueue.sendWasAnswered(NavigationManager.lastSendCode)) {
+                                "comma answered HTTP ${NavigationManager.lastSendCode}; will retry while connected"
+                            } else {
+                                "comma did not answer; will retry while connected"
+                            }
+                    )
                     notifyDiagnostic("Queued destination send failed — will retry in 15 seconds while the comma stays connected")
                 }
             } catch (e: Exception) {

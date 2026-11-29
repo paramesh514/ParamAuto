@@ -41,6 +41,7 @@ object ConnectionJournal {
     const val CAT_HTTP = "HTTP"
     const val CAT_BLE = "BLE"
     const val CAT_CLOUD = "CLOUD"
+    const val CAT_NAV = "NAV"
 
     const val JOURNAL_FILE_NAME = "connection_journal.log"
     const val MAX_RING_LINES = 600

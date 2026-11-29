@@ -253,6 +253,13 @@ object DestinationQueue {
         val record = toJson(entry.copy(queuedAtMs = System.currentTimeMillis()))
         prefs(context).edit().putString(KEY_QUEUED_DESTINATION, record.toString()).apply()
         lastFlushFailureAtMs = 0L
+        // Navigation logging: the queue is one end of the destination
+        // trace — a queued destination must be visible in the journal
+        // so its later flush (or non-arrival) can be followed.
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "destination '${entry.name}' queued — will send when the comma connects"
+        )
     }
 
     fun save(context: Context, dest: NavDestination) {
