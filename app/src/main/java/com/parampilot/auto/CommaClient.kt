@@ -880,6 +880,9 @@ class CommaClient(private val context: Context) {
         DestinationQueue.loadEntry(context)?.let {
             NavStateManager.queuedDestination = it.displayDestination()
         }
+        // Addendum 163: restore pending offline saved-place changes
+        // so the merged favorites view shows them across restarts.
+        PendingPlaces.refreshCache(context)
         Log.i(TAG, "Starting CommaClient. Initial target: $commaIp (saved: $saved)")
         if (initialMode == MODE_AUTO || initialMode == MODE_BLUETOOTH) {
             if (BleBridgeClient.hasPairingKey(context)) {
@@ -1683,6 +1686,130 @@ class CommaClient(private val context: Context) {
         }, "comma-queue-flush").start()
     }
 
+    private val placesSyncInFlight = AtomicBoolean(false)
+
+    /**
+     * Addendum 163: saved-place sync, the outbox twin of the
+     * destination-queue flush above — called from the poll loop
+     * whenever a telemetry fetch just succeeded, so a replay only
+     * ever runs while the comma is connected. Single-flight; after a
+     * transport failure the next attempt waits
+     * [PendingPlaces.SYNC_RETRY_INTERVAL_MS].
+     */
+    private fun maybeSyncPendingPlaces() {
+        if (!NavStateManager.isSgGalaxy) return
+        if (!PendingPlaces.shouldSync(
+                hasPending = PendingPlaces.loadOps(context).isNotEmpty(),
+                lastFailureAtMs = PendingPlaces.lastSyncFailureAtMs
+            )
+        ) return
+        if (!placesSyncInFlight.compareAndSet(false, true)) return
+        Thread({
+            try {
+                syncPendingPlaces()
+            } catch (e: Exception) {
+                PendingPlaces.noteSyncFailure()
+                Log.w(TAG, "Pending places sync failed: ${e.message}")
+            } finally {
+                placesSyncInFlight.set(false)
+            }
+        }, "comma-places-sync").start()
+    }
+
+    /**
+     * Replays the outbox in recorded order through the usual
+     * NavigationManager place actions. Every answered action applies
+     * its response snapshot, so each op is decided against the
+     * FRESHEST comma state ([PendingPlaces.decide] over
+     * [NavStateManager.commaSnapshotFavorites]). Per op: already
+     * confirmed on the comma — dropped without posting; posted —
+     * dropped on success; answered refusal — journaled with the
+     * comma's reason, surfaced, and dropped (a hard refusal never
+     * heals by retrying); transport failure — the replay halts and
+     * this op and everything after it stay queued.
+     */
+    private fun syncPendingPlaces() {
+        val baseUrl = SgGalaxyClient.baseUrlFor(getEffectiveNavigationEndpoint())
+        val navManager = NavigationManager()
+        var changed = false
+        for (op in PendingPlaces.loadOps(context)) {
+            val plan = PendingPlaces.decide(op, NavStateManager.commaSnapshotFavorites)
+            when (plan.decision) {
+                PendingPlaces.SyncDecision.CONFIRMED_DROP -> {
+                    PendingPlaces.dropOp(context, op)
+                    changed = true
+                }
+                PendingPlaces.SyncDecision.DROP_MOOT -> {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_HTTP,
+                        "Pending place label dropped — the place is no longer on the comma"
+                    )
+                    PendingPlaces.dropOp(context, op)
+                    changed = true
+                }
+                PendingPlaces.SyncDecision.POST_SAVE,
+                PendingPlaces.SyncDecision.POST_REMOVE,
+                PendingPlaces.SyncDecision.POST_LABEL -> {
+                    val ok = when (plan.decision) {
+                        PendingPlaces.SyncDecision.POST_SAVE ->
+                            navManager.favoriteCommaPlaceSg(
+                                baseUrl,
+                                NavDestination(
+                                    name = op.name ?: "",
+                                    placeName = op.address ?: op.name ?: "",
+                                    latitude = op.latitude,
+                                    longitude = op.longitude
+                                ),
+                                op.label
+                            )
+                        PendingPlaces.SyncDecision.POST_REMOVE ->
+                            navManager.removeCommaFavoriteSg(
+                                baseUrl,
+                                NavStateManager.commaSnapshotFavorites
+                                    .firstOrNull { it.commaId == op.placeId }
+                                    ?: NavDestination(
+                                        name = op.name ?: "",
+                                        placeName = op.address ?: "",
+                                        commaId = op.placeId
+                                    )
+                            )
+                        else -> navManager.labelCommaFavoriteSg(
+                            baseUrl,
+                            NavDestination(
+                                name = op.name ?: "",
+                                placeName = op.address ?: "",
+                                commaId = plan.targetId ?: op.placeId
+                            ),
+                            op.label
+                        )
+                    }
+                    if (ok) {
+                        PendingPlaces.dropOp(context, op)
+                        changed = true
+                    } else if (PendingPlaces.shouldQueue(NavigationManager.lastSendCode)) {
+                        // The comma never answered: stop here and
+                        // keep this op and everything after it.
+                        PendingPlaces.noteSyncFailure()
+                        if (changed) NavStateManager.notifyChanged()
+                        return
+                    } else {
+                        val reason = NavigationManager.lastSendError
+                            ?: "comma answered HTTP ${NavigationManager.lastSendCode}"
+                        ConnectionJournal.record(
+                            ConnectionJournal.CAT_HTTP,
+                            "Pending place change refused by the comma: $reason"
+                        )
+                        notifyDiagnostic("Saved-place sync refused: $reason")
+                        PendingPlaces.dropOp(context, op)
+                        changed = true
+                    }
+                }
+            }
+        }
+        PendingPlaces.noteSyncSuccess()
+        if (changed) NavStateManager.notifyChanged()
+    }
+
     /**
      * Fix B: flushes a queued comma suggestion. Re-runs the recorded
      * comma search under a fresh session (the same function the UI
@@ -2024,6 +2151,10 @@ class CommaClient(private val context: Context) {
                 // Offline destination queue (Feature 10): the comma just
                 // answered — flush a queued destination if one is waiting.
                 maybeFlushQueuedDestination()
+
+                // Addendum 163: the comma just answered — sync any
+                // saved-place changes made while it was unreachable.
+                maybeSyncPendingPlaces()
 
                 // When on local Wi-Fi, periodically ensure Galaxy Cloud URL is grabbed and saved
                 if (!isGalaxyCloud && endpoint != "127.0.0.1" && sgPollCount % 60 == 5) {

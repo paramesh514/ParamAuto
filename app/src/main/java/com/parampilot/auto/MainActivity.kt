@@ -2715,9 +2715,9 @@ class MainActivity : Activity() {
                     val mode = currentMapPickMode ?: return@setOnClickListener
                     // Addendum 158: Home/Work are comma favorites
                     // labeled "home"/"work" — the pick is saved ON
-                    // the comma, never in phone memory. Without a
-                    // connected comma there is nowhere to save it;
-                    // say so and keep the pick open.
+                    // the comma. Addendum 163: with no comma to save
+                    // to, the pick is recorded on the phone as a
+                    // labeled favorite and syncs when it connects.
                     val label = if (mode == MapPickMode.HOME) {
                         CommaPlaces.LABEL_HOME
                     } else {
@@ -2726,11 +2726,18 @@ class MainActivity : Activity() {
                     val modeName = if (mode == MapPickMode.HOME) "Home" else "Work"
                     val baseUrl = commaPlacesBaseUrl()
                     if (baseUrl == null) {
+                        PendingPlaces.recordOp(
+                            this@MainActivity, PendingPlaces.saveOp(dest, label)
+                        )
                         Toast.makeText(
                             this@MainActivity,
-                            "Connect to the comma to save $modeName — saved places live on the comma",
+                            "Saved on phone — will sync to the comma when it connects",
                             Toast.LENGTH_LONG
                         ).show()
+                        exitMapPickMode()
+                        topBar.refreshSuggestions()
+                        topBar.showInitialSuggestions()
+                        NavStateManager.notifyChanged()
                         return@setOnClickListener
                     }
                     Thread {
@@ -2739,6 +2746,21 @@ class MainActivity : Activity() {
                             if (ok) {
                                 Toast.makeText(
                                     this@MainActivity, "$modeName saved", Toast.LENGTH_SHORT
+                                ).show()
+                                exitMapPickMode()
+                                topBar.refreshSuggestions()
+                                topBar.showInitialSuggestions()
+                                NavStateManager.notifyChanged()
+                            } else if (PendingPlaces.shouldQueue(NavigationManager.lastSendCode)) {
+                                // The comma never answered: keep the
+                                // pick on the phone and sync it later.
+                                PendingPlaces.recordOp(
+                                    this@MainActivity, PendingPlaces.saveOp(dest, label)
+                                )
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Saved on phone — will sync to the comma when it connects",
+                                    Toast.LENGTH_LONG
                                 ).show()
                                 exitMapPickMode()
                                 topBar.refreshSuggestions()
@@ -2864,8 +2886,10 @@ class MainActivity : Activity() {
 
     /**
      * Base URL for the comma's saved-place actions (Addendum 158), or
-     * null when no SG comma is connected — saved places live on the
-     * comma, so without one there is nothing to save to or remove from.
+     * null when no SG comma is connected. Saved places live on the
+     * comma; on null the callers record the change in the
+     * [PendingPlaces] outbox instead (Addendum 163) and it syncs when
+     * a comma connects.
      */
     private fun commaPlacesBaseUrl(): String? {
         if (!NavStateManager.isSgGalaxy) return null
@@ -2906,10 +2930,25 @@ class MainActivity : Activity() {
             buttons += M3Sheet.dangerButton(this, pal, "Remove") {
                 val baseUrl = commaPlacesBaseUrl()
                 if (baseUrl == null) {
+                    // Addendum 163: no comma — record the removal on
+                    // the phone; it syncs when the comma connects.
+                    val op = PendingPlaces.removeOp(existingFavorite)
+                    if (op == null) {
+                        Toast.makeText(
+                            this, "Connect to the comma to manage saved places",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@dangerButton
+                    }
+                    PendingPlaces.recordOp(this, op)
+                    dialog.dismiss()
                     Toast.makeText(
-                        this, "Connect to the comma to manage saved places",
+                        this,
+                        "Removed on phone — will sync to the comma when it connects",
                         Toast.LENGTH_LONG
                     ).show()
+                    topBar.refreshSuggestions()
+                    NavStateManager.notifyChanged()
                     return@dangerButton
                 }
                 dialog.dismiss()
@@ -2922,12 +2961,28 @@ class MainActivity : Activity() {
                             ).show()
                             topBar.refreshSuggestions()
                         } else {
-                            Toast.makeText(
-                                this,
-                                NavigationManager.lastSendError
-                                    ?: "The comma did not remove it",
-                                Toast.LENGTH_LONG
-                            ).show()
+                            val op = PendingPlaces.removeOp(existingFavorite)
+                            if (op != null &&
+                                PendingPlaces.shouldQueue(NavigationManager.lastSendCode)
+                            ) {
+                                // The comma never answered: keep the
+                                // removal on the phone and sync it.
+                                PendingPlaces.recordOp(this@MainActivity, op)
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Removed on phone — will sync to the comma when it connects",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                topBar.refreshSuggestions()
+                                NavStateManager.notifyChanged()
+                            } else {
+                                Toast.makeText(
+                                    this,
+                                    NavigationManager.lastSendError
+                                        ?: "The comma did not remove it",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
                         }
                     }
                 }.start()
@@ -2935,16 +2990,32 @@ class MainActivity : Activity() {
         }
         buttons += M3Sheet.tonalButton(this, pal, "Cancel") { dialog.dismiss() }
         buttons += M3Sheet.primaryButton(this, pal, "Save") {
-            val baseUrl = commaPlacesBaseUrl()
-            if (baseUrl == null) {
-                Toast.makeText(
-                    this, "Connect to the comma to save places — they live on the comma",
-                    Toast.LENGTH_LONG
-                ).show()
-                return@primaryButton
-            }
             val name = input.text.toString().trim().ifEmpty { dest.name }
             val savedDest = dest.copy(name = name)
+            val baseUrl = commaPlacesBaseUrl()
+            if (baseUrl == null) {
+                // Addendum 163: no comma — save on the phone and sync
+                // when it connects. A coordinate-less comma suggestion
+                // can only be saved BY the comma (it resolves the
+                // place itself), so that one keeps the honest error.
+                if (!savedDest.hasCoordinates) {
+                    Toast.makeText(
+                        this, "Connect to the comma to save places — they live on the comma",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@primaryButton
+                }
+                PendingPlaces.recordOp(this, PendingPlaces.saveOp(savedDest, null))
+                dialog.dismiss()
+                Toast.makeText(
+                    this,
+                    "Saved on phone — will sync to the comma when it connects",
+                    Toast.LENGTH_LONG
+                ).show()
+                topBar.refreshSuggestions()
+                NavStateManager.notifyChanged()
+                return@primaryButton
+            }
             dialog.dismiss()
             Thread {
                 val ok = navManager.favoriteCommaPlaceSg(baseUrl, savedDest)
@@ -2952,6 +3023,21 @@ class MainActivity : Activity() {
                     if (ok) {
                         Toast.makeText(this, "Saved \"$name\"", Toast.LENGTH_SHORT).show()
                         topBar.refreshSuggestions()
+                    } else if (savedDest.hasCoordinates &&
+                        PendingPlaces.shouldQueue(NavigationManager.lastSendCode)
+                    ) {
+                        // The comma never answered: keep the save on
+                        // the phone and sync it when it connects.
+                        PendingPlaces.recordOp(
+                            this@MainActivity, PendingPlaces.saveOp(savedDest, null)
+                        )
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Saved on phone — will sync to the comma when it connects",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        topBar.refreshSuggestions()
+                        NavStateManager.notifyChanged()
                     } else {
                         Toast.makeText(
                             this,
