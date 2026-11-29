@@ -1299,6 +1299,10 @@ class NavigationManager {
         val isConfirmationRecent = (now - lastConfirmedAtMs) < 5000L
         if (isConfirmedSameDest && isConfirmedSameTarget && isConfirmationRecent) {
             Log.d(TAG, "Suppressed duplicate SG destination send to $baseUrl for '${dest.name}' (already confirmed by comma)")
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "duplicate send of '${dest.name}' suppressed — comma already confirmed it"
+            )
             return true
         }
 
@@ -1309,6 +1313,10 @@ class NavigationManager {
             val address = dest.placeName
             if (address.isNotBlank() && address != dest.name) put("address", address)
         }
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "sending destination '${dest.name}' to the comma"
+        )
         val (code, resp) = postNavActionWithRetry(SgGalaxyClient(baseUrl), revision) { rev ->
             JSONObject().apply {
                 put("action", "select")
@@ -1318,6 +1326,12 @@ class NavigationManager {
         }
         lastSendCode = code
         if (code != 200) {
+            val serverReason = resp?.optString("error", "")?.ifEmpty { null }
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "comma did not accept '${dest.name}' — HTTP $code" +
+                    (serverReason?.let { ": $it" } ?: " (no reason given)")
+            )
             lastSendError = if (code == 401) {
                 "comma refused the request (HTTP 401) — Galaxy sign-in/password needed for this connection"
             } else {
@@ -1345,6 +1359,10 @@ class NavigationManager {
         lastSentRouteId = dest.routeId
         lastSentTimeMs = System.currentTimeMillis()
         Log.i(TAG, "SG destination sent to $baseUrl: ${dest.name}")
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "comma accepted '${dest.name}' (HTTP 200)"
+        )
         return true
     }
 
@@ -1768,7 +1786,12 @@ class NavigationManager {
      * Posts a navigation action; on a 409 revision conflict, re-fetches the
      * status snapshot for a fresh revision and retries exactly once.
      */
-    private fun postNavActionWithRetry(
+    /**
+     * One nav-action attempt on [client]: the POST itself, plus the
+     * 409 stale-revision retry (re-read status, retry once with the
+     * fresh revision). No cross-transport behavior here.
+     */
+    private fun postNavActionAttempt(
         client: SgGalaxyClient,
         revision: String?,
         buildBody: (String) -> JSONObject
@@ -1780,6 +1803,36 @@ class NavigationManager {
             val freshRevision = fresh?.json?.optString("revision", "")?.ifEmpty { null }
             if (freshRevision != null) {
                 result = client.postNavAction(buildBody(freshRevision))
+            }
+        }
+        return result
+    }
+
+    /**
+     * A nav-action send with the transport layer's rescue (Param,
+     * 2026-11-29): when the attempt's result is -1 — the send
+     * provably never arrived — it is retried ONCE on the next
+     * healthy transport (the transport layer answers where via
+     * [sendRescueProvider], bursting its beats first when nothing
+     * was healthy). An answered outcome (any HTTP status) and -3
+     * (ambiguous: the comma may have executed the action) are
+     * NEVER rescued — re-sending those could execute the action
+     * twice (the 2026-11-09 double-execution guard stands).
+     */
+    private fun postNavActionWithRetry(
+        client: SgGalaxyClient,
+        revision: String?,
+        buildBody: (String) -> JSONObject
+    ): Pair<Int, JSONObject?> {
+        var result = postNavActionAttempt(client, revision, buildBody)
+        if (result.first == -1) {
+            val rescueBase = sendRescueProvider?.invoke(client.baseUrl)
+            if (rescueBase != null && rescueBase != client.baseUrl) {
+                val rescued = postNavActionAttempt(SgGalaxyClient(rescueBase), revision, buildBody)
+                if (rescued.first != -1) {
+                    Log.i(TAG, "Nav action rescued via $rescueBase (first send never arrived)")
+                    result = rescued
+                }
             }
         }
         return result
@@ -1818,6 +1871,27 @@ class NavigationManager {
         val snapshotRouteKey = parsed.routeKey
         if (routeChangeTracker.onSnapshot(destKey, snapshotRouteKey)) {
             NavStateManager.reroutingAtMs = System.currentTimeMillis()
+        }
+
+        // Navigation logging: one NAV line when the comma's own status
+        // starts showing a destination, and one when it stops — so a
+        // sent destination can be followed all the way to what the
+        // comma actually holds, and a silent drop is visible.
+        if (destKey != null) {
+            if (lastNavTracedDestKey != destKey) {
+                lastNavTracedDestKey = destKey
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "comma status confirms destination '${parsed.destination?.name ?: ""}'"
+                )
+            }
+        } else if (lastNavTracedDestKey != null) {
+            lastNavTracedDestKey = null
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                if (navEnded) "comma status: navigation ended"
+                else "comma status no longer shows the destination — it was dropped"
+            )
         }
 
         if (hasValidDest && !navEnded) {
@@ -2084,6 +2158,12 @@ class NavigationManager {
         /** Shared reroute detector (Feature 9); see [RouteChangeTracker]. */
         private val routeChangeTracker = RouteChangeTracker()
 
+        /** Navigation logging: the destination key last traced to the
+         *  journal as comma-confirmed, so the NAV trace emits one line
+         *  per destination change instead of one per snapshot. */
+        @Volatile
+        private var lastNavTracedDestKey: String? = null
+
         /**
          * No-op: the separate 1-second navigation refresh loop while navigating
          * has been removed so it does not duplicate CommaClient's poll loop or
@@ -2261,6 +2341,20 @@ class NavigationManager {
         @Volatile
         var lastSendCode: Int? = null
             private set
+
+        /**
+         * Transport-layer send rescue (Param, 2026-11-29), installed
+         * by CommaClient while it runs: given the base a nav-action
+         * send just failed on with a never-arrived result (-1),
+         * returns the base of the next healthy transport — after a
+         * wake-up burst when nothing was healthy — or null when
+         * there is nothing to rescue on. The retry decision (one
+         * retry, only on -1, never on an answered code or on -3
+         * ambiguous) lives in [postNavActionWithRetry]; this hook
+         * only answers "where else is healthy".
+         */
+        @Volatile
+        var sendRescueProvider: ((failedBase: String) -> String?)? = null
 
         /** Records a send-path failure that happened before any send was attempted (e.g. an unresolvable selection), so the UI can surface the real reason. */
         fun noteSendError(message: String) {
