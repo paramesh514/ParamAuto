@@ -196,6 +196,240 @@ class CommaClient(private val context: Context) {
         }
     }
 
+    // ---- Transport beats (Param, 2026-11-29) ----
+    // The transport layer heartbeats EACH transport separately and
+    // continuously, in parallel, so a healthy transport is always
+    // ready before the application needs to send. The serving
+    // path's beat is the telemetry fetch itself (recorded in the
+    // poll loop); the beats below cover the non-serving paths.
+    // Beat discipline: short per-path timeouts and a per-path
+    // in-flight guard — a beat never piles up behind a slow one.
+
+    private val localBeatInFlight = AtomicBoolean(false)
+    private val btBeatInFlight = AtomicBoolean(false)
+    private val cloudBeatInFlight = AtomicBoolean(false)
+
+    private fun beatGuard(path: TransportHealth.Path): AtomicBoolean = when (path) {
+        TransportHealth.Path.LOCAL -> localBeatInFlight
+        TransportHealth.Path.BLUETOOTH -> btBeatInFlight
+        TransportHealth.Path.CLOUD -> cloudBeatInFlight
+    }
+
+    /** Runs one heartbeat on [path] and records the outcome in the
+     *  table. Returns the outcome. Callers own the threading; the
+     *  per-path guard is the caller's to hold (see
+     *  [launchTransportBeat]) or to respect (burst / race paths). */
+    private fun beatPathOnce(path: TransportHealth.Path): Boolean =
+        when (path) {
+            TransportHealth.Path.LOCAL -> {
+                val ip = beatLocalOnce()
+                recordTransportBeat(path, ip != null, ip)
+                ip != null
+            }
+            TransportHealth.Path.BLUETOOTH ->
+                beatBluetoothOnce().also { recordTransportBeat(path, it) }
+            TransportHealth.Path.CLOUD ->
+                beatCloudOnce().also { recordTransportBeat(path, it) }
+        }
+
+    /** Fires one beat for [path] on its own thread, unless a beat
+     *  for that path is already in flight (no pile-up). */
+    private fun launchTransportBeat(path: TransportHealth.Path) {
+        val guard = beatGuard(path)
+        if (!guard.compareAndSet(false, true)) return
+        Thread({
+            try {
+                beatPathOnce(path)
+            } catch (e: Exception) {
+                Log.w(TAG, "Transport beat for $path failed: ${e.message}")
+            } finally {
+                guard.set(false)
+            }
+        }, "comma-beat-$path").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * The Local path's heartbeat: probe addresses in trust order —
+     * the learned address first (the comma's own report), then the
+     * saved ones — and only then the quick LAN check (saved/per-
+     * scope addresses + gateway guesses). Returns the verified
+     * comma address or null. The full-subnet discover() is a
+     * startup/background fallback, never a beat.
+     */
+    private fun beatLocalOnce(): String? {
+        if (!scanner.lanScanAllowed()) return null
+        val candidates = LinkedHashSet<String>()
+        transportTable.local.localIp?.let { candidates.add(it) }
+        lastLocalAccessIp?.let { candidates.add(it) }
+        getSavedIp()?.takeIf { !it.contains("galaxy.firestar.link") }?.let { candidates.add(it) }
+        getLastScannedIp()?.let { candidates.add(it) }
+        getUserLocalIp()?.let { candidates.add(it) }
+        for (candidate in candidates) {
+            if (scanner.isPortOpen(candidate) && scanner.verifyComma(candidate)) {
+                return candidate
+            }
+        }
+        return scanner.quickCheckLan()
+    }
+
+    /**
+     * The Bluetooth path's heartbeat: a real device-state request
+     * over the connected bridge, bounded by the beat timeout. A
+     * disconnected bridge is simply a failed beat — (re)connecting
+     * stays with the bridge maintainer, never with a beat.
+     */
+    private fun beatBluetoothOnce(): Boolean {
+        val ble = BleBridgeClient.getConnectedClient() ?: return false
+        return try {
+            val resp = ble.request(
+                method = "GET",
+                path = "/api/device/state",
+                headers = mapOf("Accept" to "application/json"),
+                timeoutMs = TRANSPORT_BEAT_TIMEOUT_MS
+            )
+            resp.status == 200
+        } catch (e: Exception) {
+            Log.d(TAG, "Bluetooth transport beat failed: ${e.message}")
+            false
+        }
+    }
+
+    /** One GET /api/local-access over the Galaxy Cloud session with
+     *  beat-sized timeouts. Returns (httpCode, reportedIps?). */
+    private fun cloudLocalAccessBeatRequest(): Pair<Int, List<String>?> {
+        val token = GalaxyCloudSession.currentToken()?.takeIf { it.isNotEmpty() }
+            ?: return Pair(-1, null)
+        val base = getGalaxyCloudBase().trimEnd('/')
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL("$base/api/local-access").openConnection() as HttpURLConnection).apply {
+                connectTimeout = TRANSPORT_BEAT_TIMEOUT_MS.toInt()
+                readTimeout = TRANSPORT_BEAT_TIMEOUT_MS.toInt()
+                instanceFollowRedirects = false
+                setRequestProperty("Cookie", "${GalaxyCloudSession.COOKIE_NAME}=$token")
+                setRequestProperty("Accept", "application/json")
+            }
+            val code = conn.responseCode
+            if (code != 200) return Pair(code, null)
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            Pair(200, BleFailover.parseLocalAccessIps(JSONObject(body)))
+        } catch (e: Exception) {
+            Log.d(TAG, "Cloud transport beat failed: ${e.message}")
+            Pair(-1, null)
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    /**
+     * The Cloud path's heartbeat: the same local-access fetch the
+     * IP learn uses — a 200 proves the path AND hands Local the
+     * comma's current address (via [applyLearnedLocalIps], which
+     * feeds the table's onLearnedIp). Robustness (Param,
+     * 2026-11-29): on a 401 — or when no session token exists at
+     * all — the beat renews the session itself (the App Key
+     * re-pairs via the last local connection) and retries once,
+     * instead of the silent skip the scan-time learn used to do.
+     */
+    private fun beatCloudOnce(): Boolean {
+        if (!isCloudConfigured()) return false
+        var (code, ips) = cloudLocalAccessBeatRequest()
+        val needsRenewal = code == 401 ||
+            (code == -1 && GalaxyCloudSession.currentToken() == null)
+        if (needsRenewal && GalaxyCloudSession.relogin(getGalaxyCloudBase(), true)) {
+            val retry = cloudLocalAccessBeatRequest()
+            code = retry.first
+            ips = retry.second
+        }
+        if (code == 200 && !ips.isNullOrEmpty()) {
+            applyLearnedLocalIps(ips)
+        }
+        return code == 200
+    }
+
+    /**
+     * Per-cycle beat scheduler (AUTO only): Bluetooth and Cloud
+     * are beaten whenever they are configured and not serving —
+     * Local's non-serving beat is the background probe in
+     * [trackLocalAvailability], which records into the same table.
+     * Quiet-while-updating still applies: a pending software
+     * update means heartbeat-only, so no extra beats run.
+     */
+    private fun runTransportBeats() {
+        if (getConnectionMode() != MODE_AUTO) return
+        refreshTransportConfigured()
+        if (NavStateManager.softwareUpdatePending) return
+        val serving = servingTransportPath()
+        val table = transportSnapshot()
+        if (table.bluetooth.configured && serving != TransportHealth.Path.BLUETOOTH) {
+            launchTransportBeat(TransportHealth.Path.BLUETOOTH)
+        }
+        if (table.cloud.configured && serving != TransportHealth.Path.CLOUD) {
+            launchTransportBeat(TransportHealth.Path.CLOUD)
+        }
+    }
+
+    /**
+     * The per-cycle transport choice (Param, 2026-11-29): the
+     * heartbeat-derived health table selects by priority
+     * (Local > Bluetooth > Cloud) among the healthy, and an upward
+     * move applies immediately — the same promotion-only contract
+     * as the tracked-availability choice beside it (downward moves
+     * stay failure-driven in the poll loop). This is what makes
+     * the table the transport layer's identifier: availability is
+     * proven by each path's own beats, not inferred at send time.
+     */
+    private fun applyTransportSelection() {
+        if (getConnectionMode() != MODE_AUTO) return
+        val selected = TransportHealth.select(transportSnapshot(), System.currentTimeMillis())
+            ?: return
+        val selectedType = when (selected) {
+            TransportHealth.Path.LOCAL -> NavStateManager.TransportType.IP
+            TransportHealth.Path.BLUETOOTH -> NavStateManager.TransportType.BLUETOOTH
+            TransportHealth.Path.CLOUD -> NavStateManager.TransportType.CLOUD
+        }
+        val current = NavStateManager.activeTransport
+        if (selectedType == current) return
+        if (!TransportReadiness.outranks(selectedType, current)) return
+        when (selected) {
+            TransportHealth.Path.LOCAL -> {
+                val ip = transportSnapshot().local.localIp ?: lastProbedLocalIp ?: return
+                commaIp = ip
+                isGalaxyCloud = false
+                saveIp(ip)
+                saveLastScannedIp(ip)
+                commaFound = true
+                failures = 0
+                NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
+                notifyDiagnostic("Transport layer: Local is healthy — switched to Local ($ip:8082)")
+            }
+            TransportHealth.Path.BLUETOOTH -> {
+                if (!BleBridgeClient.isSharedClientConnected()) return
+                NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
+                commaFound = true
+                failures = 0
+                if (isGalaxyCloud) {
+                    isGalaxyCloud = false
+                    commaIp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                        .getString(KEY_IP, null)?.takeIf { !it.contains("galaxy.firestar.link") }
+                        ?: "127.0.0.1"
+                }
+                lastLocalAccessLearnMs = 0L
+                notifyDiagnostic("Transport layer: Bluetooth is healthy — switched to Bluetooth")
+            }
+            TransportHealth.Path.CLOUD -> {
+                val cloudUrl = getGalaxyCloudBase()
+                commaIp = cloudUrl
+                isGalaxyCloud = true
+                saveIp(cloudUrl)
+                commaFound = true
+                failures = 0
+                NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
+                notifyDiagnostic("Transport layer: Galaxy Cloud is healthy — switched to Galaxy Cloud")
+            }
+        }
+    }
+
     @Volatile
     var mapboxToken: String? = null
         private set
@@ -2156,6 +2390,11 @@ class CommaClient(private val context: Context) {
             val curLoopMode = syncTransportForMode()
             trackLocalAvailability(curLoopMode)
             applyAutoChoice()
+            // Transport layer (Param, 2026-11-29): beat the
+            // non-serving paths in parallel and let the health
+            // table's priority selection promote among the healthy.
+            runTransportBeats()
+            applyTransportSelection()
 
             // 1. Non-blocking Background Discovery: Check local LAN and Galaxy Cloud without freezing telemetry
             if (commaIp == null) {
@@ -3622,6 +3861,9 @@ class CommaClient(private val context: Context) {
         private const val KEY_PHONE_MAP_SOURCE = "phone_map_source"
         /** Warm start: the persisted TransportHealth table (Param, 2026-11-29). */
         private const val KEY_TRANSPORT_TABLE = "transport_table"
+        /** Per-path transport beat timeout: a dying path must fail
+         *  fast, never hold the table hostage (Param, 2026-11-29). */
+        private const val TRANSPORT_BEAT_TIMEOUT_MS = 2000L
 
         const val MODE_AUTO = "auto"
         const val MODE_BLUETOOTH = "bluetooth"
