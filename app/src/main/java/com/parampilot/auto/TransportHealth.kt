@@ -1,0 +1,147 @@
+package com.parampilot.auto
+
+/**
+ * Layer 2 (business logic): the transport layer's health table.
+ *
+ * Param's transport-layer redesign (2026-11-29): the transport layer
+ * owns three parallel transports — Local, Bluetooth, Galaxy Cloud —
+ * and heartbeats EACH of them separately, continuously marking which
+ * ones are healthy. The application never hunts for a transport: when
+ * it sends data, the transport layer selects by priority
+ * (Local > Bluetooth > Cloud) among the transports that are healthy
+ * right now, so there is always a running transport to send on.
+ *
+ * This object is the pure core: per-path heartbeat outcomes go in,
+ * health and the priority selection come out. The threads, sockets
+ * and BLE calls that produce the outcomes live in the transport
+ * layer's runner (CommaClient); the state itself is shared,
+ * display-independent data.
+ *
+ * Health semantics (carried over from the Auto tracking rules,
+ * Param 2026-11-12): a path turns healthy on ONE successful
+ * heartbeat (upward moves apply immediately) and turns unhealthy the
+ * moment a heartbeat fails after the last success (downward moves are
+ * failure-driven) — or when its last success ages out of the
+ * freshness window, so a path whose beats simply stop is never
+ * trusted for long.
+ */
+object TransportHealth {
+
+    /** The three transports, in send priority order. */
+    enum class Path { LOCAL, BLUETOOTH, CLOUD }
+
+    /** How long a successful heartbeat keeps a path healthy. The
+     *  heartbeat cadence is 1 s; three missed beats is stale. */
+    const val FRESH_MS = 3_000L
+
+    /** One transport's health record. */
+    data class Health(
+        /** The path is set up at all (Local: an address is known or
+         *  scannable; Bluetooth: paired + ready; Cloud: link +
+         *  password saved). An unconfigured path is never healthy. */
+        val configured: Boolean = false,
+        /** When this path's heartbeat last succeeded (epoch ms). */
+        val lastOkMs: Long? = null,
+        /** When this path's heartbeat last failed (epoch ms). */
+        val lastFailMs: Long? = null,
+        /** LOCAL only: the comma address this path currently reaches,
+         *  learned from the comma itself (its /api/local-access
+         *  report) or verified by a probe. */
+        val localIp: String? = null
+    )
+
+    /** The full table: one record per transport. */
+    data class Table(
+        val local: Health = Health(),
+        val bluetooth: Health = Health(),
+        val cloud: Health = Health()
+    ) {
+        fun health(path: Path): Health = when (path) {
+            Path.LOCAL -> local
+            Path.BLUETOOTH -> bluetooth
+            Path.CLOUD -> cloud
+        }
+
+        fun with(path: Path, health: Health): Table = when (path) {
+            Path.LOCAL -> copy(local = health)
+            Path.BLUETOOTH -> copy(bluetooth = health)
+            Path.CLOUD -> copy(cloud = health)
+        }
+    }
+
+    /** Record one heartbeat outcome on [path]. A success also carries
+     *  the address it reached (LOCAL), so the table always holds the
+     *  freshest learned IP. Pure: returns the new table. */
+    fun onBeat(table: Table, path: Path, ok: Boolean, nowMs: Long, reachedIp: String? = null): Table {
+        val h = table.health(path)
+        val next = if (ok) {
+            h.copy(
+                lastOkMs = nowMs,
+                localIp = reachedIp ?: h.localIp
+            )
+        } else {
+            h.copy(lastFailMs = nowMs)
+        }
+        return table.with(path, next)
+    }
+
+    /** Mark whether a path is configured (setup completed). */
+    fun onConfigured(table: Table, path: Path, configured: Boolean): Table =
+        table.with(path, table.health(path).copy(configured = configured))
+
+    /**
+     * A healthy Bluetooth or Cloud transport fetched the comma's own
+     * report of its local address and hands it to the Local transport
+     * (Param, 2026-11-29) — Local never has to scan blind when another
+     * path can simply tell it where the comma is.
+     *
+     * Learning is not health: the record gains the address (and Local
+     * counts as configured — it now has somewhere to beat), but Local
+     * turns healthy only when its own heartbeat succeeds at that
+     * address. A CHANGED address resets Local's beat record: health
+     * earned at the old address proves nothing about the new one, so
+     * it must be re-earned. Re-learning the same address changes
+     * nothing.
+     */
+    fun onLearnedIp(table: Table, ip: String): Table {
+        val h = table.local
+        if (h.localIp == ip) return table
+        return table.with(
+            Path.LOCAL,
+            h.copy(configured = true, lastOkMs = null, lastFailMs = null, localIp = ip)
+        )
+    }
+
+    /** True when [h] is healthy at [nowMs]: configured, has succeeded,
+     *  no failure since that success, and the success is fresh. */
+    fun isHealthy(h: Health, nowMs: Long): Boolean {
+        if (!h.configured) return false
+        val ok = h.lastOkMs ?: return false
+        val fail = h.lastFailMs
+        if (fail != null && fail >= ok) return false
+        return nowMs - ok <= FRESH_MS
+    }
+
+    fun isHealthy(table: Table, path: Path, nowMs: Long): Boolean =
+        isHealthy(table.health(path), nowMs)
+
+    /** The paths healthy at [nowMs], in priority order. */
+    fun healthyPaths(table: Table, nowMs: Long): List<Path> =
+        Path.values().filter { isHealthy(table, it, nowMs) }
+
+    /**
+     * The transport a send must use at [nowMs]: the highest-priority
+     * healthy path, or null when none is healthy — the application
+     * then queues instead of firing at a dead address.
+     */
+    fun select(table: Table, nowMs: Long): Path? =
+        healthyPaths(table, nowMs).firstOrNull()
+
+    /** The endpoint a send on [path] targets: the learned comma
+     *  address for LOCAL; null for the channel-based paths
+     *  (Bluetooth rides the bridge, Cloud its saved base). */
+    fun endpointFor(table: Table, path: Path): String? = when (path) {
+        Path.LOCAL -> table.local.localIp
+        else -> null
+    }
+}
