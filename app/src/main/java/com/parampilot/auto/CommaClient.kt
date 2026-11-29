@@ -1443,6 +1443,17 @@ class CommaClient(private val context: Context) {
                 TransportReadiness.autoOrderText(hasKey, hasDedicatedGalaxyUrl(), GalaxyCloudSession.hasPassword())
         )
 
+        // Transport layer (Param, 2026-11-29): before ANY sequential
+        // step, beat all three paths IN PARALLEL and let the health
+        // table decide — availability is proven concurrently, then
+        // priority chooses among what is actually healthy. Only
+        // when no path proves healthy in the round does the
+        // sequential sequence below run (it owns the full
+        // discover() scan and the serve-while-searching fallback).
+        if (runAutoParallelBeatRound(quickDiscovery)) {
+            return
+        }
+
         // 1. Try Local first (Priority 1)
         if (tryAutoLocalDiscovery(isBtEnabled, missingPermissions, quickOnly = quickDiscovery)) {
             return
@@ -1523,6 +1534,125 @@ class CommaClient(private val context: Context) {
         // serving Cloud while Bluetooth is searched).
         notifyDiagnostic("Local network and Bluetooth unavailable. $cloudSkip — Auto will keep retrying Local.")
         commaFound = false
+    }
+
+    /**
+     * The app-open parallel beat round (Param, 2026-11-29): all
+     * three transports are heartbeated at once — Local (the comma's
+     * Galaxy-reported addresses first, then the candidate set),
+     * Bluetooth (the bridge search runs and its state is sampled
+     * across the round) and Galaxy Cloud (which renews its own
+     * session on a 401) — and when the round closes, the health
+     * table's priority selection among the paths that proved
+     * healthy is applied. Returns true when a transport was
+     * applied; false leaves the caller to its sequential fallback.
+     * A beat that lands after the round still records into the
+     * table, so the poll cycle's selection can promote to it.
+     */
+    private fun runAutoParallelBeatRound(quickOnly: Boolean): Boolean {
+        refreshTransportConfigured()
+        val latch = java.util.concurrent.CountDownLatch(3)
+        val localFound = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
+        Thread({
+            try {
+                val found = if (quickOnly) {
+                    beatLocalOnce()
+                } else {
+                    probeCloudReportedAddresses() ?: beatLocalOnce()
+                }
+                localFound.set(found)
+                recordTransportBeat(TransportHealth.Path.LOCAL, found != null, found)
+            } catch (e: Exception) {
+                Log.w(TAG, "Startup Local beat failed: ${e.message}")
+            } finally {
+                latch.countDown()
+            }
+        }, "comma-race-local").apply { isDaemon = true }.start()
+
+        Thread({
+            try {
+                val ready = BleBridgeClient.hasPairingKey(context) &&
+                    BleBridgeClient.missingPermissions(context).isEmpty()
+                if (ready) {
+                    BleBridgeClient.startIfPaired(context)
+                    // The bridge connects asynchronously; sample
+                    // across the round instead of only at its start.
+                    val deadline = System.currentTimeMillis() + STARTUP_BEAT_ROUND_MS - 300L
+                    while (!BleBridgeClient.isSharedClientConnected() &&
+                        System.currentTimeMillis() < deadline
+                    ) {
+                        try { Thread.sleep(150) } catch (_: InterruptedException) { break }
+                    }
+                }
+                val ok = ready && BleBridgeClient.isSharedClientConnected() && beatBluetoothOnce()
+                recordTransportBeat(TransportHealth.Path.BLUETOOTH, ok)
+            } catch (e: Exception) {
+                Log.w(TAG, "Startup Bluetooth beat failed: ${e.message}")
+            } finally {
+                latch.countDown()
+            }
+        }, "comma-race-bluetooth").apply { isDaemon = true }.start()
+
+        Thread({
+            try {
+                beatPathOnce(TransportHealth.Path.CLOUD)
+            } catch (e: Exception) {
+                Log.w(TAG, "Startup Cloud beat failed: ${e.message}")
+            } finally {
+                latch.countDown()
+            }
+        }, "comma-race-cloud").apply { isDaemon = true }.start()
+
+        try {
+            latch.await(STARTUP_BEAT_ROUND_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+
+        val selected = TransportHealth.select(transportSnapshot(), System.currentTimeMillis())
+            ?: return false
+        return when (selected) {
+            TransportHealth.Path.LOCAL -> {
+                val ip = localFound.get() ?: transportSnapshot().local.localIp ?: return false
+                commaIp = ip
+                isGalaxyCloud = false
+                saveIp(ip)
+                saveLastScannedIp(ip)
+                commaFound = true
+                failures = 0
+                NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
+                notifyDiagnostic("Transport layer: parallel beats — Local is healthy ($ip:8082)")
+                if (BleBridgeClient.hasPairingKey(context)) {
+                    BleBridgeClient.startIfPaired(context)
+                }
+                true
+            }
+            TransportHealth.Path.BLUETOOTH -> {
+                val savedLocal = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getString(KEY_IP, null)?.takeIf { !it.contains("galaxy.firestar.link") }
+                    ?: "127.0.0.1"
+                commaIp = savedLocal
+                isGalaxyCloud = false
+                commaFound = true
+                failures = 0
+                NavStateManager.updateConnection(savedLocal, true, false)
+                NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
+                notifyDiagnostic("Transport layer: parallel beats — Bluetooth is healthy")
+                true
+            }
+            TransportHealth.Path.CLOUD -> {
+                val cloudUrl = getGalaxyCloudBase()
+                commaIp = cloudUrl
+                isGalaxyCloud = true
+                saveIp(cloudUrl)
+                commaFound = true
+                failures = 0
+                NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
+                notifyDiagnostic("Transport layer: parallel beats — Galaxy Cloud is healthy")
+                true
+            }
+        }
     }
 
     /**
@@ -3864,6 +3994,10 @@ class CommaClient(private val context: Context) {
         /** Per-path transport beat timeout: a dying path must fail
          *  fast, never hold the table hostage (Param, 2026-11-29). */
         private const val TRANSPORT_BEAT_TIMEOUT_MS = 2000L
+        /** How long the app-open parallel beat round waits for the
+         *  three paths to prove themselves before priority decides
+         *  (Param, 2026-11-29). */
+        private const val STARTUP_BEAT_ROUND_MS = 2500L
 
         const val MODE_AUTO = "auto"
         const val MODE_BLUETOOTH = "bluetooth"
