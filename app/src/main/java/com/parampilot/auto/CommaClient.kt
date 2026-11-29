@@ -131,6 +131,71 @@ class CommaClient(private val context: Context) {
     var isGalaxyCloud: Boolean = false
         private set
 
+    // ---- Transport layer health table (Param, 2026-11-29) ----
+    // The transport layer heartbeats each of the three transports
+    // separately and records the outcomes in this layer-2 table;
+    // sends and the per-cycle choice select by priority among the
+    // healthy (see TransportHealth). The table persists across
+    // restarts (warm start): app open reloads the last healthy
+    // state + learned addresses and the beats re-verify them.
+    private val transportTableLock = Any()
+
+    @Volatile
+    private var transportTable: TransportHealth.Table = TransportHealth.Table()
+
+    /** The current transport health table (read-only snapshot). */
+    fun transportSnapshot(): TransportHealth.Table = transportTable
+
+    /** Applies a pure [TransportHealth] transition to the table and
+     *  persists it when it actually changed. */
+    private fun updateTransportTable(transform: (TransportHealth.Table) -> TransportHealth.Table) {
+        synchronized(transportTableLock) {
+            val next = transform(transportTable)
+            if (next == transportTable) return
+            transportTable = next
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putString(KEY_TRANSPORT_TABLE, TransportHealth.encode(next)).apply()
+        }
+    }
+
+    /** Records one heartbeat outcome for [path] in the table. */
+    private fun recordTransportBeat(path: TransportHealth.Path, ok: Boolean, reachedIp: String? = null) {
+        val now = System.currentTimeMillis()
+        updateTransportTable { TransportHealth.onBeat(it, path, ok, now, reachedIp) }
+    }
+
+    /** The health-table path the heartbeat-identified transport
+     *  corresponds to, or null when none is identified yet. */
+    private fun servingTransportPath(): TransportHealth.Path? =
+        when (NavStateManager.activeTransport) {
+            NavStateManager.TransportType.IP -> TransportHealth.Path.LOCAL
+            NavStateManager.TransportType.BLUETOOTH -> TransportHealth.Path.BLUETOOTH
+            NavStateManager.TransportType.CLOUD -> TransportHealth.Path.CLOUD
+            else -> null
+        }
+
+    /**
+     * Keeps the table's configured flags in step with setup state:
+     * Local counts as configured when an address is known or the
+     * LAN may be scanned; Bluetooth when its pairing key exists;
+     * Cloud when link + password exist (TransportReadiness rules).
+     */
+    private fun refreshTransportConfigured() {
+        val localKnown = transportTable.local.localIp != null || lastLocalAccessIp != null ||
+            getSavedIp() != null || getLastScannedIp() != null || getUserLocalIp() != null
+        val btReady = BleBridgeClient.hasPairingKey(context)
+        val cloudReady = isCloudConfigured()
+        val lanAllowed = scanner.lanScanAllowed()
+        updateTransportTable { t ->
+            var next = TransportHealth.onConfigured(
+                t, TransportHealth.Path.LOCAL, localKnown || lanAllowed
+            )
+            next = TransportHealth.onConfigured(next, TransportHealth.Path.BLUETOOTH, btReady)
+            next = TransportHealth.onConfigured(next, TransportHealth.Path.CLOUD, cloudReady)
+            next
+        }
+    }
+
     @Volatile
     var mapboxToken: String? = null
         private set
@@ -187,6 +252,13 @@ class CommaClient(private val context: Context) {
         NavStateManager.usePhoneStops = prefs.getBoolean(KEY_USE_PHONE_STOPS, false)
         NavStateManager.usePhoneVectorMap = prefs.getBoolean(KEY_USE_PHONE_VECTOR_MAP, false)
         NavStateManager.connectionMode = getConnectionMode()
+        // Warm start (Param, 2026-11-29): reload the last transport
+        // health table — configured flags, last outcomes and the
+        // learned Local address — so this run starts from the last
+        // known state; the beats re-verify it before any send
+        // trusts it (freshness is time-based, so a remembered
+        // success is never healthy until a new beat lands).
+        transportTable = TransportHealth.decode(prefs.getString(KEY_TRANSPORT_TABLE, null))
         SimulationEngine.addListener(simListener)
     }
 
@@ -890,6 +962,10 @@ class CommaClient(private val context: Context) {
             }
         }
         BleBridgeClient.onConnectionStateChanged = { isConnected ->
+            // The bridge's own state is the Bluetooth path's beat
+            // signal between explicit beats: a connect means the
+            // comma's bridge answered; a drop means it stopped.
+            recordTransportBeat(TransportHealth.Path.BLUETOOTH, isConnected)
             if (getConnectionMode() == MODE_AUTO) {
                 if (isConnected) {
                     val curTransport = NavStateManager.activeTransport
@@ -923,6 +999,7 @@ class CommaClient(private val context: Context) {
             isDaemon = true
             start()
         }
+        refreshTransportConfigured()
         triggerStartupConnectionSequence()
     }
 
@@ -1562,6 +1639,10 @@ class CommaClient(private val context: Context) {
         lastLocalAccessIp = candidate
         persistLearnedLocalIp(candidate)
         scanner.rememberLastKnown(candidate)
+        // Transport table: the learned address is handed to the
+        // Local transport (Param, 2026-11-29) — Local targets it on
+        // its next beat and must prove it before it counts healthy.
+        updateTransportTable { TransportHealth.onLearnedIp(it, candidate) }
         Log.i(TAG, "Learned comma LAN address from the comma itself: $candidate")
     }
 
@@ -2021,6 +2102,9 @@ class CommaClient(private val context: Context) {
                 } else {
                     localAvailable = false
                 }
+                // Transport table: the probe is the Local path's
+                // heartbeat while another transport serves.
+                recordTransportBeat(TransportHealth.Path.LOCAL, found != null, found)
             } catch (e: Exception) {
                 Log.w(TAG, "Local availability probe failed: ${e.message}")
             } finally {
@@ -2137,6 +2221,18 @@ class CommaClient(private val context: Context) {
                 failures = 0
                 recoveryAttempts = 0
                 commaFound = true
+                // Transport table: the serving fetch IS this path's
+                // heartbeat — record its outcome (Param, 2026-11-29).
+                servingTransportPath()?.let { path ->
+                    recordTransportBeat(
+                        path, ok = true,
+                        reachedIp = if (path == TransportHealth.Path.LOCAL) {
+                            endpoint.takeIf { !it.contains("galaxy.firestar.link") }
+                        } else {
+                            null
+                        }
+                    )
+                }
                 // Addendum 143: keep the comma's network snapshot
                 // fresh for the connectivity matrix (its link is the
                 // comma half of the scenario) — one small GET every
@@ -2227,6 +2323,9 @@ class CommaClient(private val context: Context) {
             } else {
                 failures++
                 commaFound = false
+                // Transport table: a failed serving fetch is this
+                // path's failed heartbeat (Param, 2026-11-29).
+                servingTransportPath()?.let { recordTransportBeat(it, ok = false) }
                 Log.w(TAG, "Failed fetching params from $endpoint (failure $failures/$MAX_FAILURES)")
 
                 // Seamless power fallback: feed live battery and drive state so display is NEVER blocked
@@ -3521,6 +3620,8 @@ class CommaClient(private val context: Context) {
         private const val KEY_GOOGLE_API_KEY = "google_api_key"
         private const val KEY_USE_PHONE_GOOGLE_KEY = "use_phone_google_key"
         private const val KEY_PHONE_MAP_SOURCE = "phone_map_source"
+        /** Warm start: the persisted TransportHealth table (Param, 2026-11-29). */
+        private const val KEY_TRANSPORT_TABLE = "transport_table"
 
         const val MODE_AUTO = "auto"
         const val MODE_BLUETOOTH = "bluetooth"

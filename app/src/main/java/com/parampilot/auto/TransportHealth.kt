@@ -144,4 +144,47 @@ object TransportHealth {
         Path.LOCAL -> table.local.localIp
         else -> null
     }
+
+    /**
+     * Warm start (Param, 2026-11-29): the table persists across
+     * restarts so app open starts from the last healthy state and
+     * the last learned addresses instead of from zero — the beats
+     * then re-verify what was remembered (a remembered success is
+     * old, so freshness still has to be re-earned before any send
+     * trusts it). Compact text form, one record per path in enum
+     * order: `configured,lastOkMs,lastFailMs,localIp` joined by
+     * `;`, `-` for an absent value. Pure and total: [decode] of
+     * anything malformed yields defaults for the bad record, so a
+     * corrupt pref can never wedge startup.
+     */
+    fun encode(table: Table): String =
+        Path.values().joinToString(";") { path ->
+            val h = table.health(path)
+            listOf(
+                if (h.configured) "1" else "0",
+                h.lastOkMs?.toString() ?: "-",
+                h.lastFailMs?.toString() ?: "-",
+                h.localIp ?: "-"
+            ).joinToString(",")
+        }
+
+    /** The inverse of [encode]; null or malformed input is safe. */
+    fun decode(text: String?): Table {
+        if (text.isNullOrBlank()) return Table()
+        val records = text.split(";")
+        if (records.size != Path.values().size) return Table()
+        var table = Table()
+        for ((index, path) in Path.values().withIndex()) {
+            val fields = records[index].split(",")
+            if (fields.size != 4) continue
+            val health = Health(
+                configured = fields[0] == "1",
+                lastOkMs = fields[1].toLongOrNull(),
+                lastFailMs = fields[2].toLongOrNull(),
+                localIp = fields[3].takeIf { it != "-" && it.isNotEmpty() }
+            )
+            table = table.with(path, health)
+        }
+        return table
+    }
 }
