@@ -272,6 +272,30 @@ class SgGalaxyClient(baseUrl: String) {
         return Triple(code, null, err)
     }
 
+    /**
+     * GET /api/drives/stats with the HTTP code preserved (see
+     * [DriveHistory]): 503 {"error": "Driving history is
+     * unavailable"} when the comma cannot read its store, which
+     * getJson would flatten to null. The week is computed in the
+     * phone's timezone, like the Galaxy portal's browser zone.
+     * Returns (httpCode, parsedJson?).
+     */
+    fun fetchDriveStats(): Pair<Int, JSONObject?> {
+        val path = DriveHistory.statsPath(java.util.TimeZone.getDefault().id)
+        val (code, body) = getRaw(path)
+        val json = body?.let { try { JSONObject(it) } catch (_: Exception) { null } }
+        return code to json
+    }
+
+    /**
+     * POST /api/drives/ignore (see [DriveHistory.ignorePayload]).
+     * 200 carries the fresh stats snapshot; the dialog re-fetches
+     * instead of trusting it, like the Galaxy portal. Failures
+     * carry the server's error.
+     */
+    fun postDriveIgnore(body: JSONObject): Pair<Int, JSONObject?> =
+        postJson(PATH_DRIVES_IGNORE, body)
+
     /** The absolute URL a media player loads for [path] on this base. */
     fun mediaUrl(path: String): String = baseUrl + path
 
@@ -867,6 +891,7 @@ class SgGalaxyClient(baseUrl: String) {
         const val PATH_SENTRY_EVENTS = "/api/sentry/events"
         const val PATH_SENTRY_EVENTS_DELETE = "/api/sentry/events/delete"
         const val PATH_SENTRY_NOTIFICATIONS = "/api/sentry/notifications"
+        const val PATH_DRIVES_IGNORE = "/api/drives/ignore"
 
         /** Returns standard RFC 6454 scheme://host[:port] Origin without path slugs. */
         fun originFor(endpointUrl: String): String {
