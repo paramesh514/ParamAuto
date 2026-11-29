@@ -1275,6 +1275,23 @@ class SettingsDialogs(private val activity: Activity) {
             dialog.dismiss()
             SentryEventsDialog.show(activity, client)
         })
+        driveCard.addView(createDivider(pal))
+
+        // Drive history & statistics (Galaxy-parity day 5, gap #15):
+        // the comma's analyzed drive history — totals, week, recent
+        // drives with ignore/include, personal records and model
+        // totals — GET /api/drives/stats + POST /api/drives/ignore.
+        driveCard.addView(createSettingsRow(
+            iconKind = SettingsIconView.Kind.CHART,
+            title = "Drive history",
+            subtitle = "Totals, records & recent drives · ignore drives",
+            iconTint = pal.accentAmber,
+            iconTileBg = pal.accentAmberTonalBg,
+            pal = pal
+        ) {
+            dialog.dismiss()
+            DriveHistoryDialog.show(activity, client)
+        })
         body.addView(driveCard)
 
 

@@ -1867,7 +1867,7 @@ class NavigationManager {
             NavStateManager.commaRecents = CommaPlaces.parse(json.optJSONArray("recents"))
         }
         if (json.has("favorites")) {
-            NavStateManager.commaFavorites = CommaPlaces.parse(json.optJSONArray("favorites"))
+            NavStateManager.commaSnapshotFavorites = CommaPlaces.parse(json.optJSONArray("favorites"))
         }
 
         if (json.has("selectedRoute")) {

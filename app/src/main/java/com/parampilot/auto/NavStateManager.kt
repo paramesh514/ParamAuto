@@ -415,16 +415,35 @@ object NavStateManager {
     @Volatile
     var commaRecents: List<NavDestination> = emptyList()
 
-    /** The comma's own favorite destinations from the latest snapshot (Feature 8). */
+    /** The comma's own favorite destinations from the latest snapshot
+     *  (Feature 8), BEFORE pending offline changes: the raw list the
+     *  snapshot writer replaces. Screens read [commaFavorites]. */
     @Volatile
-    var commaFavorites: List<NavDestination> = emptyList()
+    var commaSnapshotFavorites: List<NavDestination> = emptyList()
 
-    /** Home (Addendum 158): the comma favorite labeled "home" in the
-     *  latest snapshot; null when the comma has none (or no snapshot
-     *  has arrived). There is no phone-side Home store anymore. */
+    /** Pending offline saved-place changes (Addendum 163), cached
+     *  from the [PendingPlaces] outbox so the merged favorites view
+     *  below needs no storage read. Maintained by PendingPlaces
+     *  itself whenever the outbox changes. */
+    @Volatile
+    var pendingPlaceOps: List<PendingPlaces.Op> = emptyList()
+
+    /**
+     * The comma's favorite destinations as the user sees them
+     * (Addendum 163): the latest snapshot with the pending offline
+     * outbox applied on top — the ONE merged view both UIs read, so
+     * a place saved with no comma connection shows as saved right
+     * away (and syncs when the comma returns) instead of vanishing.
+     */
+    val commaFavorites: List<NavDestination>
+        get() = PendingPlaces.mergeFavorites(commaSnapshotFavorites, pendingPlaceOps)
+
+    /** Home (Addendum 158): the favorite labeled "home" in the
+     *  merged view; null when there is none (or no snapshot has
+     *  arrived). There is no phone-side Home store anymore. */
     val commaHome: NavDestination? get() = CommaPlaces.home(commaFavorites)
 
-    /** Work (Addendum 158): the comma favorite labeled "work". */
+    /** Work (Addendum 158): the favorite labeled "work". */
     val commaWork: NavDestination? get() = CommaPlaces.work(commaFavorites)
 
     /** When the comma last rerouted the active destination (Feature 9); 0 = never. */
