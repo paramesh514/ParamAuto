@@ -8,6 +8,7 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.TimeZone
 
 /**
  * Client for SecretGoodStarPilot's typed Galaxy APIs.
@@ -245,6 +246,30 @@ class SgGalaxyClient(baseUrl: String) {
      */
     fun postSentryEventsDelete(body: JSONObject): Pair<Int, JSONObject?> =
         postJson(PATH_SENTRY_EVENTS_DELETE, body)
+
+    /**
+     * GET /api/drives/stats?timezone=<phone zone> with the HTTP
+     * code preserved (see [DriveHistory]): 400 {"error": "Invalid
+     * timezone"}, 503 {"error": "Driving history is unavailable"}
+     * when the comma cannot build the snapshot — both of which
+     * getJson would flatten to null. The zone is the phone's own,
+     * like the portal's browser zone. Returns (httpCode,
+     * parsedJson?). Small JSON, so it rides any transport,
+     * Bluetooth included.
+     */
+    fun fetchDriveStats(): Pair<Int, JSONObject?> {
+        val (code, body) = getRaw(DriveHistory.statsPath(TimeZone.getDefault().id))
+        val json = body?.let { try { JSONObject(it) } catch (_: Exception) { null } }
+        return code to json
+    }
+
+    /**
+     * POST /api/drives/ignore (see [DriveHistory.ignorePayload]).
+     * 200 carries the fresh snapshot; failures carry the server's
+     * error. A Galaxy session is required (401 otherwise).
+     */
+    fun postDriveIgnore(body: JSONObject): Pair<Int, JSONObject?> =
+        postJson(DriveHistory.IGNORE_PATH, body)
 
     /**
      * GET /api/sentry/image/<eventId>/<camera> — one stored event
