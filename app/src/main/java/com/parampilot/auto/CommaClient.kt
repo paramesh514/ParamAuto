@@ -430,6 +430,97 @@ class CommaClient(private val context: Context) {
         }
     }
 
+    /**
+     * Wake-up burst (Param, 2026-11-29): ONE immediate parallel
+     * heartbeat round, fired by the transport layer when a send
+     * finds nothing healthy — never an app-level multi-send. The
+     * send then goes on whatever answered, or queues as before
+     * when nothing did. A path whose beat is already in flight is
+     * not re-beaten; the burst just runs the others and waits for
+     * the round to settle.
+     */
+    private fun beatAllPathsNow() {
+        refreshTransportConfigured()
+        val latch = java.util.concurrent.CountDownLatch(3)
+        for (path in TransportHealth.Path.values()) {
+            val guard = beatGuard(path)
+            if (!guard.compareAndSet(false, true)) {
+                latch.countDown()
+                continue
+            }
+            Thread({
+                try {
+                    beatPathOnce(path)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Wake-up burst beat for $path failed: ${e.message}")
+                } finally {
+                    guard.set(false)
+                    latch.countDown()
+                }
+            }, "comma-burst-$path").apply { isDaemon = true }.start()
+        }
+        try {
+            latch.await(STARTUP_BEAT_ROUND_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    /** The send base (SgGalaxyClient form) for a health-table path. */
+    private fun endpointForSendPath(path: TransportHealth.Path): String? = when (path) {
+        TransportHealth.Path.LOCAL -> {
+            val ip = transportSnapshot().local.localIp ?: lastLocalAccessIp
+                ?: getLastScannedIp() ?: getUserLocalIp()
+            ip?.let { SgGalaxyClient.baseUrlFor(it) }
+        }
+        TransportHealth.Path.BLUETOOTH -> {
+            // A Bluetooth send rides the bridge; its client base is
+            // the comma's local base (postJson picks the BLE channel
+            // from the heartbeat-identified transport).
+            val savedLocal = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_IP, null)?.takeIf { !it.contains("galaxy.firestar.link") }
+                ?: "127.0.0.1"
+            SgGalaxyClient.baseUrlFor(savedLocal)
+        }
+        TransportHealth.Path.CLOUD -> getGalaxyCloudBase()
+    }
+
+    /**
+     * The transport layer's send-rescue answer (Param, 2026-11-29):
+     * a nav-action send to [failedBase] never arrived (-1), so
+     * return the base of the next healthy transport — healthy
+     * paths in priority order, skipping the failed one and any
+     * whose base is the very base that just failed. When nothing
+     * is healthy, fire the wake-up burst first and decide again.
+     * Null means no rescue exists; the caller keeps its -1 and the
+     * send queues as before.
+     */
+    fun nextHealthyEndpoint(failedBase: String): String? {
+        val failedPath = if (failedBase.contains("galaxy.firestar.link")) {
+            TransportHealth.Path.CLOUD
+        } else {
+            TransportHealth.Path.LOCAL
+        }
+        var candidates = TransportHealth.healthyPaths(
+            transportSnapshot(), System.currentTimeMillis()
+        ).filter { it != failedPath }
+        if (candidates.isEmpty()) {
+            beatAllPathsNow()
+            candidates = TransportHealth.healthyPaths(
+                transportSnapshot(), System.currentTimeMillis()
+            ).filter { it != failedPath }
+        }
+        for (path in candidates) {
+            val endpoint = endpointForSendPath(path) ?: continue
+            if (endpoint == failedBase) continue
+            notifyDiagnostic(
+                "Transport layer: send never arrived — rescuing once via $path"
+            )
+            return endpoint
+        }
+        return null
+    }
+
     @Volatile
     var mapboxToken: String? = null
         private set
@@ -1234,11 +1325,17 @@ class CommaClient(private val context: Context) {
             start()
         }
         refreshTransportConfigured()
+        // Transport-layer send rescue (Param, 2026-11-29): nav
+        // sends that never arrived retry once on the next healthy
+        // transport; CommaClient answers where (see
+        // nextHealthyEndpoint). Cleared in stop().
+        NavigationManager.sendRescueProvider = { failedBase -> nextHealthyEndpoint(failedBase) }
         triggerStartupConnectionSequence()
     }
 
     fun stop() {
         running.set(false)
+        NavigationManager.sendRescueProvider = null
         loopGeneration++
         unregisterNetworkCallback()
         BleBridgeClient.onConnectionStateChanged = null

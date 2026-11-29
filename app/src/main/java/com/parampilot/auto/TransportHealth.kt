@@ -146,6 +146,18 @@ object TransportHealth {
     }
 
     /**
+     * Send rescue (Param, 2026-11-29): when a send on [failed]
+     * provably never arrived, the transport layer retries it once
+     * on the next healthy path — the highest-priority healthy path
+     * other than the one that just failed. Null when no other path
+     * is healthy (the caller then bursts or queues). Answered
+     * outcomes are never rescued — this is only ever consulted for
+     * a never-arrived result, so the double-execution guard holds.
+     */
+    fun rescuePath(table: Table, failed: Path, nowMs: Long): Path? =
+        healthyPaths(table, nowMs).firstOrNull { it != failed }
+
+    /**
      * Warm start (Param, 2026-11-29): the table persists across
      * restarts so app open starts from the last healthy state and
      * the last learned addresses instead of from zero — the beats

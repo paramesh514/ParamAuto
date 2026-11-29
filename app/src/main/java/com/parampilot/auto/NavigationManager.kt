@@ -1786,7 +1786,12 @@ class NavigationManager {
      * Posts a navigation action; on a 409 revision conflict, re-fetches the
      * status snapshot for a fresh revision and retries exactly once.
      */
-    private fun postNavActionWithRetry(
+    /**
+     * One nav-action attempt on [client]: the POST itself, plus the
+     * 409 stale-revision retry (re-read status, retry once with the
+     * fresh revision). No cross-transport behavior here.
+     */
+    private fun postNavActionAttempt(
         client: SgGalaxyClient,
         revision: String?,
         buildBody: (String) -> JSONObject
@@ -1798,6 +1803,36 @@ class NavigationManager {
             val freshRevision = fresh?.json?.optString("revision", "")?.ifEmpty { null }
             if (freshRevision != null) {
                 result = client.postNavAction(buildBody(freshRevision))
+            }
+        }
+        return result
+    }
+
+    /**
+     * A nav-action send with the transport layer's rescue (Param,
+     * 2026-11-29): when the attempt's result is -1 — the send
+     * provably never arrived — it is retried ONCE on the next
+     * healthy transport (the transport layer answers where via
+     * [sendRescueProvider], bursting its beats first when nothing
+     * was healthy). An answered outcome (any HTTP status) and -3
+     * (ambiguous: the comma may have executed the action) are
+     * NEVER rescued — re-sending those could execute the action
+     * twice (the 2026-11-09 double-execution guard stands).
+     */
+    private fun postNavActionWithRetry(
+        client: SgGalaxyClient,
+        revision: String?,
+        buildBody: (String) -> JSONObject
+    ): Pair<Int, JSONObject?> {
+        var result = postNavActionAttempt(client, revision, buildBody)
+        if (result.first == -1) {
+            val rescueBase = sendRescueProvider?.invoke(client.baseUrl)
+            if (rescueBase != null && rescueBase != client.baseUrl) {
+                val rescued = postNavActionAttempt(SgGalaxyClient(rescueBase), revision, buildBody)
+                if (rescued.first != -1) {
+                    Log.i(TAG, "Nav action rescued via $rescueBase (first send never arrived)")
+                    result = rescued
+                }
             }
         }
         return result
@@ -2306,6 +2341,20 @@ class NavigationManager {
         @Volatile
         var lastSendCode: Int? = null
             private set
+
+        /**
+         * Transport-layer send rescue (Param, 2026-11-29), installed
+         * by CommaClient while it runs: given the base a nav-action
+         * send just failed on with a never-arrived result (-1),
+         * returns the base of the next healthy transport — after a
+         * wake-up burst when nothing was healthy — or null when
+         * there is nothing to rescue on. The retry decision (one
+         * retry, only on -1, never on an answered code or on -3
+         * ambiguous) lives in [postNavActionWithRetry]; this hook
+         * only answers "where else is healthy".
+         */
+        @Volatile
+        var sendRescueProvider: ((failedBase: String) -> String?)? = null
 
         /** Records a send-path failure that happened before any send was attempted (e.g. an unresolvable selection), so the UI can surface the real reason. */
         fun noteSendError(message: String) {
