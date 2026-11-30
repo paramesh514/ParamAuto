@@ -3033,6 +3033,7 @@ class SettingsDialogs(private val activity: Activity) {
         var googleDraft: String? = null
         var googlePhoneDraft: String? = null
         var googleStatus: String? = null
+        var googlePhoneStatus: String? = null
 
         fun fieldLabel(text: String): TextView = TextView(activity).apply {
             this.text = text
@@ -3171,20 +3172,40 @@ class SettingsDialogs(private val activity: Activity) {
                     mapboxDraft = ""
                     client?.setMapboxToken(null)
                     onUpdated()
-                    if (NavStateManager.commaNavProviders != null) {
-                        mapboxStatus = "Clearing the token on the comma…"
-                        renderMapbox()
-                        commaPatch(GoogleNav.tokenPatch("")) { code, error ->
-                            mapboxStatus = if (code == 200) {
-                                "Cleared on this phone and on the comma."
-                            } else {
-                                "Cleared on this phone. The comma said: " +
-                                    (error ?: "HTTP $code")
-                            }
-                            renderMapbox()
+                    // Always attempt the comma leg (Param, 2026-11-30:
+                    // a key entered in the app saves to both homes);
+                    // commaPatch surfaces the comma's real answer
+                    // instead of a silent phone-only skip.
+                    mapboxStatus = "Clearing the token on the comma…"
+                    renderMapbox()
+                    commaPatch(GoogleNav.tokenPatch("")) { code, error ->
+                        mapboxStatus = if (code == 200) {
+                            "Cleared on this phone and on the comma."
+                        } else {
+                            "Cleared on this phone. The comma said: " +
+                                (error ?: "HTTP $code")
                         }
-                    } else {
-                        mapboxStatus = "Cleared on this phone."
+                        renderMapbox()
+                    }
+                }.apply { trailingMargin(this) })
+                actions.addView(createTonalButton("🔄", pal) {
+                    val saved = client?.mapboxToken?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                    if (saved == null) {
+                        mapboxStatus =
+                            "No token saved on this phone to sync."
+                        renderMapbox()
+                        return@createTonalButton
+                    }
+                    mapboxStatus = "Syncing the token to the comma…"
+                    renderMapbox()
+                    commaPatch(GoogleNav.tokenPatch(saved)) { code, error ->
+                        mapboxStatus = if (code == 200) {
+                            "Token synced to the comma."
+                        } else {
+                            "The comma said: " +
+                                (error ?: "HTTP $code")
+                        }
                         renderMapbox()
                     }
                 }.apply { trailingMargin(this) })
@@ -3200,20 +3221,17 @@ class SettingsDialogs(private val activity: Activity) {
                 mapboxDraft = entered
                 client?.setMapboxToken(entered)
                 onUpdated()
-                if (NavStateManager.commaNavProviders != null) {
-                    mapboxStatus = "Saving the token on the comma…"
-                    renderMapbox()
-                    commaPatch(GoogleNav.tokenPatch(entered)) { code, error ->
-                        mapboxStatus = if (code == 200) {
-                            "Saved on this phone and on the comma."
-                        } else {
-                            "Saved on this phone. The comma said: " +
-                                (error ?: "HTTP $code")
-                        }
-                        renderMapbox()
+                // Always attempt the comma leg (Param, 2026-11-30) —
+                // see the Clear handler above.
+                mapboxStatus = "Saving the token on the comma…"
+                renderMapbox()
+                commaPatch(GoogleNav.tokenPatch(entered)) { code, error ->
+                    mapboxStatus = if (code == 200) {
+                        "Saved on this phone and on the comma."
+                    } else {
+                        "Saved on this phone. The comma said: " +
+                            (error ?: "HTTP $code")
                     }
-                } else {
-                    mapboxStatus = "Saved on this phone."
                     renderMapbox()
                 }
             })
@@ -3222,7 +3240,8 @@ class SettingsDialogs(private val activity: Activity) {
                 noteView(
                     "One token, two homes: it's used on this phone, and " +
                         "saved to the comma for its maps too. Saving on " +
-                        "the comma needs the car parked."
+                        "the comma needs the car parked. 🔄 re-sends the " +
+                        "saved token to the comma on demand."
                 )
             )
         }
@@ -3418,22 +3437,64 @@ class SettingsDialogs(private val activity: Activity) {
                 pal, isPassword = true
             )
             googleContent.addView(phoneInput)
+            googlePhoneStatus?.let { googleContent.addView(statusView(it)) }
             val phoneActions = actionRow()
-            phoneActions.addView(createTonalButton("Save on this phone", pal) {
+            phoneActions.addView(createTonalButton("🔄", pal) {
+                val saved = client?.googleApiKey?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                if (saved == null) {
+                    googlePhoneStatus =
+                        "No key saved on this phone to sync."
+                    renderGoogle()
+                    return@createTonalButton
+                }
+                googlePhoneStatus = "Syncing the key to the comma…"
+                renderGoogle()
+                commaPatch(GoogleNav.keyPatch(saved)) { code, error ->
+                    googlePhoneStatus = if (code == 200) {
+                        "Key synced to the comma."
+                    } else {
+                        "The comma said: " + (error ?: "HTTP $code")
+                    }
+                    renderGoogle()
+                    refreshGoogleSoon()
+                }
+            }.apply { trailingMargin(this) })
+            phoneActions.addView(createPrimaryButton("Save key", pal) {
                 val entered = phoneInput.text.toString().trim()
                 googlePhoneDraft = entered
                 client?.setGoogleApiKey(entered.ifEmpty { null })
                 onUpdated()
-                Toast.makeText(
-                    activity, "Saved on this phone", Toast.LENGTH_SHORT
-                ).show()
+                if (entered.isEmpty()) {
+                    googlePhoneStatus = "Cleared on this phone."
+                    renderGoogle()
+                    return@createPrimaryButton
+                }
+                // A key entered in the app saves to both homes
+                // (Param, 2026-11-30): the phone copy is saved
+                // above; this is the comma leg, with its real
+                // answer surfaced either way.
+                googlePhoneStatus =
+                    "Saved on this phone. Saving the key on the comma…"
+                renderGoogle()
+                commaPatch(GoogleNav.keyPatch(entered)) { code, error ->
+                    googlePhoneStatus = if (code == 200) {
+                        "Saved on this phone and on the comma."
+                    } else {
+                        "Saved on this phone. The comma said: " +
+                            (error ?: "HTTP $code")
+                    }
+                    renderGoogle()
+                    refreshGoogleSoon()
+                }
             })
             googleContent.addView(phoneActions)
             googleContent.addView(
                 noteView(
                     "Used for this phone's Google maps, search and speed " +
                         "limits when \"Use phone Google key\" is on in " +
-                        "Phone Data."
+                        "Phone Data. Saving here also saves the key on " +
+                        "the comma; 🔄 re-sends the saved key on demand."
                 )
             )
         }
