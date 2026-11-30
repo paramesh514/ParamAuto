@@ -3254,7 +3254,12 @@ class CommaClient(private val context: Context) {
                     // state when the comma's own work finishes.
                     SoftwareUpdateIntentStore.save(
                         context,
-                        pending.copy(lastAttemptMs = now, serverBusy = true)
+                        pending.copy(
+                            lastAttemptMs = now,
+                            serverBusy = true,
+                            attemptUnconfirmed = false,
+                            unconfirmedSinceMs = 0L
+                        )
                     )
                     return
                 }
@@ -3283,25 +3288,39 @@ class CommaClient(private val context: Context) {
                 lastAttemptMs = now,
                 acceptedAtMs = now,
                 attemptUnconfirmed = false,
+                unconfirmedSinceMs = 0L,
                 serverBusy = false
             )
             SoftwareUpdatePlan.AttemptOutcome.UNCONFIRMED -> pending.copy(
                 lastAttemptMs = now,
                 attemptUnconfirmed = true,
+                unconfirmedSinceMs = if (pending.unconfirmedSinceMs > 0L) {
+                    pending.unconfirmedSinceMs
+                } else {
+                    now
+                },
                 serverBusy = false
             )
             SoftwareUpdatePlan.AttemptOutcome.BUSY_REFUSAL -> pending.copy(
                 lastAttemptMs = now,
                 attemptUnconfirmed = false,
+                unconfirmedSinceMs = 0L,
                 serverBusy = true
             )
             SoftwareUpdatePlan.AttemptOutcome.REFUSED -> pending.copy(
                 lastAttemptMs = now,
                 attemptUnconfirmed = false,
+                unconfirmedSinceMs = 0L,
                 serverBusy = false
             )
         }
         SoftwareUpdateIntentStore.save(context, attempted)
+        if (attempted.attemptUnconfirmed) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_APP,
+                "install POST unconfirmed (no answer) — status re-check and retry follow"
+            )
+        }
     }
 
     /**
