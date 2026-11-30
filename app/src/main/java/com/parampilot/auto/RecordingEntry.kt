@@ -71,6 +71,14 @@ data class RecordingEntry(
     }
 
     companion object {
+        // Security pass (2026-11-30): every other comma-list parser
+        // caps its arrays (DriveHistory 100/24/100, Sentry 512) —
+        // this one did not. The caps sit far beyond any real comma
+        // (5,000 routes is years of drives; 5,000 segments is days of
+        // one drive) and only bound pathological payloads.
+        const val MAX_ROUTES = 5_000
+        const val MAX_SEGMENTS_PER_ROUTE = 5_000
+
         /**
          * Parses the /api/recordings/local payload into entries sorted
          * newest-first by fileTime (routes without a time sort last).
@@ -79,7 +87,7 @@ data class RecordingEntry(
         fun parseList(json: JSONObject?): List<RecordingEntry> {
             val routes = json?.optJSONArray("routes") ?: return emptyList()
             val out = mutableListOf<RecordingEntry>()
-            for (i in 0 until routes.length()) {
+            for (i in 0 until minOf(routes.length(), MAX_ROUTES)) {
                 val route = routes.optJSONObject(i) ?: continue
                 val routeId = route.optString("routeId", "").trim()
                 if (routeId.isEmpty()) continue
@@ -87,7 +95,7 @@ data class RecordingEntry(
                 var logTotal = 0L
                 var anyLog = false
                 if (segments != null) {
-                    for (s in 0 until segments.length()) {
+                    for (s in 0 until minOf(segments.length(), MAX_SEGMENTS_PER_ROUTE)) {
                         val logBytes = segments.optJSONObject(s)?.optJSONObject("logBytes")
                             ?: continue
                         val keys = logBytes.keys()
