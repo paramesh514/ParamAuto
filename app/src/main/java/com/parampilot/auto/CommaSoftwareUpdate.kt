@@ -21,7 +21,17 @@ data class SoftwareUpdateStatus(
     val progressText: String,
     val autoDownloads: Boolean? = null,
     /** The comma's updater has a request of its own still pending (operations.request). */
-    val requestPending: Boolean = false
+    val requestPending: Boolean = false,
+    /** Full 40-hex installed commit — the expectedCommit a version action must carry. */
+    val installedCommit: String = "",
+    /** A previous installed version exists and the server will roll back to it. */
+    val canRollback: Boolean = false,
+    /** Branches the updater offers (operations.availableBranches). */
+    val availableBranches: List<String> = emptyList(),
+    /** The branch the updater currently targets (operations.selectedTarget). */
+    val selectedTarget: String = "",
+    /** Version history (operations.history) — only when fetched with history. */
+    val history: SoftwareVersions.SoftwareHistory? = null
 )
 
 /**
@@ -33,24 +43,44 @@ data class SoftwareUpdateStatus(
  */
 class CommaSoftwareUpdate(private val client: SgGalaxyClient) {
 
-    /** GET /api/software/status?history=0; null when the device can't be read. */
-    fun fetchStatus(): SoftwareUpdateStatus? {
-        val json = client.getJson(PATH_STATUS) ?: return null
+    /**
+     * GET /api/software/status; [withHistory] fetches the version
+     * history too (operations.history) — the versions list needs it,
+     * the 1 s poll and the plain dialog do not. Null when the device
+     * can't be read.
+     */
+    fun fetchStatus(withHistory: Boolean = false): SoftwareUpdateStatus? {
+        val json = client.getJson(if (withHistory) PATH_STATUS_HISTORY else PATH_STATUS) ?: return null
         return parseStatus(json)
     }
 
     /**
      * POST /api/software/action with {action} plus "branch" when [branch]
-     * is non-null (download/install carry the branch; check/reboot don't).
+     * is non-null (download/install carry the branch; check/reboot don't),
+     * plus any [extra] keys the action requires (download-version and a
+     * pinned install carry expectedCommit/selectedCommit).
      * Returns (httpCode, responseJson?).
      */
-    fun postAction(action: String, branch: String?): Pair<Int, JSONObject?> {
+    fun postAction(action: String, branch: String?, extra: Map<String, String>? = null): Pair<Int, JSONObject?> {
         val body = JSONObject().apply {
             put("action", action)
             if (branch != null) put("branch", branch)
+            extra?.forEach { (key, value) -> put(key, value) }
         }
         return client.postJson(PATH_ACTION, body)
     }
+
+    /** POST {"action": "versions", "branch"} — refresh the version metadata for a branch. */
+    fun postVersions(branch: String): Pair<Int, JSONObject?> =
+        client.postJson(PATH_ACTION, SoftwareVersions.versionsBody(branch))
+
+    /** POST {"action": "download-version", ...} — stage one specific version for install. */
+    fun postDownloadVersion(branch: String, expectedCommit: String, selectedCommit: String): Pair<Int, JSONObject?> =
+        client.postJson(PATH_ACTION, SoftwareVersions.downloadVersionBody(branch, expectedCommit, selectedCommit))
+
+    /** POST {"action": "rollback", "branch"} — restore the previous installed version. */
+    fun postRollback(branch: String): Pair<Int, JSONObject?> =
+        client.postJson(PATH_ACTION, SoftwareVersions.rollbackBody(branch))
 
     /**
      * POST /api/software/action with {action: "preferences",
@@ -67,6 +97,7 @@ class CommaSoftwareUpdate(private val client: SgGalaxyClient) {
 
     companion object {
         private const val PATH_STATUS = "/api/software/status?history=0"
+        private const val PATH_STATUS_HISTORY = "/api/software/status"
         private const val PATH_ACTION = "/api/software/action"
 
         /** Parses both the GET status response and the POST action snapshot. */
@@ -76,7 +107,8 @@ class CommaSoftwareUpdate(private val client: SgGalaxyClient) {
             val displayVersion = installed?.optString("displayVersion", "").orEmpty()
                 .ifEmpty { version }
             val branch = installed?.optString("branch", "").orEmpty()
-            val commitShort = installed?.optString("commit", "").orEmpty().take(8)
+            val installedCommit = installed?.optString("commit", "").orEmpty()
+            val commitShort = installedCommit.take(8)
 
             val updater = json.optJSONObject("updater")
             val updaterState = clean(updater?.optString("state", "").orEmpty())
@@ -124,7 +156,18 @@ class CommaSoftwareUpdate(private val client: SgGalaxyClient) {
                 lastCheckedAt = lastCheckedAt,
                 progressText = progressText,
                 autoDownloads = autoDownloads,
-                requestPending = requestPending
+                requestPending = requestPending,
+                installedCommit = installedCommit,
+                canRollback = operations?.optBoolean("canRollback", false) == true,
+                availableBranches = run {
+                    val arr = operations?.optJSONArray("availableBranches")
+                    if (arr == null) emptyList()
+                    else (0 until arr.length()).mapNotNull {
+                        arr.optString(it, "").orEmpty().ifEmpty { null }
+                    }
+                },
+                selectedTarget = operations?.optString("selectedTarget", "").orEmpty(),
+                history = SoftwareVersions.parseHistory(operations)
             )
         }
 

@@ -6606,6 +6606,16 @@ class SettingsDialogs(private val activity: Activity) {
                 }.apply { layoutParams = fullWidth }
                 body.addView(checkBtn)
 
+                // Galaxy-parity day 6 (gap #10): the versions list,
+                // download-a-specific-version and rollback live in
+                // their own dialog — the portal's Software & Updates
+                // versions section, in app form.
+                val versionsBtn = createTonalButton("Versions & rollback", pal) {
+                    dialog.dismiss()
+                    showSoftwareVersionsDialog(client, status)
+                }.apply { layoutParams = fullWidth }
+                body.addView(versionsBtn)
+
                 if (status.updateAvailable && !status.updateReady) {
                     val downloadBtn = createTonalButton("Download update", pal) {
                         showSheetConfirm(
@@ -6762,6 +6772,279 @@ class SettingsDialogs(private val activity: Activity) {
                 dialog.show()
             }
         }.start()
+    }
+
+    /**
+     * Software versions & rollback (Galaxy-parity day 6, gap #10):
+     * the portal's Software & Updates versions list — installed,
+     * previous and recent builds on the installed branch, from
+     * GET /api/software/status with history. Tapping a recent
+     * version downloads exactly that build (POST download-version);
+     * tapping the previous version offers the rollback (POST
+     * rollback). A downloaded version installs from the Comma
+     * Software dialog — it is the finalized update by then.
+     * Branch switching stays a portal job: this list is for the
+     * installed branch only.
+     */
+    fun showSoftwareVersionsDialog(client: CommaClient?, status: SoftwareUpdateStatus) {
+        val endpoint = client?.commaIp ?: NavStateManager.commaIp
+        if (endpoint.isNullOrBlank() && !NavStateManager.isBleConnected) {
+            Toast.makeText(activity, "Connect to Comma first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val baseUrl = SgGalaxyClient.baseUrlFor(endpoint ?: "127.0.0.1")
+        val updater = CommaSoftwareUpdate(SgGalaxyClient(baseUrl))
+        val (dialog, body, pal) = createM3Dialog(
+            "Software versions",
+            "Versions on ${status.branch.ifEmpty { "the installed branch" }} — tap one to download it"
+        )
+
+        val statusTv = TextView(activity).apply {
+            text = "Loading versions…"
+            dpText(13f)
+            setTextColor(pal.textSecondary)
+        }
+        body.addView(statusTv)
+        val listBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        body.addView(listBox)
+
+        // The status the list was last rendered from; the refresh
+        // button and the row actions post against it.
+        var current = status
+
+        fun sectionLabel(text: String): TextView = TextView(activity).apply {
+            this.text = text
+            dpText(13f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(pal.accentBlue)
+            setPadding(0, dp(14), 0, dp(2))
+        }
+
+        fun versionRow(entry: SoftwareVersions.VersionEntry, onClick: () -> Unit): LinearLayout =
+            createSettingsRow(
+                iconKind = when (entry.badge) {
+                    SoftwareVersions.Badge.INSTALLED -> SettingsIconView.Kind.UPDATE
+                    SoftwareVersions.Badge.PREVIOUS -> SettingsIconView.Kind.UPDATE
+                    else -> SettingsIconView.Kind.DOWNLOAD
+                },
+                title = SoftwareVersions.displayLine(entry.row),
+                subtitle = SoftwareVersions.detailLine(entry.row),
+                badgeText = when (entry.badge) {
+                    SoftwareVersions.Badge.INSTALLED -> "Installed"
+                    SoftwareVersions.Badge.DOWNLOADED -> "Downloaded"
+                    SoftwareVersions.Badge.PREVIOUS -> "Previous"
+                    SoftwareVersions.Badge.NONE -> null
+                },
+                badgeActive = entry.badge == SoftwareVersions.Badge.INSTALLED ||
+                    entry.badge == SoftwareVersions.Badge.DOWNLOADED,
+                pal = pal
+            ) { onClick() }
+
+        fun askDownload(fresh: SoftwareUpdateStatus, entry: SoftwareVersions.VersionEntry) {
+            val history = fresh.history ?: return
+            if (fresh.installedCommit.isEmpty()) {
+                Toast.makeText(
+                    activity,
+                    "Can't download — the installed version didn't report its commit",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+            if (!SoftwareVersions.isSelectable(entry.row, history, fresh.branch, fresh.branch)) {
+                Toast.makeText(
+                    activity,
+                    "This version isn't available to download — refresh versions and try again",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+            showSheetConfirm(
+                title = "Download ${SoftwareVersions.displayLine(entry.row)}?",
+                message = "Download ${SoftwareVersions.displayLine(entry.row)} " +
+                    "(${SoftwareVersions.shortHash(entry.row.hash)}) for branch " +
+                    "${fresh.branch}? It will be staged for install.",
+                positiveLabel = "Download",
+                onPositive = {
+                    dialog.dismiss()
+                    Thread {
+                        val (code, resp) = updater.postDownloadVersion(
+                            fresh.branch, fresh.installedCommit, entry.row.hash
+                        )
+                        activity.runOnUiThread {
+                            if (code in 200..299) {
+                                Toast.makeText(
+                                    activity,
+                                    "Download started — reopen to check progress",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                showSoftwareUpdateDialog(client)
+                            } else {
+                                Toast.makeText(
+                                    activity,
+                                    CommaSoftwareUpdate.errorText(code, resp),
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    }.start()
+                }
+            )
+        }
+
+        fun askRollback(fresh: SoftwareUpdateStatus, entry: SoftwareVersions.VersionEntry) {
+            if (!fresh.canRollback) {
+                Toast.makeText(
+                    activity,
+                    "Rollback isn't available — no previous version is saved on the comma",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+            if (fresh.branch.isEmpty()) {
+                Toast.makeText(activity, "Couldn't determine the installed branch", Toast.LENGTH_LONG).show()
+                return
+            }
+            showSheetConfirm(
+                title = "Previous version",
+                message = "Restore the previous installed version " +
+                    "(${SoftwareVersions.displayLine(entry.row)}, " +
+                    "${SoftwareVersions.shortHash(entry.row.hash)}) and restart? " +
+                    "Automatic downloads will be turned off.",
+                positiveLabel = "Restore previous version",
+                danger = true,
+                onPositive = {
+                    dialog.dismiss()
+                    Thread {
+                        val parked = SettingsRepository(SgGalaxyClient(baseUrl)).isVehicleParked(null)
+                        if (!parked) {
+                            activity.runOnUiThread {
+                                Toast.makeText(activity, "Shift into Park to roll back the comma", Toast.LENGTH_LONG).show()
+                            }
+                        } else {
+                            val (code, resp) = updater.postRollback(fresh.branch)
+                            activity.runOnUiThread {
+                                if (code in 200..299) {
+                                    Toast.makeText(activity, "Rollback started — the comma will reboot", Toast.LENGTH_LONG).show()
+                                    showSoftwareUpdateDialog(client)
+                                } else {
+                                    Toast.makeText(activity, CommaSoftwareUpdate.errorText(code, resp), Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    }.start()
+                }
+            )
+        }
+
+        fun render(fresh: SoftwareUpdateStatus) {
+            current = fresh
+            statusTv.text = "Installed ${fresh.installedDisplayVersion} (${fresh.installedVersion})"
+            listBox.removeAllViews()
+            val history = fresh.history
+            if (history == null) {
+                listBox.addView(TextView(activity).apply {
+                    text = "Version history isn't reported by this comma build — " +
+                        "tap Refresh versions to ask the comma for its list."
+                    dpText(14f)
+                    setTextColor(pal.textSecondary)
+                    setPadding(0, dp(8), 0, 0)
+                })
+                return
+            }
+            val entries = SoftwareVersions.mergedEntries(
+                history, fresh.installedCommit, fresh.branch,
+                // Portal rule: the downloaded row only counts when the
+                // finalized update is for this branch.
+                downloadedReady = fresh.updateReady &&
+                    fresh.targetBranch == fresh.branch &&
+                    (fresh.selectedTarget.isEmpty() || fresh.selectedTarget == fresh.branch)
+            )
+            val installedEntry = entries.firstOrNull { it.badge == SoftwareVersions.Badge.INSTALLED }
+            val previousEntry = entries.firstOrNull { it.badge == SoftwareVersions.Badge.PREVIOUS }
+            val recentEntries = entries.filter {
+                it.badge == SoftwareVersions.Badge.NONE ||
+                    it.badge == SoftwareVersions.Badge.DOWNLOADED
+            }
+            installedEntry?.let { entry ->
+                listBox.addView(sectionLabel("Installed"))
+                val card = createGroupCard(pal)
+                card.addView(versionRow(entry) {
+                    Toast.makeText(activity, "Already installed", Toast.LENGTH_SHORT).show()
+                })
+                listBox.addView(card)
+            }
+            previousEntry?.let { entry ->
+                listBox.addView(sectionLabel("Previous version"))
+                val card = createGroupCard(pal)
+                card.addView(versionRow(entry) { askRollback(fresh, entry) })
+                listBox.addView(card)
+            }
+            listBox.addView(sectionLabel("Recent versions"))
+            if (recentEntries.isEmpty()) {
+                listBox.addView(TextView(activity).apply {
+                    text = "No versions saved."
+                    dpText(14f)
+                    setTextColor(pal.textSecondary)
+                    setPadding(0, dp(4), 0, 0)
+                })
+            } else {
+                val card = createGroupCard(pal)
+                recentEntries.forEachIndexed { idx, entry ->
+                    if (idx > 0) card.addView(createDivider(pal))
+                    card.addView(versionRow(entry) {
+                        when (entry.badge) {
+                            SoftwareVersions.Badge.DOWNLOADED -> {
+                                dialog.dismiss()
+                                showSoftwareUpdateDialog(client)
+                            }
+                            else -> askDownload(fresh, entry)
+                        }
+                    })
+                }
+                listBox.addView(card)
+            }
+        }
+
+        fun load() {
+            Thread {
+                val fresh = updater.fetchStatus(withHistory = true)
+                activity.runOnUiThread {
+                    if (!dialog.isShowing) return@runOnUiThread
+                    if (fresh == null) {
+                        statusTv.text = "Couldn't read comma software status"
+                        listBox.removeAllViews()
+                    } else {
+                        render(fresh)
+                    }
+                }
+            }.start()
+        }
+
+        val refreshBtn = createTonalButton("Refresh versions", pal) {
+            Thread {
+                val (code, resp) = updater.postVersions(current.branch)
+                activity.runOnUiThread {
+                    if (code in 200..299) {
+                        statusTv.text = "Loading versions…"
+                        listBox.removeAllViews()
+                        load()
+                    } else {
+                        Toast.makeText(activity, CommaSoftwareUpdate.errorText(code, resp), Toast.LENGTH_LONG).show()
+                    }
+                }
+            }.start()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(10), 0, 0) }
+        }
+        body.addView(refreshBtn)
+
+        dialog.show()
+        load()
     }
 
     fun showSlcOffsetDialog(client: CommaClient?) {
