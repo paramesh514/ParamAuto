@@ -54,7 +54,14 @@ data class SoftwareUpdatePending(
      * must not re-POST into another refusal — it waits and reconciles
      * against the software status instead (see [SoftwareUpdatePlan.reconcile]).
      */
-    val serverBusy: Boolean = false
+    val serverBusy: Boolean = false,
+    /**
+     * When the current unconfirmed streak began (the first no-answer
+     * POST of the streak); 0 = not unconfirmed. Anchors the no-reboot
+     * backstop so status re-checks and retries cannot slide it
+     * forever (install-now fix, 2026-11-29).
+     */
+    val unconfirmedSinceMs: Long = 0L
 )
 
 /**
@@ -104,8 +111,28 @@ object SoftwareUpdatePlan {
         }
         if (pending.attemptUnconfirmed && pending.lastAttemptMs > 0L) {
             if (!heartbeatUp) return Decision.WAITING
-            return if (nowMs - pending.lastAttemptMs >= NO_REBOOT_WINDOW_MS) {
-                Decision.COMPLETED
+            // Install-now fix (2026-11-29): a no-answer POST used to
+            // park the intent for the whole no-reboot window — no
+            // status re-check, no retry — even when the comma stayed
+            // up the whole time merely holding a ready update (field
+            // case 2026-11-29: the POST raced the updater's own
+            // download, got no answer, and the install never ran).
+            // While the comma is up, the status read settles what
+            // actually happened, so after one attempt interval the
+            // engine goes back through the reconcile step (installing
+            // -> wait, still ready -> POST again, commit moved ->
+            // complete). The window stays as the backstop, anchored
+            // at the FIRST unconfirmed attempt so retries cannot
+            // slide it.
+            val anchor = if (pending.unconfirmedSinceMs > 0L) {
+                pending.unconfirmedSinceMs
+            } else {
+                pending.lastAttemptMs
+            }
+            if (nowMs - anchor >= NO_REBOOT_WINDOW_MS) return Decision.COMPLETED
+            if (!parked) return Decision.WAITING
+            return if (nowMs - pending.lastAttemptMs >= ATTEMPT_INTERVAL_MS) {
+                Decision.ATTEMPT
             } else {
                 Decision.WAITING
             }

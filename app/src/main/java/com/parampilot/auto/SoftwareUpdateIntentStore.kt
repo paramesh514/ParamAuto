@@ -18,6 +18,7 @@ object SoftwareUpdateIntentStore {
     private const val KEY_ACCEPTED_AT = "accepted_at_ms"
     private const val KEY_WENT_DOWN = "comma_went_down"
     private const val KEY_UNCONFIRMED = "attempt_unconfirmed"
+    private const val KEY_UNCONFIRMED_SINCE = "unconfirmed_since_ms"
     private const val KEY_SERVER_BUSY = "server_busy"
 
     fun load(context: Context): SoftwareUpdatePending? {
@@ -32,7 +33,8 @@ object SoftwareUpdateIntentStore {
             acceptedAtMs = prefs.getLong(KEY_ACCEPTED_AT, 0L),
             commaWentDown = prefs.getBoolean(KEY_WENT_DOWN, false),
             attemptUnconfirmed = prefs.getBoolean(KEY_UNCONFIRMED, false),
-            serverBusy = prefs.getBoolean(KEY_SERVER_BUSY, false)
+            serverBusy = prefs.getBoolean(KEY_SERVER_BUSY, false),
+            unconfirmedSinceMs = prefs.getLong(KEY_UNCONFIRMED_SINCE, 0L)
         )
     }
 
@@ -46,6 +48,7 @@ object SoftwareUpdateIntentStore {
             .putBoolean(KEY_WENT_DOWN, pending.commaWentDown)
             .putBoolean(KEY_UNCONFIRMED, pending.attemptUnconfirmed)
             .putBoolean(KEY_SERVER_BUSY, pending.serverBusy)
+            .putLong(KEY_UNCONFIRMED_SINCE, pending.unconfirmedSinceMs)
             .apply()
     }
 
