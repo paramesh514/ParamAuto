@@ -3424,6 +3424,9 @@ class MainActivity : Activity() {
     @Deprecated("Voice search round-trip predates the Activity Result API")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        // Settings backup restore-file picker (Galaxy-parity day 7):
+        // the dialog owns the request code and the one-shot handler.
+        if (SettingsBackupDialog.handleActivityResult(requestCode, resultCode, data)) return
         if (requestCode != REQ_VOICE_SEARCH || resultCode != Activity.RESULT_OK) return
         val results = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
         val text = VoiceQuery.pick(results) ?: return

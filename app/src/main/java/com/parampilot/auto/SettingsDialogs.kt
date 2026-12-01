@@ -1292,6 +1292,24 @@ class SettingsDialogs(private val activity: Activity) {
             dialog.dismiss()
             DriveHistoryDialog.show(activity, client)
         })
+        driveCard.addView(createDivider(pal))
+
+        // Settings backup & restore (Galaxy-parity day 7, gap #9):
+        // the comma's portable toggle backup, restore from a file,
+        // and the changed-settings list with reset to defaults —
+        // GET /api/settings/backup, POST /api/settings/restore,
+        // GET /api/settings/non-defaults, recovery preview/confirm.
+        driveCard.addView(createSettingsRow(
+            iconKind = SettingsIconView.Kind.DOWNLOAD,
+            title = "Settings backup & restore",
+            subtitle = "Back up toggles · restore a backup · reset changed settings",
+            iconTint = pal.accentAmber,
+            iconTileBg = pal.accentAmberTonalBg,
+            pal = pal
+        ) {
+            dialog.dismiss()
+            SettingsBackupDialog.show(activity, client)
+        })
         body.addView(driveCard)
 
 

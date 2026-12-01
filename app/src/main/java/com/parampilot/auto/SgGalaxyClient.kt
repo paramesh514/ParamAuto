@@ -272,6 +272,89 @@ class SgGalaxyClient(baseUrl: String) {
         postJson(DriveHistory.IGNORE_PATH, body)
 
     /**
+     * GET /api/settings/backup — the portable toggle backup (see
+     * [SettingsBackup]). HTTP only: the document can be 256 KiB,
+     * which does not ride the BLE bridge (same reason as the
+     * camera snapshot and Sentry photos). On failure the
+     * returned JSON is {"error": "<server text>"} when the comma
+     * answered, so callers can surface its own words.
+     */
+    fun fetchSettingsBackup(): Pair<Int, JSONObject?> {
+        val (code, bytes) = withReloginRetry { doGetBytes(SettingsBackup.BACKUP_PATH) }
+        if (code !in 200..299 || bytes == null) {
+            return code to errorJson(bytes)
+        }
+        val json = try {
+            JSONObject(bytes.toString(Charsets.UTF_8))
+        } catch (_: Exception) {
+            null
+        }
+        return code to json
+    }
+
+    /**
+     * POST /api/settings/restore with a backup document verbatim
+     * (see [SettingsBackup]). HTTP only — the document can be
+     * 256 KiB, which does not ride the BLE bridge — with the
+     * 401 relogin retry. 200 carries
+     * {complete, restored, unchanged, skipped, error?}; a
+     * failure carries the server's error. A transport failure
+     * (-1) leaves the outcome unknown — the restore validates
+     * everything before the first write, but a failure mid-apply
+     * is possible, so the caller must re-read the non-defaults
+     * list rather than assume anything was applied.
+     */
+    fun postSettingsRestore(body: JSONObject): Pair<Int, JSONObject?> =
+        withReloginRetry {
+            doHttpPost(SettingsBackup.RESTORE_PATH, body, TIMEOUT_RESTORE_MS)
+        }
+
+    /**
+     * GET /api/settings/non-defaults — the changed-settings
+     * snapshot (see [SettingsBackup]). Small JSON, so it rides
+     * any transport, Bluetooth included. 409 carries "Saved
+     * settings changed; refresh the page"; 503 "Saved settings
+     * are unavailable".
+     */
+    fun fetchNonDefaults(): Pair<Int, JSONObject?> {
+        val (code, body) = getRaw(SettingsBackup.NON_DEFAULTS_PATH)
+        val json = body?.let { try { JSONObject(it) } catch (_: Exception) { null } }
+        return code to json
+    }
+
+    /**
+     * POST /api/settings/recovery/preview (see
+     * [SettingsBackup.recoveryPreviewPayload]). Small JSON, any
+     * transport. The returned intent expires 60 s after issue
+     * and is bound to this session — the confirm must follow in
+     * the same process, promptly.
+     */
+    fun postRecoveryPreview(body: JSONObject): Pair<Int, JSONObject?> =
+        postJson(SettingsBackup.RECOVERY_PREVIEW_PATH, body)
+
+    /**
+     * POST /api/settings/recovery/confirm (see
+     * [SettingsBackup.recoveryConfirmPayload]). Small JSON, any
+     * transport. 200 carries {saved, applied, refresh,
+     * reason?} — saved=false is a partial result, not a
+     * transport error, and the caller reloads the snapshot.
+     */
+    fun postRecoveryConfirm(body: JSONObject): Pair<Int, JSONObject?> =
+        postJson(SettingsBackup.RECOVERY_CONFIRM_PATH, body)
+
+    /** The server's {"error"} text out of a raw error body, if it parses as one. */
+    private fun errorJson(bytes: ByteArray?): JSONObject? {
+        if (bytes == null) return null
+        return try {
+            val text = JSONObject(bytes.toString(Charsets.UTF_8))
+                .optString("error", "")
+            if (text.isEmpty()) null else JSONObject().apply { put("error", text) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
      * GET /api/sentry/image/<eventId>/<camera> — one stored event
      * photo as raw JPEG bytes (see [SentryEvents]). Returns
      * (httpCode, jpegBytes?, serverError?): on 2xx the bytes are
@@ -863,6 +946,7 @@ class SgGalaxyClient(baseUrl: String) {
         private const val TIMEOUT_CLOUD_MS = 8000
         private const val TIMEOUT_NETWORKS_MS = 60000
         private const val TIMEOUT_IMAGE_MS = 30000
+        private const val TIMEOUT_RESTORE_MS = 30000
         private const val TIMEOUT_MS = 2500
         const val CLOUD_HOST = "galaxy.firestar.link"
         private const val PATH_NAV_STATUS = "/api/navigation/status"
