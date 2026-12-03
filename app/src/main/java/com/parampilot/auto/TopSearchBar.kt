@@ -74,6 +74,9 @@ class TopSearchBar(
 
     private var lastRenderedResults: List<NavDestination> = emptyList()
 
+    /** The destination the bar currently stands for (via [setDestination] or a [collapse] that restored one); closing the search restores its name in the field. */
+    private var currentDest: NavDestination? = null
+
     private val searchHandler = Handler(Looper.getMainLooper())
     private var pendingSearch: Runnable? = null
 
@@ -127,6 +130,15 @@ class TopSearchBar(
             layoutParams = LinearLayout.LayoutParams(dp(24), dp(24)).apply {
                 setMargins(0, 0, dp(10), 0)
             }
+            setOnClickListener {
+                // In BACK mode the leading icon is the search's close
+                // button; in SEARCH mode it just focuses the field.
+                if (kind == PlaceVectorIconView.IconKind.BACK) {
+                    closeSearch()
+                } else {
+                    searchInput.requestFocus()
+                }
+            }
         }
         searchBar.addView(searchIconView)
 
@@ -151,6 +163,7 @@ class TopSearchBar(
                 if (hasFocus && text.isNullOrEmpty()) {
                     showInitialSuggestions()
                 }
+                refreshSearchChrome()
             }
 
             setOnEditorActionListener { _, actionId, _ ->
@@ -169,7 +182,7 @@ class TopSearchBar(
                     if (isProgrammaticUpdate) return
                     val hasText = !s.isNullOrEmpty()
                     isUserTyping = hasFocus() && hasText
-                    clearBtn.visibility = if (hasText) View.VISIBLE else View.GONE
+                    refreshSearchChrome()
                     if (isUserTyping && s!!.length >= 2) {
                         scheduleSearch(s.toString().trim())
                     } else if (s.isNullOrEmpty()) {
@@ -195,9 +208,15 @@ class TopSearchBar(
             setPadding(dp(10), dp(8), dp(8), dp(8))
             visibility = View.GONE
             setOnClickListener {
-                searchInput.setText("")
-                searchInput.requestFocus()
-                showInitialSuggestions()
+                if (searchInput.text.isNullOrEmpty()) {
+                    // Nothing to clear: the ✕ is the close button
+                    // while the suggestions panel is open.
+                    closeSearch()
+                } else {
+                    searchInput.setText("")
+                    searchInput.requestFocus()
+                    showInitialSuggestions()
+                }
             }
         }
         searchBar.addView(clearBtn)
@@ -521,6 +540,7 @@ class TopSearchBar(
 
         resultsCard.visibility = View.VISIBLE
         quickChipsRow.visibility = View.GONE
+        refreshSearchChrome()
     }
 
     private fun createShortcutRow(
@@ -763,6 +783,7 @@ class TopSearchBar(
         }
         resultsCard.visibility = View.VISIBLE
         quickChipsRow.visibility = View.GONE
+        refreshSearchChrome()
     }
 
     /** Feature 10: the offline-queue chip; null hides it. Tapping it (or its ✕) cancels via [onCancel]. */
@@ -819,7 +840,37 @@ class TopSearchBar(
         return false
     }
 
+    /**
+     * Closes the search UI (Param, 2026-12-03: with the suggestions
+     * panel open and an empty query there was no visible way out —
+     * the ✕ only appeared once text was typed, and closing meant
+     * finding the system Back or a sliver of map to tap). While the
+     * panel is open or the field is focused, the leading icon is a
+     * back arrow and the ✕ stays visible; both close through here,
+     * restoring the active destination's name in the bar exactly
+     * like the tap-outside and system-back paths do.
+     */
+    fun closeSearch() {
+        collapse(currentDest)
+    }
+
+    private fun refreshSearchChrome() {
+        if (!::searchIconView.isInitialized || !::searchInput.isInitialized) return
+        val searching = isShowingSuggestions() || searchInput.hasFocus()
+        searchIconView.kind = if (searching) {
+            PlaceVectorIconView.IconKind.BACK
+        } else {
+            PlaceVectorIconView.IconKind.SEARCH
+        }
+        if (::clearBtn.isInitialized) {
+            val hasText = !searchInput.text.isNullOrEmpty()
+            clearBtn.visibility =
+                if (hasText || isShowingSuggestions()) View.VISIBLE else View.GONE
+        }
+    }
+
     fun collapse(activeDest: NavDestination? = null) {
+        if (activeDest != null) currentDest = activeDest
         cancelPendingSearch()
         hideResults()
         hideKeyboard()
@@ -836,6 +887,7 @@ class TopSearchBar(
             isProgrammaticUpdate = false
             searchInput.clearFocus()
         }
+        refreshSearchChrome()
     }
 
     fun hideResults() {
@@ -846,10 +898,12 @@ class TopSearchBar(
         if (::quickChipsRow.isInitialized) {
             quickChipsRow.visibility = View.VISIBLE
         }
+        refreshSearchChrome()
     }
 
     fun setDestination(dest: NavDestination?) {
         if (dest != null) {
+            currentDest = dest
             cancelPendingSearch()
             val display = dest.name.ifEmpty { dest.placeName }
             isProgrammaticUpdate = true
@@ -887,6 +941,7 @@ class TopSearchBar(
     }
 
     fun clearSearch() {
+        currentDest = null
         cancelPendingSearch()
         isUserTyping = false
         searchInput.setText("")
@@ -944,13 +999,20 @@ class TopSearchBar(
  */
 class PlaceVectorIconView(
     context: Context,
-    private val kind: IconKind,
+    kind: IconKind,
     private val withCircle: Boolean
 ) : View(context) {
 
     enum class IconKind {
-        SEARCH, HOME, WORK, RECENT, PIN, STAR_FILLED, STAR_OUTLINE, MIC
+        SEARCH, BACK, HOME, WORK, RECENT, PIN, STAR_FILLED, STAR_OUTLINE, MIC
     }
+
+    /** The icon drawn; reassigning re-themes and redraws (the search bar swaps SEARCH ↔ BACK). */
+    var kind: IconKind = kind
+        set(value) {
+            field = value
+            applyTheme(isNight)
+        }
 
     private var isNight: Boolean = true
     private val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1003,6 +1065,12 @@ class PlaceVectorIconView(
                     cy + s * 0.75f,
                     strokePaint
                 )
+            }
+            IconKind.BACK -> {
+                // Left arrow: shaft plus a two-stroke chevron head.
+                canvas.drawLine(cx - s * 0.8f, cy, cx + s * 0.8f, cy, strokePaint)
+                canvas.drawLine(cx - s * 0.8f, cy, cx - s * 0.22f, cy - s * 0.58f, strokePaint)
+                canvas.drawLine(cx - s * 0.8f, cy, cx - s * 0.22f, cy + s * 0.58f, strokePaint)
             }
             IconKind.HOME -> {
                 path.reset()
