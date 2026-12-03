@@ -342,6 +342,62 @@ class SgGalaxyClient(baseUrl: String) {
     fun postRecoveryConfirm(body: JSONObject): Pair<Int, JSONObject?> =
         postJson(SettingsBackup.RECOVERY_CONFIRM_PATH, body)
 
+    /**
+     * GET /api/maps/setup — the map-service setup projection
+     * (see [OfflineMaps]). A Galaxy session is required (401
+     * otherwise); 503 {"error": "Map management is
+     * unavailable", "code": ...} when the owner cannot answer.
+     * Small JSON, so it rides any transport, Bluetooth
+     * included. Returns (httpCode, parsedJson?).
+     */
+    fun fetchMapSetup(): Pair<Int, JSONObject?> {
+        val (code, body) = getRaw(OfflineMaps.SETUP_PATH)
+        val json = body?.let { try { JSONObject(it) } catch (_: Exception) { null } }
+        return code to json
+    }
+
+    /**
+     * GET /api/maps/catalog — the downloadable-region catalog
+     * (see [OfflineMaps]). Same session and transport notes as
+     * [fetchMapSetup]. Returns (httpCode, parsedJson?).
+     */
+    fun fetchMapCatalog(): Pair<Int, JSONObject?> {
+        val (code, body) = getRaw(OfflineMaps.CATALOG_PATH)
+        val json = body?.let { try { JSONObject(it) } catch (_: Exception) { null } }
+        return code to json
+    }
+
+    /**
+     * GET /api/maps/operation — the live map-operation state
+     * (see [OfflineMaps]). The dialog polls this every 2.5 s
+     * while open. Same session and transport notes as
+     * [fetchMapSetup]. Returns (httpCode, parsedJson?).
+     */
+    fun fetchMapOperation(): Pair<Int, JSONObject?> {
+        val (code, body) = getRaw(OfflineMaps.OPERATION_PATH)
+        val json = body?.let { try { JSONObject(it) } catch (_: Exception) { null } }
+        return code to json
+    }
+
+    /**
+     * POST /api/maps/start (see [OfflineMaps.startPayload]).
+     * 200 carries the fresh operation; 400 an invalid request,
+     * 409 a refused start (busy / selection changed / not
+     * parked / operation changed), 503 an unavailable owner.
+     * A Galaxy session is required (401 otherwise).
+     */
+    fun postMapStart(body: JSONObject): Pair<Int, JSONObject?> =
+        postJson(OfflineMaps.START_PATH, body)
+
+    /**
+     * POST /api/maps/cancel (see [OfflineMaps.cancelPayload]).
+     * 200 carries the fresh operation; refusals carry the
+     * server's code. A Galaxy session is required (401
+     * otherwise).
+     */
+    fun postMapCancel(body: JSONObject): Pair<Int, JSONObject?> =
+        postJson(OfflineMaps.CANCEL_PATH, body)
+
     /** The server's {"error"} text out of a raw error body, if it parses as one. */
     private fun errorJson(bytes: ByteArray?): JSONObject? {
         if (bytes == null) return null

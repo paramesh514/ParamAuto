@@ -1310,6 +1310,25 @@ class SettingsDialogs(private val activity: Activity) {
             dialog.dismiss()
             SettingsBackupDialog.show(activity, client)
         })
+        driveCard.addView(createDivider(pal))
+
+        // Offline speed-limit maps (Galaxy-parity day 8, gap #29):
+        // the comma's downloadable map regions — setup state,
+        // live download operation with progress, catalog with
+        // search, Review → start download, cancel — GET
+        // /api/maps/setup|catalog|operation, POST
+        // /api/maps/start|cancel.
+        driveCard.addView(createSettingsRow(
+            iconKind = SettingsIconView.Kind.MAP,
+            title = "Speed Limit Maps",
+            subtitle = "Offline speed-limit & curve maps · download regions",
+            iconTint = pal.accentAmber,
+            iconTileBg = pal.accentAmberTonalBg,
+            pal = pal
+        ) {
+            dialog.dismiss()
+            OfflineMapsDialog.show(activity, client)
+        })
         body.addView(driveCard)
 
 
