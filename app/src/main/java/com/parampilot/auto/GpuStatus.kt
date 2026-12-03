@@ -12,6 +12,13 @@ import kotlin.math.roundToInt
  * - hotspotTempC   — eGPU hotspot temperature
  * - memoryUsedBytes / memoryTotalBytes — eGPU VRAM
  * - gpuTempC       — the comma's onboard GPU temperature
+ * - cpuTempC       — the comma's CPU temperature (same deviceState
+ *   reading as gpuTempC, so it shares the onboardMaxAgeMs budget;
+ *   source-checked against the installed build's system_monitor.py,
+ *   2026-12-03: vitals always carries cpuTempC/gpuTempC when
+ *   deviceState is fresh, while the eGPU fields above exist only in
+ *   Galaxy's web fixtures — a comma without the dock never sends
+ *   them, which is why the pill needs the CPU fallback below)
  *
  * Freshness follows Galaxy's own rule: a field counts only while its
  * age budget (maxAgeMs for eGPU temps, memoryMaxAgeMs for VRAM,
@@ -28,7 +35,8 @@ data class GpuStatus(
     val egpuHotspotTempC: Double?,
     val onboardGpuTempC: Double?,
     val vramUsedBytes: Long?,
-    val vramTotalBytes: Long?
+    val vramTotalBytes: Long?,
+    val cpuTempC: Double?
 ) {
     /** True when the Chestnut dock is actually reporting GPU data. */
     val egpuReporting: Boolean
@@ -44,10 +52,16 @@ data class GpuStatus(
             return (used * 100.0 / total).roundToInt()
         }
 
-    /** Compact pill label: the eGPU edge temp (hotspot as fallback). */
+    /** Compact pill label: the eGPU edge temp (hotspot as fallback).
+     *  When no GPU temperature is reported the pill becomes the CPU
+     *  temperature instead (Param, 2026-12-03) rather than sitting at
+     *  "GPU —" — a comma without the Chestnut dock never reports GPU
+     *  fields, but cpuTempC rides every fresh deviceState reading. */
     fun pillText(): String {
-        val t = egpuEdgeTempC ?: egpuHotspotTempC
-        return if (t != null) "GPU ${t.roundToInt()}°" else "GPU —"
+        val g = egpuEdgeTempC ?: egpuHotspotTempC
+        if (g != null) return "GPU ${g.roundToInt()}°"
+        val c = cpuTempC
+        return if (c != null) "CPU ${c.roundToInt()}°" else "GPU —"
     }
 
     fun tempText(v: Double?): String =
@@ -89,7 +103,8 @@ data class GpuStatus(
                 egpuHotspotTempC = if (egpuFresh) num(vitals, "hotspotTempC") else null,
                 onboardGpuTempC = if (onboardFresh) num(vitals, "gpuTempC") else null,
                 vramUsedBytes = if (memFresh) longNum(vitals, "memoryUsedBytes") else null,
-                vramTotalBytes = if (memFresh) longNum(vitals, "memoryTotalBytes") else null
+                vramTotalBytes = if (memFresh) longNum(vitals, "memoryTotalBytes") else null,
+                cpuTempC = if (onboardFresh) num(vitals, "cpuTempC") else null
             )
         }
 
