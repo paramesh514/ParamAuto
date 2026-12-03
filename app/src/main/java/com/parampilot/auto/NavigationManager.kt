@@ -1292,12 +1292,18 @@ class NavigationManager {
     fun sendToCommaSg(baseUrl: String, dest: NavDestination): Boolean =
         sendToCommaSg(baseUrl, dest, NavStateManager.sgRevision)
 
-    fun sendToCommaSg(baseUrl: String, dest: NavDestination, revision: String?): Boolean {
+    fun sendToCommaSg(
+        baseUrl: String, dest: NavDestination, revision: String?,
+        force: Boolean = false
+    ): Boolean {
         val now = System.currentTimeMillis()
         val isConfirmedSameDest = lastConfirmedDest?.isSameAs(dest) == true
         val isConfirmedSameTarget = lastConfirmedTarget == baseUrl
         val isConfirmationRecent = (now - lastConfirmedAtMs) < 5000L
-        if (isConfirmedSameDest && isConfirmedSameTarget && isConfirmationRecent) {
+        // force (Addendum 168): the drop heal re-sends a destination the
+        // comma confirmed and then lost — by definition "already
+        // confirmed", so the duplicate suppression must not eat it.
+        if (!force && isConfirmedSameDest && isConfirmedSameTarget && isConfirmationRecent) {
             Log.d(TAG, "Suppressed duplicate SG destination send to $baseUrl for '${dest.name}' (already confirmed by comma)")
             ConnectionJournal.record(
                 ConnectionJournal.CAT_NAV,
@@ -1730,6 +1736,13 @@ class NavigationManager {
         }
         // Addendum 155: a successful send refreshes the pending grace.
         NavStateManager.refreshDestinationPending(dest)
+        // Addendum 168: record the send with the confirmed,
+        // coordinate-bearing destination, so the drop heal can
+        // re-send it if the comma silently loses the place it just
+        // confirmed (every other send path records this too).
+        lastConfirmedDest?.let { lastSentDest = it }
+        lastSentTarget = baseUrl
+        lastSentTimeMs = System.currentTimeMillis()
         lastSendError = null
         Log.i(TAG, "SG selectPlace sent to $baseUrl: ${dest.name}")
         return true
@@ -1886,12 +1899,41 @@ class NavigationManager {
                 )
             }
         } else if (lastNavTracedDestKey != null) {
+            val droppedKey = lastNavTracedDestKey
             lastNavTracedDestKey = null
             ConnectionJournal.record(
                 ConnectionJournal.CAT_NAV,
                 if (navEnded) "comma status: navigation ended"
                 else "comma status no longer shows the destination — it was dropped"
             )
+            // Drop heal (Addendum 168): a destination the comma
+            // confirmed and then silently dropped — the signature of
+            // a nav-settings write deleting the comma's temporary
+            // destination slot — is re-sent once, as a durable
+            // select, so the route comes back on its own.
+            val healDest = lastSentDest
+            val healTarget = lastSentTarget
+            if (DestinationDropHeal.decide(
+                    droppedKey = droppedKey,
+                    sentDest = healDest,
+                    sentTarget = healTarget,
+                    sentAtMs = lastSentTimeMs,
+                    healedForSentAtMs = lastHealForSentTimeMs,
+                    clearedByUser = NavStateManager.navClearedByUser,
+                    status = statusStr,
+                    nowMs = System.currentTimeMillis()
+                )
+            ) {
+                lastHealForSentTimeMs = lastSentTimeMs
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "destination '${healDest!!.name}' was dropped by the comma " +
+                        "${(System.currentTimeMillis() - lastSentTimeMs) / 1000}s after it was sent — re-sending it once"
+                )
+                Thread({
+                    NavigationManager().sendToCommaSg(healTarget!!, healDest, null, force = true)
+                }, "nav-drop-heal").start()
+            }
         }
 
         if (hasValidDest && !navEnded) {
@@ -2372,6 +2414,10 @@ class NavigationManager {
 
         @Volatile
         private var lastSentTimeMs: Long = 0L
+
+        /** The send timestamp the drop heal (Addendum 168) already re-sent for; a send is healed at most once. */
+        @Volatile
+        private var lastHealForSentTimeMs: Long = 0L
 
         // Device-confirmed destination bookkeeping: a send counts as accepted
         // only when the comma's own navigation status shows this destination.
