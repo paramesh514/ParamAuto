@@ -3615,6 +3615,18 @@ class CommaClient(private val context: Context) {
             return
         }
         if (googleBudgetSwitchDone) return
+        // Addendum 168: never write nav settings while a destination
+        // is active, pending or queued. A search-picked destination
+        // lives only in the comma's temporary slot, and a configure
+        // write can delete it (the 2026-11-30→12-02 auto-cancels) —
+        // the switch is a background optimization, so it defers and
+        // retries on later polls once no route is up.
+        if (NavStateManager.activeDestination != null ||
+            NavStateManager.queuedDestination != null ||
+            NavStateManager.isDestinationPendingGrace()
+        ) {
+            return
+        }
         val mapTarget = if (state.mapProvider == GoogleNav.GOOGLE) {
             GoogleNav.MAPBOX
         } else {
