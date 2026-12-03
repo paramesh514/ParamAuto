@@ -47,6 +47,7 @@ object GpuDialog {
             addRow("eGPU hotspot temperature", gpu.tempText(gpu.egpuHotspotTempC))
             addRow("eGPU VRAM", gpu.vramText())
             addRow("Onboard GPU temperature", gpu.tempText(gpu.onboardGpuTempC))
+            addRow("CPU temperature", gpu.tempText(gpu.cpuTempC))
             if (!gpu.egpuReporting) {
                 addRow(
                     "If the dock should be live",
