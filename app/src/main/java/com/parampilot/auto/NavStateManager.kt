@@ -68,6 +68,10 @@ object NavStateManager {
         consecutiveEmptyDestinationSnapshots = 0
         navClearedByUser = false
         clearedDestination = null
+        // A fresh selection supersedes any prior end state
+        // (agy round-8 F1) — Android Auto starts trips here,
+        // and they previously bypassed the reset entirely.
+        noteNewDestination()
         // Addendum 162: a phone route fetched for a DIFFERENT
         // destination must never guide a new trip.
         if (phoneRouteDestination?.isSameAs(dest) != true) clearPhoneRoute()
@@ -227,8 +231,15 @@ object NavStateManager {
 
     fun noteLocalEndAwaitingReconnect() {
         localEndAwaitingReconnect = true
-        if (endRouteDestName == null) {
-            endRouteDestName = clearedDestination?.name
+        // Unconditional (agy round-8 F1): clear() has just stored
+        // the trip being ended — a previous trip's end-state
+        // residue (a stale name, an ENDED state that never
+        // reset) must not leak into this trip's STUCK check.
+        endRouteDestName = clearedDestination?.name
+        if (endRouteState != EndRouteConfidence.State.IDLE) {
+            endRouteState = EndRouteConfidence.State.IDLE
+            endRouteAtMs = 0L
+            endAttemptWasStuckRetry = false
         }
     }
 
@@ -316,18 +327,15 @@ object NavStateManager {
 
     /** A destination the app accepts supersedes any end state. */
     fun noteNewDestination() {
-        if (localEndAwaitingReconnect) {
-            localEndAwaitingReconnect = false
-            if (endRouteState == EndRouteConfidence.State.IDLE) {
-                endRouteDestName = null
-            }
-        }
-        if (endRouteState != EndRouteConfidence.State.IDLE) {
-            endRouteState = EndRouteConfidence.onNewDestination()
-            endRouteDestName = null
-            endRouteAtMs = 0L
-            endAttemptWasStuckRetry = false
-        }
+        // Unconditional (agy round-8 F1): any residue from a
+        // previous trip's end — state, name, timestamp, an armed
+        // local-end check — dies with the new destination,
+        // whatever state the machine happened to be left in.
+        localEndAwaitingReconnect = false
+        endRouteState = EndRouteConfidence.onNewDestination()
+        endRouteDestName = null
+        endRouteAtMs = 0L
+        endAttemptWasStuckRetry = false
     }
 
     fun markTripStarted(dest: NavDestination) {

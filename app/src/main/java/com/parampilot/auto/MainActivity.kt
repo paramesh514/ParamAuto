@@ -2192,9 +2192,13 @@ class MainActivity : Activity() {
             onEnded?.invoke()
             return
         }
+        // Captured once, before the decision (agy round-8 hunt
+        // note): the LOCAL branch re-read it after a possible
+        // queue flush and could disagree with the decision.
+        val wasQueuedEnd = NavStateManager.isActiveDestinationQueued()
         if (EndRouteFlow.decide(
                 commaConnected = client?.commaFound == true,
-                isQueued = NavStateManager.isActiveDestinationQueued(),
+                isQueued = wasQueuedEnd,
                 bleConnected = NavStateManager.isBleConnected,
                 snapshotConfirmed = NavStateManager.destinationSnapshotConfirmed,
                 isStuck = retryingStuck
@@ -2209,7 +2213,6 @@ class MainActivity : Activity() {
             // left behind, it would resurrect the destination chip,
             // block new destinations, and flush to the comma on the
             // next connect.
-            val wasQueuedEnd = NavStateManager.isActiveDestinationQueued()
             clearQueueIfMatchesActive()
             clearNavigation(notifySharedState = true, sendClearToComma = false)
             // Arm the reconnect STUCK check (agy round-7 F1)

@@ -2085,6 +2085,14 @@ class NavigationManager {
                 // A destination the app accepts supersedes any end state.
                 NavStateManager.noteNewDestination()
             }
+        } else {
+            // The snapshot still carries the destination the
+            // user ended — feed the end-state machine (agy
+            // round-8 F2). The poll-loop telemetry path does
+            // this for its packets; snapshots applied here
+            // (action responses, 409 refreshes) must not skip
+            // it, or the STUCK escalation never arms from them.
+            NavStateManager.noteEndRouteSnapshotStillHasDestination(newDest)
         }
         // Addendum 155: the snapshot carried the destination now
         // displayed — the comma has registered it.
