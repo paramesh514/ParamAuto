@@ -607,8 +607,11 @@ class CommaClient(private val context: Context) {
      * and wrote every fix into shared state.
      */
     private fun phoneGpsAllowed(): Boolean =
-        (NavStateManager.usePhoneLocation || NavStateManager.usePhoneLocationToComma) &&
-            HeartbeatTransport.phoneDataAllowed(NavStateManager.activeTransport)
+        // GPS registration serves the phone's own navigation and
+        // displays too, so the Cloud send-gate does not apply here
+        // (Addendum 176): the feeder itself refuses to SEND on
+        // Cloud (PhoneGpsFeeder's own phoneDataAllowed checks).
+        (NavStateManager.usePhoneLocation || NavStateManager.usePhoneLocationToComma)
 
     private fun ensureGpsGate() {
         val want = phoneGpsAllowed()
@@ -1830,18 +1833,14 @@ class CommaClient(private val context: Context) {
         val power = NavStateManager.latestPower
         if (power != null) {
             val cur = NavStateManager.latestPacket
-            // Cloud gate (Param, 2026-11-12): no phone position or
-            // phone speed in telemetry while on Galaxy Cloud.
-            val phoneOk = HeartbeatTransport.phoneDataAllowed(NavStateManager.activeTransport)
-            val liveGps = if (phoneOk) {
-                lastPhoneGps ?: NavStateManager.currentGps
-            } else {
-                cur?.gps ?: NavStateManager.currentGps
-            }
+            // Phone position/speed fill the telemetry the comma
+            // didn't provide, on every transport (Addendum 176:
+            // the Cloud rule gates only data SENT to the comma).
+            val liveGps = lastPhoneGps ?: NavStateManager.currentGps
             val base = (cur ?: TelemetryPacket()).copy(
                 power = power,
                 gps = liveGps,
-                speedMs = if (phoneOk) gpsSpeedMs else cur?.speedMs ?: 0.0
+                speedMs = gpsSpeedMs
             )
             NavStateManager.updateTelemetry(base, commaIp, false, isGalaxyCloud)
             mainHandler.post {
@@ -2744,9 +2743,10 @@ class CommaClient(private val context: Context) {
                 // connects at the fresh address (see
                 // maybeLearnLocalIpOnHeartbeat).
                 maybeLearnLocalIpOnHeartbeat()
-                val phoneOk = HeartbeatTransport.phoneDataAllowed(NavStateManager.activeTransport)
-                val liveGps = pkt.gps ?: if (phoneOk) lastPhoneGps else null
-                val liveSpeed = if (pkt.speedMs > 0.0 || !phoneOk) pkt.speedMs else gpsSpeedMs
+                // Phone GPS/speed only fill what the comma packet
+                // lacks, on every transport (Addendum 176).
+                val liveGps = pkt.gps ?: lastPhoneGps
+                val liveSpeed = if (pkt.speedMs > 0.0) pkt.speedMs else gpsSpeedMs
                 val withPower = pkt.copy(
                     power = NavStateManager.latestPower,
                     gps = liveGps,
@@ -3096,7 +3096,7 @@ class CommaClient(private val context: Context) {
         applyRouteLimitSeries()
         val pkt = TelemetryPacket.fromSg(
             status, plots, NavStateManager.sgOffsetsMph,
-            if (HeartbeatTransport.phoneDataAllowed(NavStateManager.activeTransport)) gpsSpeedMs else 0.0
+            gpsSpeedMs
         )
         // Speed-limit mirror (audit finding 17): the packet parser
         // used to write this global itself; the writer now lives
@@ -3683,9 +3683,9 @@ class CommaClient(private val context: Context) {
 
     internal fun maybeFetchRouteLimits(route: RouteOption) {
         if (!NavStateManager.usePhoneSpeedLimit) return
-        // Cloud gate (Param, 2026-11-12): the phone speed limit is
-        // neither fetched nor used while the transport is Cloud.
-        if (!HeartbeatTransport.phoneDataAllowed(NavStateManager.activeTransport)) return
+        // No transport gate (Addendum 176): the phone speed limit
+        // is the phone's own display data — the Cloud rule gates
+        // only what is sent TO the comma.
         // Matrix gate (Addendum 143, scenarios 2 and 4): with no
         // phone internet there are no phone data fetches — the
         // comma's own limit (or none) is what shows.
@@ -3695,9 +3695,7 @@ class CommaClient(private val context: Context) {
         // decided in layer 2 (PhoneSourceOrder) from each source's
         // existing usability gate (Google: PhoneGoogle's key gate;
         // Mapbox: the key toggle + token via MapSourceChoice). OSM
-        // is key-free, so the plan always has a last resort; the
-        // Cloud gate above has already removed phone data entirely
-        // on Cloud transport.
+        // is key-free, so the plan always has a last resort.
         val googleKey = PhoneGoogle.effectiveGoogleKey()
         val token = MapSourceChoice.effectiveMapboxToken(mapboxToken)
         val plan = PhoneSourceOrder.plan(

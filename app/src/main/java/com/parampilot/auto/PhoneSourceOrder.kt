@@ -16,8 +16,10 @@ package com.parampilot.auto
  * MapSourceChoice.effectiveMapboxToken — "Use phone Mapbox key"
  * toggle + saved token). OSM is key-free: it is always the last
  * resort. And the whole plan is empty when phone data is not
- * allowed at all (HeartbeatTransport.phoneDataAllowed — on Galaxy
- * Cloud transport no phone-sourced value is used anywhere).
+ * allowed at all — a policy input the callers resolve; since
+ * Addendum 176 (Param, 2026-12-05) phone-side navigation passes
+ * "allowed" on every transport, because the Cloud rule gates only
+ * data sent TO the comma, never the phone's own navigation.
  *
  * Pure: booleans in, ordered plan out; the fetches live in
  * NavigationManager, the callers in CommaClient.
