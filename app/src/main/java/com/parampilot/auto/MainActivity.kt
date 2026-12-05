@@ -1254,14 +1254,22 @@ class MainActivity : Activity() {
             }
         }
         val pktDest = pkt.destination
-        if (pktDest != null && isNavClearedByUser && lastClearedDestination != null && lastClearedDestination?.isSameAs(pktDest) != true) {
+        // Destination adoption and end detection run only on a
+        // LIVE comma packet (agy round-5 F1): the power-fallback
+        // path dispatches synthetic destination-less packets
+        // while disconnected, and feeding those to the end guard
+        // cleared confirmed trips after 3 ticks offline —
+        // killing the offline phone guidance they exist to
+        // protect.
+        val commaLive = client?.commaFound == true
+        if (commaLive && pktDest != null && isNavClearedByUser && lastClearedDestination != null && lastClearedDestination?.isSameAs(pktDest) != true) {
             // New destination on Comma; reset user-cancelled lock
             isNavClearedByUser = false
             NavStateManager.setNavClearedByUser(false)
             lastClearedDestination = null
         }
 
-        if (pktDest != null && !isNavClearedByUser && (activeDestination?.isSameAs(pktDest) != true)) {
+        if (commaLive && pktDest != null && !isNavClearedByUser && (activeDestination?.isSameAs(pktDest) != true)) {
             activeDestination = pktDest
             NavStateManager.activeDestination = pktDest
             // A destination the app accepts supersedes any end state.
@@ -1285,7 +1293,7 @@ class MainActivity : Activity() {
             )
             // The comma's route for this destination arrives via the SG
             // snapshot into NavStateManager.activeRoutes (no phone fetch).
-        } else if (pktDest == null && activeDestination != null &&
+        } else if (commaLive && pktDest == null && activeDestination != null &&
             NavStateManager.evaluateDestinationEnd(explicitEnded = false) ==
                 DestinationClearGuard.Decision.CLEAR) {
             // Navigation has ended on Comma (destination reached, canceled, or cleared).
@@ -1358,6 +1366,8 @@ class MainActivity : Activity() {
     /** Last phone-route fetch attempt (initial or reroute), for the
      *  failure backoff; 0 = none yet this guidance session. */
     @Volatile
+    private var lastPhoneRouteAttemptAtMs: Long = 0L
+
     /** Arrival end-route attempt latch (agy round-4 F3): the
      *  last destination an automatic arrival tried to end on the
      *  comma, and when — a failed confirmation must not re-fire
@@ -1365,8 +1375,6 @@ class MainActivity : Activity() {
     private var arrivalEndAttemptDest: NavDestination? = null
     private var arrivalEndAttemptAtMs: Long = 0L
     private val ARRIVAL_END_RETRY_COOLDOWN_MS = 30_000L
-
-    private var lastPhoneRouteAttemptAtMs: Long = 0L
 
     /** Last successful REROUTE fetch, for the reroute cooldown. */
     @Volatile
@@ -3498,6 +3506,12 @@ class MainActivity : Activity() {
                 placeConflictDialog = null
                 placeConflictShown = null
                 if (!chosen) lastConflictPromptKey = key
+                // agy round-5 F1: a refreshed conflict that
+                // arrived while this dismissal was queued was
+                // skipped by the refresh branch (a dismissal in
+                // flight owns teardown) — re-check now that the
+                // teardown is done, or it may never be shown.
+                maybeShowPlaceNameConflict()
             }
         }
         sheetBody.addView(

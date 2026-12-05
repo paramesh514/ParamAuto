@@ -1024,7 +1024,7 @@ object NavStateManager {
         // the clear didn't stick, and the header must say so. Adoption
         // above is already blocked by navClearedByUser, so a live
         // destination here can only be the ended one coming back.
-        if (pkt.destination != null && navClearedByUser) {
+        if (pkt.destination != null && found && navClearedByUser) {
             noteEndRouteSnapshotStillHasDestination(pkt.destination)
         }
         // Drive summary (Day 3): feed real comma fixes while a route is
