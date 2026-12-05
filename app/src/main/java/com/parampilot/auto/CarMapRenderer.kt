@@ -973,7 +973,11 @@ class CarMapRenderer {
             // arrival / drive-summary card when one is showing, so the
             // trip numbers stay visible too.
             val endState = NavStateManager.endRouteState
-            if (EndRouteConfidence.isVisible(endState, false, NavStateManager.endRouteAtMs, now)) {
+            if (EndRouteConfidence.isVisible(
+                    endState, false, NavStateManager.endRouteAtMs, now,
+                    NavStateManager.isConnected
+                )
+            ) {
                 val arrivalDriven = driveFresh
                 val endTop = when {
                     arrivalFresh -> topBand + (if (arrivalDriven) 118f else 96f) + 8f

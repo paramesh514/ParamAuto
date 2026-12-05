@@ -209,7 +209,7 @@ class MainActivity : Activity() {
             onDestinationSelected = { handleDestinationSelected(it) },
             onConfigureHomeRequested = { startMapPickMode(MapPickMode.HOME) },
             onConfigureOfficeRequested = { startMapPickMode(MapPickMode.OFFICE) },
-            onStarDestinationClicked = { promptStarDestination(it) },
+            onStarDestinationClicked = { toggleStarDestination(it) },
             onVoiceSearchRequested = { startVoiceSearch() }
         )
         turnBanner = TurnBannerView(this, onEndRouteClick = { endRouteByUser() })
@@ -692,7 +692,8 @@ class MainActivity : Activity() {
                 if (EndRouteConfidence.isVisible(
                         NavStateManager.endRouteState,
                         NavStateManager.activeDestination != null,
-                        NavStateManager.endRouteAtMs, System.currentTimeMillis()
+                        NavStateManager.endRouteAtMs, System.currentTimeMillis(),
+                        NavStateManager.isConnected
                     )
                 ) {
                     turnBanner.showEndState(NavStateManager.endRouteState, NavStateManager.endRouteDestName)
@@ -2534,11 +2535,15 @@ class MainActivity : Activity() {
                 textSize = 13f
                 maxLines = 2
                 ellipsize = android.text.TextUtils.TruncateAt.END
-                maxWidth = (resources.displayMetrics.widthPixels * 0.5f)
-                    .toInt()
+                // Weighted width (Param, 2026-12-05): the label takes
+                // whatever space the favorite + close buttons leave.
+                // The old maxWidth = 50% of screen let label + button
+                // consume the whole card and pushed the ✕ outside the
+                // card's bounds, so the popup could not be closed.
                 layoutParams = LinearLayout.LayoutParams(
+                    0,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
+                    1f
                 )
             }
             droppedPinLabel = label
@@ -2547,6 +2552,7 @@ class MainActivity : Activity() {
                 text = "★ Add favorite"
                 setTextColor(0xFF1F1F1F.toInt())
                 textSize = 13f
+                maxLines = 1
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
                 background = HudOverlay.makeCardBg(
                     this@MainActivity, 0xFFF9AB00.toInt(),
@@ -2568,8 +2574,8 @@ class MainActivity : Activity() {
             val closeBtn = TextView(this).apply {
                 text = "✕"
                 setTextColor(HudOverlay.COLOR_TEXT_MUTED)
-                textSize = 15f
-                setPadding(dp(10), dp(8), dp(6), dp(8))
+                textSize = 16f
+                setPadding(dp(12), dp(8), dp(10), dp(8))
                 setOnClickListener { dismissDroppedPin() }
             }
             card.addView(closeBtn)
@@ -2993,112 +2999,139 @@ class MainActivity : Activity() {
         val buttons = mutableListOf<TextView>()
         if (isAlreadyStarred && existingFavorite != null) {
             buttons += M3Sheet.dangerButton(this, pal, "Remove") {
-                val baseUrl = commaPlacesBaseUrl()
-                if (baseUrl == null) {
-                    // Addendum 163: no comma — record the removal on
-                    // the phone; it syncs when the comma connects.
-                    val op = PendingPlaces.removeOp(existingFavorite)
-                    if (op == null) {
-                        Toast.makeText(
-                            this, "Connect to the comma to manage saved places",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        return@dangerButton
-                    }
-                    PendingPlaces.recordOp(this, op)
-                    dialog.dismiss()
-                    Toast.makeText(
-                        this,
-                        "Removed on phone — will sync to the comma when it connects",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    topBar.refreshSuggestions()
-                    NavStateManager.notifyChanged()
-                    return@dangerButton
-                }
-                dialog.dismiss()
-                Thread {
-                    val ok = navManager.removeCommaFavoriteSg(baseUrl, existingFavorite)
-                    runOnUiThread {
-                        if (ok) {
-                            Toast.makeText(
-                                this, "Removed from saved places", Toast.LENGTH_SHORT
-                            ).show()
-                            topBar.refreshSuggestions()
-                        } else {
-                            val op = PendingPlaces.removeOp(existingFavorite)
-                            if (op != null &&
-                                PendingPlaces.shouldQueue(NavigationManager.lastSendCode)
-                            ) {
-                                // The comma never answered: keep the
-                                // removal on the phone and sync it.
-                                PendingPlaces.recordOp(this@MainActivity, op)
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "Removed on phone — will sync to the comma when it connects",
-                                    Toast.LENGTH_LONG
-                                ).show()
-                                topBar.refreshSuggestions()
-                                NavStateManager.notifyChanged()
-                            } else {
-                                Toast.makeText(
-                                    this,
-                                    NavigationManager.lastSendError
-                                        ?: "The comma did not remove it",
-                                    Toast.LENGTH_LONG
-                                ).show()
-                            }
-                        }
-                    }
-                }.start()
+                performRemoveFavorite(existingFavorite) { dialog.dismiss() }
             }
         }
         buttons += M3Sheet.tonalButton(this, pal, "Cancel") { dialog.dismiss() }
         buttons += M3Sheet.primaryButton(this, pal, "Save") {
             val name = input.text.toString().trim().ifEmpty { dest.name }
-            val savedDest = dest.copy(name = name)
-            val baseUrl = commaPlacesBaseUrl()
-            if (baseUrl == null) {
-                // Addendum 163: no comma — save on the phone and sync
-                // when it connects. A coordinate-less comma suggestion
-                // can only be saved BY the comma (it resolves the
-                // place itself), so that one keeps the honest error.
-                if (!savedDest.hasCoordinates) {
-                    Toast.makeText(
-                        this, "Connect to the comma to save places — they live on the comma",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return@primaryButton
-                }
-                PendingPlaces.recordOp(this, PendingPlaces.saveOp(savedDest, null))
-                dialog.dismiss()
+            performSaveFavorite(dest.copy(name = name), name) { dialog.dismiss() }
+        }
+        sheetBody.addView(M3Sheet.buttonRow(this, *buttons.toTypedArray()))
+        dialog.show()
+    }
+
+    /**
+     * Addendum 178: the favorite-save itself, shared by the Save
+     * sheet (dropped pin) and the one-tap star bookmark.
+     * [dismiss] closes the caller's sheet at the same points the
+     * sheet's own handler used to; the star toggle passes a no-op.
+     */
+    private fun performSaveFavorite(
+        savedDest: NavDestination,
+        name: String,
+        dismiss: () -> Unit
+    ) {
+        val baseUrl = commaPlacesBaseUrl()
+        if (baseUrl == null) {
+            // Addendum 163: no comma — save on the phone and sync
+            // when it connects. A coordinate-less comma suggestion
+            // can only be saved BY the comma (it resolves the
+            // place itself), so that one keeps the honest error.
+            if (!savedDest.hasCoordinates) {
                 Toast.makeText(
-                    this,
-                    "Saved on phone — will sync to the comma when it connects",
+                    this, "Connect to the comma to save places — they live on the comma",
                     Toast.LENGTH_LONG
                 ).show()
-                topBar.refreshSuggestions()
-                NavStateManager.notifyChanged()
-                return@primaryButton
+                return
             }
-            dialog.dismiss()
-            Thread {
-                val ok = navManager.favoriteCommaPlaceSg(baseUrl, savedDest)
-                runOnUiThread {
-                    if (ok) {
-                        Toast.makeText(this, "Saved \"$name\"", Toast.LENGTH_SHORT).show()
-                        topBar.refreshSuggestions()
-                    } else if (savedDest.hasCoordinates &&
+            PendingPlaces.recordOp(this, PendingPlaces.saveOp(savedDest, null))
+            dismiss()
+            Toast.makeText(
+                this,
+                "Saved on phone — will sync to the comma when it connects",
+                Toast.LENGTH_LONG
+            ).show()
+            topBar.refreshSuggestions()
+            NavStateManager.notifyChanged()
+            return
+        }
+        dismiss()
+        Thread {
+            val ok = navManager.favoriteCommaPlaceSg(baseUrl, savedDest)
+            runOnUiThread {
+                if (ok) {
+                    Toast.makeText(this, "Saved \"$name\"", Toast.LENGTH_SHORT).show()
+                    topBar.refreshSuggestions()
+                } else if (savedDest.hasCoordinates &&
+                    PendingPlaces.shouldQueue(NavigationManager.lastSendCode)
+                ) {
+                    // The comma never answered: keep the save on
+                    // the phone and sync it when it connects.
+                    PendingPlaces.recordOp(
+                        this@MainActivity, PendingPlaces.saveOp(savedDest, null)
+                    )
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Saved on phone — will sync to the comma when it connects",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    topBar.refreshSuggestions()
+                    NavStateManager.notifyChanged()
+                } else {
+                    Toast.makeText(
+                        this,
+                        NavigationManager.lastSendError ?: "The comma did not save it",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }.start()
+    }
+
+    /**
+     * Addendum 178: the favorite-removal itself, shared by the
+     * Edit sheet's Remove button and the star toggle's confirmed
+     * removal. [dismiss] closes the caller's sheet at the same
+     * points the sheet's own handler used to.
+     */
+    private fun performRemoveFavorite(
+        existingFavorite: NavDestination,
+        dismiss: () -> Unit
+    ) {
+        val baseUrl = commaPlacesBaseUrl()
+        if (baseUrl == null) {
+            // Addendum 163: no comma — record the removal on
+            // the phone; it syncs when the comma connects.
+            val op = PendingPlaces.removeOp(existingFavorite)
+            if (op == null) {
+                Toast.makeText(
+                    this, "Connect to the comma to manage saved places",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+            PendingPlaces.recordOp(this, op)
+            dismiss()
+            Toast.makeText(
+                this,
+                "Removed on phone — will sync to the comma when it connects",
+                Toast.LENGTH_LONG
+            ).show()
+            topBar.refreshSuggestions()
+            NavStateManager.notifyChanged()
+            return
+        }
+        dismiss()
+        Thread {
+            val ok = navManager.removeCommaFavoriteSg(baseUrl, existingFavorite)
+            runOnUiThread {
+                if (ok) {
+                    Toast.makeText(
+                        this, "Removed from saved places", Toast.LENGTH_SHORT
+                    ).show()
+                    topBar.refreshSuggestions()
+                } else {
+                    val op = PendingPlaces.removeOp(existingFavorite)
+                    if (op != null &&
                         PendingPlaces.shouldQueue(NavigationManager.lastSendCode)
                     ) {
-                        // The comma never answered: keep the save on
-                        // the phone and sync it when it connects.
-                        PendingPlaces.recordOp(
-                            this@MainActivity, PendingPlaces.saveOp(savedDest, null)
-                        )
+                        // The comma never answered: keep the
+                        // removal on the phone and sync it.
+                        PendingPlaces.recordOp(this@MainActivity, op)
                         Toast.makeText(
                             this@MainActivity,
-                            "Saved on phone — will sync to the comma when it connects",
+                            "Removed on phone — will sync to the comma when it connects",
                             Toast.LENGTH_LONG
                         ).show()
                         topBar.refreshSuggestions()
@@ -3106,14 +3139,55 @@ class MainActivity : Activity() {
                     } else {
                         Toast.makeText(
                             this,
-                            NavigationManager.lastSendError ?: "The comma did not save it",
+                            NavigationManager.lastSendError
+                                ?: "The comma did not remove it",
                             Toast.LENGTH_LONG
                         ).show()
                     }
                 }
-            }.start()
+            }
+        }.start()
+    }
+
+    /**
+     * Addendum 178 (Param, 2026-12-05): the search rows carry ONE
+     * star. Outline (not bookmarked) → tapping bookmarks the place
+     * immediately, under its current name. Filled yellow
+     * (bookmarked) → tapping asks first, then removes the
+     * bookmark. The name-edit sheet (promptStarDestination)
+     * remains for the dropped pin's "★ Add favorite" button.
+     */
+    private fun toggleStarDestination(dest: NavDestination) {
+        val existingFavorite =
+            CommaPlaces.favoriteFor(NavStateManager.commaFavorites, dest)
+        if (existingFavorite == null) {
+            performSaveFavorite(dest, dest.name) {}
+            return
         }
-        sheetBody.addView(M3Sheet.buttonRow(this, *buttons.toTypedArray()))
+        val (dialog, sheetBody, pal) = M3Sheet.create(
+            this,
+            "Remove bookmark?",
+            existingFavorite.placeName.ifEmpty {
+                "%.4f, %.4f".format(
+                    existingFavorite.latitude, existingFavorite.longitude
+                )
+            }
+        )
+        val label = TextView(this).apply {
+            text = "Remove \"${existingFavorite.name}\" from saved places?"
+            setTextColor(pal.textPrimary)
+            textSize = 14f
+        }
+        sheetBody.addView(label)
+        sheetBody.addView(
+            M3Sheet.buttonRow(
+                this,
+                M3Sheet.tonalButton(this, pal, "Cancel") { dialog.dismiss() },
+                M3Sheet.dangerButton(this, pal, "Remove") {
+                    performRemoveFavorite(existingFavorite) { dialog.dismiss() }
+                }
+            )
+        )
         dialog.show()
     }
 
