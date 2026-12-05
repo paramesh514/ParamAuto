@@ -248,6 +248,50 @@ class SgGalaxyClient(baseUrl: String) {
         postJson(PATH_SENTRY_EVENTS_DELETE, body)
 
     /**
+     * GET /api/crash-reports with the HTTP code preserved (see
+     * [CrashReports]): 503 {"error": "Crash reports are
+     * unavailable"} when the comma cannot read its store, which
+     * getJson would flatten to null. Small JSON, so it rides any
+     * transport, Bluetooth included. Returns (httpCode,
+     * parsedJson?).
+     */
+    fun fetchCrashReports(): Pair<Int, JSONObject?> {
+        val (code, body) = getRaw(CrashReports.LIST_PATH)
+        val json = body?.let { try { JSONObject(it) } catch (_: Exception) { null } }
+        return code to json
+    }
+
+    /**
+     * GET /api/crash-reports/<token> — one report's text, up to
+     * 256 KiB. HTTP only: bytes via [doGetBytes], never the BLE
+     * bridge and never through a String (the settings-backup /
+     * Sentry-photo pattern). On failure the returned JSON is
+     * {"error": "<server text>"} when the comma answered, so
+     * callers can surface its own words (404 gone, 409 changed).
+     */
+    fun fetchCrashReportPreview(id: String): Pair<Int, JSONObject?> {
+        val (code, bytes) = withReloginRetry { doGetBytes(CrashReports.previewPath(id)) }
+        if (code !in 200..299 || bytes == null) {
+            return code to errorJson(bytes)
+        }
+        val json = try {
+            JSONObject(bytes.toString(Charsets.UTF_8))
+        } catch (_: Exception) {
+            null
+        }
+        return code to json
+    }
+
+    /**
+     * POST /api/crash-reports/delete (see [CrashReports.deletePayload]
+     * / [CrashReports.deleteAllPayload]). 200 carries the fresh
+     * list merged with {"more": bool}; failures carry the server's
+     * error. A Galaxy session is required (401 otherwise).
+     */
+    fun postCrashReportsDelete(body: JSONObject): Pair<Int, JSONObject?> =
+        postJson(CrashReports.DELETE_PATH, body)
+
+    /**
      * GET /api/drives/stats?timezone=<phone zone> with the HTTP
      * code preserved (see [DriveHistory]): 400 {"error": "Invalid
      * timezone"}, 503 {"error": "Driving history is unavailable"}
