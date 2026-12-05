@@ -1277,6 +1277,23 @@ class SettingsDialogs(private val activity: Activity) {
         })
         driveCard.addView(createDivider(pal))
 
+        // Crash reports (Galaxy-parity, gap #21): the comma's stored
+        // crash logs — list, text preview, delete one / delete all —
+        // GET /api/crash-reports (+ /<token>, POST .../delete). The
+        // preview rides HTTP only, like the Galaxy portal's sizes.
+        driveCard.addView(createSettingsRow(
+            iconKind = SettingsIconView.Kind.PULSE,
+            title = "Crash reports",
+            subtitle = "Crash logs stored on the comma · view & delete",
+            iconTint = pal.accentAmber,
+            iconTileBg = pal.accentAmberTonalBg,
+            pal = pal
+        ) {
+            dialog.dismiss()
+            CrashReportsDialog.show(activity, client)
+        })
+        driveCard.addView(createDivider(pal))
+
         // Drive history & statistics (Galaxy-parity day 5, gap #15):
         // the comma's analyzed drive history — totals, week, recent
         // drives with ignore/include, personal records and model
