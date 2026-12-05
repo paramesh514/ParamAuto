@@ -1978,7 +1978,8 @@ class MainActivity : Activity() {
                 commaConnected = client?.commaFound == true,
                 isQueued = NavStateManager.isActiveDestinationQueued(),
                 bleConnected = NavStateManager.isBleConnected,
-                snapshotConfirmed = NavStateManager.destinationSnapshotConfirmed
+                snapshotConfirmed = NavStateManager.destinationSnapshotConfirmed,
+                isStuck = retryingStuck
             ) == EndRouteFlow.Action.LOCAL
         ) {
             // The comma holds nothing to clear (Param, 2026-12-05):

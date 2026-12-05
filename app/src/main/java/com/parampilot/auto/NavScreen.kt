@@ -948,7 +948,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 commaConnected = client.commaFound,
                 isQueued = NavStateManager.isActiveDestinationQueued(),
                 bleConnected = NavStateManager.isBleConnected,
-                snapshotConfirmed = NavStateManager.destinationSnapshotConfirmed
+                snapshotConfirmed = NavStateManager.destinationSnapshotConfirmed,
+                isStuck = NavStateManager.endRouteState ==
+                    EndRouteConfidence.State.STUCK
             ) == EndRouteFlow.Action.LOCAL
         ) {
             // The comma holds nothing to clear (Param, 2026-12-05):

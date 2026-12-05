@@ -40,17 +40,21 @@ object EndRouteFlow {
      * the phone and car UI claim it ended — so it goes through the
      * confirmation flow (which attempts the clear and surfaces a
      * failure instead of hiding the route). A stuck route (the
-     * comma kept the destination after a confirmed clear) is never
-     * [isQueued] and always snapshot-confirmed, so it always takes
-     * the confirmation path too.
+     * comma kept the destination after a confirmed clear) always
+     * takes the confirmation path via [isStuck]: the clear that
+     * produced the stuck state already reset the snapshot flag, so
+     * the other inputs alone would misread it as local.
      */
     fun decide(
         commaConnected: Boolean,
         isQueued: Boolean,
         bleConnected: Boolean,
-        snapshotConfirmed: Boolean
+        snapshotConfirmed: Boolean,
+        isStuck: Boolean = false
     ): Action =
-        if (isQueued || (!commaConnected && !bleConnected && !snapshotConfirmed)) {
+        if (!isStuck &&
+            (isQueued || (!commaConnected && !bleConnected && !snapshotConfirmed))
+        ) {
             Action.LOCAL
         } else {
             Action.CONFIRM
