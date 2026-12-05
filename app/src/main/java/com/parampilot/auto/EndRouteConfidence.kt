@@ -61,9 +61,21 @@ object EndRouteConfidence {
     fun onActionConfirmed(state: State): State =
         if (state == State.ENDING || state == State.STUCK) State.ENDED else state
 
-    /** The clear action failed: the route is still live, so the header goes back to normal navigation. */
-    fun onEndFailed(state: State): State =
-        if (state == State.ENDING) State.IDLE else state
+    /**
+     * The clear action failed. A normal end returns to normal
+     * navigation (the route is still live). A failed STUCK retry
+     * returns to STUCK instead (agy review, 2026-12-05): the comma
+     * is still navigating, so the warning must stay up until a
+     * clear actually succeeds or a no-destination snapshot
+     * confirms the device let go — dropping to IDLE would hide it
+     * permanently, since only ENDED can transition back to STUCK.
+     */
+    fun onEndFailed(state: State, wasStuckRetry: Boolean = false): State =
+        if (state == State.ENDING) {
+            if (wasStuckRetry) State.STUCK else State.IDLE
+        } else {
+            state
+        }
 
     /**
      * A snapshot with no destination confirms the end — from ENDING

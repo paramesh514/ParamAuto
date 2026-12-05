@@ -204,8 +204,19 @@ object NavStateManager {
     @Volatile
     var endRouteAtMs: Long = 0L
 
+    /**
+     * Whether the in-flight end attempt began as a STUCK retry.
+     * Recorded at start because the attempt overwrites the state
+     * with ENDING; a failed retry must land back on STUCK (agy
+     * review, 2026-12-05).
+     */
+    @Volatile
+    var endAttemptWasStuckRetry: Boolean = false
+
     /** The user tapped End Route; the clear action is in flight. */
     fun noteEndRouteStarted(destName: String?) {
+        endAttemptWasStuckRetry =
+            endRouteState == EndRouteConfidence.State.STUCK
         endRouteState = EndRouteConfidence.onEndRequested()
         endRouteDestName = destName
         endRouteAtMs = System.currentTimeMillis()
@@ -214,6 +225,7 @@ object NavStateManager {
 
     /** The comma confirmed the clear action; the route is ended. */
     fun noteEndRouteActionConfirmed() {
+        endAttemptWasStuckRetry = false
         endRouteState = EndRouteConfidence.onActionConfirmed(endRouteState)
         endRouteAtMs = System.currentTimeMillis()
         notifyChanged()
@@ -221,7 +233,10 @@ object NavStateManager {
 
     /** The clear action failed: the route is still live, so the header goes back to normal navigation. */
     fun noteEndRouteFailed() {
-        val next = EndRouteConfidence.onEndFailed(endRouteState)
+        val next = EndRouteConfidence.onEndFailed(
+            endRouteState, endAttemptWasStuckRetry
+        )
+        endAttemptWasStuckRetry = false
         if (next != endRouteState) {
             endRouteState = next
             notifyChanged()
@@ -266,6 +281,7 @@ object NavStateManager {
             endRouteState = EndRouteConfidence.onNewDestination()
             endRouteDestName = null
             endRouteAtMs = 0L
+            endAttemptWasStuckRetry = false
         }
     }
 
@@ -1077,7 +1093,13 @@ object NavStateManager {
     }
 
     fun clear() {
-        clearedDestination = activeDestination
+        // Only a live destination replaces the cleared record: a
+        // STUCK retry confirms with no active destination, and
+        // wiping the record to null would disarm the
+        // still-has-destination match (agy review, 2026-12-05).
+        if (activeDestination != null) {
+            clearedDestination = activeDestination
+        }
         destinationSelectedAtMs = 0L
         destinationSnapshotConfirmed = false
         consecutiveEmptyDestinationSnapshots = 0
