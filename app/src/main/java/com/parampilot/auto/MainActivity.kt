@@ -131,6 +131,14 @@ class MainActivity : Activity() {
 
     private fun starKey(dest: NavDestination): String =
         "${dest.name}@${dest.latitude},${dest.longitude}"
+
+    /** Whether the name-conflict chooser is on screen (Addendum 180). */
+    private var placeConflictSheetShowing = false
+
+    /** The conflict placeId last shown this session, so a chooser
+     *  the user backed out of does not re-pop on every state
+     *  change; a different conflict still shows. */
+    private var lastConflictPromptPlaceId: String? = null
     private var isSyncingNavState: Boolean = false
 
     /** Activity-result request code for the voice search round-trip (F18). */
@@ -592,6 +600,7 @@ class MainActivity : Activity() {
                     lastCommaPlacesSig = commaSig
                     if (topBar.isShowingSuggestions()) topBar.refreshSuggestions()
                 }
+                maybeShowPlaceNameConflict()
             }
             // Arrival card (Feature 2): consume a pending arrival exactly
             // once and show it over the (now ended) navigation UI.
@@ -3228,6 +3237,116 @@ class MainActivity : Activity() {
             )
         )
         dialog.show()
+    }
+
+    /**
+     * Addendum 180 (Param, 2026-12-05): when the sync parks a
+     * place-name conflict — the comma and the phone hold the same
+     * location under different names — ask which name both should
+     * use. Shown once per conflict per session.
+     */
+    private fun maybeShowPlaceNameConflict() {
+        val conflict = NavStateManager.pendingPlaceConflict ?: return
+        if (placeConflictSheetShowing) return
+        if (conflict.placeId == lastConflictPromptPlaceId) return
+        lastConflictPromptPlaceId = conflict.placeId
+        val (dialog, sheetBody, pal) = M3Sheet.create(
+            this,
+            "Same place, two names",
+            conflict.address.ifEmpty {
+                "%.4f, %.4f".format(conflict.latitude, conflict.longitude)
+            }
+        )
+        val body = TextView(this).apply {
+            text = "This place is saved on the comma as " +
+                "\"${conflict.commaName}\" and on this phone as " +
+                "\"${conflict.phoneName}\". Which name should both use?"
+            setTextColor(pal.textPrimary)
+            textSize = 14f
+        }
+        sheetBody.addView(body)
+        placeConflictSheetShowing = true
+        dialog.setOnDismissListener { placeConflictSheetShowing = false }
+        sheetBody.addView(
+            M3Sheet.buttonRow(
+                this,
+                M3Sheet.tonalButton(this, pal, "Use comma name") {
+                    // The comma's name wins: the phone's parked
+                    // save is dropped, nothing is posted.
+                    val op = PendingPlaces.loadOps(this)
+                        .firstOrNull { it.placeId == conflict.placeId }
+                    if (op != null) PendingPlaces.dropOp(this, op)
+                    PendingPlaces.clearNameConflict(this)
+                    dialog.dismiss()
+                    Toast.makeText(
+                        this, "Kept \"${conflict.commaName}\"",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    topBar.refreshSuggestions()
+                    NavStateManager.notifyChanged()
+                },
+                M3Sheet.primaryButton(this, pal, "Use phone name") {
+                    resolvePlaceNameConflictWithPhoneName(conflict) {
+                        dialog.dismiss()
+                    }
+                }
+            )
+        )
+        dialog.show()
+    }
+
+    /**
+     * Addendum 180: the phone's name wins — post it to the comma
+     * as a favorite at the same coordinates (the same request a
+     * rename in the Edit sheet sends), then drop the parked save
+     * and clear the conflict. On any failure the op and the
+     * conflict stay parked.
+     */
+    private fun resolvePlaceNameConflictWithPhoneName(
+        conflict: PendingPlaces.NameConflict,
+        dismiss: () -> Unit
+    ) {
+        val baseUrl = commaPlacesBaseUrl()
+        if (baseUrl == null) {
+            Toast.makeText(
+                this, "Connect to the comma to finish choosing",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        dismiss()
+        val renamed = NavDestination(
+            name = conflict.phoneName,
+            placeName = conflict.address,
+            latitude = conflict.latitude,
+            longitude = conflict.longitude,
+            source = "comma",
+            commaId = conflict.commaId
+        )
+        Thread {
+            val ok = navManager.favoriteCommaPlaceSg(baseUrl, renamed)
+            runOnUiThread {
+                if (ok) {
+                    val op = PendingPlaces.loadOps(this)
+                        .firstOrNull { it.placeId == conflict.placeId }
+                    if (op != null) PendingPlaces.dropOp(this, op)
+                    PendingPlaces.clearNameConflict(this)
+                    Toast.makeText(
+                        this, "Kept \"${conflict.phoneName}\"",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    topBar.refreshSuggestions()
+                    NavStateManager.notifyChanged()
+                } else {
+                    Toast.makeText(
+                        this,
+                        NavigationManager.lastSendError
+                            ?: "The comma did not rename it",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }.start()
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {

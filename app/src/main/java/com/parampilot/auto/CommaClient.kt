@@ -1288,6 +1288,12 @@ class CommaClient(private val context: Context) {
         // so a cold start with no comma connection showed no
         // favorites, no Home, no Work). The first snapshot of this
         // run replaces them; these are only the starting values.
+        // Addendum 180: restore a parked name conflict so the
+        // chooser can re-appear after a restart.
+        if (NavStateManager.pendingPlaceConflict == null) {
+            NavStateManager.pendingPlaceConflict =
+                PendingPlaces.loadNameConflict(context)
+        }
         if (NavStateManager.commaSnapshotFavorites.isEmpty() &&
             NavStateManager.commaRecents.isEmpty()
         ) {
@@ -2347,6 +2353,40 @@ class CommaClient(private val context: Context) {
                     )
                     PendingPlaces.dropOp(context, op)
                     changed = true
+                }
+                PendingPlaces.SyncDecision.ASK_USER -> {
+                    // Addendum 180: the same place exists on the
+                    // comma under a different name. Park the op and
+                    // let the user choose which name to keep; the
+                    // replay halts here (this op and the rest stay
+                    // queued). Re-parking the same conflict on a
+                    // later poll is a no-op.
+                    if (PendingPlaces.loadNameConflict(context)?.placeId != op.placeId) {
+                        val entry = NavStateManager.commaSnapshotFavorites
+                            .firstOrNull { it.commaId == plan.targetId }
+                        if (entry != null) {
+                            PendingPlaces.noteNameConflict(
+                                context,
+                                PendingPlaces.NameConflict(
+                                    placeId = op.placeId,
+                                    commaId = entry.commaId,
+                                    commaName = entry.name,
+                                    phoneName = op.name ?: "",
+                                    address = entry.placeName,
+                                    latitude = entry.latitude,
+                                    longitude = entry.longitude
+                                )
+                            )
+                            ConnectionJournal.record(
+                                ConnectionJournal.CAT_HTTP,
+                                "Saved-place name conflict parked: comma " +
+                                    "\"${entry.name}\" vs phone \"${op.name}\" " +
+                                    "— waiting for the user to choose"
+                            )
+                        }
+                    }
+                    NavStateManager.notifyChanged()
+                    return
                 }
                 PendingPlaces.SyncDecision.POST_SAVE,
                 PendingPlaces.SyncDecision.POST_REMOVE,

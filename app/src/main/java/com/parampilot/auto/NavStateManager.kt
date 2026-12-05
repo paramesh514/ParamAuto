@@ -463,6 +463,12 @@ object NavStateManager {
     @Volatile
     var pendingPlaceOps: List<PendingPlaces.Op> = emptyList()
 
+    /** A parked place-name conflict awaiting the user's choice
+     *  (Addendum 180); mirrored from [PendingPlaces] storage so
+     *  the UI can observe it without a storage read. */
+    @Volatile
+    var pendingPlaceConflict: PendingPlaces.NameConflict? = null
+
     /**
      * The comma's favorite destinations as the user sees them
      * (Addendum 163): the latest snapshot with the pending offline

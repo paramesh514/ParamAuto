@@ -52,7 +52,51 @@ object CommaPlaces {
             )
             if (out.size >= MAX_PLACES) break
         }
+        return dedupe(out)
+    }
+
+    /**
+     * Whether two places are the same LOCATION, ignoring names:
+     * both carry coordinates within the [NavDestination.isSameAs]
+     * tolerance. Name-blind on purpose (Addendum 180): the merge
+     * must recognize "the same place under a different name" —
+     * isSameAs would call those different places.
+     */
+    fun sameLocation(a: NavDestination, b: NavDestination): Boolean {
+        if (!a.hasCoordinates || !b.hasCoordinates) return false
+        return kotlin.math.abs(a.latitude - b.latitude) < 0.0003 &&
+            kotlin.math.abs(a.longitude - b.longitude) < 0.0003
+    }
+
+    /**
+     * One entry per location (Addendum 180, Param 2026-12-05:
+     * "Comma and App should use same one. No duplicates"). The
+     * comma's own lists can carry the same place more than once
+     * (saved under two ids, or a labeled Home next to a plain
+     * favorite of the same address); every consumer reads the
+     * deduped list. The survivor is the strongest entry — a
+     * labeled (home/work) one first, then one carrying a comma
+     * id, then the first occurrence — kept at the first
+     * occurrence's position.
+     */
+    fun dedupe(places: List<NavDestination>): List<NavDestination> {
+        if (places.size < 2) return places
+        val out = ArrayList<NavDestination>(places.size)
+        for (place in places) {
+            val idx = out.indexOfFirst { sameLocation(it, place) }
+            if (idx < 0) {
+                out.add(place)
+            } else if (strength(place) > strength(out[idx])) {
+                out[idx] = place
+            }
+        }
         return out
+    }
+
+    private fun strength(place: NavDestination): Int = when {
+        place.commaLabel != null -> 2
+        !place.commaId.isNullOrBlank() -> 1
+        else -> 0
     }
 
     /** The favorite labeled Home, or null when the comma has none. */

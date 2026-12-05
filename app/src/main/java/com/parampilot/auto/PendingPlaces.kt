@@ -41,6 +41,7 @@ object PendingPlaces {
 
     private const val PREFS_NAME = "comma_client"
     private const val KEY_PENDING_PLACES = "pending_places_json"
+    private const val KEY_NAME_CONFLICT = "pending_place_name_conflict"
 
     /** After a transport failure the sync waits this long before
      *  replaying again — the destination queue's cadence. */
@@ -60,7 +61,7 @@ object PendingPlaces {
         val queuedAtMs: Long = 0L
     )
 
-    enum class SyncDecision { CONFIRMED_DROP, POST_SAVE, POST_LABEL, POST_REMOVE, DROP_MOOT }
+    enum class SyncDecision { CONFIRMED_DROP, POST_SAVE, POST_LABEL, POST_REMOVE, DROP_MOOT, ASK_USER }
 
     /** What the sync should do with one op, decided against the
      *  freshest snapshot. [targetId] is the snapshot entry the post
@@ -279,7 +280,24 @@ object PendingPlaces {
         for (op in ops) {
             out = when (op.kind) {
                 Kind.SAVE -> {
+                    // Addendum 180: match by location when the id
+                    // misses (an offline save's id is a coordinate
+                    // hash) — the place is already in the list, so
+                    // the merged view must not grow a second row
+                    // for it; only a label change applies.
                     val idx = out.indexOfFirst { it.commaId == op.placeId }
+                        .takeIf { it >= 0 }
+                        ?: out.indexOfFirst {
+                            CommaPlaces.sameLocation(
+                                it,
+                                NavDestination(
+                                    name = op.name ?: "",
+                                    placeName = op.address ?: "",
+                                    latitude = op.latitude,
+                                    longitude = op.longitude
+                                )
+                            )
+                        }
                     when {
                         idx < 0 -> out + NavDestination(
                             name = op.name ?: "",
@@ -332,10 +350,40 @@ object PendingPlaces {
         val entry = snapshot.firstOrNull { it.commaId == op.placeId }
         return when (op.kind) {
             Kind.SAVE -> when {
-                entry == null -> Plan(SyncDecision.POST_SAVE, op.placeId)
-                op.label == null || entry.commaLabel == op.label ->
-                    Plan(SyncDecision.CONFIRMED_DROP, entry.commaId)
-                else -> Plan(SyncDecision.POST_LABEL, entry.commaId)
+                entry != null -> when {
+                    op.label == null || entry.commaLabel == op.label ->
+                        Plan(SyncDecision.CONFIRMED_DROP, entry.commaId)
+                    else -> Plan(SyncDecision.POST_LABEL, entry.commaId)
+                }
+                else -> {
+                    // Addendum 180: an offline save's placeId is a
+                    // coordinate hash, which never equals a comma id —
+                    // matching by id alone posted a SECOND copy of
+                    // every already-saved place to the comma (the
+                    // duplicate Homes). Match by location instead:
+                    // the same place is already on the comma, so the
+                    // save is confirmed (or a label replay) — unless
+                    // the two sides named it differently, which only
+                    // the user can settle.
+                    val opPlace = NavDestination(
+                        name = op.name ?: "",
+                        placeName = op.address ?: op.name ?: "",
+                        latitude = op.latitude,
+                        longitude = op.longitude
+                    )
+                    val byPlace = snapshot.firstOrNull {
+                        CommaPlaces.sameLocation(it, opPlace)
+                    }
+                    when {
+                        byPlace == null ->
+                            Plan(SyncDecision.POST_SAVE, op.placeId)
+                        namesConflict(byPlace.name, op.name) ->
+                            Plan(SyncDecision.ASK_USER, byPlace.commaId)
+                        op.label == null || byPlace.commaLabel == op.label ->
+                            Plan(SyncDecision.CONFIRMED_DROP, byPlace.commaId)
+                        else -> Plan(SyncDecision.POST_LABEL, byPlace.commaId)
+                    }
+                }
             }
             Kind.REMOVE ->
                 if (entry != null) {
@@ -364,6 +412,74 @@ object PendingPlaces {
     ): Boolean =
         hasPending &&
             (lastFailureAtMs == 0L || nowMs - lastFailureAtMs >= SYNC_RETRY_INTERVAL_MS)
+
+    /**
+     * Whether two names for the same place actually disagree
+     * (Addendum 180): both present and different, ignoring case
+     * and surrounding whitespace. A blank name never conflicts —
+     * it just adopts the other side's name.
+     */
+    fun namesConflict(commaName: String?, phoneName: String?): Boolean {
+        val a = commaName?.trim().orEmpty()
+        val b = phoneName?.trim().orEmpty()
+        return a.isNotEmpty() && b.isNotEmpty() && !a.equals(b, ignoreCase = true)
+    }
+
+    /**
+     * A parked name conflict (Addendum 180, Param 2026-12-05:
+     * "If comma and phone has same place with different name ask
+     * user which one to keep"): the comma and the phone hold the
+     * same location under different names. The sync parks the
+     * phone's save op and records this; the UI asks, and the
+     * answer either drops the op (comma name kept) or renames
+     * the comma's entry (phone name kept).
+     */
+    data class NameConflict(
+        val placeId: String,
+        val commaId: String?,
+        val commaName: String,
+        val phoneName: String,
+        val address: String,
+        val latitude: Double,
+        val longitude: Double
+    )
+
+    fun noteNameConflict(context: Context, conflict: NameConflict) {
+        val json = JSONObject().apply {
+            put("placeId", conflict.placeId)
+            put("commaId", conflict.commaId ?: JSONObject.NULL)
+            put("commaName", conflict.commaName)
+            put("phoneName", conflict.phoneName)
+            put("address", conflict.address)
+            put("latitude", conflict.latitude)
+            put("longitude", conflict.longitude)
+        }
+        prefs(context).edit().putString(KEY_NAME_CONFLICT, json.toString()).apply()
+        NavStateManager.pendingPlaceConflict = conflict
+    }
+
+    fun loadNameConflict(context: Context): NameConflict? {
+        val raw = prefs(context).getString(KEY_NAME_CONFLICT, null) ?: return null
+        val json = try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            return null
+        }
+        return NameConflict(
+            placeId = json.optString("placeId", ""),
+            commaId = json.optString("commaId", "").takeIf { it.isNotEmpty() },
+            commaName = json.optString("commaName", ""),
+            phoneName = json.optString("phoneName", ""),
+            address = json.optString("address", ""),
+            latitude = json.optDouble("latitude", 0.0),
+            longitude = json.optDouble("longitude", 0.0)
+        )
+    }
+
+    fun clearNameConflict(context: Context) {
+        prefs(context).edit().remove(KEY_NAME_CONFLICT).apply()
+        NavStateManager.pendingPlaceConflict = null
+    }
 
     fun noteSyncFailure() {
         lastSyncFailureAtMs = System.currentTimeMillis()
