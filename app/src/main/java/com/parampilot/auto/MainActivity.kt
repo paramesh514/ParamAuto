@@ -1267,15 +1267,22 @@ class MainActivity : Activity() {
         // destination machinery with the comma's role played by
         // the simulator.
         val commaLive = pkt.fromLiveComma || SimulationEngine.isSimulating
-        if (commaLive && pktDest != null && isNavClearedByUser && lastClearedDestination != null && lastClearedDestination?.isSameAs(pktDest) != true &&
+        // New destination on Comma; reset the user-cancelled
+        // lock. Either surface's clear counts (agy round-10 F1):
+        // a trip ended from Android Auto sets only the shared
+        // flag + record, and gating the reset on this activity's
+        // own flag would leave the shared lock set forever,
+        // blocking every later comma-side destination. Both
+        // cleared records must disagree with the packet's
+        // destination (agy round-9 NEW-2): the packet carrying
+        // the trip the user ended is not a new destination.
+        val anyCleared = isNavClearedByUser || NavStateManager.navClearedByUser
+        val hasClearedRecord = lastClearedDestination != null ||
+            NavStateManager.clearedDestination != null
+        if (commaLive && pktDest != null && anyCleared && hasClearedRecord &&
+            lastClearedDestination?.isSameAs(pktDest) != true &&
             NavStateManager.clearedDestination?.isSameAs(pktDest) != true
         ) {
-            // New destination on Comma; reset user-cancelled lock.
-            // The shared cleared record must also disagree
-            // (agy round-9 NEW-2): the packet carrying the trip
-            // the user ended — possibly from Android Auto, where
-            // this activity's own record was never set — is not
-            // a new destination.
             isNavClearedByUser = false
             NavStateManager.setNavClearedByUser(false)
             lastClearedDestination = null
@@ -2291,7 +2298,13 @@ class MainActivity : Activity() {
         arrivalEndAttemptAtMs = 0L
         isNavClearedByUser = true
         NavStateManager.setNavClearedByUser(true)   // block NSM from re-applying stale Comma dest
-        lastClearedDestination = activeDestination
+        // Mirror NavStateManager.clear()'s guard (agy round-10
+        // F1): a STUCK retry clears with no active destination —
+        // overwriting the record with null would erase the only
+        // local evidence of which trip was ended.
+        if (activeDestination != null) {
+            lastClearedDestination = activeDestination
+        }
         activeDestination = null; activeRoutes = emptyList(); isRoutesOverviewActive = false; isUserTracking = true
         NavigationManager.resetLastSent()
         NavigationManager.stopNavigationRefresh()
