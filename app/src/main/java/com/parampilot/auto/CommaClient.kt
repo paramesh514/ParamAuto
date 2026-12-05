@@ -1280,6 +1280,22 @@ class CommaClient(private val context: Context) {
         // Addendum 163: restore pending offline saved-place changes
         // so the merged favorites view shows them across restarts.
         PendingPlaces.refreshCache(context)
+        // Addendum 173: hydrate the phone's synced copy of the
+        // comma's places (Param, 2026-12-05 — they were not synced,
+        // so a cold start with no comma connection showed no
+        // favorites, no Home, no Work). The first snapshot of this
+        // run replaces them; these are only the starting values.
+        if (NavStateManager.commaSnapshotFavorites.isEmpty() &&
+            NavStateManager.commaRecents.isEmpty()
+        ) {
+            val (cachedFavorites, cachedRecents) = CommaPlacesCache.load(context)
+            if (cachedFavorites.isNotEmpty()) {
+                NavStateManager.commaSnapshotFavorites = cachedFavorites
+            }
+            if (cachedRecents.isNotEmpty()) {
+                NavStateManager.commaRecents = cachedRecents
+            }
+        }
         Log.i(TAG, "Starting CommaClient. Initial target: $commaIp (saved: $saved)")
         if (initialMode == MODE_AUTO || initialMode == MODE_BLUETOOTH) {
             if (BleBridgeClient.hasPairingKey(context)) {

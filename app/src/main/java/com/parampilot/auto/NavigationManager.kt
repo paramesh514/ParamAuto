@@ -1979,11 +1979,26 @@ class NavigationManager {
 
         // The comma's own places (Feature 8): recents/favorites ride every
         // snapshot; replace the shared lists whenever the keys are present.
+        var placesChanged = false
         if (json.has("recents")) {
             NavStateManager.commaRecents = CommaPlaces.parse(json.optJSONArray("recents"))
+            placesChanged = true
         }
         if (json.has("favorites")) {
             NavStateManager.commaSnapshotFavorites = CommaPlaces.parse(json.optJSONArray("favorites"))
+            placesChanged = true
+        }
+        // Addendum 173: keep the phone's synced copy current, so
+        // Home/Work/favorites survive an app restart and work with
+        // no comma connection (Param, 2026-12-05).
+        if (placesChanged) {
+            NavStateManager.appContext?.let { ctx ->
+                CommaPlacesCache.save(
+                    ctx,
+                    NavStateManager.commaSnapshotFavorites,
+                    NavStateManager.commaRecents
+                )
+            }
         }
 
         if (json.has("selectedRoute")) {
