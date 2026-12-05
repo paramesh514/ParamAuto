@@ -235,11 +235,20 @@ object NavStateManager {
         // the trip being ended — a previous trip's end-state
         // residue (a stale name, an ENDED state that never
         // reset) must not leak into this trip's STUCK check.
+        // Exception (agy round-9 NEW-1): on a STUCK retry the
+        // cleared record can already be null while the name
+        // lives only in endRouteDestName — overwriting it with
+        // null would disarm the very escalation being armed.
+        val prevState = endRouteState
         endRouteDestName = clearedDestination?.name
+            ?: endRouteDestName.takeIf {
+                prevState == EndRouteConfidence.State.STUCK
+            }
         if (endRouteState != EndRouteConfidence.State.IDLE) {
             endRouteState = EndRouteConfidence.State.IDLE
             endRouteAtMs = 0L
             endAttemptWasStuckRetry = false
+            notifyChanged()
         }
     }
 

@@ -3560,6 +3560,12 @@ class CommaClient(private val context: Context) {
             }
             if (NavStateManager.activeDestination?.isSameAs(newDest) != true) {
                 NavStateManager.activeDestination = newDest
+                // A destination the app accepts supersedes any
+                // end state (agy round-9 NEW-3): without this,
+                // the telemetry call that follows sees the
+                // destination already set and skips the reset,
+                // leaving a previous trip's end state in place.
+                NavStateManager.noteNewDestination()
                 NavStateManager.notifyChanged()
             }
             // Addendum 155: this snapshot carried the destination —
@@ -3656,6 +3662,9 @@ class CommaClient(private val context: Context) {
             // navClearedByUser cases already returned above.
             val lastPt = routesList.first().points.last()
             NavStateManager.activeDestination = NavDestination(dName, "Car Destination", lastPt.latitude, lastPt.longitude)
+            // Same supersede rule as the parsed-destination
+            // adoption above (agy round-9 NEW-3).
+            NavStateManager.noteNewDestination()
         }
 
         if (NavStateManager.activeDestination != null) {

@@ -1267,14 +1267,21 @@ class MainActivity : Activity() {
         // destination machinery with the comma's role played by
         // the simulator.
         val commaLive = pkt.fromLiveComma || SimulationEngine.isSimulating
-        if (commaLive && pktDest != null && isNavClearedByUser && lastClearedDestination != null && lastClearedDestination?.isSameAs(pktDest) != true) {
-            // New destination on Comma; reset user-cancelled lock
+        if (commaLive && pktDest != null && isNavClearedByUser && lastClearedDestination != null && lastClearedDestination?.isSameAs(pktDest) != true &&
+            NavStateManager.clearedDestination?.isSameAs(pktDest) != true
+        ) {
+            // New destination on Comma; reset user-cancelled lock.
+            // The shared cleared record must also disagree
+            // (agy round-9 NEW-2): the packet carrying the trip
+            // the user ended — possibly from Android Auto, where
+            // this activity's own record was never set — is not
+            // a new destination.
             isNavClearedByUser = false
             NavStateManager.setNavClearedByUser(false)
             lastClearedDestination = null
         }
 
-        if (commaLive && pktDest != null && !isNavClearedByUser && (activeDestination?.isSameAs(pktDest) != true)) {
+        if (commaLive && pktDest != null && !isNavClearedByUser && !NavStateManager.navClearedByUser && (activeDestination?.isSameAs(pktDest) != true)) {
             activeDestination = pktDest
             NavStateManager.activeDestination = pktDest
             // A destination the app accepts supersedes any end state.
