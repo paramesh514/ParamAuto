@@ -252,8 +252,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             commaAgeMs = commaAgeMs,
             phone = lastPhoneFix,
             phoneAgeMs = phoneAgeMs,
-            phoneAllowed = NavStateManager.usePhoneLocation &&
-                HeartbeatTransport.phoneDataAllowed(NavStateManager.activeTransport)
+            // Phone position is the phone's own navigation data —
+            // allowed on every transport (Addendum 176); the
+            // freshness arbitration in choose() still prefers the
+            // comma's fix when it is current.
+            phoneAllowed = NavStateManager.usePhoneLocation
         ) ?: return
         val speed = if (choice.gps.speed > 0.0) choice.gps.speed else NavStateManager.speedMs
         markerAnimator.animateTo(
@@ -938,6 +941,13 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // Simulated trips have no comma-side navigation to confirm against:
         // keep the immediate local teardown for them.
         if (SimulationEngine.isSimulating) {
+            teardownNavigationUi()
+            return
+        }
+        if (!EndRouteFlow.confirmWithComma(client.commaFound)) {
+            // Comma not connected (Param, 2026-12-05): local
+            // navigation — ending it is a local teardown, never a
+            // comma error.
             teardownNavigationUi()
             return
         }

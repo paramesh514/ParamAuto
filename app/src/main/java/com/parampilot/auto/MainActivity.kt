@@ -489,9 +489,10 @@ class MainActivity : Activity() {
             // below, which govern phone data used alongside a comma
             // session.
             maybeRunPhoneGuidance(loc)
-            // Cloud gate (Param, 2026-11-12): on Galaxy Cloud the
-            // phone's location and speed are not used at all.
-            if (!HeartbeatTransport.phoneDataAllowed(NavStateManager.activeTransport)) return
+            // Phone location/speed serve the phone's own navigation
+            // and displays on every transport (Addendum 176: the
+            // Cloud rule gates only data SENT to the comma). A
+            // fresh comma fix still wins over the phone's.
             if (client?.commaFound == true && NavStateManager.latestPacket?.gps?.hasFix == true) return
             val useLoc = NavStateManager.usePhoneLocation
             val useSpd = NavStateManager.usePhoneSpeed
@@ -1273,7 +1274,10 @@ class MainActivity : Activity() {
             commaGuiding = false,
             googleUsable = googleKey != null,
             mapboxUsable = mapboxToken != null,
-            phoneDataAllowed = HeartbeatTransport.phoneDataAllowed(NavStateManager.activeTransport)
+            // Phone routing is the phone's own navigation — allowed
+            // on every transport (Addendum 176); the Cloud rule
+            // gates only data sent TO the comma.
+            phoneDataAllowed = true
         )
         if (plan.isEmpty()) return
         if (!phoneRouteFetchInFlight.compareAndSet(false, true)) return
@@ -1950,6 +1954,14 @@ class MainActivity : Activity() {
             // Nothing on the comma to confirm (or a simulated trip): the
             // plain local clear is the whole operation.
             clearNavigation()
+            onEnded?.invoke()
+            return
+        }
+        if (!EndRouteFlow.confirmWithComma(client?.commaFound == true)) {
+            // Comma not connected (Param, 2026-12-05): there is
+            // nothing to confirm against — this is local navigation,
+            // so ending it is a local clear and never a comma error.
+            clearNavigation(notifySharedState = true, sendClearToComma = false)
             onEnded?.invoke()
             return
         }

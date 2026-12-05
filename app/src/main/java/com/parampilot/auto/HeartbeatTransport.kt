@@ -50,16 +50,18 @@ object HeartbeatTransport {
     ): NavStateManager.TransportType = served ?: current
 
     /**
-     * Phone-sourced data gate (Param, 2026-11-12): "When cloud is
-     * connected. Don't send location to comma and don't use phone
-     * location, phone speed, phone speed limit." While the heartbeat-
-     * identified transport is CLOUD, no phone-sourced value is used
-     * anywhere: phone GPS is not fed to the comma, and phone
-     * location, phone speed and the phone (Mapbox) speed limit do
-     * not drive position, speed or limit displays — comma data only.
-     * Any other transport (including NONE, before the heartbeat has
-     * identified one) leaves phone data available to its own
-     * Phone Data toggles.
+     * Phone-data-to-the-comma gate (Param, 2026-11-12; scope
+     * clarified by Param, 2026-12-05: "No phone data on comma means
+     * don't send to comma. That doesn't mean phone can't perform
+     * Navigation non comma mode."). While the heartbeat-identified
+     * transport is CLOUD, phone-sourced data is not SENT to the
+     * comma — the phone GPS feeder is this gate's consumer. The
+     * gate says nothing about the phone's own work: phone-side
+     * navigation (routing, guidance, position/speed/limit from
+     * phone sources) runs on every transport under its own Phone
+     * Data toggles, with the comma staying primary through the
+     * destination queue. Display and navigation paths must NOT
+     * consult this gate (Addendum 176 removed it from them).
      */
     fun phoneDataAllowed(identified: NavStateManager.TransportType): Boolean =
         identified != NavStateManager.TransportType.CLOUD

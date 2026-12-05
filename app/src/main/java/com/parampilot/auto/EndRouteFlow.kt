@@ -14,6 +14,15 @@ package com.parampilot.auto
  */
 object EndRouteFlow {
 
+    /**
+     * Whether ending the route needs the comma's confirmation at
+     * all (Param, 2026-12-05: "Don't throw comma errors if it is
+     * not connected. Consider it as local navigation"). When the
+     * comma is not connected there is nothing to confirm against:
+     * the end is a purely local clear and no comma error is shown.
+     */
+    fun confirmWithComma(commaConnected: Boolean): Boolean = commaConnected
+
     /** True when any attempted clear path was confirmed by the comma. */
     fun confirmed(attemptedSg: Boolean, sgOk: Boolean, legacyOk: Boolean): Boolean =
         if (attemptedSg) (sgOk || legacyOk) else legacyOk

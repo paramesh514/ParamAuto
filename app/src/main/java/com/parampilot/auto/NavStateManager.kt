@@ -1005,20 +1005,10 @@ object NavStateManager {
 
     fun updateSpeedLimitFromRoute(lat: Double, lng: Double) {
         if (!usePhoneSpeedLimit) return
-        // Cloud gate (Param, 2026-11-12): while the heartbeat-
-        // identified transport is Galaxy Cloud the phone (Mapbox)
-        // speed limit is not used — and a Mapbox limit set earlier
-        // on LAN/Bluetooth does not linger into a Cloud session.
-        if (!HeartbeatTransport.phoneDataAllowed(activeTransport)) {
-            if (latestPacket?.speedLimit?.source == "mapbox" ||
-                latestPacket?.speedLimit?.source == "google" ||
-                latestPacket?.speedLimit?.source == "osm"
-            ) {
-                speedLimitMph = 0
-                updateLatestPacket { cur -> cur.copy(speedLimit = SpeedLimitInfo()) }
-            }
-            return
-        }
+        // No transport gate (Addendum 176, Param 2026-12-05): the
+        // route-derived phone speed limit is the phone's own
+        // navigation data — the Cloud rule gates only what is sent
+        // TO the comma, so a phone limit is used on every transport.
         val series = routeLimitSeries ?: return
         val mph = MaxspeedAnnotations.limitAt(series, lat, lng) ?: return
         if (mph > 0 && mph != speedLimitMph) {
