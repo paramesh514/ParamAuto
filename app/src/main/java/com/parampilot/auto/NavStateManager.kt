@@ -543,16 +543,25 @@ object NavStateManager {
      * guidance derivation and both route displays should use;
      * null in every other state (see [PhoneGuidance.effectiveRoute]).
      */
-    fun phoneGuidanceRoute(): RouteOption? = PhoneGuidance.effectiveRoute(
-        phoneRoute = phoneRoute,
-        phoneRouteDestination = phoneRouteDestination,
-        activeDestination = activeDestination,
-        commaGuiding = PhoneGuidance.commaIsGuiding(
-            lastPacketReceivedAtMs,
-            latestPacket?.nav?.valid == true,
-            System.currentTimeMillis()
+    fun phoneGuidanceRoute(): RouteOption? {
+        // The comma's own routes outrank the phone route (agy
+        // review of Addendum 182): while the snapshot carries
+        // routes for the active trip, every surface derives from
+        // them — the phone route only fills the state where the
+        // comma supplied none. This matches the phone map's own
+        // route choice in MainActivity's nav-state listener.
+        if (activeRoutes.isNotEmpty()) return null
+        return PhoneGuidance.effectiveRoute(
+            phoneRoute = phoneRoute,
+            phoneRouteDestination = phoneRouteDestination,
+            activeDestination = activeDestination,
+            commaGuiding = PhoneGuidance.commaIsGuiding(
+                lastPacketReceivedAtMs,
+                latestPacket?.nav?.valid == true,
+                System.currentTimeMillis()
+            )
         )
-    )
+    }
 
     /** Most recent drive from /api/drives/stats (Feature 13); null until polled. */
     @Volatile
@@ -1249,15 +1258,26 @@ object NavStateManager {
         }
         val dest = activeDestination ?: (if (!navClearedByUser) (pkt?.destination ?: latestPacket?.destination) else null)
         val car = currentGps ?: pkt?.gps ?: latestPacket?.gps
-        // Addendum 162: while phone guidance is the navigator, the
-        // phone-fetched route outranks any stale comma geometry;
-        // phoneGuidanceRoute() is null whenever the comma guides.
-        val chosenRoute = phoneGuidanceRoute() ?: selectedRoute ?: activeRoutes.firstOrNull()
+        // Route precedence (agy review of Addendum 182): the
+        // comma's routes first — they are what the map draws —
+        // and the phone-fetched route only when the comma
+        // supplied none (phoneGuidanceRoute() is also null then
+        // whenever the comma guides or has routes).
+        val chosenRoute = selectedRoute ?: activeRoutes.firstOrNull() ?: phoneGuidanceRoute()
 
         // 1. The comma's live instruction is the source of truth for
-        // real maneuvers: show it exactly as issued.
+        // real maneuvers: show it exactly as issued — but only
+        // while it is FRESH (agy review of Addendum 182): a valid
+        // maneuver from a packet that stopped arriving is stale,
+        // and the phone surface already falls back to derivation
+        // on the same bound, so both surfaces must agree.
         val pNav = pkt?.nav ?: latestPacket?.nav
-        if (pNav != null && pNav.valid) {
+        if (pNav != null && pNav.valid &&
+            PhoneGuidance.commaIsGuiding(
+                lastPacketReceivedAtMs, navValid = true,
+                nowMs = System.currentTimeMillis()
+            )
+        ) {
             // A pass-through live step (Continue / straight / depart)
             // names no street and hides the upcoming turn behind the
             // destination's name. Derive the next real maneuver from
@@ -1288,9 +1308,10 @@ object NavStateManager {
             return NavManeuver(valid = false)
         }
         val dest = activeDestination ?: return NavManeuver(valid = false)
-        // Addendum 162: the phone-fetched route first — real steps
-        // and geometry instead of the straight-line degradation.
-        val chosenRoute = phoneGuidanceRoute() ?: selectedRoute ?: activeRoutes.firstOrNull()
+        // Same precedence as getEffectiveManeuver (agy review of
+        // Addendum 182): the comma's routes first, the
+        // phone-fetched route only when the comma supplied none.
+        val chosenRoute = selectedRoute ?: activeRoutes.firstOrNull() ?: phoneGuidanceRoute()
         return deriveFromRoute(dest, chosenRoute, car)
     }
 

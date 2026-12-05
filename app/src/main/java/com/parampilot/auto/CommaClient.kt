@@ -2049,10 +2049,24 @@ class CommaClient(private val context: Context) {
      * stale every time DHCP moves the comma, which is what broke
      * "Galaxy over Local network".
      */
-    fun currentLocalIp(): String? =
-        transportSnapshot().local.localIp
-            ?: lastLocalAccessIp
-            ?: NavStateManager.commaIp?.takeIf { GalaxyLinks.isLanIpv4(it) }
+    fun currentLocalIp(): String? {
+        // The transport table's Local address is a persisted
+        // PROBE TARGET, not proof of reachability (agy review of
+        // Addendum 181): it survives restarts and failed beats,
+        // so it is trusted only while the Local path is actually
+        // healthy. Otherwise the live endpoint (when it is a LAN
+        // address) and the address learned from the comma itself
+        // outrank it.
+        val table = transportSnapshot()
+        val localHealthy = TransportHealth.Path.LOCAL in
+            TransportHealth.healthyPaths(table, System.currentTimeMillis())
+        if (localHealthy) {
+            table.local.localIp?.takeIf { GalaxyLinks.isLanIpv4(it) }
+                ?.let { return it }
+        }
+        return NavStateManager.commaIp?.takeIf { GalaxyLinks.isLanIpv4(it) }
+            ?: lastLocalAccessIp?.takeIf { GalaxyLinks.isLanIpv4(it) }
+    }
 
     /**
      * Learns the comma's current LAN address while the BLE bridge is
@@ -2357,8 +2371,19 @@ class CommaClient(private val context: Context) {
         val baseUrl = SgGalaxyClient.baseUrlFor(getEffectiveNavigationEndpoint())
         val navManager = NavigationManager()
         var changed = false
+        // agy round-2 F3: the try/finally guarantees EVERY exit —
+        // the ASK_USER halt, the transport-failure halt, an
+        // exception mid-loop — reconciles a possibly orphaned
+        // parked conflict and delivers the change notification
+        // for ops dropped along the way.
+        try {
         for (op in PendingPlaces.loadOps(context)) {
-            val plan = PendingPlaces.decide(op, NavStateManager.commaSnapshotFavorites)
+            // One snapshot per op (agy round-2 F4): decide() and
+            // every branch below read the SAME list, so a
+            // concurrent snapshot update cannot make a branch act
+            // on an entry decide() never saw.
+            val snapshot = NavStateManager.commaSnapshotFavorites
+            val plan = PendingPlaces.decide(op, snapshot)
             when (plan.decision) {
                 PendingPlaces.SyncDecision.CONFIRMED_DROP -> {
                     PendingPlaces.dropOp(context, op)
@@ -2387,7 +2412,6 @@ class CommaClient(private val context: Context) {
                     // labels so neither is lost; only a NEWLY parked
                     // conflict notifies listeners — a parked one
                     // re-decided on every poll must not spam them.
-                    val snapshot = NavStateManager.commaSnapshotFavorites
                     val entry = if (plan.targetId != null) {
                         snapshot.firstOrNull { it.commaId == plan.targetId }
                     } else {
@@ -2401,31 +2425,39 @@ class CommaClient(private val context: Context) {
                             CommaPlaces.sameLocation(it, opPlace)
                         }
                     }
-                    val parked = PendingPlaces.loadNameConflict(context)
-                    if (entry != null && parked?.placeId != op.placeId) {
-                        val recorded = PendingPlaces.noteNameConflictIfOpPresent(
-                            context,
-                            op,
-                            PendingPlaces.NameConflict(
-                                placeId = op.placeId,
-                                commaId = entry.commaId,
-                                commaName = entry.name,
-                                phoneName = op.name ?: "",
-                                address = entry.placeName,
-                                latitude = entry.latitude,
-                                longitude = entry.longitude,
-                                label = op.label,
-                                commaLabel = entry.commaLabel
-                            )
+                    if (entry != null) {
+                        // agy round-2 F1: refresh the parked
+                        // conflict whenever the fresh one differs —
+                        // the comma entry can be renamed or labeled
+                        // while the choice sits parked, and the
+                        // chooser must show (and resolve against)
+                        // current data, not park-time data. An
+                        // unchanged conflict writes nothing and
+                        // notifies nobody (F9b preserved).
+                        val fresh = PendingPlaces.NameConflict(
+                            placeId = op.placeId,
+                            commaId = entry.commaId,
+                            commaName = entry.name,
+                            phoneName = op.name ?: "",
+                            address = entry.placeName,
+                            latitude = entry.latitude,
+                            longitude = entry.longitude,
+                            label = op.label,
+                            commaLabel = entry.commaLabel
                         )
-                        if (recorded) {
-                            ConnectionJournal.record(
-                                ConnectionJournal.CAT_HTTP,
-                                "Saved-place name conflict parked: comma " +
-                                    "\"${entry.name}\" vs phone \"${op.name}\" " +
-                                    "— waiting for the user to choose"
-                            )
-                            NavStateManager.notifyChanged()
+                        val parked = PendingPlaces.loadNameConflict(context)
+                        if (parked != fresh) {
+                            val recorded = PendingPlaces
+                                .noteNameConflictIfOpPresent(context, op, fresh)
+                            if (recorded) {
+                                ConnectionJournal.record(
+                                    ConnectionJournal.CAT_HTTP,
+                                    "Saved-place name conflict parked: comma " +
+                                        "\"${entry.name}\" vs phone \"${op.name}\" " +
+                                        "— waiting for the user to choose"
+                                )
+                                changed = true
+                            }
                         }
                     }
                     return
@@ -2448,7 +2480,7 @@ class CommaClient(private val context: Context) {
                         PendingPlaces.SyncDecision.POST_REMOVE ->
                             navManager.removeCommaFavoriteSg(
                                 baseUrl,
-                                NavStateManager.commaSnapshotFavorites
+                                snapshot
                                     .firstOrNull { it.commaId == op.placeId }
                                     ?: NavDestination(
                                         name = op.name ?: "",
@@ -2473,7 +2505,6 @@ class CommaClient(private val context: Context) {
                         // The comma never answered: stop here and
                         // keep this op and everything after it.
                         PendingPlaces.noteSyncFailure()
-                        if (changed) NavStateManager.notifyChanged()
                         return
                     } else {
                         val reason = NavigationManager.lastSendError
@@ -2489,11 +2520,13 @@ class CommaClient(private val context: Context) {
                 }
             }
         }
-        // agy F4: ops resolved by any path above can orphan a
-        // parked name conflict — never leave one behind.
-        PendingPlaces.clearConflictIfOrphaned(context)
         PendingPlaces.noteSyncSuccess()
-        if (changed) NavStateManager.notifyChanged()
+        } finally {
+            // agy F4: ops resolved by any path above can orphan a
+            // parked name conflict — never leave one behind.
+            PendingPlaces.clearConflictIfOrphaned(context)
+            if (changed) NavStateManager.notifyChanged()
+        }
     }
 
     /**

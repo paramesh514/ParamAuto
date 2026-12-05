@@ -25,9 +25,13 @@ object GalaxyLinks {
 
     /**
      * Whether [value] is a bare dotted-quad IPv4 address the
-     * comma could actually be reached at: four numeric octets,
-     * not loopback, not the unspecified address. URLs, hostnames
-     * and the BLE bridge's 127.0.0.1 pseudo-endpoint are rejected.
+     * comma could actually be reached at: four ASCII numeric
+     * octets with no leading zeros, not loopback (any 127.x),
+     * not the unspecified range (any 0.x). URLs, hostnames and
+     * the BLE bridge's 127.0.0.1 pseudo-endpoint are rejected.
+     * (agy review of Addendum 181: leading zeros can read as
+     * octal in some stacks — "127.00.00.01" must not slip past
+     * the loopback rejection.)
      */
     fun isLanIpv4(value: String?): Boolean {
         val v = value?.trim().orEmpty()
@@ -36,11 +40,13 @@ object GalaxyLinks {
         if (parts.size != 4) return false
         for (part in parts) {
             if (part.isEmpty() || part.length > 3) return false
-            if (!part.all { it.isDigit() }) return false
+            if (part.length > 1 && part.startsWith("0")) return false
+            if (!part.all { it in '0'..'9' }) return false
             val octet = part.toIntOrNull() ?: return false
             if (octet !in 0..255) return false
         }
-        return v != "127.0.0.1" && v != "0.0.0.0"
+        val first = parts[0].toInt()
+        return first != 127 && first != 0
     }
 
     /** The Galaxy base URL for a comma at [ip], or null when [ip]

@@ -249,10 +249,26 @@ object PendingPlaces {
             // can park a name conflict) on reconnect. A SAVE recorded
             // AFTER this remove survives (remove-then-save replays
             // as a re-add), because record() only looks backwards.
+            // agy round-2 F5: the hash match is exact-coordinate —
+            // also drop a SAVE whose coordinates merely DRIFTED
+            // within the same-location tolerance (the phone's fix
+            // and the comma's stored point rarely agree to 1e-6).
             val hashId = placeIdFor(op.latitude, op.longitude)
-            ops.filterNot {
-                it.placeId == op.placeId ||
-                    (it.kind == Kind.SAVE && it.placeId == hashId)
+            val probe = NavDestination(
+                name = "", placeName = "",
+                latitude = op.latitude, longitude = op.longitude
+            )
+            ops.filterNot { other ->
+                other.placeId == op.placeId ||
+                    (other.kind == Kind.SAVE && other.placeId == hashId) ||
+                    (other.kind == Kind.SAVE && CommaPlaces.sameLocation(
+                        NavDestination(
+                            name = "", placeName = "",
+                            latitude = other.latitude,
+                            longitude = other.longitude
+                        ),
+                        probe
+                    ))
             } + op
         }
         Kind.LABEL -> when {
@@ -575,7 +591,12 @@ object PendingPlaces {
         op: Op,
         conflict: NameConflict
     ): Boolean = synchronized(storeLock) {
-        if (loadOps(context).any { it.placeId == op.placeId }) {
+        // Exact-op match (agy round-2 F1): if the op was replaced
+        // since the sync read it, parking a conflict for the old
+        // op would freeze stale names/labels into the chooser —
+        // refuse, and the next sync re-decides against the fresh
+        // op and parks fresh data.
+        if (loadOps(context).any { it == op }) {
             writeNameConflictLocked(context, conflict)
             true
         } else {
@@ -659,15 +680,23 @@ object PendingPlaces {
             op
         }
         synchronized(storeLock) {
-            val next = record(loadOps(context), stamped)
+            val before = loadOps(context)
+            val next = record(before, stamped)
             lastSyncFailureAtMs = 0L
             saveOps(context, next)
-            // agy F4: a fresh record can supersede the op a parked
-            // name conflict belongs to — the conflict must not
-            // outlive its op.
+            // agy F4 + round-2 F1: a parked name conflict must not
+            // outlive OR go stale behind its op — clear it when
+            // the op is gone, and also when the op was REPLACED
+            // (re-saved under a new name or label): the sync will
+            // re-decide against the fresh op and re-park fresh
+            // data if the names still conflict.
             val parked = readNameConflictLocked(context)
-            if (parked != null && next.none { it.placeId == parked.placeId }) {
-                clearNameConflictLocked(context)
+            if (parked != null) {
+                val beforeOp = before.firstOrNull { it.placeId == parked.placeId }
+                val afterOp = next.firstOrNull { it.placeId == parked.placeId }
+                if (afterOp == null || (beforeOp != null && afterOp != beforeOp)) {
+                    clearNameConflictLocked(context)
+                }
             }
             return next
         }

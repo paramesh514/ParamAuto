@@ -207,12 +207,19 @@ class GalaxyWebActivity : Activity() {
      * prompt is the honest outcome.
      */
     private fun plantCloudSessionCookie(url: String) {
-        val host = try {
-            android.net.Uri.parse(url).host?.lowercase()
+        // Exact tunnel host + HTTPS only (agy review of Addendum
+        // 181): a suffix match would hand the App Key to a
+        // lookalike host ("evilfirestar.link") if one were ever
+        // entered as the Cloud URL, and the key must never travel
+        // over plain HTTP.
+        val uri = try {
+            android.net.Uri.parse(url)
         } catch (e: Exception) {
-            null
-        } ?: return
-        if (!host.endsWith("firestar.link")) return
+            return
+        }
+        if (uri.scheme?.lowercase() != "https") return
+        val host = uri.host?.lowercase() ?: return
+        if (host != "firestar.link" && !host.endsWith(".firestar.link")) return
         try {
             GalaxyCloudSession.init(this)
             val token = GalaxyCloudSession.currentToken()
@@ -221,7 +228,7 @@ class GalaxyWebActivity : Activity() {
             cookies.setAcceptCookie(true)
             cookies.setCookie(
                 url,
-                "${GalaxyCloudSession.COOKIE_NAME}=$token; path=/"
+                "${GalaxyCloudSession.COOKIE_NAME}=$token; path=/; Secure"
             )
             cookies.flush()
         } catch (e: Exception) {

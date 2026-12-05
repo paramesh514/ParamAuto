@@ -1600,9 +1600,11 @@ class SettingsDialogs(private val activity: Activity) {
      * traffic rides the BLE bridge after load.
      */
     private fun openGalaxyWeb(client: CommaClient?) {
-        val shell = GalaxyLinks.shellUrl(
-            client?.currentLocalIp() ?: client?.getLastScannedIp()
-        )
+        // currentLocalIp() only — no scanned-IP fallback (agy
+        // review of Addendum 181): a stale home-LAN address must
+        // not shadow the hotspot gateway when the phone is on
+        // the comma's hotspot, which is the usual Bluetooth case.
+        val shell = GalaxyLinks.shellUrl(client?.currentLocalIp())
         GalaxyWebActivity.start(
             activity, BleBridgeClient.hasPairingKey(activity), shell
         )
@@ -1613,13 +1615,28 @@ class SettingsDialogs(private val activity: Activity) {
         // Addendum 181: the URL is constructed from the comma's
         // CURRENT IP (the transport layer's live Local address
         // first) — the pre-fix order preferred a manually saved
-        // IP, which DHCP churn made a dead address.
-        val ip = client?.currentLocalIp()
-            ?: client?.getUserLocalIp()
-            ?: client?.getLastScannedIp()
-            ?: client?.getSavedIp()?.takeIf { !it.contains("galaxy.firestar.link") }
-            ?: NavStateManager.commaIp?.takeIf { GalaxyLinks.isLanIpv4(it) }
-        if (ip.isNullOrBlank()) {
+        // IP, which DHCP churn made a dead address. Every
+        // candidate is validated through GalaxyLinks (agy review:
+        // a saved string carrying a scheme, port or loopback must
+        // never reach the URL builder), and in MODE_LOCAL — where
+        // background beats don't run to prove the transport
+        // address — the user's own entered IP goes first.
+        val manualFirst = client?.getConnectionMode() == CommaClient.MODE_LOCAL
+        val candidates = if (manualFirst) {
+            listOf(
+                client?.getUserLocalIp(), client?.currentLocalIp(),
+                client?.getLastScannedIp(), client?.getSavedIp(),
+                NavStateManager.commaIp
+            )
+        } else {
+            listOf(
+                client?.currentLocalIp(), client?.getUserLocalIp(),
+                client?.getLastScannedIp(), client?.getSavedIp(),
+                NavStateManager.commaIp
+            )
+        }
+        val url = candidates.firstNotNullOfOrNull { GalaxyLinks.localUrl(it) }
+        if (url == null) {
             Toast.makeText(
                 activity,
                 "No local address known yet — join the comma's Wi-Fi or hotspot once",
@@ -1627,7 +1644,7 @@ class SettingsDialogs(private val activity: Activity) {
             ).show()
             return
         }
-        GalaxyWebActivity.start(activity, false, "http://$ip:8082/")
+        GalaxyWebActivity.start(activity, false, url)
     }
 
     /** Galaxy through the cloud link, no Bluetooth bridge (Addendum 119). */
