@@ -639,15 +639,33 @@ class MainActivity : Activity() {
                         val chosen = NavStateManager.selectedRoute ?: phoneRoute
                         if (chosen != null) {
                             if (chosen.durationMin <= 0 && chosen.distanceMiles <= 0.0) {
-                                // Route carries no provided duration/distance: hide, don't show 0/0.
-                                tripInfoBar.hide()
+                                // Route carries no provided duration/distance:
+                                // don't show 0/0 — but a destination IS set, so
+                                // the bar stays with ETA unavailable and the
+                                // exit reachable (Addendum 174).
+                                if (NavStateManager.activeDestination != null ||
+                                    NavStateManager.queuedDestination != null
+                                ) {
+                                    tripInfoBar.showNoEta()
+                                } else {
+                                    tripInfoBar.hide()
+                                }
                             } else {
                                 tripInfoBar.update(chosen.durationMin, chosen.distanceMiles)
                             }
                         }
                     } else {
                         drawRoutesOnMap(emptyList(), -1)
-                        tripInfoBar.hide()
+                        // No routes at all (e.g. destination queued, comma
+                        // unreachable): same rule — destination set means
+                        // the bar shows (Addendum 174).
+                        if (NavStateManager.activeDestination != null ||
+                            NavStateManager.queuedDestination != null
+                        ) {
+                            tripInfoBar.showNoEta()
+                        } else {
+                            tripInfoBar.hide()
+                        }
                     }
                 }
             }
@@ -1339,8 +1357,11 @@ class MainActivity : Activity() {
             tripInfoBar.update(remainingMin, remainingDistMiles)
         } else {
             // No real duration and no real speed (or a route with no
-            // provided duration/distance at all): hide, don't fabricate.
-            tripInfoBar.hide()
+            // provided duration/distance at all): never fabricate an
+            // ETA — but this function only runs for a set
+            // destination, so the bar stays up with ETA unavailable
+            // and the exit reachable (Addendum 174).
+            tripInfoBar.showNoEta()
         }
     }
 

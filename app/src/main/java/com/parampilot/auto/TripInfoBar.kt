@@ -125,6 +125,21 @@ class TripInfoBar(
         secondaryMetaText.text = "$distStr · $etaStr"
     }
 
+    /**
+     * Destination set but no ETA/distance data (yet, or the source
+     * cannot provide any): the bar still shows (Addendum 174;
+     * Param, 2026-12-05 — always show ETA when a destination is
+     * set, even when ETA data is not available). The ETA reads as
+     * unavailable rather than a fabricated time, and the exit
+     * control stays reachable — hiding the bar for missing data
+     * also hid the only way out of the navigation.
+     */
+    fun showNoEta() {
+        container.visibility = View.VISIBLE
+        primaryTimeText.text = "ETA —"
+        secondaryMetaText.text = "Arrival time unavailable"
+    }
+
     fun show() { container.visibility = View.VISIBLE }
     fun hide() { container.visibility = View.GONE }
 
