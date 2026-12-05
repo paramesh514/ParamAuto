@@ -146,11 +146,34 @@ class MainActivity : Activity() {
      *  (agy round-3 F1): the sync keeps running while the sheet
      *  is up and can refresh or clear the parked conflict — the
      *  open sheet must then close and re-open on fresh data
-     *  instead of resolving against what it was opened with.
-     *  A programmatic dismiss never records suppression. */
+     *  instead of resolving against what it was opened with. */
     private var placeConflictDialog: android.app.Dialog? = null
     private var placeConflictShown: PendingPlaces.NameConflict? = null
-    private var placeConflictProgrammaticDismiss = false
+
+    /**
+     * Closes the open chooser without a user choice (agy round-4
+     * F1/F2). Returns false when a user dismissal is already
+     * queued — its listener owns the teardown and the suppression
+     * record, and this call must not interfere. Otherwise the
+     * dialog's dismiss listener is DETACHED before dismissing:
+     * Dialog.dismiss() dispatches that listener asynchronously,
+     * so a still-attached listener could run after a replacement
+     * sheet opens and clobber its state (the round-3 bug); a
+     * detached one can never fire, and no shared programmatic
+     * flag is needed to tell the two dismissals apart.
+     */
+    private fun closePlaceConflictSheetProgrammatically(): Boolean {
+        val old = placeConflictDialog
+        if (old != null && !old.isShowing) return false
+        if (old != null) {
+            old.setOnDismissListener(null)
+            old.dismiss()
+        }
+        placeConflictSheetShowing = false
+        placeConflictDialog = null
+        placeConflictShown = null
+        return true
+    }
 
     /** The conflict last shown this session, keyed by the full
      *  conflict (place + both names), so a chooser the user backed
@@ -689,6 +712,14 @@ class MainActivity : Activity() {
                 } finally {
                     isSyncingNavState = false
                 }
+                // agy round-4 F2: the route-sync block below runs
+                // only when the destination did NOT change — clear
+                // the mirror + polylines here so the old trip's
+                // routes never linger into the new one; the next
+                // sync draws the new trip's routes.
+                activeRoutes = emptyList()
+                selectedRouteId = 0
+                drawRoutesOnMap(emptyList(), -1)
             } else {
                 // If route changed without destination changing (e.g. from comma status polling)
                 // Addendum 162: while phone guidance navigates on a
@@ -912,7 +943,12 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         freshnessHandler.removeCallbacks(freshnessTicker)
-        placeConflictDialog?.dismiss()
+        placeConflictDialog?.let { old ->
+            if (old.isShowing) {
+                old.setOnDismissListener(null)
+                old.dismiss()
+            }
+        }
         placeConflictDialog = null
         mapView?.onDestroy()
         super.onDestroy()
@@ -1322,6 +1358,14 @@ class MainActivity : Activity() {
     /** Last phone-route fetch attempt (initial or reroute), for the
      *  failure backoff; 0 = none yet this guidance session. */
     @Volatile
+    /** Arrival end-route attempt latch (agy round-4 F3): the
+     *  last destination an automatic arrival tried to end on the
+     *  comma, and when — a failed confirmation must not re-fire
+     *  on every GPS fix. Cleared whenever navigation clears. */
+    private var arrivalEndAttemptDest: NavDestination? = null
+    private var arrivalEndAttemptAtMs: Long = 0L
+    private val ARRIVAL_END_RETRY_COOLDOWN_MS = 30_000L
+
     private var lastPhoneRouteAttemptAtMs: Long = 0L
 
     /** Last successful REROUTE fetch, for the reroute cooldown. */
@@ -1464,6 +1508,19 @@ class MainActivity : Activity() {
         if (NavStateManager.endRouteState ==
             EndRouteConfidence.State.ENDING
         ) return
+        // agy round-4 F3: after a FAILED confirmation the state
+        // returns to IDLE while the trip stays live — without a
+        // latch, every subsequent GPS fix would fire another
+        // comma clear and another error toast while the car sits
+        // at the destination. One automatic attempt per
+        // destination per cooldown; the user's own End Route tap
+        // is never latched.
+        val nowMs = System.currentTimeMillis()
+        if (arrivalEndAttemptDest?.isSameAs(dest) == true &&
+            nowMs - arrivalEndAttemptAtMs < ARRIVAL_END_RETRY_COOLDOWN_MS
+        ) return
+        arrivalEndAttemptDest = dest
+        arrivalEndAttemptAtMs = nowMs
         runCommaEndRoute()
     }
 
@@ -2199,6 +2256,8 @@ class MainActivity : Activity() {
     }
 
     private fun clearNavigation(notifySharedState: Boolean = true, sendClearToComma: Boolean = true) {
+        arrivalEndAttemptDest = null
+        arrivalEndAttemptAtMs = 0L
         isNavClearedByUser = true
         NavStateManager.setNavClearedByUser(true)   // block NSM from re-applying stale Comma dest
         lastClearedDestination = activeDestination
@@ -3384,19 +3443,17 @@ class MainActivity : Activity() {
                 conflict == null -> {
                     // Resolved or orphaned away underneath the
                     // sheet: close it without suppressing.
-                    placeConflictProgrammaticDismiss = true
-                    placeConflictDialog?.dismiss()
+                    closePlaceConflictSheetProgrammatically()
                     return
                 }
                 conflict != placeConflictShown -> {
                     // Refreshed data: close and fall through to
                     // re-open on the fresh conflict (the
-                    // suppression check below still applies).
-                    placeConflictProgrammaticDismiss = true
-                    placeConflictDialog?.dismiss()
-                    placeConflictSheetShowing = false
-                    placeConflictDialog = null
-                    placeConflictShown = null
+                    // suppression check below still applies). If a
+                    // user dismissal is already queued, let it
+                    // finish instead — the next state change
+                    // re-opens on the fresh data.
+                    if (!closePlaceConflictSheetProgrammatically()) return
                 }
                 else -> return
             }
@@ -3432,13 +3489,15 @@ class MainActivity : Activity() {
         placeConflictDialog = dialog
         placeConflictShown = conflict
         dialog.setOnDismissListener {
-            placeConflictSheetShowing = false
-            placeConflictDialog = null
-            placeConflictShown = null
-            if (placeConflictProgrammaticDismiss) {
-                placeConflictProgrammaticDismiss = false
-            } else if (!chosen) {
-                lastConflictPromptKey = key
+            // Identity-guarded (agy round-4 F1): only the CURRENT
+            // dialog's dismissal owns the activity fields — a
+            // late callback from a replaced dialog changes
+            // nothing.
+            if (placeConflictDialog === dialog) {
+                placeConflictSheetShowing = false
+                placeConflictDialog = null
+                placeConflictShown = null
+                if (!chosen) lastConflictPromptKey = key
             }
         }
         sheetBody.addView(
@@ -3602,6 +3661,10 @@ class MainActivity : Activity() {
                             sendError ?: "The comma did not rename it",
                             Toast.LENGTH_LONG
                         ).show()
+                        // agy round-4 F3: conflict updates were
+                        // deferred while the POST was in flight —
+                        // reconcile the sheet with them now.
+                        maybeShowPlaceNameConflict()
                     }
                 }
             }

@@ -1003,7 +1003,7 @@ class CommaClient(private val context: Context) {
             NavStateManager.routeLimitSeries = null
             lastRouteLimitKey = null
         } else {
-            val route = NavStateManager.selectedRoute ?: NavStateManager.activeRoutes.firstOrNull()
+            val route = NavStateManager.commaSelectedRouteForActiveTrip()
             if (route != null) {
                 maybeFetchRouteLimits(route)
             }
@@ -1020,7 +1020,7 @@ class CommaClient(private val context: Context) {
             NavStateManager.routeSignals = emptyList()
             lastSignalKey = null
         } else {
-            val route = NavStateManager.selectedRoute ?: NavStateManager.activeRoutes.firstOrNull()
+            val route = NavStateManager.commaSelectedRouteForActiveTrip()
             if (route != null) {
                 maybeFetchRouteFeatures(route)
             }
@@ -1036,7 +1036,7 @@ class CommaClient(private val context: Context) {
             NavStateManager.routeStops = emptyList()
             lastStopKey = null
         } else {
-            val route = NavStateManager.selectedRoute ?: NavStateManager.activeRoutes.firstOrNull()
+            val route = NavStateManager.commaSelectedRouteForActiveTrip()
             if (route != null) {
                 maybeFetchRouteFeatures(route)
             }
@@ -1867,7 +1867,12 @@ class CommaClient(private val context: Context) {
                 // pre-disconnect data and must not pose as live
                 // comma guidance (it kept commaIsGuiding true
                 // forever through the freshness stamp).
-                nav = NavManeuver(valid = false)
+                nav = NavManeuver(valid = false),
+                // agy round-4 F5: its destination is equally
+                // pre-disconnect — carrying it would re-adopt the
+                // old trip over a destination the user picked
+                // while offline.
+                destination = null
             )
             NavStateManager.updateTelemetry(base, commaIp, false, isGalaxyCloud)
             mainHandler.post {
@@ -2094,9 +2099,14 @@ class CommaClient(private val context: Context) {
                 ?.let { return it }
         }
         if (NavStateManager.activeTransport == NavStateManager.TransportType.IP &&
-            NavStateManager.commaFound
+            (NavStateManager.commaFound || commaFound)
         ) {
+            // agy round-4 F6: the client's own found flag is set
+            // the moment Local connects; NavStateManager's copy
+            // lags until the first poll lands, and the gateway
+            // fallback must not win that brief window at home.
             return NavStateManager.commaIp?.takeIf { GalaxyLinks.isLanIpv4(it) }
+                ?: commaIp?.takeIf { GalaxyLinks.isLanIpv4(it) }
         }
         return null
     }
@@ -3569,13 +3579,13 @@ class CommaClient(private val context: Context) {
 
         if (parsed.routeUnchanged) {
             if (NavStateManager.usePhoneSpeedLimit && NavStateManager.routeLimitSeries == null) {
-                val route = NavStateManager.selectedRoute ?: NavStateManager.activeRoutes.firstOrNull()
+                val route = NavStateManager.commaSelectedRouteForActiveTrip()
                 if (route != null) {
                     maybeFetchRouteLimits(route)
                 }
             }
             if (NavStateManager.usePhoneSignals || NavStateManager.usePhoneStops) {
-                val route = NavStateManager.selectedRoute ?: NavStateManager.activeRoutes.firstOrNull()
+                val route = NavStateManager.commaSelectedRouteForActiveTrip()
                 if (route != null) {
                     maybeFetchRouteFeatures(route)
                 }
@@ -3999,7 +4009,7 @@ class CommaClient(private val context: Context) {
      * selection moved on must not publish its results.
      */
     private fun isStillSelectedRoute(routeKey: String): Boolean {
-        val sel = NavStateManager.selectedRoute ?: return false
+        val sel = NavStateManager.commaSelectedRouteForActiveTrip() ?: return false
         if (sel.points.size < 2) return false
         return RouteFeatures.fingerprint(sel.points) == routeKey
     }

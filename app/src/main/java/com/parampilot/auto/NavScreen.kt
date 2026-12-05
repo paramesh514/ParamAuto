@@ -680,7 +680,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     // Addendum 162: on phone guidance the rendered
                     // route is the phone-fetched one (shared layer-2
                     // state), not a straight line to the destination.
-                    val route = NavStateManager.selectedRoute ?: NavStateManager.phoneGuidanceRoute()
+                    val route = NavStateManager.commaSelectedRouteForActiveTrip() ?: NavStateManager.phoneGuidanceRoute()
                     val speedMs = if (NavStateManager.speedMs > 0.0) NavStateManager.speedMs else (latest?.speedMs ?: 0.0)
                     val speedLimitMph = if (NavStateManager.speedLimitMph > 0) NavStateManager.speedLimitMph else (latest?.let { (it.speedLimit.limitMs * MS_TO_MPH).roundToInt() } ?: 0)
                     val power = NavStateManager.latestPower ?: latest?.power
@@ -815,7 +815,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     private fun maybeStartAutoDriveSimulation() {
         if (!autoDriveEnabled || SimulationEngine.isSimulating) return
         val dest = NavStateManager.activeDestination ?: return
-        SimulationEngine.start(NavStateManager.selectedRoute?.points, dest)
+        SimulationEngine.start(NavStateManager.commaSelectedRouteForActiveTrip()?.points, dest)
     }
 
     /**
@@ -1194,7 +1194,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val dest = NavStateManager.activeDestination
         // Addendum 162: phone guidance shows the phone route's
         // progress/ETA on the car screen too (same shared state).
-        val route = NavStateManager.selectedRoute ?: NavStateManager.phoneGuidanceRoute()
+        val route = NavStateManager.commaSelectedRouteForActiveTrip() ?: NavStateManager.phoneGuidanceRoute()
         val nav = pkt?.nav ?: NavManeuver()
 
         val mapActionStrip = buildMapActionStrip()

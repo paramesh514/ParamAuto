@@ -1000,7 +1000,12 @@ object NavStateManager {
             currentGps = pkt.gps
             updateSpeedLimitFromRoute(pkt.gps.latitude, pkt.gps.longitude)
         }
-        if (pkt.destination != null && !navClearedByUser &&
+        // Destination adoption/confirmation only from a FOUND
+        // comma's packet (agy round-4 F5): the power-fallback
+        // path republishes the last packet while disconnected —
+        // its destination is pre-disconnect data and must not
+        // re-adopt a stale trip over a newer local one.
+        if (pkt.destination != null && found && !navClearedByUser &&
             (activeDestination?.isSameAs(pkt.destination) != true)) {
             activeDestination = pkt.destination
             // A destination the app accepts supersedes any end state.
@@ -1010,7 +1015,7 @@ object NavStateManager {
         // is a snapshot confirmation (the SG packet is built from
         // the same status payload) — it marks the destination
         // confirmed and breaks any bare-empty run.
-        if (pkt.destination != null && !navClearedByUser &&
+        if (pkt.destination != null && found && !navClearedByUser &&
             activeDestination?.isSameAs(pkt.destination) == true) {
             noteDestinationConfirmedBySnapshot()
         }

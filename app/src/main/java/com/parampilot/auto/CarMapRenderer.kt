@@ -1820,7 +1820,7 @@ class CarMapRenderer {
         canvasRotation: Float = 0f,
         alternatesOnly: Boolean = false
     ) {
-        val allRoutes = NavStateManager.activeRoutes
+        val allRoutes = NavStateManager.commaRoutesForActiveTrip()
         val selectedId = NavStateManager.selectedRouteId
         // Draw alternative routes first (in de-emphasized slate),
         // each with its time/distance label (Addendum 153, C3 —

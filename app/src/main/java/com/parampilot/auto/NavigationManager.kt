@@ -1986,7 +1986,14 @@ class NavigationManager {
         applySnapshotGuidance(json)
 
         if (NavStateManager.activeDestination != null && !NavStateManager.navClearedByUser) {
-            applySnapshotRoutes(parsed)
+            // agy round-4 F2: routes are published (and the owner
+            // stamped) only for a snapshot carrying a LIVE
+            // destination — an ended or destination-less snapshot
+            // must not stamp its geometry onto an unrelated
+            // active trip.
+            if (hasValidDest && !navEnded) {
+                applySnapshotRoutes(parsed)
+            }
         } else {
             // Navigation not active: never set routes
             if (NavStateManager.activeRoutes.isNotEmpty()) {
