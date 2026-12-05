@@ -70,15 +70,29 @@ class GalaxyWebActivity : Activity() {
             context.startActivity(intent)
         }
 
-        /** Galaxy base URL: the discovered comma on :8082, else the hotspot gateway. */
+        /**
+         * Galaxy base URL for an implicit open (Addendum 181):
+         * the comma's current local address when the live
+         * endpoint is one, else the hotspot gateway. The active
+         * transport's endpoint is NOT a page address — on
+         * Bluetooth it is the bridge's 127.0.0.1 pseudo-address
+         * and on Cloud the tunnel URL; the pre-fix build loaded
+         * both into the WebView verbatim. Explicit opens (the
+         * hub's per-transport buttons) always pass their URL.
+         */
         fun galaxyBaseUrl(): String {
-            val ip = NavStateManager.commaIp?.trim().orEmpty()
-            return when {
-                ip.isEmpty() -> "http://172.31.254.1:8082/"
-                ip.startsWith("http://") || ip.startsWith("https://") ->
-                    if (ip.endsWith("/")) ip else "$ip/"
-                else -> "http://$ip:8082/"
+            // Only a PROVEN address (agy round-3 F3): the live
+            // endpoint is the LAN address of a found comma.
+            // Anything else — a persisted home address on the
+            // Bluetooth/Cloud transports — falls back to the
+            // hotspot gateway instead of shadowing it.
+            val ip = NavStateManager.commaIp?.takeIf {
+                NavStateManager.activeTransport ==
+                    NavStateManager.TransportType.IP &&
+                    NavStateManager.commaFound &&
+                    GalaxyLinks.isLanIpv4(it)
             }
+            return GalaxyLinks.shellUrl(ip)
         }
     }
 
@@ -190,7 +204,48 @@ class GalaxyWebActivity : Activity() {
                 }
             }
         }
+        plantCloudSessionCookie(baseUrl)
         webView.loadUrl(baseUrl)
+    }
+
+    /**
+     * Addendum 181: the Galaxy Cloud tunnel is gated by the
+     * paired App Key — the `galaxy_session` cookie the API side
+     * already sends on every request (GalaxyCloudSession). The
+     * WebView never received it, so a Cloud open landed on the
+     * tunnel's password prompt even though the app is paired.
+     * Plant the cookie for the tunnel host before the page loads;
+     * with no App Key paired there is nothing to plant and the
+     * prompt is the honest outcome.
+     */
+    private fun plantCloudSessionCookie(url: String) {
+        // Exact tunnel host + HTTPS only (agy review of Addendum
+        // 181): a suffix match would hand the App Key to a
+        // lookalike host ("evilfirestar.link") if one were ever
+        // entered as the Cloud URL, and the key must never travel
+        // over plain HTTP.
+        val uri = try {
+            android.net.Uri.parse(url)
+        } catch (e: Exception) {
+            return
+        }
+        if (uri.scheme?.lowercase() != "https") return
+        val host = uri.host?.lowercase() ?: return
+        if (host != "firestar.link" && !host.endsWith(".firestar.link")) return
+        try {
+            GalaxyCloudSession.init(this)
+            val token = GalaxyCloudSession.currentToken()
+                ?.takeIf { it.isNotBlank() } ?: return
+            val cookies = CookieManager.getInstance()
+            cookies.setAcceptCookie(true)
+            cookies.setCookie(
+                url,
+                "${GalaxyCloudSession.COOKIE_NAME}=$token; path=/; Secure"
+            )
+            cookies.flush()
+        } catch (e: Exception) {
+            Log.w(TAG, "cloud session cookie plant failed: ${e.message}")
+        }
     }
 
     // ---------------------------------------------------------------------

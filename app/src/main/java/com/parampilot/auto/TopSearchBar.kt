@@ -506,14 +506,20 @@ class TopSearchBar(
         // 3. From your comma — the device's own favorites, then recents.
         // Rows carry real coordinates, so a tap flows through the normal
         // device-confirmed send like any other destination.
+        // ONE star per row (Param, 2026-12-05): the trailing star is
+        // the only star — filled yellow when the place is bookmarked
+        // (a comma favorite), outline when it is not. Favorites used
+        // to also carry a filled star as their leading icon, which
+        // read as two competing stars; the leading icon is the pin
+        // for every row here now.
         if (commaPlaces.isNotEmpty()) {
             resultsList.addView(createSectionHeader("From your comma", textMuted))
             for (dest in commaFavorites) {
                 resultsList.addView(
                     createDestinationRow(
                         dest = dest,
-                        kind = PlaceVectorIconView.IconKind.STAR_FILLED,
-                        isStarred = false,
+                        kind = PlaceVectorIconView.IconKind.PIN,
+                        isStarred = true,
                         isNight = isNight,
                         textPrimary = textPrimary,
                         textMuted = textMuted,
@@ -527,7 +533,7 @@ class TopSearchBar(
                     createDestinationRow(
                         dest = dest,
                         kind = PlaceVectorIconView.IconKind.PIN,
-                        isStarred = false,
+                        isStarred = CommaPlaces.isFavorite(commaFavorites, dest),
                         isNight = isNight,
                         textPrimary = textPrimary,
                         textMuted = textMuted,

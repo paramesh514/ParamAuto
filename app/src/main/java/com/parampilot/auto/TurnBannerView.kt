@@ -382,7 +382,7 @@ class TurnBannerView(
         if (::queuedRow.isInitialized) {
             queuedRow.visibility = if (queuedShownFor != null) View.VISIBLE else View.GONE
         }
-        val route = NavStateManager.selectedRoute ?: NavStateManager.activeRoutes.firstOrNull()
+        val route = NavStateManager.commaSelectedRouteForActiveTrip()
         val car = NavStateManager.currentGps
         // One maneuver logic on every display (Param, 2026-11-03): the
         // phone banner reads the same effective maneuver the Android
@@ -414,7 +414,7 @@ class TurnBannerView(
         } else if (dest != null) {
             root.visibility = View.VISIBLE
             icon.setManeuver("straight", "")
-            val chosenRoute = NavStateManager.selectedRoute ?: NavStateManager.activeRoutes.firstOrNull()
+            val chosenRoute = NavStateManager.commaSelectedRouteForActiveTrip()
             val dMeters = if (chosenRoute != null && chosenRoute.distanceMiles > 0.0) {
                 chosenRoute.distanceMiles * Units.METERS_PER_MILE
             } else {

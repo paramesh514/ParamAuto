@@ -27,7 +27,7 @@ class RoutesScreen(
 ) : Screen(carContext) {
 
     override fun onGetTemplate(): Template {
-        val routes = NavStateManager.activeRoutes
+        val routes = NavStateManager.commaRoutesForActiveTrip()
         val selectedId = NavStateManager.selectedRouteId
         val listBuilder = ItemList.Builder()
         if (routes.isEmpty()) {

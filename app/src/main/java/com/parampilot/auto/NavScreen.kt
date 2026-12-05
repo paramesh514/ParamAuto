@@ -680,7 +680,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     // Addendum 162: on phone guidance the rendered
                     // route is the phone-fetched one (shared layer-2
                     // state), not a straight line to the destination.
-                    val route = NavStateManager.selectedRoute ?: NavStateManager.phoneGuidanceRoute()
+                    val route = NavStateManager.commaSelectedRouteForActiveTrip() ?: NavStateManager.phoneGuidanceRoute()
                     val speedMs = if (NavStateManager.speedMs > 0.0) NavStateManager.speedMs else (latest?.speedMs ?: 0.0)
                     val speedLimitMph = if (NavStateManager.speedLimitMph > 0) NavStateManager.speedLimitMph else (latest?.let { (it.speedLimit.limitMs * MS_TO_MPH).roundToInt() } ?: 0)
                     val power = NavStateManager.latestPower ?: latest?.power
@@ -815,7 +815,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     private fun maybeStartAutoDriveSimulation() {
         if (!autoDriveEnabled || SimulationEngine.isSimulating) return
         val dest = NavStateManager.activeDestination ?: return
-        SimulationEngine.start(NavStateManager.selectedRoute?.points, dest)
+        SimulationEngine.start(NavStateManager.commaSelectedRouteForActiveTrip()?.points, dest)
     }
 
     /**
@@ -944,9 +944,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             teardownNavigationUi()
             return
         }
+        val queuedStop = NavStateManager.isActiveDestinationQueued()
         if (EndRouteFlow.decide(
                 commaConnected = client.commaFound,
-                isQueued = NavStateManager.isActiveDestinationQueued(),
+                isQueued = queuedStop,
                 bleConnected = NavStateManager.isBleConnected,
                 snapshotConfirmed = NavStateManager.destinationSnapshotConfirmed,
                 isStuck = NavStateManager.endRouteState ==
@@ -957,6 +958,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             // local navigation — ending it is a local teardown,
             // never a comma error.
             teardownNavigationUi()
+            // Arm the reconnect STUCK check (agy round-7 F1)
+            // when the comma may still hold this trip.
+            if (!queuedStop) NavStateManager.noteLocalEndAwaitingReconnect()
             return
         }
         // Device-confirmed End Route (Feature 3): the comma's clear runs
@@ -1194,7 +1198,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val dest = NavStateManager.activeDestination
         // Addendum 162: phone guidance shows the phone route's
         // progress/ETA on the car screen too (same shared state).
-        val route = NavStateManager.selectedRoute ?: NavStateManager.phoneGuidanceRoute()
+        val route = NavStateManager.commaSelectedRouteForActiveTrip() ?: NavStateManager.phoneGuidanceRoute()
         val nav = pkt?.nav ?: NavManeuver()
 
         val mapActionStrip = buildMapActionStrip()
@@ -1316,7 +1320,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // actions, so while alternates exist, Alt + Routes take
         // the Bookmark action's slot (Bookmark returns when the
         // comma offers a single route again).
-        val altRoutes = NavStateManager.activeRoutes
+        val altRoutes = NavStateManager.commaRoutesForActiveTrip()
         if (altRoutes.size > 1) {
             val nextRoute = RouteChoice.next(altRoutes, NavStateManager.selectedRouteId)
             if (nextRoute != null) {

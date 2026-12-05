@@ -100,14 +100,24 @@ object EndRouteConfidence {
      * even while the destination is still up (the clear is in flight
      * and the route is still live); the terminal states never show
      * over a live destination — a new trip always wins over a stale
-     * end card.
+     * end card. STUCK additionally needs a live comma connection
+     * (Param, 2026-12-05): with no comma connected, "Comma still
+     * navigating — tap to retry" is misleading (there is nothing to
+     * retry over), so the card hides; the state itself is kept and
+     * the card returns if the comma reconnects still navigating.
      */
-    fun isVisible(state: State, hasActiveDestination: Boolean, endedAtMs: Long, nowMs: Long): Boolean =
+    fun isVisible(
+        state: State,
+        hasActiveDestination: Boolean,
+        endedAtMs: Long,
+        nowMs: Long,
+        commaConnected: Boolean = true
+    ): Boolean =
         when (state) {
             State.IDLE -> false
             State.ENDING -> true
             State.ENDED -> !hasActiveDestination && nowMs - endedAtMs in 0 until ENDED_SHOW_MS
-            State.STUCK -> !hasActiveDestination
+            State.STUCK -> !hasActiveDestination && commaConnected
         }
 
     /** Header title line for the state; null when the header shows normal navigation. */

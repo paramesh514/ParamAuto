@@ -1590,18 +1590,55 @@ class SettingsDialogs(private val activity: Activity) {
     }
 
 
-    /** Opens the Galaxy web UI (companion-style WebView transport). */
-    private fun openGalaxyWeb() {
-        GalaxyWebActivity.start(activity, BleBridgeClient.hasPairingKey(activity))
+    /**
+     * Opens the Galaxy web UI over Bluetooth (companion-style
+     * WebView transport). Addendum 181: the page shell is loaded
+     * from the comma's CURRENT local address — never from the
+     * active transport's endpoint (on Bluetooth that endpoint is
+     * the bridge's 127.0.0.1 pseudo-address, the phone's own
+     * loopback, where nothing listens). Only the page's API
+     * traffic rides the BLE bridge after load.
+     */
+    private fun openGalaxyWeb(client: CommaClient?) {
+        // verifiedLocalIp() only (agy round-3 F3): a stale
+        // home-LAN address — persisted endpoint or previously
+        // learned — must not shadow the hotspot gateway when the
+        // phone is on the comma's hotspot, which is the usual
+        // Bluetooth case. Only a transport-proven address opens
+        // the shell directly; otherwise the gateway answers.
+        val shell = GalaxyLinks.shellUrl(client?.verifiedLocalIp())
+        GalaxyWebActivity.start(
+            activity, BleBridgeClient.hasPairingKey(activity), shell
+        )
     }
 
     /** Galaxy at the comma's LAN address, no Bluetooth bridge (Addendum 119). */
     private fun openGalaxyLocal(client: CommaClient?) {
-        val ip = client?.getUserLocalIp()
-            ?: client?.getLastScannedIp()
-            ?: client?.getSavedIp()?.takeIf { !it.contains("galaxy.firestar.link") }
-            ?: NavStateManager.commaIp?.takeIf { !it.startsWith("http") }
-        if (ip.isNullOrBlank()) {
+        // Addendum 181: the URL is constructed from the comma's
+        // CURRENT IP (the transport layer's live Local address
+        // first) — the pre-fix order preferred a manually saved
+        // IP, which DHCP churn made a dead address. Every
+        // candidate is validated through GalaxyLinks (agy review:
+        // a saved string carrying a scheme, port or loopback must
+        // never reach the URL builder), and in MODE_LOCAL — where
+        // background beats don't run to prove the transport
+        // address — the user's own entered IP goes first.
+        val manualFirst = client?.getConnectionMode() == CommaClient.MODE_LOCAL
+        val candidates = if (manualFirst) {
+            listOf(
+                client?.getUserLocalIp(), client?.currentLocalIp(),
+                client?.getLastScannedIp(), client?.getSavedIp(),
+                NavStateManager.commaIp
+            )
+        } else {
+            listOf(
+                client?.currentLocalIp(), client?.getUserLocalIp(),
+                client?.getLastScannedIp(), client?.getSavedIp(),
+                NavStateManager.commaIp
+            )
+        }
+        val url = candidates.firstNotNullOfOrNull { GalaxyLinks.localUrl(it) }
+        if (url == null) {
             Toast.makeText(
                 activity,
                 "No local address known yet — join the comma's Wi-Fi or hotspot once",
@@ -1609,7 +1646,7 @@ class SettingsDialogs(private val activity: Activity) {
             ).show()
             return
         }
-        GalaxyWebActivity.start(activity, false, "http://$ip:8082/")
+        GalaxyWebActivity.start(activity, false, url)
     }
 
     /** Galaxy through the cloud link, no Bluetooth bridge (Addendum 119). */
@@ -1982,7 +2019,7 @@ class SettingsDialogs(private val activity: Activity) {
                     pal = pal
                 ) {
                     dialog.dismiss()
-                    openGalaxyWeb()
+                    openGalaxyWeb(client)
                 }
             )
             openCard.addView(createDivider(pal))
@@ -2304,7 +2341,7 @@ class SettingsDialogs(private val activity: Activity) {
         if (!embedded) {
             val webBtn = createTonalButton("Open Galaxy web console", pal) {
                 dismiss()
-                openGalaxyWeb()
+                openGalaxyWeb(client)
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     setMargins(0, dp(12), 0, 0)

@@ -111,6 +111,11 @@ class CommaClient(private val context: Context) {
     private val simListener = SimulationEngine.SimListener { packet ->
         if (SimulationEngine.isSimulating) {
             commaFound = true
+            // Simulation feeds shared state exactly like a live
+            // comma packet, on the producer side (agy round-7
+            // F2/F3): freshness, found state and destination
+            // adoption all run here, before dispatch.
+            NavStateManager.updateTelemetry(packet, commaIp, found = true, isCloud = false)
             mainHandler.post {
                 for (l in packetListeners) {
                     try { l.onPacket(packet) } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
@@ -1003,7 +1008,7 @@ class CommaClient(private val context: Context) {
             NavStateManager.routeLimitSeries = null
             lastRouteLimitKey = null
         } else {
-            val route = NavStateManager.selectedRoute ?: NavStateManager.activeRoutes.firstOrNull()
+            val route = NavStateManager.commaSelectedRouteForActiveTrip()
             if (route != null) {
                 maybeFetchRouteLimits(route)
             }
@@ -1020,7 +1025,7 @@ class CommaClient(private val context: Context) {
             NavStateManager.routeSignals = emptyList()
             lastSignalKey = null
         } else {
-            val route = NavStateManager.selectedRoute ?: NavStateManager.activeRoutes.firstOrNull()
+            val route = NavStateManager.commaSelectedRouteForActiveTrip()
             if (route != null) {
                 maybeFetchRouteFeatures(route)
             }
@@ -1036,7 +1041,7 @@ class CommaClient(private val context: Context) {
             NavStateManager.routeStops = emptyList()
             lastStopKey = null
         } else {
-            val route = NavStateManager.selectedRoute ?: NavStateManager.activeRoutes.firstOrNull()
+            val route = NavStateManager.commaSelectedRouteForActiveTrip()
             if (route != null) {
                 maybeFetchRouteFeatures(route)
             }
@@ -1288,6 +1293,16 @@ class CommaClient(private val context: Context) {
         // so a cold start with no comma connection showed no
         // favorites, no Home, no Work). The first snapshot of this
         // run replaces them; these are only the starting values.
+        // Addendum 180: restore a parked name conflict so the
+        // chooser can re-appear after a restart — but only while
+        // its op is still queued (agy F4): an orphaned conflict
+        // restored unconditionally would prompt for a choice that
+        // can no longer change anything.
+        if (NavStateManager.pendingPlaceConflict == null) {
+            NavStateManager.pendingPlaceConflict =
+                PendingPlaces.loadNameConflict(context)
+        }
+        PendingPlaces.clearConflictIfOrphaned(context)
         if (NavStateManager.commaSnapshotFavorites.isEmpty() &&
             NavStateManager.commaRecents.isEmpty()
         ) {
@@ -1851,7 +1866,22 @@ class CommaClient(private val context: Context) {
             val base = (cur ?: TelemetryPacket()).copy(
                 power = power,
                 gps = liveGps,
-                speedMs = liveSpeed
+                speedMs = liveSpeed,
+                // agy round-3 F4: the fallback republishes the last
+                // packet while DISCONNECTED — its maneuver is
+                // pre-disconnect data and must not pose as live
+                // comma guidance (it kept commaIsGuiding true
+                // forever through the freshness stamp).
+                nav = NavManeuver(valid = false),
+                // agy round-4 F5: its destination is equally
+                // pre-disconnect — carrying it would re-adopt the
+                // old trip over a destination the user picked
+                // while offline.
+                destination = null,
+                // agy round-6 F2: origin bound at dispatch — a
+                // fallback packet stays non-live even if the
+                // connection flag flips before delivery.
+                fromLiveComma = false
             )
             NavStateManager.updateTelemetry(base, commaIp, false, isGalaxyCloud)
             mainHandler.post {
@@ -2029,6 +2059,66 @@ class CommaClient(private val context: Context) {
      * and failover paths that write [lastLocalAccessIp].
      */
     fun getLearnedLocalIp(): String? = lastLocalAccessIp
+
+    /**
+     * The comma's CURRENT local IP (Addendum 181): the address
+     * the transport layer's Local path is beating on right now,
+     * else the address last learned from the comma itself, else
+     * the live endpoint when it is a LAN address. Saved/manual
+     * addresses are deliberately NOT consulted here — they go
+     * stale every time DHCP moves the comma, which is what broke
+     * "Galaxy over Local network".
+     */
+    fun currentLocalIp(): String? {
+        // The transport table's Local address is a persisted
+        // PROBE TARGET, not proof of reachability (agy review of
+        // Addendum 181): it survives restarts and failed beats,
+        // so it is trusted only while the Local path is actually
+        // healthy. Otherwise the live endpoint (when it is a LAN
+        // address) and the address learned from the comma itself
+        // outrank it.
+        val table = transportSnapshot()
+        val localHealthy = TransportHealth.Path.LOCAL in
+            TransportHealth.healthyPaths(table, System.currentTimeMillis())
+        if (localHealthy) {
+            table.local.localIp?.takeIf { GalaxyLinks.isLanIpv4(it) }
+                ?.let { return it }
+        }
+        return NavStateManager.commaIp?.takeIf { GalaxyLinks.isLanIpv4(it) }
+            ?: lastLocalAccessIp?.takeIf { GalaxyLinks.isLanIpv4(it) }
+    }
+
+    /**
+     * The STRICT local address for the Bluetooth Galaxy shell
+     * (agy round-3 F3): only an address the transport layer has
+     * PROVEN — the Local path is healthy right now, or the live
+     * endpoint itself is the LAN address of a found comma.
+     * [currentLocalIp]'s softer fallbacks (a persisted endpoint,
+     * a previously learned address) can name a home-LAN address
+     * that is unreachable from the car, and returning one would
+     * shadow the hotspot-gateway fallback the shell needs when
+     * the phone rides the comma's hotspot over Bluetooth.
+     */
+    fun verifiedLocalIp(): String? {
+        val table = transportSnapshot()
+        val localHealthy = TransportHealth.Path.LOCAL in
+            TransportHealth.healthyPaths(table, System.currentTimeMillis())
+        if (localHealthy) {
+            table.local.localIp?.takeIf { GalaxyLinks.isLanIpv4(it) }
+                ?.let { return it }
+        }
+        if (NavStateManager.activeTransport == NavStateManager.TransportType.IP &&
+            (NavStateManager.commaFound || commaFound)
+        ) {
+            // agy round-4 F6: the client's own found flag is set
+            // the moment Local connects; NavStateManager's copy
+            // lags until the first poll lands, and the gateway
+            // fallback must not win that brief window at home.
+            return NavStateManager.commaIp?.takeIf { GalaxyLinks.isLanIpv4(it) }
+                ?: commaIp?.takeIf { GalaxyLinks.isLanIpv4(it) }
+        }
+        return null
+    }
 
     /**
      * Learns the comma's current LAN address while the BLE bridge is
@@ -2333,8 +2423,19 @@ class CommaClient(private val context: Context) {
         val baseUrl = SgGalaxyClient.baseUrlFor(getEffectiveNavigationEndpoint())
         val navManager = NavigationManager()
         var changed = false
+        // agy round-2 F3: the try/finally guarantees EVERY exit —
+        // the ASK_USER halt, the transport-failure halt, an
+        // exception mid-loop — reconciles a possibly orphaned
+        // parked conflict and delivers the change notification
+        // for ops dropped along the way.
+        try {
         for (op in PendingPlaces.loadOps(context)) {
-            val plan = PendingPlaces.decide(op, NavStateManager.commaSnapshotFavorites)
+            // One snapshot per op (agy round-2 F4): decide() and
+            // every branch below read the SAME list, so a
+            // concurrent snapshot update cannot make a branch act
+            // on an entry decide() never saw.
+            val snapshot = NavStateManager.commaSnapshotFavorites
+            val plan = PendingPlaces.decide(op, snapshot)
             when (plan.decision) {
                 PendingPlaces.SyncDecision.CONFIRMED_DROP -> {
                     PendingPlaces.dropOp(context, op)
@@ -2347,6 +2448,71 @@ class CommaClient(private val context: Context) {
                     )
                     PendingPlaces.dropOp(context, op)
                     changed = true
+                }
+                PendingPlaces.SyncDecision.ASK_USER -> {
+                    // Addendum 180: the same place exists on the
+                    // comma under a different name. Park the op and
+                    // let the user choose which name to keep; the
+                    // replay halts here (this op and the rest stay
+                    // queued). agy F2/F5/F6/F9b: the entry is matched
+                    // from THIS pass's snapshot — by the comma id
+                    // decide() targeted, or, when that id is null,
+                    // by location against the op's own coordinates
+                    // (matching a null id could pick the wrong entry
+                    // or none at all). Parking is atomic with the op
+                    // still being queued and carries both sides'
+                    // labels so neither is lost; only a NEWLY parked
+                    // conflict notifies listeners — a parked one
+                    // re-decided on every poll must not spam them.
+                    val entry = if (plan.targetId != null) {
+                        snapshot.firstOrNull { it.commaId == plan.targetId }
+                    } else {
+                        val opPlace = NavDestination(
+                            name = op.name ?: "",
+                            placeName = op.address ?: op.name ?: "",
+                            latitude = op.latitude,
+                            longitude = op.longitude
+                        )
+                        snapshot.firstOrNull {
+                            CommaPlaces.sameLocation(it, opPlace)
+                        }
+                    }
+                    if (entry != null) {
+                        // agy round-2 F1: refresh the parked
+                        // conflict whenever the fresh one differs —
+                        // the comma entry can be renamed or labeled
+                        // while the choice sits parked, and the
+                        // chooser must show (and resolve against)
+                        // current data, not park-time data. An
+                        // unchanged conflict writes nothing and
+                        // notifies nobody (F9b preserved).
+                        val fresh = PendingPlaces.NameConflict(
+                            placeId = op.placeId,
+                            commaId = entry.commaId,
+                            commaName = entry.name,
+                            phoneName = op.name ?: "",
+                            address = entry.placeName,
+                            latitude = entry.latitude,
+                            longitude = entry.longitude,
+                            label = op.label,
+                            commaLabel = entry.commaLabel
+                        )
+                        val parked = PendingPlaces.loadNameConflict(context)
+                        if (parked != fresh) {
+                            val recorded = PendingPlaces
+                                .noteNameConflictIfOpPresent(context, op, fresh)
+                            if (recorded) {
+                                ConnectionJournal.record(
+                                    ConnectionJournal.CAT_HTTP,
+                                    "Saved-place name conflict parked: comma " +
+                                        "\"${entry.name}\" vs phone \"${op.name}\" " +
+                                        "— waiting for the user to choose"
+                                )
+                                changed = true
+                            }
+                        }
+                    }
+                    return
                 }
                 PendingPlaces.SyncDecision.POST_SAVE,
                 PendingPlaces.SyncDecision.POST_REMOVE,
@@ -2366,7 +2532,7 @@ class CommaClient(private val context: Context) {
                         PendingPlaces.SyncDecision.POST_REMOVE ->
                             navManager.removeCommaFavoriteSg(
                                 baseUrl,
-                                NavStateManager.commaSnapshotFavorites
+                                snapshot
                                     .firstOrNull { it.commaId == op.placeId }
                                     ?: NavDestination(
                                         name = op.name ?: "",
@@ -2391,7 +2557,6 @@ class CommaClient(private val context: Context) {
                         // The comma never answered: stop here and
                         // keep this op and everything after it.
                         PendingPlaces.noteSyncFailure()
-                        if (changed) NavStateManager.notifyChanged()
                         return
                     } else {
                         val reason = NavigationManager.lastSendError
@@ -2408,7 +2573,12 @@ class CommaClient(private val context: Context) {
             }
         }
         PendingPlaces.noteSyncSuccess()
-        if (changed) NavStateManager.notifyChanged()
+        } finally {
+            // agy F4: ops resolved by any path above can orphan a
+            // parked name conflict — never leave one behind.
+            PendingPlaces.clearConflictIfOrphaned(context)
+            if (changed) NavStateManager.notifyChanged()
+        }
     }
 
     /**
@@ -2766,9 +2936,13 @@ class CommaClient(private val context: Context) {
                 val withPower = pkt.copy(
                     power = NavStateManager.latestPower,
                     gps = liveGps,
-                    speedMs = liveSpeed
+                    speedMs = liveSpeed,
+                    // agy round-6 F2: this packet just arrived
+                    // from the comma — bind that origin now, on
+                    // the poll thread, not at UI delivery time.
+                    fromLiveComma = true
                 )
-                NavStateManager.updateTelemetry(withPower, commaIp, commaFound, isGalaxyCloud)
+                NavStateManager.updateTelemetry(withPower, commaIp, withPower.fromLiveComma, isGalaxyCloud)
                 mainHandler.post {
                     for (l in packetListeners) {
                         try { l.onPacket(withPower) } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
@@ -3386,6 +3560,12 @@ class CommaClient(private val context: Context) {
             }
             if (NavStateManager.activeDestination?.isSameAs(newDest) != true) {
                 NavStateManager.activeDestination = newDest
+                // A destination the app accepts supersedes any
+                // end state (agy round-9 NEW-3): without this,
+                // the telemetry call that follows sees the
+                // destination already set and skips the reset,
+                // leaving a previous trip's end state in place.
+                NavStateManager.noteNewDestination()
                 NavStateManager.notifyChanged()
             }
             // Addendum 155: this snapshot carried the destination —
@@ -3418,13 +3598,13 @@ class CommaClient(private val context: Context) {
 
         if (parsed.routeUnchanged) {
             if (NavStateManager.usePhoneSpeedLimit && NavStateManager.routeLimitSeries == null) {
-                val route = NavStateManager.selectedRoute ?: NavStateManager.activeRoutes.firstOrNull()
+                val route = NavStateManager.commaSelectedRouteForActiveTrip()
                 if (route != null) {
                     maybeFetchRouteLimits(route)
                 }
             }
             if (NavStateManager.usePhoneSignals || NavStateManager.usePhoneStops) {
-                val route = NavStateManager.selectedRoute ?: NavStateManager.activeRoutes.firstOrNull()
+                val route = NavStateManager.commaSelectedRouteForActiveTrip()
                 if (route != null) {
                     maybeFetchRouteFeatures(route)
                 }
@@ -3482,6 +3662,9 @@ class CommaClient(private val context: Context) {
             // navClearedByUser cases already returned above.
             val lastPt = routesList.first().points.last()
             NavStateManager.activeDestination = NavDestination(dName, "Car Destination", lastPt.latitude, lastPt.longitude)
+            // Same supersede rule as the parsed-destination
+            // adoption above (agy round-9 NEW-3).
+            NavStateManager.noteNewDestination()
         }
 
         if (NavStateManager.activeDestination != null) {
@@ -3489,6 +3672,7 @@ class CommaClient(private val context: Context) {
             // this destination — that is a snapshot confirmation too.
             NavStateManager.noteDestinationConfirmedBySnapshot()
             NavStateManager.activeRoutes = routesList
+            NavStateManager.activeRoutesDestination = NavStateManager.activeDestination
             NavStateManager.selectedRouteId = selectedIdx
             sgRoutePublished = true
             NavStateManager.notifyChanged()
@@ -3847,7 +4031,7 @@ class CommaClient(private val context: Context) {
      * selection moved on must not publish its results.
      */
     private fun isStillSelectedRoute(routeKey: String): Boolean {
-        val sel = NavStateManager.selectedRoute ?: return false
+        val sel = NavStateManager.commaSelectedRouteForActiveTrip() ?: return false
         if (sel.points.size < 2) return false
         return RouteFeatures.fingerprint(sel.points) == routeKey
     }

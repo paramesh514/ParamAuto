@@ -1986,7 +1986,14 @@ class NavigationManager {
         applySnapshotGuidance(json)
 
         if (NavStateManager.activeDestination != null && !NavStateManager.navClearedByUser) {
-            applySnapshotRoutes(parsed)
+            // agy round-4 F2: routes are published (and the owner
+            // stamped) only for a snapshot carrying a LIVE
+            // destination — an ended or destination-less snapshot
+            // must not stamp its geometry onto an unrelated
+            // active trip.
+            if (hasValidDest && !navEnded) {
+                applySnapshotRoutes(parsed)
+            }
         } else {
             // Navigation not active: never set routes
             if (NavStateManager.activeRoutes.isNotEmpty()) {
@@ -2078,6 +2085,14 @@ class NavigationManager {
                 // A destination the app accepts supersedes any end state.
                 NavStateManager.noteNewDestination()
             }
+        } else {
+            // The snapshot still carries the destination the
+            // user ended — feed the end-state machine (agy
+            // round-8 F2). The poll-loop telemetry path does
+            // this for its packets; snapshots applied here
+            // (action responses, 409 refreshes) must not skip
+            // it, or the STUCK escalation never arms from them.
+            NavStateManager.noteEndRouteSnapshotStillHasDestination(newDest)
         }
         // Addendum 155: the snapshot carried the destination now
         // displayed — the comma has registered it.
@@ -2203,6 +2218,7 @@ class NavigationManager {
         val routesList = parsed.routes
         if (routesList.isNotEmpty()) {
             NavStateManager.activeRoutes = routesList
+            NavStateManager.activeRoutesDestination = NavStateManager.activeDestination
             // Arrival card totals (Feature 2): remember the comma's
             // selected-route totals for the tracked trip.
             val selRoute = routesList.firstOrNull { it.id == selectedIdx } ?: routesList.firstOrNull()

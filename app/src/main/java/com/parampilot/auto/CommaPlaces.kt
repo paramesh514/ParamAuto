@@ -50,10 +50,55 @@ object CommaPlaces {
                         .takeIf { it == LABEL_HOME || it == LABEL_WORK }
                 )
             )
-            if (out.size >= MAX_PLACES) break
+        }
+        // Cap AFTER dedupe (agy finding F3): capping the raw list
+        // first dropped unique places past the cap and hid stronger
+        // duplicates that arrived later in the array.
+        return dedupe(out).take(MAX_PLACES)
+    }
+
+    /**
+     * Whether two places are the same LOCATION, ignoring names:
+     * both carry coordinates within the [NavDestination.isSameAs]
+     * tolerance. Name-blind on purpose (Addendum 180): the merge
+     * must recognize "the same place under a different name" —
+     * isSameAs would call those different places.
+     */
+    fun sameLocation(a: NavDestination, b: NavDestination): Boolean {
+        if (!a.hasCoordinates || !b.hasCoordinates) return false
+        return kotlin.math.abs(a.latitude - b.latitude) < 0.0003 &&
+            kotlin.math.abs(a.longitude - b.longitude) < 0.0003
+    }
+
+    /**
+     * One entry per location (Addendum 180, Param 2026-12-05:
+     * "Comma and App should use same one. No duplicates"). The
+     * comma's own lists can carry the same place more than once
+     * (saved under two ids, or a labeled Home next to a plain
+     * favorite of the same address); every consumer reads the
+     * deduped list. The survivor is the strongest entry — a
+     * labeled (home/work) one first, then one carrying a comma
+     * id, then the first occurrence — kept at the first
+     * occurrence's position.
+     */
+    fun dedupe(places: List<NavDestination>): List<NavDestination> {
+        if (places.size < 2) return places
+        val out = ArrayList<NavDestination>(places.size)
+        for (place in places) {
+            val idx = out.indexOfFirst { sameLocation(it, place) }
+            if (idx < 0) {
+                out.add(place)
+            } else if (strength(place) > strength(out[idx])) {
+                out[idx] = place
+            }
         }
         return out
     }
+
+    /** Label counts double, carrying a comma id adds one (agy F3). */
+    private fun strength(place: NavDestination): Int =
+        (if (place.commaLabel != null) 2 else 0) +
+            (if (!place.commaId.isNullOrBlank()) 1 else 0)
 
     /** The favorite labeled Home, or null when the comma has none. */
     fun home(favorites: List<NavDestination>): NavDestination? =

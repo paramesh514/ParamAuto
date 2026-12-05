@@ -973,7 +973,11 @@ class CarMapRenderer {
             // arrival / drive-summary card when one is showing, so the
             // trip numbers stay visible too.
             val endState = NavStateManager.endRouteState
-            if (EndRouteConfidence.isVisible(endState, false, NavStateManager.endRouteAtMs, now)) {
+            if (EndRouteConfidence.isVisible(
+                    endState, false, NavStateManager.endRouteAtMs, now,
+                    NavStateManager.isConnected
+                )
+            ) {
                 val arrivalDriven = driveFresh
                 val endTop = when {
                     arrivalFresh -> topBand + (if (arrivalDriven) 118f else 96f) + 8f
@@ -1430,7 +1434,8 @@ class CarMapRenderer {
     private fun drawEndRouteCard(canvas: Canvas, w: Float, top: Float) {
         val state = NavStateManager.endRouteState
         val title = EndRouteConfidence.title(state) ?: return
-        val destName = NavStateManager.endRouteDestName ?: return
+        val destName = NavStateManager.endRouteDestName
+            ?: NavStateManager.clearedDestination?.name ?: return
         val detail = EndRouteConfidence.cardDetail(state) ?: return
         val cardW = 380f
         val cardH = 96f
@@ -1816,7 +1821,7 @@ class CarMapRenderer {
         canvasRotation: Float = 0f,
         alternatesOnly: Boolean = false
     ) {
-        val allRoutes = NavStateManager.activeRoutes
+        val allRoutes = NavStateManager.commaRoutesForActiveTrip()
         val selectedId = NavStateManager.selectedRouteId
         // Draw alternative routes first (in de-emphasized slate),
         // each with its time/distance label (Addendum 153, C3 —

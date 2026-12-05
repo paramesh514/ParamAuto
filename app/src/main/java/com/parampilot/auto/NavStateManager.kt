@@ -68,6 +68,10 @@ object NavStateManager {
         consecutiveEmptyDestinationSnapshots = 0
         navClearedByUser = false
         clearedDestination = null
+        // A fresh selection supersedes any prior end state
+        // (agy round-8 F1) — Android Auto starts trips here,
+        // and they previously bypassed the reset entirely.
+        noteNewDestination()
         // Addendum 162: a phone route fetched for a DIFFERENT
         // destination must never guide a new trip.
         if (phoneRouteDestination?.isSameAs(dest) != true) clearPhoneRoute()
@@ -213,6 +217,41 @@ object NavStateManager {
     @Volatile
     var endAttemptWasStuckRetry: Boolean = false
 
+    /**
+     * A route was ended LOCALLY while the comma was unreachable
+     * (agy round-7 F1): no comma-confirmed end state exists, so
+     * the reconnect STUCK check is armed — if a live packet or
+     * snapshot still carries the cleared destination, the end
+     * demonstrably never happened on the device. Call AFTER
+     * clear() so clearedDestination holds the ended trip.
+     */
+    @Volatile
+    var localEndAwaitingReconnect: Boolean = false
+        private set
+
+    fun noteLocalEndAwaitingReconnect() {
+        localEndAwaitingReconnect = true
+        // Unconditional (agy round-8 F1): clear() has just stored
+        // the trip being ended — a previous trip's end-state
+        // residue (a stale name, an ENDED state that never
+        // reset) must not leak into this trip's STUCK check.
+        // Exception (agy round-9 NEW-1): on a STUCK retry the
+        // cleared record can already be null while the name
+        // lives only in endRouteDestName — overwriting it with
+        // null would disarm the very escalation being armed.
+        val prevState = endRouteState
+        endRouteDestName = clearedDestination?.name
+            ?: endRouteDestName.takeIf {
+                prevState == EndRouteConfidence.State.STUCK
+            }
+        if (endRouteState != EndRouteConfidence.State.IDLE) {
+            endRouteState = EndRouteConfidence.State.IDLE
+            endRouteAtMs = 0L
+            endAttemptWasStuckRetry = false
+            notifyChanged()
+        }
+    }
+
     /** The user tapped End Route; the clear action is in flight. */
     fun noteEndRouteStarted(destName: String?) {
         endAttemptWasStuckRetry =
@@ -248,6 +287,9 @@ object NavStateManager {
      * STUCK when the device finally lets go). No-op in any other state.
      */
     fun noteEndRouteSnapshotConfirmed() {
+        // A destination-less snapshot resolves an armed local
+        // end too: the device let the destination go.
+        localEndAwaitingReconnect = false
         val next = EndRouteConfidence.onSnapshotNoDestination(endRouteState)
         if (next != endRouteState) {
             endRouteState = next
@@ -266,6 +308,23 @@ object NavStateManager {
         val matches = candidate != null &&
             (clearedDestination?.isSameAs(candidate) == true || candidate.name == endRouteDestName)
         if (!matches) return
+        // Armed by a LOCAL (disconnected) end (agy round-7 F1):
+        // there is no ENDED state to escalate from — the comma
+        // still holding the destination after reconnect IS the
+        // stuck proof, so go straight to STUCK.
+        if (localEndAwaitingReconnect &&
+            endRouteState == EndRouteConfidence.State.IDLE &&
+            candidate != null
+        ) {
+            localEndAwaitingReconnect = false
+            endRouteState = EndRouteConfidence.State.STUCK
+            if (endRouteDestName == null) {
+                endRouteDestName = clearedDestination?.name ?: candidate.name
+            }
+            endRouteAtMs = System.currentTimeMillis()
+            notifyChanged()
+            return
+        }
         val next = EndRouteConfidence.onSnapshotStillHasDestination(
             endRouteState, endRouteAtMs, System.currentTimeMillis()
         )
@@ -277,12 +336,15 @@ object NavStateManager {
 
     /** A destination the app accepts supersedes any end state. */
     fun noteNewDestination() {
-        if (endRouteState != EndRouteConfidence.State.IDLE) {
-            endRouteState = EndRouteConfidence.onNewDestination()
-            endRouteDestName = null
-            endRouteAtMs = 0L
-            endAttemptWasStuckRetry = false
-        }
+        // Unconditional (agy round-8 F1): any residue from a
+        // previous trip's end — state, name, timestamp, an armed
+        // local-end check — dies with the new destination,
+        // whatever state the machine happened to be left in.
+        localEndAwaitingReconnect = false
+        endRouteState = EndRouteConfidence.onNewDestination()
+        endRouteDestName = null
+        endRouteAtMs = 0L
+        endAttemptWasStuckRetry = false
     }
 
     fun markTripStarted(dest: NavDestination) {
@@ -409,6 +471,15 @@ object NavStateManager {
     @Volatile
     var activeRoutes: List<RouteOption> = emptyList()
 
+    /** Which destination [activeRoutes] belongs to (agy round-3
+     *  F1): routes are published per destination, and nothing
+     *  cleared the set when the destination changed — a previous
+     *  trip's routes could guide the next one. Set at every
+     *  publish site; consumers read routes through
+     *  [commaRoutesForActiveTrip], never the raw set. */
+    @Volatile
+    var activeRoutesDestination: NavDestination? = null
+
     @Volatile
     var selectedRouteId: Int = 0
 
@@ -462,6 +533,12 @@ object NavStateManager {
      *  itself whenever the outbox changes. */
     @Volatile
     var pendingPlaceOps: List<PendingPlaces.Op> = emptyList()
+
+    /** A parked place-name conflict awaiting the user's choice
+     *  (Addendum 180); mirrored from [PendingPlaces] storage so
+     *  the UI can observe it without a storage read. */
+    @Volatile
+    var pendingPlaceConflict: PendingPlaces.NameConflict? = null
 
     /**
      * The comma's favorite destinations as the user sees them
@@ -531,22 +608,31 @@ object NavStateManager {
 
     /**
      * The phone route when phone guidance is the navigator right
-     * now (destination queued, comma not guiding fresh, route
-     * fetched for the active destination) — the route the guidance
-     * derivation and both route displays should use; null in every
-     * other state (see [PhoneGuidance.effectiveRoute]).
+     * now (comma not guiding fresh — destination queued, or
+     * accepted but not guiding, Addendum 182 — and the route was
+     * fetched for the active destination) — the route the
+     * guidance derivation and both route displays should use;
+     * null in every other state (see [PhoneGuidance.effectiveRoute]).
      */
-    fun phoneGuidanceRoute(): RouteOption? = PhoneGuidance.effectiveRoute(
-        phoneRoute = phoneRoute,
-        phoneRouteDestination = phoneRouteDestination,
-        activeDestination = activeDestination,
-        queued = activeDestination?.let { queuedDestination?.isSameAs(it) } == true,
-        commaGuiding = PhoneGuidance.commaIsGuiding(
-            lastPacketReceivedAtMs,
-            latestPacket?.nav?.valid == true,
-            System.currentTimeMillis()
+    fun phoneGuidanceRoute(): RouteOption? {
+        // The comma's own routes outrank the phone route (agy
+        // review of Addendum 182): while the snapshot carries
+        // routes FOR THE ACTIVE TRIP, every surface derives from
+        // them — the phone route only fills the state where the
+        // comma supplied none. This matches the phone map's own
+        // route choice in MainActivity's nav-state listener.
+        if (commaRoutesForActiveTrip().isNotEmpty()) return null
+        return PhoneGuidance.effectiveRoute(
+            phoneRoute = phoneRoute,
+            phoneRouteDestination = phoneRouteDestination,
+            activeDestination = activeDestination,
+            commaGuiding = PhoneGuidance.commaIsGuiding(
+                lastPacketReceivedAtMs,
+                latestPacket?.nav?.valid == true,
+                System.currentTimeMillis()
+            )
         )
-    )
+    }
 
     /** Most recent drive from /api/drives/stats (Feature 13); null until polled. */
     @Volatile
@@ -887,6 +973,31 @@ object NavStateManager {
     val selectedRoute: RouteOption?
         get() = activeRoutes.firstOrNull { it.id == selectedRouteId } ?: activeRoutes.firstOrNull()
 
+    /**
+     * The comma's routes FOR THE ACTIVE TRIP (agy round-3 F1):
+     * empty while the active destination is queued (the comma has
+     * accepted nothing, so any routes present belong to an
+     * earlier trip) and empty when the routes' owner is a
+     * different destination. Every guidance, map and ETA consumer
+     * reads comma routes through here, so a stale route set can
+     * never draw or guide the wrong trip.
+     */
+    fun commaRoutesForActiveTrip(): List<RouteOption> {
+        val routes = activeRoutes
+        if (routes.isEmpty()) return emptyList()
+        val dest = activeDestination ?: return emptyList()
+        if (isActiveDestinationQueued()) return emptyList()
+        val owner = activeRoutesDestination ?: return emptyList()
+        return if (owner.isSameAs(dest)) routes else emptyList()
+    }
+
+    /** [selectedRoute] restricted to the active trip. */
+    fun commaSelectedRouteForActiveTrip(): RouteOption? {
+        val routes = commaRoutesForActiveTrip()
+        if (routes.isEmpty()) return null
+        return routes.firstOrNull { it.id == selectedRouteId } ?: routes.firstOrNull()
+    }
+
     private val listeners = mutableListOf<() -> Unit>()
 
     fun addListener(l: () -> Unit) {
@@ -932,7 +1043,14 @@ object NavStateManager {
         val prevControls = controlsActive
         val prevLateral = lateralControlActive
         latestPacket = pkt
-        lastPacketReceivedAtMs = System.currentTimeMillis()
+        // Only a packet from a FOUND comma is fresh telemetry
+        // (agy round-3 F4): the power-fallback path republishes
+        // the last packet while disconnected, and stamping it
+        // fresh kept commaIsGuiding true forever, defeating
+        // every freshness gate downstream.
+        if (found) {
+            lastPacketReceivedAtMs = System.currentTimeMillis()
+        }
         pkt.plotsLive?.let { latestPlots = it }
         controlsActive = pkt.cruiseActive || pkt.plotsLive?.controlsActive == true
         lateralControlActive = pkt.lateralControlActive || pkt.plotsLive?.lateralControlActive == true
@@ -944,7 +1062,12 @@ object NavStateManager {
             currentGps = pkt.gps
             updateSpeedLimitFromRoute(pkt.gps.latitude, pkt.gps.longitude)
         }
-        if (pkt.destination != null && !navClearedByUser &&
+        // Destination adoption/confirmation only from a FOUND
+        // comma's packet (agy round-4 F5): the power-fallback
+        // path republishes the last packet while disconnected —
+        // its destination is pre-disconnect data and must not
+        // re-adopt a stale trip over a newer local one.
+        if (pkt.destination != null && found && !navClearedByUser &&
             (activeDestination?.isSameAs(pkt.destination) != true)) {
             activeDestination = pkt.destination
             // A destination the app accepts supersedes any end state.
@@ -954,7 +1077,7 @@ object NavStateManager {
         // is a snapshot confirmation (the SG packet is built from
         // the same status payload) — it marks the destination
         // confirmed and breaks any bare-empty run.
-        if (pkt.destination != null && !navClearedByUser &&
+        if (pkt.destination != null && found && !navClearedByUser &&
             activeDestination?.isSameAs(pkt.destination) == true) {
             noteDestinationConfirmedBySnapshot()
         }
@@ -963,7 +1086,7 @@ object NavStateManager {
         // the clear didn't stick, and the header must say so. Adoption
         // above is already blocked by navClearedByUser, so a live
         // destination here can only be the ended one coming back.
-        if (pkt.destination != null && navClearedByUser) {
+        if (pkt.destination != null && found && navClearedByUser) {
             noteEndRouteSnapshotStillHasDestination(pkt.destination)
         }
         // Drive summary (Day 3): feed real comma fixes while a route is
@@ -1100,12 +1223,16 @@ object NavStateManager {
         if (activeDestination != null) {
             clearedDestination = activeDestination
         }
+        // A fresh clear supersedes any armed local-end check;
+        // the LOCAL end paths re-arm after calling clear().
+        localEndAwaitingReconnect = false
         destinationSelectedAtMs = 0L
         destinationSnapshotConfirmed = false
         consecutiveEmptyDestinationSnapshots = 0
         navClearedByUser = true
         activeDestination = null
         activeRoutes = emptyList()
+        activeRoutesDestination = null
         clearPhoneRoute()
         selectedRouteId = 0
         activeTurnCue = null
@@ -1243,15 +1370,25 @@ object NavStateManager {
         }
         val dest = activeDestination ?: (if (!navClearedByUser) (pkt?.destination ?: latestPacket?.destination) else null)
         val car = currentGps ?: pkt?.gps ?: latestPacket?.gps
-        // Addendum 162: while phone guidance is the navigator, the
-        // phone-fetched route outranks any stale comma geometry;
-        // phoneGuidanceRoute() is null whenever the comma guides.
-        val chosenRoute = phoneGuidanceRoute() ?: selectedRoute ?: activeRoutes.firstOrNull()
+        // Route precedence (agy review of Addendum 182): the
+        // comma's routes for this trip first — they are what the
+        // map draws — and the phone-fetched route only when the
+        // comma supplied none for it.
+        val chosenRoute = commaSelectedRouteForActiveTrip() ?: phoneGuidanceRoute()
 
         // 1. The comma's live instruction is the source of truth for
-        // real maneuvers: show it exactly as issued.
+        // real maneuvers: show it exactly as issued — but only
+        // while it is FRESH (agy review of Addendum 182): a valid
+        // maneuver from a packet that stopped arriving is stale,
+        // and the phone surface already falls back to derivation
+        // on the same bound, so both surfaces must agree.
         val pNav = pkt?.nav ?: latestPacket?.nav
-        if (pNav != null && pNav.valid) {
+        if (pNav != null && pNav.valid &&
+            PhoneGuidance.commaIsGuiding(
+                lastPacketReceivedAtMs, navValid = true,
+                nowMs = System.currentTimeMillis()
+            )
+        ) {
             // A pass-through live step (Continue / straight / depart)
             // names no street and hides the upcoming turn behind the
             // destination's name. Derive the next real maneuver from
@@ -1282,9 +1419,11 @@ object NavStateManager {
             return NavManeuver(valid = false)
         }
         val dest = activeDestination ?: return NavManeuver(valid = false)
-        // Addendum 162: the phone-fetched route first — real steps
-        // and geometry instead of the straight-line degradation.
-        val chosenRoute = phoneGuidanceRoute() ?: selectedRoute ?: activeRoutes.firstOrNull()
+        // Same precedence as getEffectiveManeuver (agy review of
+        // Addendum 182): the comma's routes for this trip first,
+        // the phone-fetched route only when the comma supplied
+        // none for it.
+        val chosenRoute = commaSelectedRouteForActiveTrip() ?: phoneGuidanceRoute()
         return deriveFromRoute(dest, chosenRoute, car)
     }
 
