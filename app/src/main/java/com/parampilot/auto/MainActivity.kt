@@ -1199,14 +1199,12 @@ class MainActivity : Activity() {
 
     private fun updateUi(pkt: TelemetryPacket) {
         latestPacket = pkt
-        NavStateManager.updateTelemetry(
-            pkt = pkt,
-            ip = client?.commaIp,
-            // agy round-6 F2: the packet's dispatch-time origin,
-            // not the client's flag re-read at delivery time.
-            found = pkt.fromLiveComma,
-            isCloud = client?.isGalaxyCloud ?: false
-        )
+        // Shared state is fed on the PRODUCER side (agy round-7
+        // F3): CommaClient's poll loop, fallback and simulation
+        // listener each call NavStateManager.updateTelemetry
+        // before dispatching, so a packet delivered late can
+        // never re-flip the found state or re-stamp freshness
+        // here at UI time.
         updateStatus()
         hud.updateSpeed(pkt.speedMs, pkt.speedLimit.limitMs)
         hud.setSpeedLimitSource(pkt.speedLimit.source, pkt.speedLimit.limitMs)
@@ -1264,8 +1262,11 @@ class MainActivity : Activity() {
         // killing the offline phone guidance they exist to
         // protect. Liveness is the packet's own dispatch-time
         // origin (agy round-6 F2), not the client's flag re-read
-        // here — the two raced in both directions.
-        val commaLive = pkt.fromLiveComma
+        // here — the two raced in both directions. Simulation
+        // counts as live (agy round-7 F2): it drives the same
+        // destination machinery with the comma's role played by
+        // the simulator.
+        val commaLive = pkt.fromLiveComma || SimulationEngine.isSimulating
         if (commaLive && pktDest != null && isNavClearedByUser && lastClearedDestination != null && lastClearedDestination?.isSameAs(pktDest) != true) {
             // New destination on Comma; reset user-cancelled lock
             isNavClearedByUser = false
@@ -1512,6 +1513,10 @@ class MainActivity : Activity() {
         ) == EndRouteFlow.Action.LOCAL
         if (localOnly) {
             clearNavigation(notifySharedState = true, sendClearToComma = false)
+            // Arm the reconnect STUCK check (agy round-7 F1) for
+            // a trip the comma may still hold; a queued trip
+            // never reached it, so there is nothing to check.
+            if (!wasQueued) NavStateManager.noteLocalEndAwaitingReconnect()
             return
         }
         // A confirmation already in flight covers this arrival —
@@ -2204,8 +2209,12 @@ class MainActivity : Activity() {
             // left behind, it would resurrect the destination chip,
             // block new destinations, and flush to the comma on the
             // next connect.
+            val wasQueuedEnd = NavStateManager.isActiveDestinationQueued()
             clearQueueIfMatchesActive()
             clearNavigation(notifySharedState = true, sendClearToComma = false)
+            // Arm the reconnect STUCK check (agy round-7 F1)
+            // when the comma may still hold this trip.
+            if (!wasQueuedEnd) NavStateManager.noteLocalEndAwaitingReconnect()
             onEnded?.invoke()
             return
         }

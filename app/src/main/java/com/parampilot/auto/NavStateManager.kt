@@ -213,6 +213,25 @@ object NavStateManager {
     @Volatile
     var endAttemptWasStuckRetry: Boolean = false
 
+    /**
+     * A route was ended LOCALLY while the comma was unreachable
+     * (agy round-7 F1): no comma-confirmed end state exists, so
+     * the reconnect STUCK check is armed — if a live packet or
+     * snapshot still carries the cleared destination, the end
+     * demonstrably never happened on the device. Call AFTER
+     * clear() so clearedDestination holds the ended trip.
+     */
+    @Volatile
+    var localEndAwaitingReconnect: Boolean = false
+        private set
+
+    fun noteLocalEndAwaitingReconnect() {
+        localEndAwaitingReconnect = true
+        if (endRouteDestName == null) {
+            endRouteDestName = clearedDestination?.name
+        }
+    }
+
     /** The user tapped End Route; the clear action is in flight. */
     fun noteEndRouteStarted(destName: String?) {
         endAttemptWasStuckRetry =
@@ -248,6 +267,9 @@ object NavStateManager {
      * STUCK when the device finally lets go). No-op in any other state.
      */
     fun noteEndRouteSnapshotConfirmed() {
+        // A destination-less snapshot resolves an armed local
+        // end too: the device let the destination go.
+        localEndAwaitingReconnect = false
         val next = EndRouteConfidence.onSnapshotNoDestination(endRouteState)
         if (next != endRouteState) {
             endRouteState = next
@@ -266,6 +288,23 @@ object NavStateManager {
         val matches = candidate != null &&
             (clearedDestination?.isSameAs(candidate) == true || candidate.name == endRouteDestName)
         if (!matches) return
+        // Armed by a LOCAL (disconnected) end (agy round-7 F1):
+        // there is no ENDED state to escalate from — the comma
+        // still holding the destination after reconnect IS the
+        // stuck proof, so go straight to STUCK.
+        if (localEndAwaitingReconnect &&
+            endRouteState == EndRouteConfidence.State.IDLE &&
+            candidate != null
+        ) {
+            localEndAwaitingReconnect = false
+            endRouteState = EndRouteConfidence.State.STUCK
+            if (endRouteDestName == null) {
+                endRouteDestName = clearedDestination?.name ?: candidate.name
+            }
+            endRouteAtMs = System.currentTimeMillis()
+            notifyChanged()
+            return
+        }
         val next = EndRouteConfidence.onSnapshotStillHasDestination(
             endRouteState, endRouteAtMs, System.currentTimeMillis()
         )
@@ -277,6 +316,12 @@ object NavStateManager {
 
     /** A destination the app accepts supersedes any end state. */
     fun noteNewDestination() {
+        if (localEndAwaitingReconnect) {
+            localEndAwaitingReconnect = false
+            if (endRouteState == EndRouteConfidence.State.IDLE) {
+                endRouteDestName = null
+            }
+        }
         if (endRouteState != EndRouteConfidence.State.IDLE) {
             endRouteState = EndRouteConfidence.onNewDestination()
             endRouteDestName = null
@@ -1161,6 +1206,9 @@ object NavStateManager {
         if (activeDestination != null) {
             clearedDestination = activeDestination
         }
+        // A fresh clear supersedes any armed local-end check;
+        // the LOCAL end paths re-arm after calling clear().
+        localEndAwaitingReconnect = false
         destinationSelectedAtMs = 0L
         destinationSnapshotConfirmed = false
         consecutiveEmptyDestinationSnapshots = 0

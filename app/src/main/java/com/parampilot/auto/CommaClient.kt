@@ -111,6 +111,11 @@ class CommaClient(private val context: Context) {
     private val simListener = SimulationEngine.SimListener { packet ->
         if (SimulationEngine.isSimulating) {
             commaFound = true
+            // Simulation feeds shared state exactly like a live
+            // comma packet, on the producer side (agy round-7
+            // F2/F3): freshness, found state and destination
+            // adoption all run here, before dispatch.
+            NavStateManager.updateTelemetry(packet, commaIp, found = true, isCloud = false)
             mainHandler.post {
                 for (l in packetListeners) {
                     try { l.onPacket(packet) } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
@@ -2937,7 +2942,7 @@ class CommaClient(private val context: Context) {
                     // the poll thread, not at UI delivery time.
                     fromLiveComma = true
                 )
-                NavStateManager.updateTelemetry(withPower, commaIp, commaFound, isGalaxyCloud)
+                NavStateManager.updateTelemetry(withPower, commaIp, withPower.fromLiveComma, isGalaxyCloud)
                 mainHandler.post {
                     for (l in packetListeners) {
                         try { l.onPacket(withPower) } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }

@@ -944,9 +944,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             teardownNavigationUi()
             return
         }
+        val queuedStop = NavStateManager.isActiveDestinationQueued()
         if (EndRouteFlow.decide(
                 commaConnected = client.commaFound,
-                isQueued = NavStateManager.isActiveDestinationQueued(),
+                isQueued = queuedStop,
                 bleConnected = NavStateManager.isBleConnected,
                 snapshotConfirmed = NavStateManager.destinationSnapshotConfirmed,
                 isStuck = NavStateManager.endRouteState ==
@@ -957,6 +958,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             // local navigation — ending it is a local teardown,
             // never a comma error.
             teardownNavigationUi()
+            // Arm the reconnect STUCK check (agy round-7 F1)
+            // when the comma may still hold this trip.
+            if (!queuedStop) NavStateManager.noteLocalEndAwaitingReconnect()
             return
         }
         // Device-confirmed End Route (Feature 3): the comma's clear runs

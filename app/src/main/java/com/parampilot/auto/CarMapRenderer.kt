@@ -1434,7 +1434,8 @@ class CarMapRenderer {
     private fun drawEndRouteCard(canvas: Canvas, w: Float, top: Float) {
         val state = NavStateManager.endRouteState
         val title = EndRouteConfidence.title(state) ?: return
-        val destName = NavStateManager.endRouteDestName ?: return
+        val destName = NavStateManager.endRouteDestName
+            ?: NavStateManager.clearedDestination?.name ?: return
         val detail = EndRouteConfidence.cardDetail(state) ?: return
         val cardW = 380f
         val cardH = 96f
