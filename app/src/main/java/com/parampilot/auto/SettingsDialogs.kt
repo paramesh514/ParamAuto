@@ -14,8 +14,10 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.text.method.PasswordTransformationMethod
 import android.util.Log
 import android.util.TypedValue
@@ -908,6 +910,226 @@ class SettingsDialogs(private val activity: Activity) {
         themeCard.addView(segRow)
         body.addView(themeCard)
 
+        // Settings overview (redesign, Addendum 175): search with
+        // user-language aliases, a stable frequently-used block, and
+        // group rows that open per-group subscreens — two levels max.
+        // The evidence (see the settings-ux research): a long flat
+        // scroll is the problem, not the number of settings; people
+        // also rarely guess the developer's word for a setting, so
+        // search matches aliases, not just titles.
+        val searchResultsCard = createGroupCard(pal).apply { visibility = View.GONE }
+        fun renderSearch(query: String) {
+            searchResultsCard.removeAllViews()
+            val hits = SettingsSearchIndex.search(query)
+            if (query.isBlank()) {
+                searchResultsCard.visibility = View.GONE
+                return
+            }
+            searchResultsCard.visibility = View.VISIBLE
+            if (hits.isEmpty()) {
+                searchResultsCard.addView(TextView(activity).apply {
+                    text = "No setting matches \u201C$query\u201D — try another word, e.g. offline, wifi, update"
+                    dpText(13f)
+                    setTextColor(pal.textSecondary)
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                })
+                return
+            }
+            hits.forEachIndexed { index, entry ->
+                if (index > 0) searchResultsCard.addView(createDivider(pal))
+                searchResultsCard.addView(
+                    createSettingsRow(
+                        iconKind = when (entry.group) {
+                            "Connectivity" -> SettingsIconView.Kind.HUB
+                            "Maps & navigation" -> SettingsIconView.Kind.MAP
+                            else -> SettingsIconView.Kind.TUNE
+                        },
+                        title = entry.title,
+                        subtitle = entry.group,
+                        pal = pal
+                    ) {
+                        dialog.dismiss()
+                        openSettingsEntry(entry.id, client, onStatusRefresh, onThemeChanged, onToggleSimulation)
+                    }
+                )
+            }
+        }
+        val searchInput = createInputBox("", "Search settings", pal)
+        searchInput.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { setMargins(0, dp(8), 0, dp(2)) }
+        searchInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) { renderSearch(s?.toString().orEmpty()) }
+        })
+        body.addView(searchInput)
+        body.addView(searchResultsCard)
+
+        // Frequently used — stable copies (never reordered, never
+        // adaptive): the four entries Param reaches for most.
+        body.addView(
+            createCategoryHeader(
+                "FREQUENTLY USED", SettingsIconView.Kind.SPARK,
+                pal.accentBlue, pal.accentBlueTonalBg, pal
+            )
+        )
+        val frequentCard = createGroupCard(pal)
+        frequentCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.HUB,
+                title = "Connection mode",
+                subtitle = "Auto · Local · Bluetooth · Cloud",
+                pal = pal
+            ) {
+                dialog.dismiss()
+                openSettingsEntry("connection_mode", client, onStatusRefresh, onThemeChanged, onToggleSimulation)
+            }
+        )
+        frequentCard.addView(createDivider(pal))
+        frequentCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.PHONE,
+                title = "Phone data",
+                subtitle = "Phone-sourced fallbacks for maps & navigation",
+                pal = pal
+            ) {
+                dialog.dismiss()
+                openSettingsEntry("phone_data", client, onStatusRefresh, onThemeChanged, onToggleSimulation)
+            }
+        )
+        frequentCard.addView(createDivider(pal))
+        frequentCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.KEY,
+                title = "Map keys & usage",
+                subtitle = "Mapbox & Google keys — usage or setup help",
+                pal = pal
+            ) {
+                dialog.dismiss()
+                openSettingsEntry("map_keys", client, onStatusRefresh, onThemeChanged, onToggleSimulation)
+            }
+        )
+        frequentCard.addView(createDivider(pal))
+        frequentCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.UPDATE,
+                title = "Comma Software",
+                subtitle = "Version, updates & reboot",
+                pal = pal
+            ) {
+                dialog.dismiss()
+                openSettingsEntry("software", client, onStatusRefresh, onThemeChanged, onToggleSimulation)
+            }
+        )
+        body.addView(frequentCard)
+
+        // Groups — each row opens a subscreen with the same title
+        // and that group's full row list (the builders below).
+        body.addView(
+            createCategoryHeader(
+                "ALL SETTINGS", SettingsIconView.Kind.TUNE,
+                pal.accentBlue, pal.accentBlueTonalBg, pal
+            )
+        )
+        val groupsCard = createGroupCard(pal)
+        groupsCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.HUB,
+                title = "Connectivity",
+                subtitle = "Connection mode · Wi-Fi networks",
+                pal = pal
+            ) {
+                dialog.dismiss()
+                showSettingsGroupDialog("Connectivity") { gBody, gHost, gPal ->
+                    buildConnectivitySection(gBody, gHost, gPal, client, onStatusRefresh)
+                }
+            }
+        )
+        groupsCard.addView(createDivider(pal))
+        groupsCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.MAP,
+                title = "Maps & navigation",
+                subtitle = "Keys · providers · phone data · speed limit · offline maps",
+                pal = pal
+            ) {
+                dialog.dismiss()
+                showSettingsGroupDialog("Maps & navigation") { gBody, gHost, gPal ->
+                    buildMapsSection(gBody, gHost, gPal, client, onStatusRefresh, onThemeChanged, onToggleSimulation)
+                }
+            }
+        )
+        groupsCard.addView(createDivider(pal))
+        groupsCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.TUNE,
+                title = "Comma",
+                subtitle = "Settings · driving · software · health · recordings & more",
+                pal = pal
+            ) {
+                dialog.dismiss()
+                showSettingsGroupDialog("Comma") { gBody, gHost, gPal ->
+                    buildCommaSection(gBody, gHost, gPal, client, onStatusRefresh)
+                }
+            }
+        )
+        body.addView(groupsCard)
+
+        dialog.show()
+    }
+
+    /**
+     * Opens one settings entry by its SettingsSearchIndex id — the
+     * same dialogs the group rows open (Addendum 175). Used by
+     * search results and the frequently-used copies.
+     */
+    private fun openSettingsEntry(
+        id: String,
+        client: CommaClient?,
+        onStatusRefresh: () -> Unit,
+        onThemeChanged: () -> Unit,
+        onToggleSimulation: () -> Unit
+    ) {
+        when (id) {
+            "connection_mode" -> showConnectionModeDialog(client, onStatusRefresh)
+            "wifi_networks" -> showNetworksDialog(client, onStatusRefresh)
+            "map_keys" -> showMapKeysDialog(client, onStatusRefresh)
+            "providers" -> showProvidersDialog(client)
+            "phone_data" -> showPhoneDataDialog(client, onThemeChanged, onToggleSimulation)
+            "speed_limit" -> showSlcOffsetDialog(client)
+            "offline_maps" -> showMapboxTokenDialog(client, onStatusRefresh)
+            "usage" -> showUsageCountersDialog()
+            "simulation" -> onToggleSimulation()
+            "comma_settings" -> showCommaSettingsListDialog(client, onStatusRefresh)
+            "personality" -> showPersonalityProfileDialog(client)
+            "models_audio" -> showModelLaboratoryDialog(client)
+            "software" -> showSoftwareUpdateDialog(client)
+            "health" -> HealthDialog.show(activity, client)
+            "recordings" -> RecordingsDialog.show(activity, client)
+            "cameras" -> showCamerasDialog(client)
+            "sentry" -> SentryEventsDialog.show(activity, client)
+            "crash_reports" -> CrashReportsDialog.show(activity, client)
+            "drive_history" -> DriveHistoryDialog.show(activity, client)
+            "backup" -> SettingsBackupDialog.show(activity, client)
+        }
+    }
+
+    /** A settings subscreen: title matches the group row that opened it. */
+    private fun showSettingsGroupDialog(
+        title: String,
+        build: (LinearLayout, Dialog, M3Palette) -> Unit
+    ) {
+        val (dialog, body, pal) = createM3Dialog(title)
+        build(body, dialog, pal)
+        dialog.show()
+    }
+
+
+    private fun buildConnectivitySection(
+        body: LinearLayout, host: Dialog, pal: M3Palette,
+        client: CommaClient?, onStatusRefresh: () -> Unit
+    ) {
         // 2. CONNECTION & VEHICLE LINK
         body.addView(
             createCategoryHeader(
@@ -959,7 +1181,7 @@ class SettingsDialogs(private val activity: Activity) {
                 badgeActive = isConnected,
                 pal = pal
             ) {
-                dialog.dismiss()
+                host.dismiss()
                 showConnectionModeDialog(client, onStatusRefresh)
             }
         )
@@ -980,12 +1202,20 @@ class SettingsDialogs(private val activity: Activity) {
                 badgeActive = connectedNet != null,
                 pal = pal
             ) {
-                dialog.dismiss()
+                host.dismiss()
                 showNetworksDialog(client, onStatusRefresh)
             }
         )
         body.addView(connCard)
 
+    }
+
+
+    private fun buildMapsSection(
+        body: LinearLayout, host: Dialog, pal: M3Palette,
+        client: CommaClient?, onStatusRefresh: () -> Unit,
+        onThemeChanged: () -> Unit, onToggleSimulation: () -> Unit
+    ) {
         // 3. MAPS & NAVIGATION — comma and phone together (Param,
         // 2026-11-20: Settings regrouped into Connectivity /
         // Maps & Navigation / Comma Settings).
@@ -1018,7 +1248,7 @@ class SettingsDialogs(private val activity: Activity) {
                 iconTileBg = pal.accentGreenTonalBg,
                 pal = pal
             ) {
-                dialog.dismiss()
+                host.dismiss()
                 showMapKeysDialog(client, onStatusRefresh)
             }
         )
@@ -1037,7 +1267,7 @@ class SettingsDialogs(private val activity: Activity) {
                 iconTileBg = pal.accentGreenTonalBg,
                 pal = pal
             ) {
-                dialog.dismiss()
+                host.dismiss()
                 showProvidersDialog(client)
             }
         )
@@ -1071,7 +1301,7 @@ class SettingsDialogs(private val activity: Activity) {
                 iconTileBg = pal.accentGreenTonalBg,
                 pal = pal
             ) {
-                dialog.dismiss()
+                host.dismiss()
                 showPhoneDataDialog(client, onThemeChanged, onToggleSimulation)
             }
         )
@@ -1086,7 +1316,7 @@ class SettingsDialogs(private val activity: Activity) {
                 iconTileBg = pal.accentGreenTonalBg,
                 pal = pal
             ) {
-                dialog.dismiss()
+                host.dismiss()
                 showSlcOffsetDialog(client)
             }
         )
@@ -1101,7 +1331,7 @@ class SettingsDialogs(private val activity: Activity) {
                 iconTileBg = pal.accentGreenTonalBg,
                 pal = pal
             ) {
-                dialog.dismiss()
+                host.dismiss()
                 showMapboxTokenDialog(client, onStatusRefresh)
             }
         )
@@ -1118,7 +1348,7 @@ class SettingsDialogs(private val activity: Activity) {
                 iconTileBg = pal.accentGreenTonalBg,
                 pal = pal
             ) {
-                dialog.dismiss()
+                host.dismiss()
                 showUsageCountersDialog()
             }
         )
@@ -1135,12 +1365,19 @@ class SettingsDialogs(private val activity: Activity) {
                 iconTileBg = pal.accentGreenTonalBg,
                 pal = pal
             ) {
-                dialog.dismiss()
+                host.dismiss()
                 onToggleSimulation()
             }
         )
         body.addView(navCard)
 
+    }
+
+
+    private fun buildCommaSection(
+        body: LinearLayout, host: Dialog, pal: M3Palette,
+        client: CommaClient?, onStatusRefresh: () -> Unit
+    ) {
         // 4. COMMA SETTINGS
         body.addView(
             createCategoryHeader(
@@ -1162,7 +1399,7 @@ class SettingsDialogs(private val activity: Activity) {
                 iconTileBg = pal.accentAmberTonalBg,
                 pal = pal
             ) {
-                dialog.dismiss()
+                host.dismiss()
                 showCommaSettingsListDialog(client, onStatusRefresh)
             }
         )
@@ -1177,7 +1414,7 @@ class SettingsDialogs(private val activity: Activity) {
                 iconTileBg = pal.accentAmberTonalBg,
                 pal = pal
             ) {
-                dialog.dismiss()
+                host.dismiss()
                 showPersonalityProfileDialog(client)
             }
         )
@@ -1193,7 +1430,7 @@ class SettingsDialogs(private val activity: Activity) {
                 iconTileBg = pal.accentAmberTonalBg,
                 pal = pal
             ) {
-                dialog.dismiss()
+                host.dismiss()
                 showModelLaboratoryDialog(client)
             }
         )
@@ -1210,7 +1447,7 @@ class SettingsDialogs(private val activity: Activity) {
                 iconTileBg = pal.accentAmberTonalBg,
                 pal = pal
             ) {
-                dialog.dismiss()
+                host.dismiss()
                 showSoftwareUpdateDialog(client)
             }
         )
@@ -1225,7 +1462,7 @@ class SettingsDialogs(private val activity: Activity) {
                 iconTileBg = pal.accentAmberTonalBg,
                 pal = pal
             ) {
-                dialog.dismiss()
+                host.dismiss()
                 HealthDialog.show(activity, client)
             }
         )
@@ -1240,7 +1477,7 @@ class SettingsDialogs(private val activity: Activity) {
                 iconTileBg = pal.accentAmberTonalBg,
                 pal = pal
             ) {
-                dialog.dismiss()
+                host.dismiss()
                 RecordingsDialog.show(activity, client)
             }
         )
@@ -1272,7 +1509,7 @@ class SettingsDialogs(private val activity: Activity) {
             iconTileBg = pal.accentAmberTonalBg,
             pal = pal
         ) {
-            dialog.dismiss()
+            host.dismiss()
             SentryEventsDialog.show(activity, client)
         })
         driveCard.addView(createDivider(pal))
@@ -1289,7 +1526,7 @@ class SettingsDialogs(private val activity: Activity) {
             iconTileBg = pal.accentAmberTonalBg,
             pal = pal
         ) {
-            dialog.dismiss()
+            host.dismiss()
             CrashReportsDialog.show(activity, client)
         })
         driveCard.addView(createDivider(pal))
@@ -1306,7 +1543,7 @@ class SettingsDialogs(private val activity: Activity) {
             iconTileBg = pal.accentAmberTonalBg,
             pal = pal
         ) {
-            dialog.dismiss()
+            host.dismiss()
             DriveHistoryDialog.show(activity, client)
         })
         driveCard.addView(createDivider(pal))
@@ -1324,7 +1561,7 @@ class SettingsDialogs(private val activity: Activity) {
             iconTileBg = pal.accentAmberTonalBg,
             pal = pal
         ) {
-            dialog.dismiss()
+            host.dismiss()
             SettingsBackupDialog.show(activity, client)
         })
         driveCard.addView(createDivider(pal))
@@ -1343,14 +1580,14 @@ class SettingsDialogs(private val activity: Activity) {
             iconTileBg = pal.accentAmberTonalBg,
             pal = pal
         ) {
-            dialog.dismiss()
+            host.dismiss()
             OfflineMapsDialog.show(activity, client)
         })
         body.addView(driveCard)
 
 
-        dialog.show()
     }
+
 
     /** Opens the Galaxy web UI (companion-style WebView transport). */
     private fun openGalaxyWeb() {
@@ -3876,6 +4113,79 @@ class SettingsDialogs(private val activity: Activity) {
             setPadding(dp(4), dp(8), dp(4), dp(4))
         }
         body.addView(intro)
+
+        // Settings mode (Addendum 175): the comma's own Simple /
+        // Advanced switch — Galaxy's SettingsAdvanced param, read
+        // and written through /api/settings/mode. The card stays
+        // hidden until the comma answers: older builds without the
+        // endpoint keep today's behavior (every row shown, no
+        // toggle). A failed save keeps the shown mode, like the
+        // portal — only the comma's own answer updates the badge.
+        val modeCard = createGroupCard(pal).apply { visibility = View.GONE }
+        body.addView(modeCard)
+        run {
+            val modeBaseUrl = SgGalaxyClient.baseUrlFor(
+                client?.getEffectiveNavigationEndpoint() ?: "192.168.68.9"
+            )
+            val modeClient = SgGalaxyClient(modeBaseUrl)
+            var currentMode: String? = null
+            fun renderModeRow() {
+                modeCard.removeAllViews()
+                val current = currentMode ?: return
+                modeCard.addView(
+                    createSettingsRow(
+                        iconKind = SettingsIconView.Kind.TUNE,
+                        title = "Settings mode",
+                        subtitle = "Simple shows everyday settings, Advanced shows everything — the comma's own split",
+                        badgeText = if (current == "advanced") "Advanced" else "Simple",
+                        badgeActive = current == "advanced",
+                        pal = pal
+                    ) {
+                        val target =
+                            if (current == "advanced") "simple" else "advanced"
+                        Thread {
+                            val (code, resp) = modeClient.postSettingsMode(
+                                GalaxySettings.modeBody(target)
+                            )
+                            val saved = GalaxySettings.parseMode(resp)
+                            activity.runOnUiThread {
+                                if (!dialog.isShowing) return@runOnUiThread
+                                if (code == 200 && saved != null) {
+                                    currentMode = saved
+                                    renderModeRow()
+                                    Toast.makeText(
+                                        activity,
+                                        "Settings mode saved on the comma — pages reopen in the new mode",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                } else {
+                                    Toast.makeText(
+                                        activity,
+                                        resp?.optString("error", "")
+                                            ?.ifEmpty { null }
+                                            ?: "The comma didn't save the mode (HTTP $code)",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
+                        }.start()
+                    }
+                )
+            }
+            Thread {
+                val (code, resp) = modeClient.fetchSettingsMode()
+                val fetched = GalaxySettings.parseMode(resp)
+                activity.runOnUiThread {
+                    if (!dialog.isShowing) return@runOnUiThread
+                    if (code == 200 && fetched != null) {
+                        currentMode = fetched
+                        modeCard.visibility = View.VISIBLE
+                        renderModeRow()
+                    }
+                }
+            }.start()
+        }
+
         for ((section, entries) in GalaxySettings.SECTIONS) {
             body.addView(createSectionHeader(section, pal))
             val card = createGroupCard(pal)
@@ -4448,6 +4758,12 @@ class SettingsDialogs(private val activity: Activity) {
             }
 
             page.rows.forEachIndexed { index, rawRow ->
+                // Simple mode hides the comma's Advanced rows
+                // (Addendum 175) — indices stay the page's own, so
+                // edits still address the right row.
+                if (!GalaxySettings.rowVisible(rawRow.level, page.settingsMode)) {
+                    return@forEachIndexed
+                }
                 val row = GalaxySettings.presented(rawRow)
                 when (GalaxySettings.control(row)) {
                     GalaxySettings.Control.GROUP -> addSimple(
@@ -4572,6 +4888,18 @@ class SettingsDialogs(private val activity: Activity) {
             if (page.rows.isEmpty()) {
                 content.addView(
                     noteView("This page has no settings to show.")
+                )
+            } else if (page.settingsMode == "simple" &&
+                page.rows.none {
+                    GalaxySettings.rowVisible(it.level, page.settingsMode)
+                }
+            ) {
+                content.addView(
+                    noteView(
+                        "Everything here is an Advanced setting. " +
+                            "Switch Settings mode to Advanced in " +
+                            "Comma settings to see it."
+                    )
                 )
             }
         }
@@ -4974,6 +5302,18 @@ class SettingsDialogs(private val activity: Activity) {
                 content.addView(
                     noteView("This page has no settings to show.")
                 )
+            } else if (page.settingsMode == "simple" &&
+                page.rows.none {
+                    GalaxySettings.rowVisible(it.level, page.settingsMode)
+                }
+            ) {
+                content.addView(
+                    noteView(
+                        "Everything here is an Advanced setting. " +
+                            "Switch Settings mode to Advanced in " +
+                            "Comma settings to see it."
+                    )
+                )
             }
 
             fun addResetRow(index: Int, row: GalaxySettings.Row) {
@@ -4991,6 +5331,11 @@ class SettingsDialogs(private val activity: Activity) {
             }
 
             page.rows.forEachIndexed { index, rawRow ->
+                // Simple mode hides Advanced rows (Addendum 175);
+                // indices stay the page's own for preview/confirm.
+                if (!GalaxySettings.rowVisible(rawRow.level, page.settingsMode)) {
+                    return@forEachIndexed
+                }
                 val row = GalaxySettings.presented(rawRow)
                 when (GalaxySettings.control(row)) {
                     GalaxySettings.Control.GROUP -> {
