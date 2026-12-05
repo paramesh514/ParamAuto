@@ -409,6 +409,15 @@ object NavStateManager {
     @Volatile
     var activeRoutes: List<RouteOption> = emptyList()
 
+    /** Which destination [activeRoutes] belongs to (agy round-3
+     *  F1): routes are published per destination, and nothing
+     *  cleared the set when the destination changed — a previous
+     *  trip's routes could guide the next one. Set at every
+     *  publish site; consumers read routes through
+     *  [commaRoutesForActiveTrip], never the raw set. */
+    @Volatile
+    var activeRoutesDestination: NavDestination? = null
+
     @Volatile
     var selectedRouteId: Int = 0
 
@@ -546,11 +555,11 @@ object NavStateManager {
     fun phoneGuidanceRoute(): RouteOption? {
         // The comma's own routes outrank the phone route (agy
         // review of Addendum 182): while the snapshot carries
-        // routes for the active trip, every surface derives from
+        // routes FOR THE ACTIVE TRIP, every surface derives from
         // them — the phone route only fills the state where the
         // comma supplied none. This matches the phone map's own
         // route choice in MainActivity's nav-state listener.
-        if (activeRoutes.isNotEmpty()) return null
+        if (commaRoutesForActiveTrip().isNotEmpty()) return null
         return PhoneGuidance.effectiveRoute(
             phoneRoute = phoneRoute,
             phoneRouteDestination = phoneRouteDestination,
@@ -902,6 +911,31 @@ object NavStateManager {
     val selectedRoute: RouteOption?
         get() = activeRoutes.firstOrNull { it.id == selectedRouteId } ?: activeRoutes.firstOrNull()
 
+    /**
+     * The comma's routes FOR THE ACTIVE TRIP (agy round-3 F1):
+     * empty while the active destination is queued (the comma has
+     * accepted nothing, so any routes present belong to an
+     * earlier trip) and empty when the routes' owner is a
+     * different destination. Every guidance, map and ETA consumer
+     * reads comma routes through here, so a stale route set can
+     * never draw or guide the wrong trip.
+     */
+    fun commaRoutesForActiveTrip(): List<RouteOption> {
+        val routes = activeRoutes
+        if (routes.isEmpty()) return emptyList()
+        val dest = activeDestination ?: return emptyList()
+        if (isActiveDestinationQueued()) return emptyList()
+        val owner = activeRoutesDestination ?: return emptyList()
+        return if (owner.isSameAs(dest)) routes else emptyList()
+    }
+
+    /** [selectedRoute] restricted to the active trip. */
+    fun commaSelectedRouteForActiveTrip(): RouteOption? {
+        val routes = commaRoutesForActiveTrip()
+        if (routes.isEmpty()) return null
+        return routes.firstOrNull { it.id == selectedRouteId } ?: routes.firstOrNull()
+    }
+
     private val listeners = mutableListOf<() -> Unit>()
 
     fun addListener(l: () -> Unit) {
@@ -947,7 +981,14 @@ object NavStateManager {
         val prevControls = controlsActive
         val prevLateral = lateralControlActive
         latestPacket = pkt
-        lastPacketReceivedAtMs = System.currentTimeMillis()
+        // Only a packet from a FOUND comma is fresh telemetry
+        // (agy round-3 F4): the power-fallback path republishes
+        // the last packet while disconnected, and stamping it
+        // fresh kept commaIsGuiding true forever, defeating
+        // every freshness gate downstream.
+        if (found) {
+            lastPacketReceivedAtMs = System.currentTimeMillis()
+        }
         pkt.plotsLive?.let { latestPlots = it }
         controlsActive = pkt.cruiseActive || pkt.plotsLive?.controlsActive == true
         lateralControlActive = pkt.lateralControlActive || pkt.plotsLive?.lateralControlActive == true
@@ -1121,6 +1162,7 @@ object NavStateManager {
         navClearedByUser = true
         activeDestination = null
         activeRoutes = emptyList()
+        activeRoutesDestination = null
         clearPhoneRoute()
         selectedRouteId = 0
         activeTurnCue = null
@@ -1259,11 +1301,10 @@ object NavStateManager {
         val dest = activeDestination ?: (if (!navClearedByUser) (pkt?.destination ?: latestPacket?.destination) else null)
         val car = currentGps ?: pkt?.gps ?: latestPacket?.gps
         // Route precedence (agy review of Addendum 182): the
-        // comma's routes first — they are what the map draws —
-        // and the phone-fetched route only when the comma
-        // supplied none (phoneGuidanceRoute() is also null then
-        // whenever the comma guides or has routes).
-        val chosenRoute = selectedRoute ?: activeRoutes.firstOrNull() ?: phoneGuidanceRoute()
+        // comma's routes for this trip first — they are what the
+        // map draws — and the phone-fetched route only when the
+        // comma supplied none for it.
+        val chosenRoute = commaSelectedRouteForActiveTrip() ?: phoneGuidanceRoute()
 
         // 1. The comma's live instruction is the source of truth for
         // real maneuvers: show it exactly as issued — but only
@@ -1309,9 +1350,10 @@ object NavStateManager {
         }
         val dest = activeDestination ?: return NavManeuver(valid = false)
         // Same precedence as getEffectiveManeuver (agy review of
-        // Addendum 182): the comma's routes first, the
-        // phone-fetched route only when the comma supplied none.
-        val chosenRoute = selectedRoute ?: activeRoutes.firstOrNull() ?: phoneGuidanceRoute()
+        // Addendum 182): the comma's routes for this trip first,
+        // the phone-fetched route only when the comma supplied
+        // none for it.
+        val chosenRoute = commaSelectedRouteForActiveTrip() ?: phoneGuidanceRoute()
         return deriveFromRoute(dest, chosenRoute, car)
     }
 

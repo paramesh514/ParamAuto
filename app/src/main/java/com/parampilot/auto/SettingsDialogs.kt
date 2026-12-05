@@ -1600,11 +1600,13 @@ class SettingsDialogs(private val activity: Activity) {
      * traffic rides the BLE bridge after load.
      */
     private fun openGalaxyWeb(client: CommaClient?) {
-        // currentLocalIp() only — no scanned-IP fallback (agy
-        // review of Addendum 181): a stale home-LAN address must
-        // not shadow the hotspot gateway when the phone is on
-        // the comma's hotspot, which is the usual Bluetooth case.
-        val shell = GalaxyLinks.shellUrl(client?.currentLocalIp())
+        // verifiedLocalIp() only (agy round-3 F3): a stale
+        // home-LAN address — persisted endpoint or previously
+        // learned — must not shadow the hotspot gateway when the
+        // phone is on the comma's hotspot, which is the usual
+        // Bluetooth case. Only a transport-proven address opens
+        // the shell directly; otherwise the gateway answers.
+        val shell = GalaxyLinks.shellUrl(client?.verifiedLocalIp())
         GalaxyWebActivity.start(
             activity, BleBridgeClient.hasPairingKey(activity), shell
         )

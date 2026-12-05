@@ -694,7 +694,11 @@ object PendingPlaces {
             if (parked != null) {
                 val beforeOp = before.firstOrNull { it.placeId == parked.placeId }
                 val afterOp = next.firstOrNull { it.placeId == parked.placeId }
-                if (afterOp == null || (beforeOp != null && afterOp != beforeOp)) {
+                // agy round-3 F4: also clear when the conflict was
+                // ALREADY orphaned (beforeOp == null) and a new op
+                // reuses its placeId — the stale conflict must not
+                // attach itself to the unrelated new op.
+                if (afterOp == null || afterOp != beforeOp) {
                     clearNameConflictLocked(context)
                 }
             }

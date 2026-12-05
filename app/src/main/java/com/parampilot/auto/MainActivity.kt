@@ -142,6 +142,16 @@ class MainActivity : Activity() {
      *  button can resolve the same conflict the opposite way. */
     private var placeConflictResolveInFlight = false
 
+    /** The open chooser's dialog + the conflict it is showing
+     *  (agy round-3 F1): the sync keeps running while the sheet
+     *  is up and can refresh or clear the parked conflict — the
+     *  open sheet must then close and re-open on fresh data
+     *  instead of resolving against what it was opened with.
+     *  A programmatic dismiss never records suppression. */
+    private var placeConflictDialog: android.app.Dialog? = null
+    private var placeConflictShown: PendingPlaces.NameConflict? = null
+    private var placeConflictProgrammaticDismiss = false
+
     /** The conflict last shown this session, keyed by the full
      *  conflict (place + both names), so a chooser the user backed
      *  out of does not re-pop on every state change — while a
@@ -683,8 +693,10 @@ class MainActivity : Activity() {
                 // If route changed without destination changing (e.g. from comma status polling)
                 // Addendum 162: while phone guidance navigates on a
                 // phone-fetched route and the comma has supplied no
-                // routes, the phone route is the displayed route.
-                val commaRoutes = NavStateManager.activeRoutes
+                // routes FOR THIS TRIP, the phone route is the
+                // displayed route (agy round-3 F1: the raw route
+                // set can still hold a previous trip's routes).
+                val commaRoutes = NavStateManager.commaRoutesForActiveTrip()
                 val phoneRoute = if (commaRoutes.isEmpty()) NavStateManager.phoneGuidanceRoute() else null
                 val sharedRoutes = if (phoneRoute != null) listOf(phoneRoute) else commaRoutes
                 val sharedSel = if (phoneRoute != null) phoneRoute.id else NavStateManager.selectedRouteId
@@ -693,7 +705,7 @@ class MainActivity : Activity() {
                     selectedRouteId = sharedSel
                     if (sharedRoutes.isNotEmpty()) {
                         drawRoutesOnMap(sharedRoutes, sharedSel)
-                        val chosen = NavStateManager.selectedRoute ?: phoneRoute
+                        val chosen = NavStateManager.commaSelectedRouteForActiveTrip() ?: phoneRoute
                         if (chosen != null) {
                             if (chosen.durationMin <= 0 && chosen.distanceMiles <= 0.0) {
                                 // Route carries no provided duration/distance:
@@ -900,6 +912,8 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         freshnessHandler.removeCallbacks(freshnessTicker)
+        placeConflictDialog?.dismiss()
+        placeConflictDialog = null
         mapView?.onDestroy()
         super.onDestroy()
     }
@@ -1331,11 +1345,13 @@ class MainActivity : Activity() {
         // data fetches. Cloud gate: routingPlan is empty while
         // phone data is not allowed on the transport.
         if (!NavStateManager.phoneInternet) return
-        // The comma's own routes guide when it supplied them (agy
-        // review of Addendum 182): a phone fetch during a mere
-        // packet gap on a healthy comma trip is wasted quota —
-        // the phone route only fills the no-comma-route state.
-        if (NavStateManager.activeRoutes.isNotEmpty()) return
+        // The comma's own routes guide when it supplied them FOR
+        // THIS TRIP (agy review of Addendum 182 + round-3 F1): a
+        // phone fetch during a mere packet gap on a healthy comma
+        // trip is wasted quota — the phone route only fills the
+        // no-comma-route state, and a previous trip's leftover
+        // routes must not block it.
+        if (NavStateManager.commaRoutesForActiveTrip().isNotEmpty()) return
         val now = System.currentTimeMillis()
         val route = NavStateManager.phoneRoute
             ?.takeIf { NavStateManager.phoneRouteDestination?.isSameAs(dest) == true }
@@ -1420,14 +1436,17 @@ class MainActivity : Activity() {
      *  the comma never accepted the destination, so the end is
      *  purely local. For an ACCEPTED trip (Addendum 182 lets phone
      *  guidance run there too) the comma still holds the trip —
-     *  end it with the same ownership decision a user-ended route
-     *  uses (agy review of Addendum 182), or the comma keeps
-     *  navigating a trip the phone already closed. */
+     *  end it through the same confirmed engine a user-ended
+     *  route uses (agy round-3 F2): the comma clear runs first
+     *  with the STUCK/retry bookkeeping, never a fire-and-forget
+     *  clear that wipes local state while the comma keeps
+     *  navigating. */
     private fun onPhoneGuidanceArrived(dest: NavDestination) {
         val wasQueued = NavStateManager.queuedDestination?.isSameAs(dest) == true
-        DestinationQueue.clear(this)
-        NavStateManager.queuedDestination = null
-        NavStateManager.queuedOutOfSync = false
+        if (wasQueued) {
+            // Only THIS trip's queue entry dies with it.
+            clearQueueIfMatchesActive()
+        }
         val localOnly = EndRouteFlow.decide(
             commaConnected = client?.commaFound == true,
             isQueued = wasQueued,
@@ -1435,7 +1454,17 @@ class MainActivity : Activity() {
             snapshotConfirmed = NavStateManager.destinationSnapshotConfirmed,
             isStuck = false
         ) == EndRouteFlow.Action.LOCAL
-        clearNavigation(notifySharedState = true, sendClearToComma = !localOnly)
+        if (localOnly) {
+            clearNavigation(notifySharedState = true, sendClearToComma = false)
+            return
+        }
+        // A confirmation already in flight covers this arrival —
+        // GPS fixes arrive every 500 ms and must not spawn
+        // duplicate end-route threads.
+        if (NavStateManager.endRouteState ==
+            EndRouteConfidence.State.ENDING
+        ) return
+        runCommaEndRoute()
     }
 
     private fun updateTripInfo(dest: NavDestination?, pkt: TelemetryPacket?) {
@@ -1451,9 +1480,8 @@ class MainActivity : Activity() {
         // comma remaining* > live route progress > route totals >
         // straight-line distance at the REAL current speed; null
         // when nothing real backs a number — hide, don't fabricate.
-        val chosenRoute = NavStateManager.selectedRoute
+        val chosenRoute = NavStateManager.commaSelectedRouteForActiveTrip()
             ?: NavStateManager.phoneGuidanceRoute()
-            ?: activeRoutes.firstOrNull()
         val gps = currentGps ?: pkt?.gps ?: NavStateManager.currentGps
         val progress = if (chosenRoute != null && gps != null && chosenRoute.points.isNotEmpty()) {
             RouteProgress.compute(chosenRoute.points, gps.latitude, gps.longitude)
@@ -2112,8 +2140,22 @@ class MainActivity : Activity() {
             onEnded?.invoke()
             return
         }
-        // End Route confidence (backlog #3): the nav header shows
-        // "Ending route…" from the tap until the comma answers.
+        runCommaEndRoute(onEnded)
+    }
+
+    /**
+     * The comma-confirmed end-route engine (End Route confidence,
+     * backlog #3), shared by the user's End Route action and by
+     * phone-guidance arrival on a comma-owned trip (agy round-3
+     * F2): the comma's clear runs FIRST with the full
+     * started/confirmed/failed bookkeeping, and local state is
+     * torn down only when the comma confirms — a failed clear
+     * leaves the trip live, and a comma that keeps publishing the
+     * destination flips the state to STUCK with tap-to-retry
+     * instead of the trip silently staying half-ended.
+     */
+    private fun runCommaEndRoute(onEnded: (() -> Unit)? = null) {
+        // The nav header shows "Ending route…" until the comma answers.
         NavStateManager.noteEndRouteStarted(activeDestination?.name ?: NavStateManager.endRouteDestName)
         val target = client?.getEffectiveNavigationEndpoint() ?: "192.168.68.9"
         val cookie = client?.getGalaxyCookie()
@@ -3331,8 +3373,35 @@ class MainActivity : Activity() {
      * use. Shown once per conflict per session.
      */
     private fun maybeShowPlaceNameConflict() {
-        val conflict = NavStateManager.pendingPlaceConflict ?: return
-        if (placeConflictSheetShowing) return
+        val conflict = NavStateManager.pendingPlaceConflict
+        if (placeConflictSheetShowing) {
+            // agy round-3 F1: reconcile the OPEN sheet with the
+            // parked conflict's current state before anything
+            // else. While a rename POST is in flight the sheet is
+            // left exactly as it is.
+            if (placeConflictResolveInFlight) return
+            when {
+                conflict == null -> {
+                    // Resolved or orphaned away underneath the
+                    // sheet: close it without suppressing.
+                    placeConflictProgrammaticDismiss = true
+                    placeConflictDialog?.dismiss()
+                    return
+                }
+                conflict != placeConflictShown -> {
+                    // Refreshed data: close and fall through to
+                    // re-open on the fresh conflict (the
+                    // suppression check below still applies).
+                    placeConflictProgrammaticDismiss = true
+                    placeConflictDialog?.dismiss()
+                    placeConflictSheetShowing = false
+                    placeConflictDialog = null
+                    placeConflictShown = null
+                }
+                else -> return
+            }
+        }
+        if (conflict == null) return
         if (isFinishing || isDestroyed) return
         val key = conflictPromptKey(conflict)
         if (key == lastConflictPromptKey) return
@@ -3360,15 +3429,23 @@ class MainActivity : Activity() {
         // the op queue behind a prompt that could never reappear.
         var chosen = false
         placeConflictSheetShowing = true
+        placeConflictDialog = dialog
+        placeConflictShown = conflict
         dialog.setOnDismissListener {
             placeConflictSheetShowing = false
-            if (!chosen) lastConflictPromptKey = key
+            placeConflictDialog = null
+            placeConflictShown = null
+            if (placeConflictProgrammaticDismiss) {
+                placeConflictProgrammaticDismiss = false
+            } else if (!chosen) {
+                lastConflictPromptKey = key
+            }
         }
         sheetBody.addView(
             M3Sheet.buttonRow(
                 this,
                 M3Sheet.tonalButton(this, pal, "Use comma name") {
-                    if (!placeConflictResolveInFlight) {
+                    if (!chosen && !placeConflictResolveInFlight) {
                         // The comma's name wins: the phone's parked
                         // save is dropped atomically with the
                         // conflict (agy F2). A Home/Work label the
@@ -3410,9 +3487,20 @@ class MainActivity : Activity() {
                                     PendingPlaces.labelOp(
                                         place.copy(commaId = targetId), label
                                     )?.let { PendingPlaces.recordOp(this, it) }
-                                } else if (targetId == null) {
+                                } else if (targetId == null && entry != null &&
+                                    label != entry.commaLabel
+                                ) {
+                                    // No comma id to label against:
+                                    // re-save the CURRENT entry (agy
+                                    // round-3 F2 — building it from
+                                    // the parked conflict could
+                                    // re-create a deleted favorite
+                                    // or park a bogus new conflict
+                                    // under the comma's old name);
+                                    // the sync's location match
+                                    // turns it into the label replay.
                                     PendingPlaces.recordOp(
-                                        this, PendingPlaces.saveOp(place, label)
+                                        this, PendingPlaces.saveOp(entry, label)
                                     )
                                 }
                             }
@@ -3427,11 +3515,16 @@ class MainActivity : Activity() {
                     }
                 },
                 M3Sheet.primaryButton(this, pal, "Use phone name") {
-                    resolvePlaceNameConflictWithPhoneName(conflict) {
-                        chosen = true
-                        // agy round-2 F2: the activity can be gone
-                        // by the time the rename POST lands.
-                        if (!isFinishing && !isDestroyed) dialog.dismiss()
+                    // agy round-3 F3: a same-frame double dispatch
+                    // must not start a rename after the other
+                    // button already resolved the conflict.
+                    if (!chosen) {
+                        resolvePlaceNameConflictWithPhoneName(conflict) {
+                            chosen = true
+                            // agy round-2 F2: the activity can be
+                            // gone by the time the rename POST lands.
+                            if (!isFinishing && !isDestroyed) dialog.dismiss()
+                        }
                     }
                 }
             )
@@ -3476,28 +3569,40 @@ class MainActivity : Activity() {
             commaLabel = effectiveLabel
         )
         Thread {
-            val ok = navManager.favoriteCommaPlaceSg(baseUrl, renamed, effectiveLabel)
             // agy F9a: capture the send error HERE, on the worker
             // thread — reading the shared statics later on the UI
-            // thread can pick up a newer send's result.
-            val sendError = NavigationManager.lastSendError
-            runOnUiThread {
-                placeConflictResolveInFlight = false
-                if (ok) {
-                    PendingPlaces.resolveConflict(this, conflict.placeId)
-                    dismiss()
-                    Toast.makeText(
-                        this, "Kept \"${conflict.phoneName}\"",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    topBar.refreshSuggestions()
-                    NavStateManager.notifyChanged()
-                } else {
-                    Toast.makeText(
-                        this,
-                        sendError ?: "The comma did not rename it",
-                        Toast.LENGTH_LONG
-                    ).show()
+            // thread can pick up a newer send's result. agy
+            // round-3 F3: try/finally — an exception in the POST
+            // must never strand the in-flight flag and lock the
+            // chooser's buttons for the activity's lifetime.
+            var ok = false
+            var sendError: String? = null
+            try {
+                ok = navManager.favoriteCommaPlaceSg(
+                    baseUrl, renamed, effectiveLabel
+                )
+                sendError = NavigationManager.lastSendError
+            } catch (t: Throwable) {
+                sendError = t.message
+            } finally {
+                runOnUiThread {
+                    placeConflictResolveInFlight = false
+                    if (ok) {
+                        PendingPlaces.resolveConflict(this, conflict.placeId)
+                        dismiss()
+                        Toast.makeText(
+                            this, "Kept \"${conflict.phoneName}\"",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        topBar.refreshSuggestions()
+                        NavStateManager.notifyChanged()
+                    } else {
+                        Toast.makeText(
+                            this,
+                            sendError ?: "The comma did not rename it",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                 }
             }
         }.start()

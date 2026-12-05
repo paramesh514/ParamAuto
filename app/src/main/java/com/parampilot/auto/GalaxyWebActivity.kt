@@ -80,8 +80,20 @@ class GalaxyWebActivity : Activity() {
          * both into the WebView verbatim. Explicit opens (the
          * hub's per-transport buttons) always pass their URL.
          */
-        fun galaxyBaseUrl(): String =
-            GalaxyLinks.shellUrl(NavStateManager.commaIp)
+        fun galaxyBaseUrl(): String {
+            // Only a PROVEN address (agy round-3 F3): the live
+            // endpoint is the LAN address of a found comma.
+            // Anything else — a persisted home address on the
+            // Bluetooth/Cloud transports — falls back to the
+            // hotspot gateway instead of shadowing it.
+            val ip = NavStateManager.commaIp?.takeIf {
+                NavStateManager.activeTransport ==
+                    NavStateManager.TransportType.IP &&
+                    NavStateManager.commaFound &&
+                    GalaxyLinks.isLanIpv4(it)
+            }
+            return GalaxyLinks.shellUrl(ip)
+        }
     }
 
     private lateinit var webView: WebView

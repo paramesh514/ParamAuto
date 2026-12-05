@@ -1316,7 +1316,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // actions, so while alternates exist, Alt + Routes take
         // the Bookmark action's slot (Bookmark returns when the
         // comma offers a single route again).
-        val altRoutes = NavStateManager.activeRoutes
+        val altRoutes = NavStateManager.commaRoutesForActiveTrip()
         if (altRoutes.size > 1) {
             val nextRoute = RouteChoice.next(altRoutes, NavStateManager.selectedRouteId)
             if (nextRoute != null) {

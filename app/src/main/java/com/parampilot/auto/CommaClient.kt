@@ -1861,7 +1861,13 @@ class CommaClient(private val context: Context) {
             val base = (cur ?: TelemetryPacket()).copy(
                 power = power,
                 gps = liveGps,
-                speedMs = liveSpeed
+                speedMs = liveSpeed,
+                // agy round-3 F4: the fallback republishes the last
+                // packet while DISCONNECTED — its maneuver is
+                // pre-disconnect data and must not pose as live
+                // comma guidance (it kept commaIsGuiding true
+                // forever through the freshness stamp).
+                nav = NavManeuver(valid = false)
             )
             NavStateManager.updateTelemetry(base, commaIp, false, isGalaxyCloud)
             mainHandler.post {
@@ -2066,6 +2072,33 @@ class CommaClient(private val context: Context) {
         }
         return NavStateManager.commaIp?.takeIf { GalaxyLinks.isLanIpv4(it) }
             ?: lastLocalAccessIp?.takeIf { GalaxyLinks.isLanIpv4(it) }
+    }
+
+    /**
+     * The STRICT local address for the Bluetooth Galaxy shell
+     * (agy round-3 F3): only an address the transport layer has
+     * PROVEN — the Local path is healthy right now, or the live
+     * endpoint itself is the LAN address of a found comma.
+     * [currentLocalIp]'s softer fallbacks (a persisted endpoint,
+     * a previously learned address) can name a home-LAN address
+     * that is unreachable from the car, and returning one would
+     * shadow the hotspot-gateway fallback the shell needs when
+     * the phone rides the comma's hotspot over Bluetooth.
+     */
+    fun verifiedLocalIp(): String? {
+        val table = transportSnapshot()
+        val localHealthy = TransportHealth.Path.LOCAL in
+            TransportHealth.healthyPaths(table, System.currentTimeMillis())
+        if (localHealthy) {
+            table.local.localIp?.takeIf { GalaxyLinks.isLanIpv4(it) }
+                ?.let { return it }
+        }
+        if (NavStateManager.activeTransport == NavStateManager.TransportType.IP &&
+            NavStateManager.commaFound
+        ) {
+            return NavStateManager.commaIp?.takeIf { GalaxyLinks.isLanIpv4(it) }
+        }
+        return null
     }
 
     /**
@@ -3607,6 +3640,7 @@ class CommaClient(private val context: Context) {
             // this destination — that is a snapshot confirmation too.
             NavStateManager.noteDestinationConfirmedBySnapshot()
             NavStateManager.activeRoutes = routesList
+            NavStateManager.activeRoutesDestination = NavStateManager.activeDestination
             NavStateManager.selectedRouteId = selectedIdx
             sgRoutePublished = true
             NavStateManager.notifyChanged()

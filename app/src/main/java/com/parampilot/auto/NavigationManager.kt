@@ -2203,6 +2203,7 @@ class NavigationManager {
         val routesList = parsed.routes
         if (routesList.isNotEmpty()) {
             NavStateManager.activeRoutes = routesList
+            NavStateManager.activeRoutesDestination = NavStateManager.activeDestination
             // Arrival card totals (Feature 2): remember the comma's
             // selected-route totals for the tracked trip.
             val selRoute = routesList.firstOrNull { it.id == selectedIdx } ?: routesList.firstOrNull()
