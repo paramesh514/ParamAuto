@@ -27,23 +27,26 @@ object EndRouteFlow {
     enum class Action { LOCAL, CONFIRM }
 
     /**
-     * The full End Route decision (agy review, 2026-12-05). The
-     * pure-local shortcut is only safe when the comma holds nothing
-     * to clear:
+     * The full End Route decision (agy review, 2026-12-05;
+     * disconnected case settled by Param's Addendum 176 ruling,
+     * agy round-6 F1). The end is LOCAL whenever:
      * - the destination is still in the offline queue (the comma
      *   never accepted it), or
-     * - the comma is not connected on any path AND no comma snapshot
-     *   ever confirmed this destination.
-     * A destination a snapshot DID confirm lives on the comma: a
-     * single failed poll flips commaFound for a second, and ending
-     * such a route locally would leave the comma navigating while
-     * the phone and car UI claim it ended — so it goes through the
-     * confirmation flow (which attempts the clear and surfaces a
-     * failure instead of hiding the route). A stuck route (the
-     * comma kept the destination after a confirmed clear) always
-     * takes the confirmation path via [isStuck]: the clear that
-     * produced the stuck state already reset the snapshot flag, so
-     * the other inputs alone would misread it as local.
+     * - the comma is not connected on ANY path — Param's rule:
+     *   while disconnected, navigation actions are local, with no
+     *   comma confirmation and no comma error. That holds even
+     *   for a snapshot-confirmed or stuck destination: routing it
+     *   to the confirmation flow while unreachable strands the
+     *   trip on phone and car indefinitely (every attempt fails,
+     *   nothing ever clears). The local clear sets
+     *   navClearedByUser + clearedDestination, so a reconnect
+     *   does not silently re-adopt the trip; if the comma still
+     *   holds it, the STUCK state surfaces and the user can
+     *   retry the device clear while connected.
+     * Otherwise (some path is connected and the comma holds the
+     * destination) the end goes through the confirmation flow,
+     * which attempts the clear and surfaces a failure instead of
+     * hiding the route.
      */
     fun decide(
         commaConnected: Boolean,
@@ -52,9 +55,7 @@ object EndRouteFlow {
         snapshotConfirmed: Boolean,
         isStuck: Boolean = false
     ): Action =
-        if (!isStuck &&
-            (isQueued || (!commaConnected && !bleConnected && !snapshotConfirmed))
-        ) {
+        if (isQueued || (!commaConnected && !bleConnected)) {
             Action.LOCAL
         } else {
             Action.CONFIRM

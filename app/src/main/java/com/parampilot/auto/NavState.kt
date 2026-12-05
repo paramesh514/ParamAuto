@@ -198,6 +198,15 @@ data class TelemetryPacket(
     val gps: GpsPosition? = null,
     val mapboxToken: String? = null,
     val destination: NavDestination? = null,
+    /**
+     * Packet origin, bound at dispatch (agy round-6 F2): true
+     * only for packets the poll loop just received from the
+     * comma. Synthetic packets (power fallback, simulation)
+     * carry false, so UI-side consumers never have to re-read
+     * the client's mutable connection flag at delivery time —
+     * the two raced in both directions.
+     */
+    val fromLiveComma: Boolean = false,
 ) {
     companion object {
 

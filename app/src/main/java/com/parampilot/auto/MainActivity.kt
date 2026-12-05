@@ -1202,7 +1202,9 @@ class MainActivity : Activity() {
         NavStateManager.updateTelemetry(
             pkt = pkt,
             ip = client?.commaIp,
-            found = client?.commaFound ?: false,
+            // agy round-6 F2: the packet's dispatch-time origin,
+            // not the client's flag re-read at delivery time.
+            found = pkt.fromLiveComma,
             isCloud = client?.isGalaxyCloud ?: false
         )
         updateStatus()
@@ -1260,8 +1262,10 @@ class MainActivity : Activity() {
         // while disconnected, and feeding those to the end guard
         // cleared confirmed trips after 3 ticks offline —
         // killing the offline phone guidance they exist to
-        // protect.
-        val commaLive = client?.commaFound == true
+        // protect. Liveness is the packet's own dispatch-time
+        // origin (agy round-6 F2), not the client's flag re-read
+        // here — the two raced in both directions.
+        val commaLive = pkt.fromLiveComma
         if (commaLive && pktDest != null && isNavClearedByUser && lastClearedDestination != null && lastClearedDestination?.isSameAs(pktDest) != true) {
             // New destination on Comma; reset user-cancelled lock
             isNavClearedByUser = false
@@ -3440,13 +3444,18 @@ class MainActivity : Activity() {
      * use. Shown once per conflict per session.
      */
     private fun maybeShowPlaceNameConflict() {
+        // agy round-6 F1: the in-flight guard covers the WHOLE
+        // function — the dismiss-listener re-check runs after the
+        // sheet flag has cleared, and it must not open a fresh
+        // sheet over a rename POST that is still in flight. Both
+        // POST completion paths re-evaluate after clearing it.
+        if (placeConflictResolveInFlight) return
         val conflict = NavStateManager.pendingPlaceConflict
         if (placeConflictSheetShowing) {
             // agy round-3 F1: reconcile the OPEN sheet with the
             // parked conflict's current state before anything
             // else. While a rename POST is in flight the sheet is
             // left exactly as it is.
-            if (placeConflictResolveInFlight) return
             when {
                 conflict == null -> {
                     // Resolved or orphaned away underneath the

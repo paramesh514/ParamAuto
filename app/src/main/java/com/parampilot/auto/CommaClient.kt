@@ -1872,7 +1872,11 @@ class CommaClient(private val context: Context) {
                 // pre-disconnect — carrying it would re-adopt the
                 // old trip over a destination the user picked
                 // while offline.
-                destination = null
+                destination = null,
+                // agy round-6 F2: origin bound at dispatch — a
+                // fallback packet stays non-live even if the
+                // connection flag flips before delivery.
+                fromLiveComma = false
             )
             NavStateManager.updateTelemetry(base, commaIp, false, isGalaxyCloud)
             mainHandler.post {
@@ -2927,7 +2931,11 @@ class CommaClient(private val context: Context) {
                 val withPower = pkt.copy(
                     power = NavStateManager.latestPower,
                     gps = liveGps,
-                    speedMs = liveSpeed
+                    speedMs = liveSpeed,
+                    // agy round-6 F2: this packet just arrived
+                    // from the comma — bind that origin now, on
+                    // the poll thread, not at UI delivery time.
+                    fromLiveComma = true
                 )
                 NavStateManager.updateTelemetry(withPower, commaIp, commaFound, isGalaxyCloud)
                 mainHandler.post {
