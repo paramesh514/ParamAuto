@@ -50,9 +50,11 @@ object CommaPlaces {
                         .takeIf { it == LABEL_HOME || it == LABEL_WORK }
                 )
             )
-            if (out.size >= MAX_PLACES) break
         }
-        return dedupe(out)
+        // Cap AFTER dedupe (agy finding F3): capping the raw list
+        // first dropped unique places past the cap and hid stronger
+        // duplicates that arrived later in the array.
+        return dedupe(out).take(MAX_PLACES)
     }
 
     /**
@@ -93,11 +95,10 @@ object CommaPlaces {
         return out
     }
 
-    private fun strength(place: NavDestination): Int = when {
-        place.commaLabel != null -> 2
-        !place.commaId.isNullOrBlank() -> 1
-        else -> 0
-    }
+    /** Label counts double, carrying a comma id adds one (agy F3). */
+    private fun strength(place: NavDestination): Int =
+        (if (place.commaLabel != null) 2 else 0) +
+            (if (!place.commaId.isNullOrBlank()) 1 else 0)
 
     /** The favorite labeled Home, or null when the comma has none. */
     fun home(favorites: List<NavDestination>): NavDestination? =

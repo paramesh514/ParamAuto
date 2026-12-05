@@ -241,7 +241,20 @@ object PendingPlaces {
         Kind.SAVE -> ops.filterNot {
             it.placeId == op.placeId && it.kind != Kind.REMOVE
         } + op
-        Kind.REMOVE -> ops.filterNot { it.placeId == op.placeId } + op
+        Kind.REMOVE -> {
+            // agy F8: a REMOVE addresses the place by its comma id,
+            // but an earlier pending SAVE for the same place carries
+            // the coordinate-hash id — drop that save too, or an
+            // offline save-then-remove still replays the save (and
+            // can park a name conflict) on reconnect. A SAVE recorded
+            // AFTER this remove survives (remove-then-save replays
+            // as a re-add), because record() only looks backwards.
+            val hashId = placeIdFor(op.latitude, op.longitude)
+            ops.filterNot {
+                it.placeId == op.placeId ||
+                    (it.kind == Kind.SAVE && it.placeId == hashId)
+            } + op
+        }
         Kind.LABEL -> when {
             ops.any { it.placeId == op.placeId && it.kind == Kind.REMOVE } -> ops
             ops.any { it.placeId == op.placeId && it.kind == Kind.SAVE } ->
@@ -299,29 +312,64 @@ object PendingPlaces {
                             )
                         }
                     when {
-                        idx < 0 -> out + NavDestination(
-                            name = op.name ?: "",
-                            placeName = op.address ?: op.name ?: "",
-                            latitude = op.latitude,
-                            longitude = op.longitude,
-                            source = "comma",
-                            commaId = op.placeId,
-                            commaLabel = op.label
-                        )
-                        op.label != null && out[idx].commaLabel != op.label ->
-                            out.toMutableList().also {
-                                it[idx] = out[idx].copy(commaLabel = op.label)
+                        idx < 0 -> {
+                            // agy F7: the appended row takes the
+                            // label — clear it from any existing
+                            // entry first (Home/Work are singletons).
+                            val cleared = if (op.label != null) {
+                                out.map {
+                                    if (it.commaLabel == op.label) {
+                                        it.copy(commaLabel = null)
+                                    } else {
+                                        it
+                                    }
+                                }
+                            } else {
+                                out
                             }
+                            cleared + NavDestination(
+                                name = op.name ?: "",
+                                placeName = op.address ?: op.name ?: "",
+                                latitude = op.latitude,
+                                longitude = op.longitude,
+                                source = "comma",
+                                commaId = op.placeId,
+                                commaLabel = op.label
+                            )
+                        }
+                        op.label != null && out[idx].commaLabel != op.label ->
+                            applyLabelAt(out, idx, op.label)
                         else -> out
                     }
                 }
                 Kind.REMOVE -> out.filterNot { it.commaId == op.placeId }
-                Kind.LABEL -> out.map {
-                    if (it.commaId == op.placeId) it.copy(commaLabel = op.label) else it
+                Kind.LABEL -> {
+                    val idx = out.indexOfFirst { it.commaId == op.placeId }
+                    if (idx < 0) out else applyLabelAt(out, idx, op.label)
                 }
             }
         }
         return out
+    }
+
+    /**
+     * Sets the label on the entry at [idx] and clears that same
+     * label from every other entry (agy F7): Home/Work are
+     * singletons and CommaPlaces.home/work return the FIRST match,
+     * so a label left on a stale entry keeps pointing the UI at
+     * the wrong place. A null [label] only clears the target.
+     */
+    private fun applyLabelAt(
+        places: List<NavDestination>,
+        idx: Int,
+        label: String?
+    ): List<NavDestination> = places.mapIndexed { i, entry ->
+        when {
+            i == idx -> entry.copy(commaLabel = label)
+            label != null && entry.commaLabel == label ->
+                entry.copy(commaLabel = null)
+            else -> entry
+        }
     }
 
     // ---- Sync decisions (unit-tested) ----
@@ -441,24 +489,42 @@ object PendingPlaces {
         val phoneName: String,
         val address: String,
         val latitude: Double,
-        val longitude: Double
+        val longitude: Double,
+        /** The phone save's Home/Work label, if it carried one
+         *  (agy F5): a label chosen offline must survive whichever
+         *  name the user keeps. */
+        val label: String? = null,
+        /** The comma entry's current label, if any (agy F5). */
+        val commaLabel: String? = null
     )
 
-    fun noteNameConflict(context: Context, conflict: NameConflict) {
+    /** Writes the conflict (caller holds [storeLock]). Null fields
+     *  are OMITTED, never JSONObject.NULL — optString reads NULL
+     *  back as the literal string "null" (agy F6). */
+    private fun writeNameConflictLocked(context: Context, conflict: NameConflict) {
         val json = JSONObject().apply {
             put("placeId", conflict.placeId)
-            put("commaId", conflict.commaId ?: JSONObject.NULL)
+            conflict.commaId?.let { put("commaId", it) }
             put("commaName", conflict.commaName)
             put("phoneName", conflict.phoneName)
             put("address", conflict.address)
             put("latitude", conflict.latitude)
             put("longitude", conflict.longitude)
+            conflict.label?.let { put("label", it) }
+            conflict.commaLabel?.let { put("commaLabel", it) }
         }
         prefs(context).edit().putString(KEY_NAME_CONFLICT, json.toString()).apply()
         NavStateManager.pendingPlaceConflict = conflict
     }
 
-    fun loadNameConflict(context: Context): NameConflict? {
+    /** Reads a nullable string field null-safely (agy F6): a stored
+     *  JSONObject.NULL (written by the pre-fix build) reads as null,
+     *  never as the string "null". */
+    private fun optNullable(json: JSONObject, key: String): String? =
+        if (json.isNull(key)) null
+        else json.optString(key, "").takeIf { it.isNotEmpty() && it != "null" }
+
+    private fun readNameConflictLocked(context: Context): NameConflict? {
         val raw = prefs(context).getString(KEY_NAME_CONFLICT, null) ?: return null
         val json = try {
             JSONObject(raw)
@@ -467,18 +533,88 @@ object PendingPlaces {
         }
         return NameConflict(
             placeId = json.optString("placeId", ""),
-            commaId = json.optString("commaId", "").takeIf { it.isNotEmpty() },
+            commaId = optNullable(json, "commaId"),
             commaName = json.optString("commaName", ""),
             phoneName = json.optString("phoneName", ""),
             address = json.optString("address", ""),
             latitude = json.optDouble("latitude", 0.0),
-            longitude = json.optDouble("longitude", 0.0)
+            longitude = json.optDouble("longitude", 0.0),
+            label = optNullable(json, "label"),
+            commaLabel = optNullable(json, "commaLabel")
         )
     }
 
-    fun clearNameConflict(context: Context) {
+    /** Clears the parked conflict (caller holds [storeLock]). */
+    private fun clearNameConflictLocked(context: Context) {
         prefs(context).edit().remove(KEY_NAME_CONFLICT).apply()
         NavStateManager.pendingPlaceConflict = null
+    }
+
+    fun noteNameConflict(context: Context, conflict: NameConflict) {
+        synchronized(storeLock) { writeNameConflictLocked(context, conflict) }
+    }
+
+    fun loadNameConflict(context: Context): NameConflict? =
+        synchronized(storeLock) { readNameConflictLocked(context) }
+
+    fun clearNameConflict(context: Context) {
+        synchronized(storeLock) { clearNameConflictLocked(context) }
+    }
+
+    /**
+     * Parks [conflict] for [op] atomically (agy F2): only while the
+     * op is still in the outbox. The sync thread decides ASK_USER
+     * against a snapshot; by the time it records the conflict the
+     * user may already have resolved or superseded the op on the
+     * UI thread — parking a conflict for a gone op would strand
+     * the queue behind a prompt that can never resolve it.
+     * Returns true when the conflict was recorded.
+     */
+    fun noteNameConflictIfOpPresent(
+        context: Context,
+        op: Op,
+        conflict: NameConflict
+    ): Boolean = synchronized(storeLock) {
+        if (loadOps(context).any { it.placeId == op.placeId }) {
+            writeNameConflictLocked(context, conflict)
+            true
+        } else {
+            false
+        }
+    }
+
+    /**
+     * Resolves the parked conflict for [placeId] atomically
+     * (agy F2): drops the parked op and clears the conflict in one
+     * locked step, so the sync thread can never resurrect a
+     * conflict the UI just settled. Returns the remaining ops.
+     */
+    fun resolveConflict(context: Context, placeId: String): List<Op> =
+        synchronized(storeLock) {
+            val next = loadOps(context).filterNot { it.placeId == placeId }
+            saveOps(context, next)
+            val parked = readNameConflictLocked(context)
+            if (parked == null || parked.placeId == placeId) {
+                clearNameConflictLocked(context)
+            }
+            next
+        }
+
+    /**
+     * Clears a parked conflict whose op has left the outbox by any
+     * other path (agy F4): the sync confirmed or dropped the op,
+     * a fresh record superseded it, or the comma-side entry moved.
+     * A parked conflict with no op behind it can never be resolved
+     * by the user — its buttons act on the op — so it must not
+     * survive to prompt (or halt the queue) again.
+     */
+    fun clearConflictIfOrphaned(context: Context) {
+        synchronized(storeLock) {
+            val parked = readNameConflictLocked(context) ?: return
+            if (loadOps(context).none { it.placeId == parked.placeId }) {
+                clearNameConflictLocked(context)
+            }
+        }
     }
 
     fun noteSyncFailure() {
@@ -526,6 +662,13 @@ object PendingPlaces {
             val next = record(loadOps(context), stamped)
             lastSyncFailureAtMs = 0L
             saveOps(context, next)
+            // agy F4: a fresh record can supersede the op a parked
+            // name conflict belongs to — the conflict must not
+            // outlive its op.
+            val parked = readNameConflictLocked(context)
+            if (parked != null && next.none { it.placeId == parked.placeId }) {
+                clearNameConflictLocked(context)
+            }
             return next
         }
     }

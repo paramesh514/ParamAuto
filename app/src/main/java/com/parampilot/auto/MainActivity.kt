@@ -135,10 +135,15 @@ class MainActivity : Activity() {
     /** Whether the name-conflict chooser is on screen (Addendum 180). */
     private var placeConflictSheetShowing = false
 
-    /** The conflict placeId last shown this session, so a chooser
-     *  the user backed out of does not re-pop on every state
-     *  change; a different conflict still shows. */
-    private var lastConflictPromptPlaceId: String? = null
+    /** The conflict last shown this session, keyed by the full
+     *  conflict (place + both names), so a chooser the user backed
+     *  out of does not re-pop on every state change — while a
+     *  RESOLVED or FAILED choice never suppresses a later prompt
+     *  for the same place (agy F1). */
+    private var lastConflictPromptKey: String? = null
+
+    private fun conflictPromptKey(conflict: PendingPlaces.NameConflict): String =
+        "${conflict.placeId}|${conflict.commaName}|${conflict.phoneName}"
     private var isSyncingNavState: Boolean = false
 
     /** Activity-result request code for the voice search round-trip (F18). */
@@ -546,7 +551,21 @@ class MainActivity : Activity() {
                     hud.updateBearing(loc.bearing.toDouble())
                 }
                 if (useLoc && activeDestination != null) {
-                    turnBanner.update(latestPacket?.nav ?: NavManeuver(), activeDestination)
+                    // Addendum 182: only the comma's own guidance
+                    // feeds the banner from here — while the phone
+                    // is the navigator (comma not guiding fresh),
+                    // the guidance driver owns the banner, and a
+                    // stale packet maneuver would blank it.
+                    val commaGuiding = PhoneGuidance.commaIsGuiding(
+                        NavStateManager.lastPacketReceivedAtMs,
+                        latestPacket?.nav?.valid == true,
+                        System.currentTimeMillis()
+                    )
+                    if (commaGuiding) {
+                        turnBanner.update(
+                            latestPacket?.nav ?: NavManeuver(), activeDestination
+                        )
+                    }
                 }
             }
         }
@@ -1134,7 +1153,17 @@ class MainActivity : Activity() {
         hud.setSpeedLimitSource(pkt.speedLimit.source, pkt.speedLimit.limitMs)
         hud.updateVoltage(pkt.power ?: NavStateManager.latestPower)
         hud.updateGpu(GpuStatus.parse(NavStateManager.lastSystemMonitor))
-        turnBanner.update(pkt.nav, activeDestination)
+        // Addendum 182: a packet whose maneuver is not valid does
+        // not touch the banner while a destination is active —
+        // when the comma is not guiding, the phone guidance driver
+        // owns the banner and derives the same guidance the car
+        // shows from the shared route state; feeding the empty
+        // maneuver here blanked the phone on every poll (Costco,
+        // 2026-12-05). With no destination active the update
+        // still runs so a stale banner can clear.
+        if (pkt.nav.valid || activeDestination == null) {
+            turnBanner.update(pkt.nav, activeDestination)
+        }
         updateTripInfo(activeDestination, pkt)
         if (!pkt.mapboxToken.isNullOrBlank()) {
             try {
@@ -1195,20 +1224,24 @@ class MainActivity : Activity() {
 
     /**
      * Phone-side guidance driver (Addendum 145): on each phone fix,
-     * while the active destination is queued and the comma is not
-     * itself guiding, derive the maneuver from the route and render
+     * while a destination is active and the comma is not itself
+     * guiding fresh, derive the maneuver from the route and render
      * it — turn banner, ETA bar, map follow — exactly like comma
-     * guidance. Runs on the location thread; UI work is posted.
+     * guidance. Addendum 182: the gate is the navigator decision,
+     * not the queued state — a destination the comma accepted and
+     * then stopped guiding (its nav service sick) is still an
+     * active trip, and the phone renders the same guidance the
+     * car screen derives from the shared route state. Runs on the
+     * location thread; UI work is posted.
      */
     private fun maybeRunPhoneGuidance(loc: Location) {
         val dest = activeDestination ?: return
-        val queued = NavStateManager.queuedDestination?.isSameAs(dest) == true
         val commaGuiding = PhoneGuidance.commaIsGuiding(
             NavStateManager.lastPacketReceivedAtMs,
             NavStateManager.latestPacket?.nav?.valid == true,
             System.currentTimeMillis()
         )
-        if (!PhoneGuidance.shouldGuide(queued, hasDestination = true, commaGuiding = commaGuiding)) return
+        if (!PhoneGuidance.shouldGuide(hasDestination = true, commaGuiding = commaGuiding)) return
         if (loc.hasAccuracy() && loc.accuracy > 100f) return
         val gps = GpsPosition(
             latitude = loc.latitude,
@@ -3248,8 +3281,9 @@ class MainActivity : Activity() {
     private fun maybeShowPlaceNameConflict() {
         val conflict = NavStateManager.pendingPlaceConflict ?: return
         if (placeConflictSheetShowing) return
-        if (conflict.placeId == lastConflictPromptPlaceId) return
-        lastConflictPromptPlaceId = conflict.placeId
+        if (isFinishing || isDestroyed) return
+        val key = conflictPromptKey(conflict)
+        if (key == lastConflictPromptKey) return
         val (dialog, sheetBody, pal) = M3Sheet.create(
             this,
             "Same place, two names",
@@ -3265,18 +3299,48 @@ class MainActivity : Activity() {
             textSize = 14f
         }
         sheetBody.addView(body)
+        // agy F1: suppression is recorded ONLY when the sheet goes
+        // away with no choice made. A completed choice clears the
+        // conflict (nothing left to suppress), and a failed
+        // "Use phone name" leaves the conflict parked AND the
+        // prompt eligible to return — the pre-fix build marked
+        // the placeId at show time, so one failed rename stranded
+        // the op queue behind a prompt that could never reappear.
+        var chosen = false
         placeConflictSheetShowing = true
-        dialog.setOnDismissListener { placeConflictSheetShowing = false }
+        dialog.setOnDismissListener {
+            placeConflictSheetShowing = false
+            if (!chosen) lastConflictPromptKey = key
+        }
         sheetBody.addView(
             M3Sheet.buttonRow(
                 this,
                 M3Sheet.tonalButton(this, pal, "Use comma name") {
                     // The comma's name wins: the phone's parked
-                    // save is dropped, nothing is posted.
-                    val op = PendingPlaces.loadOps(this)
-                        .firstOrNull { it.placeId == conflict.placeId }
-                    if (op != null) PendingPlaces.dropOp(this, op)
-                    PendingPlaces.clearNameConflict(this)
+                    // save is dropped atomically with the conflict
+                    // (agy F2). A Home/Work label the phone save
+                    // carried is NOT dropped with it (agy F5): it
+                    // is replayed as a label op against the comma's
+                    // entry, so the place still becomes Home/Work.
+                    chosen = true
+                    PendingPlaces.resolveConflict(this, conflict.placeId)
+                    val label = conflict.label
+                    val commaId = conflict.commaId
+                    if (label != null && commaId != null &&
+                        label != conflict.commaLabel
+                    ) {
+                        PendingPlaces.labelOp(
+                            NavDestination(
+                                name = conflict.commaName,
+                                placeName = conflict.address,
+                                latitude = conflict.latitude,
+                                longitude = conflict.longitude,
+                                source = "comma",
+                                commaId = commaId
+                            ),
+                            label
+                        )?.let { PendingPlaces.recordOp(this, it) }
+                    }
                     dialog.dismiss()
                     Toast.makeText(
                         this, "Kept \"${conflict.commaName}\"",
@@ -3287,6 +3351,7 @@ class MainActivity : Activity() {
                 },
                 M3Sheet.primaryButton(this, pal, "Use phone name") {
                     resolvePlaceNameConflictWithPhoneName(conflict) {
+                        chosen = true
                         dialog.dismiss()
                     }
                 }
@@ -3299,8 +3364,11 @@ class MainActivity : Activity() {
      * Addendum 180: the phone's name wins — post it to the comma
      * as a favorite at the same coordinates (the same request a
      * rename in the Edit sheet sends), then drop the parked save
-     * and clear the conflict. On any failure the op and the
-     * conflict stay parked.
+     * and clear the conflict. The sheet stays open until the post
+     * lands (agy F1): on any failure the op and the conflict stay
+     * parked and the user can retry or back out. A Home/Work
+     * label from either side rides the rename (agy F5) — the
+     * phone's label when it set one, else the comma entry's.
      */
     private fun resolvePlaceNameConflictWithPhoneName(
         conflict: PendingPlaces.NameConflict,
@@ -3314,23 +3382,26 @@ class MainActivity : Activity() {
             ).show()
             return
         }
-        dismiss()
+        val effectiveLabel = conflict.label ?: conflict.commaLabel
         val renamed = NavDestination(
             name = conflict.phoneName,
             placeName = conflict.address,
             latitude = conflict.latitude,
             longitude = conflict.longitude,
             source = "comma",
-            commaId = conflict.commaId
+            commaId = conflict.commaId,
+            commaLabel = effectiveLabel
         )
         Thread {
-            val ok = navManager.favoriteCommaPlaceSg(baseUrl, renamed)
+            val ok = navManager.favoriteCommaPlaceSg(baseUrl, renamed, effectiveLabel)
+            // agy F9a: capture the send error HERE, on the worker
+            // thread — reading the shared statics later on the UI
+            // thread can pick up a newer send's result.
+            val sendError = NavigationManager.lastSendError
             runOnUiThread {
                 if (ok) {
-                    val op = PendingPlaces.loadOps(this)
-                        .firstOrNull { it.placeId == conflict.placeId }
-                    if (op != null) PendingPlaces.dropOp(this, op)
-                    PendingPlaces.clearNameConflict(this)
+                    PendingPlaces.resolveConflict(this, conflict.placeId)
+                    dismiss()
                     Toast.makeText(
                         this, "Kept \"${conflict.phoneName}\"",
                         Toast.LENGTH_SHORT
@@ -3340,8 +3411,7 @@ class MainActivity : Activity() {
                 } else {
                     Toast.makeText(
                         this,
-                        NavigationManager.lastSendError
-                            ?: "The comma did not rename it",
+                        sendError ?: "The comma did not rename it",
                         Toast.LENGTH_LONG
                     ).show()
                 }
