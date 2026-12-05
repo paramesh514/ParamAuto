@@ -1835,12 +1835,23 @@ class CommaClient(private val context: Context) {
             val cur = NavStateManager.latestPacket
             // Phone position/speed fill the telemetry the comma
             // didn't provide, on every transport (Addendum 176:
-            // the Cloud rule gates only data SENT to the comma).
-            val liveGps = lastPhoneGps ?: NavStateManager.currentGps
+            // the Cloud rule gates only data SENT to the comma) —
+            // but only under their own display toggles (agy
+            // review, 2026-12-05): the feed-to-comma toggle alone
+            // must not leak phone fixes into display telemetry, and
+            // an absent phone speed must not clobber the comma's
+            // last known speed with 0.
+            val phoneGps = if (NavStateManager.usePhoneLocation) lastPhoneGps else null
+            val liveGps = phoneGps ?: cur?.gps ?: NavStateManager.currentGps
+            val liveSpeed = if (NavStateManager.usePhoneSpeed && gpsSpeedMs > 0.0) {
+                gpsSpeedMs
+            } else {
+                cur?.speedMs ?: 0.0
+            }
             val base = (cur ?: TelemetryPacket()).copy(
                 power = power,
                 gps = liveGps,
-                speedMs = gpsSpeedMs
+                speedMs = liveSpeed
             )
             NavStateManager.updateTelemetry(base, commaIp, false, isGalaxyCloud)
             mainHandler.post {
@@ -2744,9 +2755,14 @@ class CommaClient(private val context: Context) {
                 // maybeLearnLocalIpOnHeartbeat).
                 maybeLearnLocalIpOnHeartbeat()
                 // Phone GPS/speed only fill what the comma packet
-                // lacks, on every transport (Addendum 176).
-                val liveGps = pkt.gps ?: lastPhoneGps
-                val liveSpeed = if (pkt.speedMs > 0.0) pkt.speedMs else gpsSpeedMs
+                // lacks, on every transport (Addendum 176), and
+                // only under their own display toggles (agy
+                // review, 2026-12-05).
+                val liveGps = pkt.gps
+                    ?: if (NavStateManager.usePhoneLocation) lastPhoneGps else null
+                val liveSpeed = if (pkt.speedMs > 0.0) pkt.speedMs
+                    else if (NavStateManager.usePhoneSpeed) gpsSpeedMs
+                    else pkt.speedMs
                 val withPower = pkt.copy(
                     power = NavStateManager.latestPower,
                     gps = liveGps,
@@ -3096,7 +3112,9 @@ class CommaClient(private val context: Context) {
         applyRouteLimitSeries()
         val pkt = TelemetryPacket.fromSg(
             status, plots, NavStateManager.sgOffsetsMph,
-            gpsSpeedMs
+            // The phone-speed fallback inside fromSg applies only
+            // under its display toggle (agy review, 2026-12-05).
+            if (NavStateManager.usePhoneSpeed) gpsSpeedMs else 0.0
         )
         // Speed-limit mirror (audit finding 17): the packet parser
         // used to write this global itself; the writer now lives

@@ -944,10 +944,16 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             teardownNavigationUi()
             return
         }
-        if (!EndRouteFlow.confirmWithComma(client.commaFound)) {
-            // Comma not connected (Param, 2026-12-05): local
-            // navigation — ending it is a local teardown, never a
-            // comma error.
+        if (EndRouteFlow.decide(
+                commaConnected = client.commaFound,
+                isQueued = NavStateManager.isActiveDestinationQueued(),
+                bleConnected = NavStateManager.isBleConnected,
+                snapshotConfirmed = NavStateManager.destinationSnapshotConfirmed
+            ) == EndRouteFlow.Action.LOCAL
+        ) {
+            // The comma holds nothing to clear (Param, 2026-12-05):
+            // local navigation — ending it is a local teardown,
+            // never a comma error.
             teardownNavigationUi()
             return
         }
@@ -1000,6 +1006,18 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
     /** Local teardown once the comma has confirmed the end of navigation. */
     private fun teardownNavigationUi() {
+        // An ended route must not leave its offline queue entry
+        // behind (agy review, 2026-12-05): it would resurrect the
+        // destination on both surfaces, block new destinations, and
+        // flush to the comma on the next connect.
+        val active = NavStateManager.activeDestination
+        if (active != null &&
+            NavStateManager.queuedDestination?.isSameAs(active) == true
+        ) {
+            DestinationQueue.clear(carContext)
+            NavStateManager.queuedDestination = null
+            NavStateManager.queuedOutOfSync = false
+        }
         // Navigation has ended: the phone-location feed stops with it.
         PhoneGpsFeeder.stop()
         NavigationManager.stopNavigationRefresh()

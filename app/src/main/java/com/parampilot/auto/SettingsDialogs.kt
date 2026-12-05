@@ -1112,6 +1112,7 @@ class SettingsDialogs(private val activity: Activity) {
             "crash_reports" -> CrashReportsDialog.show(activity, client)
             "drive_history" -> DriveHistoryDialog.show(activity, client)
             "backup" -> SettingsBackupDialog.show(activity, client)
+            "speed_limit_maps" -> OfflineMapsDialog.show(activity, client)
         }
     }
 
@@ -1493,7 +1494,7 @@ class SettingsDialogs(private val activity: Activity) {
             iconTint = pal.accentAmber,
             iconTileBg = pal.accentAmberTonalBg,
             pal = pal
-        ) { showCamerasDialog(client) })
+        ) { host.dismiss(); showCamerasDialog(client) })
         driveCard.addView(createDivider(pal))
 
         // Sentry events (Galaxy-parity day 4, gap #19): the comma's
@@ -4123,12 +4124,21 @@ class SettingsDialogs(private val activity: Activity) {
         // portal — only the comma's own answer updates the badge.
         val modeCard = createGroupCard(pal).apply { visibility = View.GONE }
         body.addView(modeCard)
+        // The mode and the hub's page levels together decide which
+        // sections and pages show (agy review, 2026-12-05):
+        // renderSections is assigned once the sections container
+        // exists below, and the async fetches re-render through it
+        // when they land. Until both answers arrive — and on commas
+        // without the feature — everything shows, as before.
+        var currentMode: String? = null
+        var pageLevels: Map<String, List<String>> = emptyMap()
+        var renderSections: (() -> Unit)? = null
         run {
             val modeBaseUrl = SgGalaxyClient.baseUrlFor(
                 client?.getEffectiveNavigationEndpoint() ?: "192.168.68.9"
             )
             val modeClient = SgGalaxyClient(modeBaseUrl)
-            var currentMode: String? = null
+            var modeSaveInFlight = false
             fun renderModeRow() {
                 modeCard.removeAllViews()
                 val current = currentMode ?: return
@@ -4141,6 +4151,10 @@ class SettingsDialogs(private val activity: Activity) {
                         badgeActive = current == "advanced",
                         pal = pal
                     ) {
+                        // In-flight guard (agy review, 2026-12-05):
+                        // a double-tap must not race two mode saves.
+                        if (modeSaveInFlight) return@createSettingsRow
+                        modeSaveInFlight = true
                         val target =
                             if (current == "advanced") "simple" else "advanced"
                         Thread {
@@ -4149,21 +4163,37 @@ class SettingsDialogs(private val activity: Activity) {
                             )
                             val saved = GalaxySettings.parseMode(resp)
                             activity.runOnUiThread {
+                                modeSaveInFlight = false
                                 if (!dialog.isShowing) return@runOnUiThread
                                 if (code == 200 && saved != null) {
                                     currentMode = saved
                                     renderModeRow()
+                                    renderSections?.invoke()
                                     Toast.makeText(
                                         activity,
                                         "Settings mode saved on the comma — pages reopen in the new mode",
                                         Toast.LENGTH_LONG
                                     ).show()
                                 } else {
+                                    // Same wording as the page
+                                    // editor's errorText: a no-answer
+                                    // failure reads as a connection
+                                    // problem, never a raw "HTTP -1".
+                                    val server = resp?.optString("error", "")
+                                        ?.ifEmpty { null }
+                                    val msg = when {
+                                        code == 401 ->
+                                            (server ?: "Sign in to Galaxy") +
+                                                " — settings need a local or Bluetooth connection"
+                                        server != null -> server
+                                        code == -1 || code == 0 ->
+                                            "The comma didn't answer — check the connection"
+                                        else ->
+                                            "The comma didn't save the mode (HTTP $code)"
+                                    }
                                     Toast.makeText(
                                         activity,
-                                        resp?.optString("error", "")
-                                            ?.ifEmpty { null }
-                                            ?: "The comma didn't save the mode (HTTP $code)",
+                                        msg,
                                         Toast.LENGTH_LONG
                                     ).show()
                                 }
@@ -4181,31 +4211,66 @@ class SettingsDialogs(private val activity: Activity) {
                         currentMode = fetched
                         modeCard.visibility = View.VISIBLE
                         renderModeRow()
+                        renderSections?.invoke()
+                    }
+                }
+            }.start()
+            // The hub page carries each page's levels: in Simple
+            // mode a page with no simple rows is hidden from this
+            // list entirely, like the portal (agy review,
+            // 2026-12-05). A failed fetch leaves every page shown.
+            Thread {
+                val (code, resp) = modeClient.fetchSettingsPage("hub")
+                val levels = if (code == 200) {
+                    GalaxySettings.parsePageLevels(resp)
+                } else {
+                    emptyMap()
+                }
+                if (levels.isNotEmpty()) {
+                    activity.runOnUiThread {
+                        if (!dialog.isShowing) return@runOnUiThread
+                        pageLevels = levels
+                        renderSections?.invoke()
                     }
                 }
             }.start()
         }
 
-        for ((section, entries) in GalaxySettings.SECTIONS) {
-            body.addView(createSectionHeader(section, pal))
-            val card = createGroupCard(pal)
-            val only = entries.singleOrNull()
-            card.addView(
-                createSettingsRow(
-                    iconKind = SettingsIconView.Kind.TUNE,
-                    title = only?.title ?: "All in one scene",
-                    subtitle = only?.blurb
-                        ?: entries.joinToString(" · ") { it.title },
-                    pal = pal
-                ) {
-                    dialog.dismiss()
-                    showVisualSettingsSectionDialog(
-                        client, section, entries, onUpdated
+        val sectionsBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        body.addView(sectionsBox)
+        renderSections = {
+            sectionsBox.removeAllViews()
+            val mode = currentMode ?: ""
+            for ((section, entries) in GalaxySettings.SECTIONS) {
+                val visible = entries.filter {
+                    GalaxySettings.pageVisible(
+                        pageLevels[it.id] ?: emptyList(), mode
                     )
                 }
-            )
-            body.addView(card)
+                if (visible.isEmpty()) continue
+                sectionsBox.addView(createSectionHeader(section, pal))
+                val card = createGroupCard(pal)
+                val only = visible.singleOrNull()
+                card.addView(
+                    createSettingsRow(
+                        iconKind = SettingsIconView.Kind.TUNE,
+                        title = only?.title ?: "All in one scene",
+                        subtitle = only?.blurb
+                            ?: visible.joinToString(" · ") { it.title },
+                        pal = pal
+                    ) {
+                        dialog.dismiss()
+                        showVisualSettingsSectionDialog(
+                            client, section, visible, onUpdated
+                        )
+                    }
+                )
+                sectionsBox.addView(card)
+            }
         }
+        renderSections?.invoke()
         dialog.show()
     }
 
@@ -5851,10 +5916,21 @@ class SettingsDialogs(private val activity: Activity) {
             content.removeAllViews()
             val combined = entries.size > 1
             for (entry in entries) {
+                val loaded = pages[entry.id]
+                // In a multi-page section, a page the comma marks
+                // advanced-only is hidden entirely in Simple mode
+                // (agy review, 2026-12-05) — the portal's split.
+                // A single-page section keeps the "Advanced
+                // setting" note instead: the user opened that page
+                // deliberately from the list.
+                if (combined && loaded != null &&
+                    !GalaxySettings.pageVisible(loaded.levels, loaded.settingsMode)
+                ) {
+                    continue
+                }
                 if (combined) {
                     content.addView(createSectionHeader(entry.title, pal))
                 }
-                val loaded = pages[entry.id]
                 if (loaded == null) {
                     content.addView(
                         noteView(

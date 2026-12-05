@@ -105,6 +105,10 @@ object SettingsSearchIndex {
         Entry(
             "backup", "Settings backup & restore", "Comma",
             listOf("backup", "restore", "reset", "defaults", "export", "import")
+        ),
+        Entry(
+            "speed_limit_maps", "Speed Limit Maps", "Comma",
+            listOf("offline", "speed limit", "curve", "maps", "regions", "download")
         )
     )
 

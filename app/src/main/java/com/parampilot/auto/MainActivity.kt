@@ -1938,6 +1938,23 @@ class MainActivity : Activity() {
     }
 
     /**
+     * Drop the offline queue entry when it names the destination
+     * being ended (agy review, 2026-12-05): an ended route must not
+     * leave a queued send behind to resurrect it later. Mirrors the
+     * cleanup in [onPhoneGuidanceArrived].
+     */
+    private fun clearQueueIfMatchesActive() {
+        val active = activeDestination
+        if (active != null &&
+            NavStateManager.queuedDestination?.isSameAs(active) == true
+        ) {
+            DestinationQueue.clear(this)
+            NavStateManager.queuedDestination = null
+            NavStateManager.queuedOutOfSync = false
+        }
+    }
+
+    /**
      * User-initiated End Route (Feature 3): the same device-confirmation
      * discipline as sending a destination. The comma's clear action runs
      * FIRST; local state and UI are cleared only when the comma confirms.
@@ -1957,10 +1974,23 @@ class MainActivity : Activity() {
             onEnded?.invoke()
             return
         }
-        if (!EndRouteFlow.confirmWithComma(client?.commaFound == true)) {
-            // Comma not connected (Param, 2026-12-05): there is
-            // nothing to confirm against — this is local navigation,
-            // so ending it is a local clear and never a comma error.
+        if (EndRouteFlow.decide(
+                commaConnected = client?.commaFound == true,
+                isQueued = NavStateManager.isActiveDestinationQueued(),
+                bleConnected = NavStateManager.isBleConnected,
+                snapshotConfirmed = NavStateManager.destinationSnapshotConfirmed
+            ) == EndRouteFlow.Action.LOCAL
+        ) {
+            // The comma holds nothing to clear (Param, 2026-12-05):
+            // the destination never reached it, or it was never
+            // confirmed while disconnected — this is local
+            // navigation, so ending it is a local clear and never a
+            // comma error. The offline queue entry for this same
+            // destination dies with it (agy review, 2026-12-05):
+            // left behind, it would resurrect the destination chip,
+            // block new destinations, and flush to the comma on the
+            // next connect.
+            clearQueueIfMatchesActive()
             clearNavigation(notifySharedState = true, sendClearToComma = false)
             onEnded?.invoke()
             return
@@ -1992,6 +2022,7 @@ class MainActivity : Activity() {
                     // re-confirms it; a snapshot still carrying the
                     // destination flips it to the stuck warning).
                     NavStateManager.noteEndRouteActionConfirmed()
+                    clearQueueIfMatchesActive()
                     clearNavigation(notifySharedState = true, sendClearToComma = false)
                     onEnded?.invoke()
                 } else {
