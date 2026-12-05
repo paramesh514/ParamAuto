@@ -15,11 +15,22 @@ import kotlin.math.roundToLong
  *
  * GET /api/settings/pages/<page> returns
  *   {page, title, subtitle, parked, vehicleIdentified, view,
+ *    level, levels, settingsMode,
  *    rows: [{label, value (always a string), choices: [str],
  *            step, minimum, maximum, unit, available,
  *            reason (the row's description text), page (subpage id
  *            or ""), action, confirm, repairValue, defaultValue,
- *            resetAvailable, displayScale, revision}]}
+ *            resetAvailable, displayScale, revision, level}]}
+ * Simple/Advanced (the comma's own classification, galaxy/
+ * settings_mode.py + settings.py): every row and page carries a
+ * level — "simple" (the default) or "advanced" — and every page
+ * response carries the comma's current settingsMode. In simple
+ * mode the portal hides advanced rows and advanced-only pages.
+ * The mode lives on the comma (param SettingsAdvanced, default
+ * simple): GET /api/settings/mode -> {mode}; POST the same path
+ * with {"mode": ...} (settings-tier session) flips it. Servers
+ * without the mode (older builds) omit every level field — the
+ * app then shows everything, exactly as before.
  * A row is edited in two phases inside ONE Galaxy session (a preview
  * intent is bound to the session that created it):
  *   POST /api/settings/preview {view, row, value}   — value edits
@@ -55,7 +66,9 @@ object GalaxySettings {
         val defaultValue: String?,
         val resetAvailable: Boolean,
         val displayScale: String?,
-        val revision: String?
+        val revision: String?,
+        /** "simple" or "advanced" — the comma's own level for this row. */
+        val level: String = "simple"
     )
 
     data class Page(
@@ -65,7 +78,13 @@ object GalaxySettings {
         val parked: Boolean,
         val vehicleIdentified: Boolean,
         val view: String,
-        val rows: List<Row>
+        val rows: List<Row>,
+        /** The page's own level ("simple" default). */
+        val level: String = "simple",
+        /** Levels present among the page's rows (server-computed). */
+        val levels: List<String> = emptyList(),
+        /** The comma's current settings mode: "simple" / "advanced" / "" (unknown). */
+        val settingsMode: String = ""
     )
 
     enum class Control { GROUP, ACTION, SWITCH, SLIDER, SELECT, READOUT }
@@ -190,9 +209,18 @@ object GalaxySettings {
                     resetAvailable = r.optBoolean("resetAvailable", false),
                     displayScale = r.optString("displayScale", "")
                         .ifEmpty { null },
-                    revision = r.optString("revision", "").ifEmpty { null }
+                    revision = r.optString("revision", "").ifEmpty { null },
+                    level = r.optString("level", "simple")
+                        .ifEmpty { "simple" }
                 )
             )
+        }
+        val levels = ArrayList<String>()
+        val levelsJson = json.optJSONArray("levels")
+        if (levelsJson != null) {
+            for (i in 0 until levelsJson.length()) {
+                levels.add(levelsJson.optString(i, ""))
+            }
         }
         return Page(
             page = json.optString("page", ""),
@@ -201,9 +229,52 @@ object GalaxySettings {
             parked = json.optBoolean("parked", false),
             vehicleIdentified = json.optBoolean("vehicleIdentified", false),
             view = view,
-            rows = rows
+            rows = rows,
+            level = json.optString("level", "simple").ifEmpty { "simple" },
+            levels = levels,
+            settingsMode = json.optString("settingsMode", "")
         )
     }
+
+    // ---- Simple / Advanced mode (the comma's own, via Galaxy) ----
+
+    /**
+     * Whether a row shows under [mode]: advanced rows hide only in
+     * simple mode. An unknown mode ("" — a server without the
+     * feature) shows everything.
+     */
+    fun rowVisible(level: String, mode: String): Boolean =
+        mode != "simple" || level != "advanced"
+
+    /** Whether a page shows under [mode], from its server-sent levels. */
+    fun pageVisible(levels: List<String>, mode: String): Boolean =
+        mode != "simple" || levels.isEmpty() || levels.contains("simple")
+
+    /** The hub page's pageLevels map: page id -> levels present on it. */
+    fun parsePageLevels(json: JSONObject?): Map<String, List<String>> {
+        if (json == null) return emptyMap()
+        val obj = json.optJSONObject("pageLevels") ?: return emptyMap()
+        val out = LinkedHashMap<String, List<String>>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val arr = obj.optJSONArray(key) ?: continue
+            val levels = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) levels.add(arr.optString(i, ""))
+            out[key] = levels
+        }
+        return out
+    }
+
+    /** GET /api/settings/mode's answer, or null when it isn't one. */
+    fun parseMode(json: JSONObject?): String? =
+        when (json?.optString("mode", "")) {
+            "simple", "advanced" -> json.optString("mode", "")
+            else -> null
+        }
+
+    /** POST /api/settings/mode body — exactly {"mode": ...}. */
+    fun modeBody(mode: String): JSONObject = JSONObject().put("mode", mode)
 
     private fun valueString(raw: Any?): String = when (raw) {
         null, JSONObject.NULL -> ""
@@ -363,10 +434,14 @@ object GalaxySettings {
      */
     fun slcAssistExtras(page: Page): List<Pair<Int, Row>> =
         page.rows.mapIndexedNotNull { index, row ->
-            when (control(row)) {
-                Control.SWITCH, Control.SELECT, Control.ACTION ->
-                    index to row
-                else -> null
+            if (!rowVisible(row.level, page.settingsMode)) {
+                null
+            } else {
+                when (control(row)) {
+                    Control.SWITCH, Control.SELECT, Control.ACTION ->
+                        index to row
+                    else -> null
+                }
             }
         }
 

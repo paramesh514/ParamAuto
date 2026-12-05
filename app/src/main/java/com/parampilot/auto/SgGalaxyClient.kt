@@ -191,6 +191,30 @@ class SgGalaxyClient(baseUrl: String) {
         postJson(PATH_SETTINGS_RESET_DEFAULT, body)
 
     /**
+     * GET /api/settings/mode — the comma's Simple/Advanced settings
+     * mode (see [GalaxySettings.parseMode]). Servers without the
+     * feature answer 404; the caller then offers no toggle and
+     * shows every row. Returns (httpCode, parsedJson?).
+     */
+    fun fetchSettingsMode(): Pair<Int, JSONObject?> {
+        val (code, body) = getRaw(PATH_SETTINGS_MODE)
+        val json = body?.let {
+            try { JSONObject(it) } catch (_: Exception) { null }
+        }
+        return code to json
+    }
+
+    /**
+     * POST /api/settings/mode with [GalaxySettings.modeBody]. Needs
+     * the settings-tier session like preview/confirm; 200 returns
+     * the fresh {"mode": ...} — the caller trusts only that, never
+     * the request (a failed save keeps the device mode, like the
+     * portal).
+     */
+    fun postSettingsMode(body: JSONObject): Pair<Int, JSONObject?> =
+        postJson(PATH_SETTINGS_MODE, body)
+
+    /**
      * POST /api/galaxy/networks with one exact action body built by
      * [GalaxyNetworks]. Scan/join/connect run nmcli on the comma and
      * can take tens of seconds (the Galaxy web page allows 60 s), so
@@ -1067,6 +1091,7 @@ class SgGalaxyClient(baseUrl: String) {
         const val PATH_GALAXY_HOTSPOT = "/api/galaxy/hotspot"
         const val PATH_GALAXY_NETWORKS = "/api/galaxy/networks"
         const val PATH_SETTINGS_PAGES = "/api/settings/pages/"
+        const val PATH_SETTINGS_MODE = "/api/settings/mode"
         const val PATH_SETTINGS_PREVIEW = "/api/settings/preview"
         const val PATH_SETTINGS_CONFIRM = "/api/settings/confirm"
         const val PATH_SETTINGS_RESET_DEFAULT = "/api/settings/reset-default"

@@ -1,0 +1,120 @@
+package com.parampilot.auto
+
+/**
+ * Settings search index (layer 2, pure; Addendum 175).
+ *
+ * One entry per settings row: its stable id (the dispatch key for
+ * SettingsDialogs.openSettingsEntry), its display title, the group
+ * whose subscreen holds it, and user-language aliases. The aliases
+ * exist because of the vocabulary problem (Furnas et al. 1987):
+ * two people pick the same word for a thing less than 20% of the
+ * time, so title-only search fails on words like "wifi" (the row
+ * says "Wi-Fi"), "update" (the row says "Comma Software") or
+ * "offline maps" (the row says "Maps & offline data").
+ *
+ * Matching: every word of the query must appear in the entry's
+ * title + group + aliases text. Blank query matches nothing (the
+ * overview hides the results card).
+ */
+object SettingsSearchIndex {
+
+    data class Entry(
+        val id: String,
+        val title: String,
+        val group: String,
+        val aliases: List<String>
+    )
+
+    val entries: List<Entry> = listOf(
+        Entry(
+            "connection_mode", "Connection mode", "Connectivity",
+            listOf("auto", "local", "bluetooth", "cloud", "galaxy", "transport", "connect", "link")
+        ),
+        Entry(
+            "wifi_networks", "Wi-Fi networks", "Connectivity",
+            listOf("wifi", "hotspot", "cellular", "saved networks", "internet", "wireless")
+        ),
+        Entry(
+            "map_keys", "Map keys & usage", "Maps & navigation",
+            listOf("mapbox", "google", "api key", "token", "keys", "usage", "key")
+        ),
+        Entry(
+            "providers", "Providers", "Maps & navigation",
+            listOf("map provider", "directions", "routing", "sources", "google", "mapbox", "osm", "engine")
+        ),
+        Entry(
+            "phone_data", "Phone data", "Maps & navigation",
+            listOf("phone", "fallback", "location", "speed", "traffic", "toggles", "mobile")
+        ),
+        Entry(
+            "speed_limit", "Speed limit assist", "Maps & navigation",
+            listOf("speed", "limit", "offset", "slc", "confirmation", "sign")
+        ),
+        Entry(
+            "offline_maps", "Maps & offline data", "Maps & navigation",
+            listOf("offline", "download", "map pack", "tiles", "no internet")
+        ),
+        Entry(
+            "usage", "Data & cache usage", "Maps & navigation",
+            listOf("cache", "tiles", "storage", "counters", "api usage", "space")
+        ),
+        Entry(
+            "simulation", "Route simulation", "Maps & navigation",
+            listOf("simulate", "demo", "test drive", "turn-by-turn", "fake")
+        ),
+        Entry(
+            "comma_settings", "Comma settings", "Comma",
+            listOf("lane", "torque", "display", "galaxy settings", "device settings", "tuning")
+        ),
+        Entry(
+            "personality", "Driving personality", "Comma",
+            listOf("aggressive", "standard", "relaxed", "follow", "profile", "gap")
+        ),
+        Entry(
+            "models_audio", "Driving models & audio", "Comma",
+            listOf("model", "sound", "audio", "ai", "laboratory")
+        ),
+        Entry(
+            "software", "Comma Software", "Comma",
+            listOf("update", "version", "reboot", "restart", "upgrade", "install")
+        ),
+        Entry(
+            "health", "Comma health & caches", "Comma",
+            listOf("health", "monitor", "journal", "logs", "transport", "diagnostics")
+        ),
+        Entry(
+            "recordings", "Recordings on comma", "Comma",
+            listOf("drives", "videos", "dashcam", "stored", "footage")
+        ),
+        Entry(
+            "cameras", "Comma cameras", "Comma",
+            listOf("camera", "snapshot", "photo", "cabin", "road", "picture")
+        ),
+        Entry(
+            "sentry", "Sentry events", "Comma",
+            listOf("motion", "parked", "events", "photos", "security")
+        ),
+        Entry(
+            "crash_reports", "Crash reports", "Comma",
+            listOf("crash", "logs", "errors", "reports")
+        ),
+        Entry(
+            "drive_history", "Drive history", "Comma",
+            listOf("history", "statistics", "totals", "records", "trips")
+        ),
+        Entry(
+            "backup", "Settings backup & restore", "Comma",
+            listOf("backup", "restore", "reset", "defaults", "export", "import")
+        )
+    )
+
+    fun search(query: String): List<Entry> {
+        val tokens = query.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return emptyList()
+        return entries.filter { entry ->
+            val haystack = (entry.title + " " + entry.group + " " +
+                entry.aliases.joinToString(" ")).lowercase()
+            tokens.all { it in haystack }
+        }
+    }
+}
