@@ -119,6 +119,18 @@ class MainActivity : Activity() {
     private var isNavClearedByUser: Boolean = false
     private var lastClearedDestination: NavDestination? = null
     private var lastCommaPlacesSig: String = ""
+
+    /**
+     * Places with a star save/remove in flight (agy, 2026-12-05):
+     * the one-tap star fires immediately, so without this a quick
+     * second tap on the same row would send a duplicate save while
+     * the first request is still running.
+     */
+    private val starOpsInFlight =
+        java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    private fun starKey(dest: NavDestination): String =
+        "${dest.name}@${dest.latitude},${dest.longitude}"
     private var isSyncingNavState: Boolean = false
 
     /** Activity-result request code for the voice search round-trip (F18). */
@@ -564,9 +576,18 @@ class MainActivity : Activity() {
                     }
                 }
                 // Comma places (Feature 8): re-render open suggestions only
-                // when the comma's lists actually changed.
-                val commaSig = (NavStateManager.commaFavorites + NavStateManager.commaRecents)
-                    .joinToString("|") { "${it.name}@${it.latitude},${it.longitude}" }
+                // when the comma's lists actually changed. Favorites and
+                // recents are signed separately (agy, 2026-12-05): a place
+                // crossing the favorites/recents boundary with the combined
+                // sequence unchanged must still refresh, or an open list
+                // keeps a stale star.
+                val favSig = NavStateManager.commaFavorites.joinToString("|") {
+                    "${it.name}@${it.latitude},${it.longitude}:${it.commaLabel.orEmpty()}"
+                }
+                val recSig = NavStateManager.commaRecents.joinToString("|") {
+                    "${it.name}@${it.latitude},${it.longitude}"
+                }
+                val commaSig = "$favSig||$recSig"
                 if (commaSig != lastCommaPlacesSig) {
                     lastCommaPlacesSig = commaSig
                     if (topBar.isShowingSuggestions()) topBar.refreshSuggestions()
@@ -3022,6 +3043,8 @@ class MainActivity : Activity() {
         name: String,
         dismiss: () -> Unit
     ) {
+        val key = starKey(savedDest)
+        if (!starOpsInFlight.add(key)) return
         val baseUrl = commaPlacesBaseUrl()
         if (baseUrl == null) {
             // Addendum 163: no comma — save on the phone and sync
@@ -3033,6 +3056,7 @@ class MainActivity : Activity() {
                     this, "Connect to the comma to save places — they live on the comma",
                     Toast.LENGTH_LONG
                 ).show()
+                starOpsInFlight.remove(key)
                 return
             }
             PendingPlaces.recordOp(this, PendingPlaces.saveOp(savedDest, null))
@@ -3044,17 +3068,24 @@ class MainActivity : Activity() {
             ).show()
             topBar.refreshSuggestions()
             NavStateManager.notifyChanged()
+            starOpsInFlight.remove(key)
             return
         }
         dismiss()
         Thread {
             val ok = navManager.favoriteCommaPlaceSg(baseUrl, savedDest)
+            // Capture the send outcome on THIS thread (agy,
+            // 2026-12-05): the statics can be overwritten by any
+            // other NavigationManager call before the UI runnable
+            // runs, which would corrupt the toast / queue decision.
+            val sendCode = NavigationManager.lastSendCode
+            val sendError = NavigationManager.lastSendError
             runOnUiThread {
                 if (ok) {
                     Toast.makeText(this, "Saved \"$name\"", Toast.LENGTH_SHORT).show()
                     topBar.refreshSuggestions()
                 } else if (savedDest.hasCoordinates &&
-                    PendingPlaces.shouldQueue(NavigationManager.lastSendCode)
+                    PendingPlaces.shouldQueue(sendCode)
                 ) {
                     // The comma never answered: keep the save on
                     // the phone and sync it when it connects.
@@ -3071,10 +3102,11 @@ class MainActivity : Activity() {
                 } else {
                     Toast.makeText(
                         this,
-                        NavigationManager.lastSendError ?: "The comma did not save it",
+                        sendError ?: "The comma did not save it",
                         Toast.LENGTH_LONG
                     ).show()
                 }
+                starOpsInFlight.remove(key)
             }
         }.start()
     }
@@ -3089,6 +3121,8 @@ class MainActivity : Activity() {
         existingFavorite: NavDestination,
         dismiss: () -> Unit
     ) {
+        val key = starKey(existingFavorite)
+        if (!starOpsInFlight.add(key)) return
         val baseUrl = commaPlacesBaseUrl()
         if (baseUrl == null) {
             // Addendum 163: no comma — record the removal on
@@ -3099,6 +3133,7 @@ class MainActivity : Activity() {
                     this, "Connect to the comma to manage saved places",
                     Toast.LENGTH_LONG
                 ).show()
+                starOpsInFlight.remove(key)
                 return
             }
             PendingPlaces.recordOp(this, op)
@@ -3110,11 +3145,15 @@ class MainActivity : Activity() {
             ).show()
             topBar.refreshSuggestions()
             NavStateManager.notifyChanged()
+            starOpsInFlight.remove(key)
             return
         }
         dismiss()
         Thread {
             val ok = navManager.removeCommaFavoriteSg(baseUrl, existingFavorite)
+            // Captured on this thread — see performSaveFavorite.
+            val sendCode = NavigationManager.lastSendCode
+            val sendError = NavigationManager.lastSendError
             runOnUiThread {
                 if (ok) {
                     Toast.makeText(
@@ -3124,7 +3163,7 @@ class MainActivity : Activity() {
                 } else {
                     val op = PendingPlaces.removeOp(existingFavorite)
                     if (op != null &&
-                        PendingPlaces.shouldQueue(NavigationManager.lastSendCode)
+                        PendingPlaces.shouldQueue(sendCode)
                     ) {
                         // The comma never answered: keep the
                         // removal on the phone and sync it.
@@ -3139,12 +3178,12 @@ class MainActivity : Activity() {
                     } else {
                         Toast.makeText(
                             this,
-                            NavigationManager.lastSendError
-                                ?: "The comma did not remove it",
+                            sendError ?: "The comma did not remove it",
                             Toast.LENGTH_LONG
                         ).show()
                     }
                 }
+                starOpsInFlight.remove(key)
             }
         }.start()
     }
