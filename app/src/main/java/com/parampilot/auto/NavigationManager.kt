@@ -1292,10 +1292,44 @@ class NavigationManager {
     fun sendToCommaSg(baseUrl: String, dest: NavDestination): Boolean =
         sendToCommaSg(baseUrl, dest, NavStateManager.sgRevision)
 
+    /**
+     * Addendum 171 (Param, 2026-12-05): the arrived-resend guard —
+     * true when [dest] is the destination the user just arrived at
+     * and is still at, in which case the send must not happen (the
+     * comma would accept it and instantly report "arrived" again).
+     * Sets the user-visible reason on [lastSendError] and journals
+     * the block. Applies to every send, including forced ones (the
+     * drop heal never legitimately targets an arrived destination —
+     * its own decision already excludes the arrived status).
+     */
+    private fun arrivedResendBlocked(dest: NavDestination): Boolean {
+        val arrived = NavStateManager.lastArrivedDestination ?: return false
+        val gps = NavStateManager.currentGps
+        val blocked = ArrivedResendGuard.shouldBlock(
+            candidate = dest,
+            arrived = arrived,
+            arrivedAtMs = NavStateManager.lastArrivalAtMs,
+            nowMs = System.currentTimeMillis(),
+            hereLat = gps?.latitude ?: 0.0,
+            hereLng = gps?.longitude ?: 0.0,
+            hereHasFix = gps?.hasFix == true
+        )
+        if (blocked) {
+            lastSendError = "You're already at '${arrived.name}' — not sending it again"
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "not re-sending '${dest.name}' — it was already reached and you're still there"
+            )
+            Log.i(TAG, "Suppressed re-send of arrived destination '${dest.name}' (still at the destination)")
+        }
+        return blocked
+    }
+
     fun sendToCommaSg(
         baseUrl: String, dest: NavDestination, revision: String?,
         force: Boolean = false
     ): Boolean {
+        if (arrivedResendBlocked(dest)) return false
         val now = System.currentTimeMillis()
         val isConfirmedSameDest = lastConfirmedDest?.isSameAs(dest) == true
         val isConfirmedSameTarget = lastConfirmedTarget == baseUrl
@@ -1661,6 +1695,13 @@ class NavigationManager {
         revision: String?,
         allowRetry: Boolean
     ): Boolean {
+        // Addendum 171: the arrived-resend guard covers search-picked
+        // places too — the candidate carries no coordinates yet, so
+        // the guard matches it by name + address.
+        if (arrivedResendBlocked(dest)) {
+            lastCommaSearchError = lastSendError
+            return false
+        }
         val placeId = dest.mapboxId
         val searchId = dest.sessionToken
         if (placeId.isNullOrEmpty() || searchId.isNullOrEmpty()) {

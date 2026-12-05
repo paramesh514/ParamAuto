@@ -174,6 +174,16 @@ object NavStateManager {
     var lastArrivalAtMs: Long = 0L
 
     /**
+     * The destination of the most recent arrival, with coordinates —
+     * what [ArrivedResendGuard] compares a new send against so the
+     * same place is not re-sent while the user is still there
+     * (Param, 2026-12-05). Captured in [noteCommaArrival] before the
+     * trip state clears; superseded (cleared) by [markTripStarted].
+     */
+    @Volatile
+    var lastArrivedDestination: NavDestination? = null
+
+    /**
      * End Route confidence (backlog #3): the comma-confirmed state of
      * the route the user just ended — what the nav header shows
      * (Ending… / Route ended ✓ / Comma still navigating) instead of
@@ -265,6 +275,10 @@ object NavStateManager {
         tripDurationMin = 0
         tripDistanceMiles = 0.0
         pendingArrival = null
+        // A new trip supersedes the last arrival record — the
+        // arrived-resend guard only guards the gap between an
+        // arrival and the next accepted send.
+        lastArrivedDestination = null
         lastDriveSummary = null
         lastDriveSummaryAtMs = 0L
         // Drive summary (Day 3): start accumulating real fixes for this
@@ -298,6 +312,11 @@ object NavStateManager {
             // the moment of arrival (the AA surface).
             lastArrival = summary
             lastArrivalAtMs = System.currentTimeMillis()
+            // The arrived destination itself (with coordinates), for
+            // the arrived-resend guard; activeDestination is still
+            // set at this point — the route-end branch clears it
+            // after this call.
+            activeDestination?.let { lastArrivedDestination = it }
         }
         clearTripTracking()
     }
