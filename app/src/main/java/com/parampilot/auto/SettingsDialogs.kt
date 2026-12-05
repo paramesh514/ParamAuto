@@ -1590,17 +1590,35 @@ class SettingsDialogs(private val activity: Activity) {
     }
 
 
-    /** Opens the Galaxy web UI (companion-style WebView transport). */
-    private fun openGalaxyWeb() {
-        GalaxyWebActivity.start(activity, BleBridgeClient.hasPairingKey(activity))
+    /**
+     * Opens the Galaxy web UI over Bluetooth (companion-style
+     * WebView transport). Addendum 181: the page shell is loaded
+     * from the comma's CURRENT local address — never from the
+     * active transport's endpoint (on Bluetooth that endpoint is
+     * the bridge's 127.0.0.1 pseudo-address, the phone's own
+     * loopback, where nothing listens). Only the page's API
+     * traffic rides the BLE bridge after load.
+     */
+    private fun openGalaxyWeb(client: CommaClient?) {
+        val shell = GalaxyLinks.shellUrl(
+            client?.currentLocalIp() ?: client?.getLastScannedIp()
+        )
+        GalaxyWebActivity.start(
+            activity, BleBridgeClient.hasPairingKey(activity), shell
+        )
     }
 
     /** Galaxy at the comma's LAN address, no Bluetooth bridge (Addendum 119). */
     private fun openGalaxyLocal(client: CommaClient?) {
-        val ip = client?.getUserLocalIp()
+        // Addendum 181: the URL is constructed from the comma's
+        // CURRENT IP (the transport layer's live Local address
+        // first) — the pre-fix order preferred a manually saved
+        // IP, which DHCP churn made a dead address.
+        val ip = client?.currentLocalIp()
+            ?: client?.getUserLocalIp()
             ?: client?.getLastScannedIp()
             ?: client?.getSavedIp()?.takeIf { !it.contains("galaxy.firestar.link") }
-            ?: NavStateManager.commaIp?.takeIf { !it.startsWith("http") }
+            ?: NavStateManager.commaIp?.takeIf { GalaxyLinks.isLanIpv4(it) }
         if (ip.isNullOrBlank()) {
             Toast.makeText(
                 activity,
@@ -1982,7 +2000,7 @@ class SettingsDialogs(private val activity: Activity) {
                     pal = pal
                 ) {
                     dialog.dismiss()
-                    openGalaxyWeb()
+                    openGalaxyWeb(client)
                 }
             )
             openCard.addView(createDivider(pal))
@@ -2304,7 +2322,7 @@ class SettingsDialogs(private val activity: Activity) {
         if (!embedded) {
             val webBtn = createTonalButton("Open Galaxy web console", pal) {
                 dismiss()
-                openGalaxyWeb()
+                openGalaxyWeb(client)
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     setMargins(0, dp(12), 0, 0)

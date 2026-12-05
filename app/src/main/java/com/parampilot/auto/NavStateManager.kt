@@ -537,16 +537,16 @@ object NavStateManager {
 
     /**
      * The phone route when phone guidance is the navigator right
-     * now (destination queued, comma not guiding fresh, route
-     * fetched for the active destination) — the route the guidance
-     * derivation and both route displays should use; null in every
-     * other state (see [PhoneGuidance.effectiveRoute]).
+     * now (comma not guiding fresh — destination queued, or
+     * accepted but not guiding, Addendum 182 — and the route was
+     * fetched for the active destination) — the route the
+     * guidance derivation and both route displays should use;
+     * null in every other state (see [PhoneGuidance.effectiveRoute]).
      */
     fun phoneGuidanceRoute(): RouteOption? = PhoneGuidance.effectiveRoute(
         phoneRoute = phoneRoute,
         phoneRouteDestination = phoneRouteDestination,
         activeDestination = activeDestination,
-        queued = activeDestination?.let { queuedDestination?.isSameAs(it) } == true,
         commaGuiding = PhoneGuidance.commaIsGuiding(
             lastPacketReceivedAtMs,
             latestPacket?.nav?.valid == true,

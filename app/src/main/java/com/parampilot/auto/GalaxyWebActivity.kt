@@ -70,16 +70,18 @@ class GalaxyWebActivity : Activity() {
             context.startActivity(intent)
         }
 
-        /** Galaxy base URL: the discovered comma on :8082, else the hotspot gateway. */
-        fun galaxyBaseUrl(): String {
-            val ip = NavStateManager.commaIp?.trim().orEmpty()
-            return when {
-                ip.isEmpty() -> "http://172.31.254.1:8082/"
-                ip.startsWith("http://") || ip.startsWith("https://") ->
-                    if (ip.endsWith("/")) ip else "$ip/"
-                else -> "http://$ip:8082/"
-            }
-        }
+        /**
+         * Galaxy base URL for an implicit open (Addendum 181):
+         * the comma's current local address when the live
+         * endpoint is one, else the hotspot gateway. The active
+         * transport's endpoint is NOT a page address — on
+         * Bluetooth it is the bridge's 127.0.0.1 pseudo-address
+         * and on Cloud the tunnel URL; the pre-fix build loaded
+         * both into the WebView verbatim. Explicit opens (the
+         * hub's per-transport buttons) always pass their URL.
+         */
+        fun galaxyBaseUrl(): String =
+            GalaxyLinks.shellUrl(NavStateManager.commaIp)
     }
 
     private lateinit var webView: WebView
@@ -190,7 +192,41 @@ class GalaxyWebActivity : Activity() {
                 }
             }
         }
+        plantCloudSessionCookie(baseUrl)
         webView.loadUrl(baseUrl)
+    }
+
+    /**
+     * Addendum 181: the Galaxy Cloud tunnel is gated by the
+     * paired App Key — the `galaxy_session` cookie the API side
+     * already sends on every request (GalaxyCloudSession). The
+     * WebView never received it, so a Cloud open landed on the
+     * tunnel's password prompt even though the app is paired.
+     * Plant the cookie for the tunnel host before the page loads;
+     * with no App Key paired there is nothing to plant and the
+     * prompt is the honest outcome.
+     */
+    private fun plantCloudSessionCookie(url: String) {
+        val host = try {
+            android.net.Uri.parse(url).host?.lowercase()
+        } catch (e: Exception) {
+            null
+        } ?: return
+        if (!host.endsWith("firestar.link")) return
+        try {
+            GalaxyCloudSession.init(this)
+            val token = GalaxyCloudSession.currentToken()
+                ?.takeIf { it.isNotBlank() } ?: return
+            val cookies = CookieManager.getInstance()
+            cookies.setAcceptCookie(true)
+            cookies.setCookie(
+                url,
+                "${GalaxyCloudSession.COOKIE_NAME}=$token; path=/"
+            )
+            cookies.flush()
+        } catch (e: Exception) {
+            Log.w(TAG, "cloud session cookie plant failed: ${e.message}")
+        }
     }
 
     // ---------------------------------------------------------------------
