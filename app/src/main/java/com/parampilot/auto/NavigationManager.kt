@@ -2028,12 +2028,17 @@ class NavigationManager {
         // The comma's own places (Feature 8): recents/favorites ride every
         // snapshot; replace the shared lists whenever the keys are present.
         var placesChanged = false
+        var placesDiffer = false
         if (json.has("recents")) {
-            NavStateManager.commaRecents = CommaPlaces.parse(json.optJSONArray("recents"))
+            val parsed = CommaPlaces.parse(json.optJSONArray("recents"))
+            if (parsed != NavStateManager.commaRecents) placesDiffer = true
+            NavStateManager.commaRecents = parsed
             placesChanged = true
         }
         if (json.has("favorites")) {
-            NavStateManager.commaSnapshotFavorites = CommaPlaces.parse(json.optJSONArray("favorites"))
+            val parsed = CommaPlaces.parse(json.optJSONArray("favorites"))
+            if (parsed != NavStateManager.commaSnapshotFavorites) placesDiffer = true
+            NavStateManager.commaSnapshotFavorites = parsed
             placesChanged = true
         }
         // Addendum 173: keep the phone's synced copy current, so
@@ -2048,6 +2053,14 @@ class NavigationManager {
                 )
             }
         }
+        // Addendum 183 (agy F1): a places-only change must notify on its
+        // own. The SG poll path reaches this function without any other
+        // notifyChanged when the trip and telemetry are static, so a
+        // favorite edited in Galaxy (or the first live snapshot after
+        // the transport flags were already set) updated the shared
+        // lists silently and the UI — quick chips included — stayed
+        // stale until an unrelated field happened to change.
+        if (placesDiffer) NavStateManager.notifyChanged()
 
         if (json.has("selectedRoute")) {
             NavStateManager.selectedRouteId = json.optInt("selectedRoute", 0)

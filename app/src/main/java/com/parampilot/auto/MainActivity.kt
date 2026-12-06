@@ -657,7 +657,18 @@ class MainActivity : Activity() {
                 val commaSig = "$favSig||$recSig"
                 if (commaSig != lastCommaPlacesSig) {
                     lastCommaPlacesSig = commaSig
-                    if (topBar.isShowingSuggestions()) topBar.refreshSuggestions()
+                    // Addendum 183: refresh unconditionally, not only
+                    // while the suggestions panel is showing.
+                    // refreshSuggestions() rebuilds the quick chips
+                    // every call and re-renders the panel only when it
+                    // is visible — gating the call on panel visibility
+                    // left the home-screen Home/Work chips holding the
+                    // destinations captured at view creation (cold
+                    // start, before the places cache hydrated or the
+                    // first snapshot arrived = unconfigured), so after
+                    // every install the chips opened "Set Home/Work
+                    // location" instead of navigating, all session.
+                    topBar.refreshSuggestions()
                 }
                 maybeShowPlaceNameConflict()
             }
@@ -870,6 +881,15 @@ class MainActivity : Activity() {
         c.setListener { pkt -> runOnUiThread { updateUi(pkt) } }
         c.setDiagnosticListener { runOnUiThread { updateStatus() } }
         NavStateManager.addListener(navStateListener)
+        // Addendum 183 (agy F2): catch the top bar up with places that
+        // loaded before this listener existed. CommaClient.start()
+        // (inside attach() above) hydrates the favorites/recents cache
+        // without notifying, and addListener does not replay — so on a
+        // cold start the quick chips kept the empty destinations from
+        // view creation until an unrelated state change fired. The
+        // same gap reopened after any onStop (e.g. places edited in
+        // Galaxy while this activity was stopped).
+        topBar.refreshSuggestions()
         updateStatus(); hud.updateVoltage(NavStateManager.latestPower)
         // BLE configure runs AFTER the first frame (2026-11-08
         // startup debug): adapter checks + bonding prefs sat on the
