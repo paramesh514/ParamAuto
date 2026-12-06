@@ -812,12 +812,23 @@ class TopSearchBar(
     }
 
     fun refreshSuggestions() {
+        // Addendum 183 (agy F3): callable before attachTo() (e.g. the
+        // onStart catch-up) — rebuildQuickChips already guards itself;
+        // the panel reads below need their own guards.
+        if (!::searchInput.isInitialized || !::resultsCard.isInitialized) {
+            rebuildQuickChips()
+            return
+        }
         rebuildQuickChips()
         if (searchInput.text.isNullOrEmpty()) {
             if (resultsCard.visibility == View.VISIBLE || searchInput.hasFocus()) {
                 showInitialSuggestions()
             }
-        } else if (lastRenderedResults.isNotEmpty() && resultsCard.visibility == View.VISIBLE) {
+            // Addendum 183 (agy F3): while a search is in flight the
+            // card shows "Searching…" — re-rendering the PREVIOUS
+            // query's results under the spinner is stale; the fresh
+            // results replace them when they land.
+        } else if (!searchLoading && lastRenderedResults.isNotEmpty() && resultsCard.visibility == View.VISIBLE) {
             showResults(lastRenderedResults)
         }
     }
