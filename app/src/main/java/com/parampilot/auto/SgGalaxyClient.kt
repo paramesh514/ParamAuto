@@ -466,6 +466,33 @@ class SgGalaxyClient(baseUrl: String) {
     fun postMapCancel(body: JSONObject): Pair<Int, JSONObject?> =
         postJson(OfflineMaps.CANCEL_PATH, body)
 
+    /**
+     * GET /api/bluetooth/status (see [BluetoothDevices]).
+     * Requires a Galaxy settings session (401 otherwise); 503 when
+     * the Bluetooth owner is unavailable. Rides the identified
+     * transport with session bootstrap and 401 re-login retry.
+     */
+    fun fetchBluetoothStatus(): Pair<Int, JSONObject?> {
+        val (code, body) = getRaw(BluetoothDevices.STATUS_PATH)
+        val json = body?.let { try { JSONObject(it) } catch (_: Exception) { null } }
+        return code to json
+    }
+
+    /**
+     * POST /api/bluetooth/action with one exact operation body built by
+     * [BluetoothDevices]. 200 carries the fresh status snapshot; errors
+     * carry the server's own error text and code.
+     */
+    fun postBluetoothAction(body: JSONObject): Pair<Int, JSONObject?> =
+        postJson(BluetoothDevices.ACTION_PATH, body, timeoutOverrideMs = TIMEOUT_BLUETOOTH_MS)
+
+    /**
+     * POST /api/bluetooth/uniden with one exact operation body built by
+     * [UnidenDetector] (status, configure, mute, lock, locks, unlock).
+     */
+    fun fetchUniden(body: JSONObject): Pair<Int, JSONObject?> =
+        postJson(UnidenDetector.PATH, body, timeoutOverrideMs = TIMEOUT_BLUETOOTH_MS)
+
     /** The server's {"error"} text out of a raw error body, if it parses as one. */
     private fun errorJson(bytes: ByteArray?): JSONObject? {
         if (bytes == null) return null
@@ -1071,6 +1098,7 @@ class SgGalaxyClient(baseUrl: String) {
         private const val TIMEOUT_NETWORKS_MS = 60000
         private const val TIMEOUT_IMAGE_MS = 30000
         private const val TIMEOUT_RESTORE_MS = 30000
+        private const val TIMEOUT_BLUETOOTH_MS = 15000
         private const val TIMEOUT_MS = 2500
         const val CLOUD_HOST = "galaxy.firestar.link"
         private const val PATH_NAV_STATUS = "/api/navigation/status"

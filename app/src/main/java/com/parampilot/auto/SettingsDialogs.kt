@@ -1037,7 +1037,7 @@ class SettingsDialogs(private val activity: Activity) {
             createSettingsRow(
                 iconKind = SettingsIconView.Kind.HUB,
                 title = "Connectivity",
-                subtitle = "Connection mode · Wi-Fi networks",
+                subtitle = "Connection mode · Wi-Fi networks · Bluetooth devices",
                 pal = pal
             ) {
                 dialog.dismiss()
@@ -1094,6 +1094,7 @@ class SettingsDialogs(private val activity: Activity) {
         when (id) {
             "connection_mode" -> showConnectionModeDialog(client, onStatusRefresh)
             "wifi_networks" -> showNetworksDialog(client, onStatusRefresh)
+            "bluetooth_devices" -> BluetoothDevicesDialog.show(activity, client)
             "map_keys" -> showMapKeysDialog(client, onStatusRefresh)
             "providers" -> showProvidersDialog(client)
             "phone_data" -> showPhoneDataDialog(client, onThemeChanged, onToggleSimulation)
@@ -1205,6 +1206,21 @@ class SettingsDialogs(private val activity: Activity) {
             ) {
                 host.dismiss()
                 showNetworksDialog(client, onStatusRefresh)
+            }
+        )
+        connCard.addView(createDivider(pal))
+
+        // Bluetooth devices + Uniden radar detector (Galaxy-parity gap #24):
+        // GET /api/bluetooth/status, POST /api/bluetooth/action, POST /api/bluetooth/uniden.
+        connCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.BLUETOOTH,
+                title = "Bluetooth devices",
+                subtitle = "Pair & manage comma Bluetooth · Uniden radar",
+                pal = pal
+            ) {
+                host.dismiss()
+                BluetoothDevicesDialog.show(activity, client)
             }
         )
         body.addView(connCard)

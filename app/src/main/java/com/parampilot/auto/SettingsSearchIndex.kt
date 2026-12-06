@@ -35,6 +35,10 @@ object SettingsSearchIndex {
             listOf("wifi", "hotspot", "cellular", "saved networks", "internet", "wireless")
         ),
         Entry(
+            "bluetooth_devices", "Bluetooth devices", "Connectivity",
+            listOf("bluetooth", "pair", "devices", "uniden", "radar", "detector", "r8", "r4", "lockouts", "scan")
+        ),
+        Entry(
             "map_keys", "Map keys & usage", "Maps & navigation",
             listOf("mapbox", "google", "api key", "token", "keys", "usage", "key")
         ),
