@@ -365,7 +365,7 @@ class SearchScreen(
      */
     private fun resolveForSave(
         dest: NavDestination,
-        target: String?,
+        target: String,
         token: String?
     ): NavDestination {
         val candidate = SearchCache.applyResolved(dest)
