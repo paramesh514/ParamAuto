@@ -3366,38 +3366,113 @@ class CommaClient(private val context: Context) {
             }
             NavStateManager.softwareUpdatePending = true
             val heartbeatUp = deviceState != null
+            val now = System.currentTimeMillis()
             // Record the comma going down while an update is pending:
             // per Param's rule (2026-11-22) the restart itself is the
-            // completion signal, so the latch is unconditional — it
-            // does not depend on the install POST's response, which a
-            // successful install usually destroys by rebooting.
-            if (!heartbeatUp && !pending.commaWentDown) {
-                pending = pending.copy(commaWentDown = true)
+            // completion signal — it does not depend on the install
+            // POST's response, which a successful install usually
+            // destroys by rebooting. Addendum 184: the latch now
+            // needs a SUSTAINED down streak (trackDownStreak) — one
+            // missed heartbeat is a busy comma mid-finalize, not a
+            // restart, and latching on it completed installs that
+            // had never run (field case 2026-12-08).
+            val tracked = SoftwareUpdatePlan.trackDownStreak(pending, heartbeatUp, now)
+            if (tracked != pending) {
+                pending = tracked
                 SoftwareUpdateIntentStore.save(context, pending)
             }
             val parked = deviceState?.optString("state", "")?.trim()
                 ?.equals("parked", ignoreCase = true) == true
-            val now = System.currentTimeMillis()
             when (SoftwareUpdatePlan.evaluate(pending, heartbeatUp, parked, now)) {
                 SoftwareUpdatePlan.Decision.ATTEMPT ->
                     attemptPendingSoftwareInstall(client, pending, now)
                 SoftwareUpdatePlan.Decision.COMPLETED -> {
-                    // The reboot cycle or an acceptance proves the
-                    // update ran; a no-reboot window after an
-                    // unconfirmed attempt only proves the state is
-                    // stale, so say so instead of claiming success.
-                    finishPendingSoftwareInstall(
-                        if (pending.acceptedAtMs > 0L || pending.commaWentDown) {
-                            "Comma software updated"
-                        } else {
-                            "Update state cleared — reopen Comma software to check"
-                        }
-                    )
+                    // Addendum 184: a completion that rests only on
+                    // the unconfirmed no-reboot window (no acceptance,
+                    // no observed restart) must survive one status
+                    // read first — if the comma is provably still
+                    // sitting on the uninstalled update, the intent
+                    // attempts or waits instead of completing.
+                    val windowOnly = pending.attemptUnconfirmed &&
+                        pending.acceptedAtMs == 0L && !pending.commaWentDown
+                    if (!windowOnly || !settleUnconfirmedWindow(client, pending, now)) {
+                        // The reboot cycle or an acceptance proves
+                        // the update ran; a no-reboot window after an
+                        // unconfirmed attempt only proves the state
+                        // is stale, so say so instead of claiming
+                        // success.
+                        finishPendingSoftwareInstall(
+                            if (pending.acceptedAtMs > 0L || pending.commaWentDown) {
+                                "Comma software updated"
+                            } else {
+                                "Update state cleared — reopen Comma software to check"
+                            }
+                        )
+                    }
                 }
                 else -> Unit
             }
         } catch (e: Exception) {
             Log.w(TAG, "Pending software install failed: ${e.message}")
+        }
+    }
+
+    /**
+     * Addendum 184: the gate on a window-only completion (see
+     * runPendingSoftwareInstall). Reads the software status once and
+     * lets [SoftwareUpdatePlan.reconcile] settle the intent from the
+     * comma's own facts: a moved commit or an empty updater finishes
+     * it here, a busy updater converts it to the wait-on-status path,
+     * and a still-ready update goes through a fresh attempt. Returns
+     * true when the step was settled here; false when the status
+     * could not be read at all — the case the no-reboot window
+     * exists for (a restart the app never observed) — so the caller
+     * completes the intent as before.
+     */
+    private fun settleUnconfirmedWindow(
+        client: SgGalaxyClient,
+        pending: SoftwareUpdatePending,
+        now: Long
+    ): Boolean {
+        val status = try {
+            CommaSoftwareUpdate(client).fetchStatus()
+        } catch (e: Exception) {
+            Log.w(TAG, "Pending install window-gate status check failed: ${e.message}")
+            null
+        } ?: return false
+        val facts = SoftwareUpdatePlan.StatusFacts(
+            installedCommit = status.commitShort,
+            updaterIdle = SoftwareUpdatePlan.isIdleUpdaterState(status.updaterState),
+            requestPending = status.requestPending,
+            finalizedReady = status.updateReady
+        )
+        return when (SoftwareUpdatePlan.reconcile(pending, facts)) {
+            SoftwareUpdatePlan.Reconcile.COMPLETE_COMMIT_CHANGED -> {
+                finishPendingSoftwareInstall("Comma software updated")
+                true
+            }
+            SoftwareUpdatePlan.Reconcile.COMPLETE_NOTHING_LEFT -> {
+                finishPendingSoftwareInstall(
+                    "Update state cleared — reopen Comma software to check"
+                )
+                true
+            }
+            SoftwareUpdatePlan.Reconcile.WAIT -> {
+                SoftwareUpdateIntentStore.save(
+                    context,
+                    pending.copy(
+                        lastAttemptMs = now,
+                        serverBusy = true,
+                        attemptUnconfirmed = false,
+                        unconfirmedSinceMs = 0L
+                    )
+                )
+                true
+            }
+            SoftwareUpdatePlan.Reconcile.PROCEED -> {
+                attemptPendingSoftwareInstall(client, pending, now)
+                true
+            }
         }
     }
 

@@ -7287,28 +7287,112 @@ class SettingsDialogs(private val activity: Activity) {
                                         val busyRefusal =
                                             SoftwareUpdatePlan.classifyAttempt(code, reason) ==
                                                 SoftwareUpdatePlan.AttemptOutcome.BUSY_REFUSAL
-                                        SoftwareUpdateIntentStore.save(
-                                            activity,
-                                            if (code in 200..299) {
-                                                newPending.copy(
-                                                    lastAttemptMs = attemptAt,
-                                                    acceptedAtMs = attemptAt
-                                                )
-                                            } else {
-                                                newPending.copy(
-                                                    lastAttemptMs = attemptAt,
-                                                    attemptUnconfirmed = unconfirmed,
-                                                    serverBusy = busyRefusal
+                                        // Addendum 184: a no-answer POST
+                                        // is not the last word — the
+                                        // comma answers status reads
+                                        // even while its updater copies
+                                        // files, so one status read
+                                        // settles what the POST could
+                                        // not (field case 2026-12-08:
+                                        // the app said "no answer back
+                                        // (may already be rebooting)"
+                                        // while the comma sat visibly
+                                        // mid-finalize). reconcile()
+                                        // maps the facts to running /
+                                        // landed / not started / nothing
+                                        // left; the saved record and
+                                        // the message both come from
+                                        // them. Only when the status
+                                        // read ALSO fails is the outcome
+                                        // genuinely unknown.
+                                        val confirm = if (unconfirmed) {
+                                            val fresh = try {
+                                                updater.fetchStatus()
+                                            } catch (e: Exception) {
+                                                null
+                                            }
+                                            fresh?.let { st ->
+                                                SoftwareUpdatePlan.reconcile(
+                                                    newPending,
+                                                    SoftwareUpdatePlan.StatusFacts(
+                                                        installedCommit = st.commitShort,
+                                                        updaterIdle = SoftwareUpdatePlan.isIdleUpdaterState(st.updaterState),
+                                                        requestPending = st.requestPending,
+                                                        finalizedReady = st.updateReady
+                                                    )
                                                 )
                                             }
-                                        )
-                                        activity.runOnUiThread {
-                                            if (code in 200..299) {
-                                                Toast.makeText(activity, "Install started — the comma will reboot", Toast.LENGTH_LONG).show()
-                                            } else if (unconfirmed) {
-                                                Toast.makeText(activity, "Install sent — no answer back (the comma may already be rebooting). Updating continues automatically.", Toast.LENGTH_LONG).show()
-                                            } else {
-                                                Toast.makeText(activity, CommaSoftwareUpdate.errorText(code, resp) + " — update saved, will keep trying", Toast.LENGTH_LONG).show()
+                                        } else {
+                                            null
+                                        }
+                                        when {
+                                            code in 200..299 -> {
+                                                SoftwareUpdateIntentStore.save(
+                                                    activity,
+                                                    newPending.copy(
+                                                        lastAttemptMs = attemptAt,
+                                                        acceptedAtMs = attemptAt
+                                                    )
+                                                )
+                                                activity.runOnUiThread {
+                                                    Toast.makeText(activity, "Install started — the comma will reboot", Toast.LENGTH_LONG).show()
+                                                }
+                                            }
+                                            confirm == SoftwareUpdatePlan.Reconcile.WAIT -> {
+                                                // The comma's own status
+                                                // says the install is
+                                                // already running.
+                                                SoftwareUpdateIntentStore.save(
+                                                    activity,
+                                                    newPending.copy(
+                                                        lastAttemptMs = attemptAt,
+                                                        serverBusy = true
+                                                    )
+                                                )
+                                                activity.runOnUiThread {
+                                                    Toast.makeText(activity, "Install started — the comma is updating", Toast.LENGTH_LONG).show()
+                                                }
+                                            }
+                                            confirm == SoftwareUpdatePlan.Reconcile.COMPLETE_COMMIT_CHANGED -> {
+                                                SoftwareUpdateIntentStore.clear(activity)
+                                                NavStateManager.softwareUpdatePending = false
+                                                NavStateManager.softwareUpdateCompletionNote = "Comma software updated"
+                                                activity.runOnUiThread {
+                                                    Toast.makeText(activity, "Comma software updated", Toast.LENGTH_LONG).show()
+                                                }
+                                            }
+                                            confirm == SoftwareUpdatePlan.Reconcile.COMPLETE_NOTHING_LEFT -> {
+                                                SoftwareUpdateIntentStore.clear(activity)
+                                                NavStateManager.softwareUpdatePending = false
+                                                NavStateManager.softwareUpdateCompletionNote = "Update state cleared — reopen Comma software to check"
+                                                activity.runOnUiThread {
+                                                    Toast.makeText(activity, "Update state cleared — reopen Comma software to check", Toast.LENGTH_LONG).show()
+                                                }
+                                            }
+                                            else -> {
+                                                SoftwareUpdateIntentStore.save(
+                                                    activity,
+                                                    newPending.copy(
+                                                        lastAttemptMs = attemptAt,
+                                                        attemptUnconfirmed = unconfirmed,
+                                                        serverBusy = busyRefusal
+                                                    )
+                                                )
+                                                activity.runOnUiThread {
+                                                    if (unconfirmed) {
+                                                        Toast.makeText(
+                                                            activity,
+                                                            if (confirm == SoftwareUpdatePlan.Reconcile.PROCEED) {
+                                                                "Install sent — the comma hasn't started it yet; the app will keep trying"
+                                                            } else {
+                                                                "Install sent — no answer back yet; the app will keep checking"
+                                                            },
+                                                            Toast.LENGTH_LONG
+                                                        ).show()
+                                                    } else {
+                                                        Toast.makeText(activity, CommaSoftwareUpdate.errorText(code, resp) + " — update saved, will keep trying", Toast.LENGTH_LONG).show()
+                                                    }
+                                                }
                                             }
                                         }
                                     }

@@ -61,7 +61,18 @@ data class SoftwareUpdatePending(
      * backstop so status re-checks and retries cannot slide it
      * forever (install-now fix, 2026-11-29).
      */
-    val unconfirmedSinceMs: Long = 0L
+    val unconfirmedSinceMs: Long = 0L,
+    /**
+     * When the heartbeat was first seen down in the current down
+     * streak; 0 = the comma is up (Addendum 184). The went-down latch
+     * ([commaWentDown]) is only set once the streak has lasted
+     * [SoftwareUpdatePlan.DOWN_CONFIRM_MS]: a single missed heartbeat
+     * is what a busy comma looks like while its updater copies files,
+     * and latching on it made the next good heartbeat read as
+     * "restart = updated" for an install that had never run (field
+     * case 2026-12-08).
+     */
+    val downSinceMs: Long = 0L
 )
 
 /**
@@ -81,6 +92,41 @@ object SoftwareUpdatePlan {
      * followed) still counts as finished after this long.
      */
     const val NO_REBOOT_WINDOW_MS = 900_000L
+
+    /**
+     * Addendum 184: how long the heartbeat must stay continuously
+     * down before the streak counts as the comma having gone down
+     * (a restart). A real reboot keeps the comma down far longer;
+     * a finalize stall costs a beat or two.
+     */
+    const val DOWN_CONFIRM_MS = 10_000L
+
+    /**
+     * Addendum 184: folds one heartbeat observation into the pending
+     * record's down streak. Up clears the streak; down starts it if
+     * needed and latches [SoftwareUpdatePending.commaWentDown] only
+     * once the streak reaches [DOWN_CONFIRM_MS]. Pure — the engine
+     * persists the result when it changes.
+     */
+    fun trackDownStreak(
+        pending: SoftwareUpdatePending,
+        heartbeatUp: Boolean,
+        nowMs: Long
+    ): SoftwareUpdatePending {
+        if (heartbeatUp) {
+            return if (pending.downSinceMs != 0L) {
+                pending.copy(downSinceMs = 0L)
+            } else {
+                pending
+            }
+        }
+        if (pending.commaWentDown) return pending
+        val since = if (pending.downSinceMs > 0L) pending.downSinceMs else nowMs
+        return pending.copy(
+            downSinceMs = since,
+            commaWentDown = nowMs - since >= DOWN_CONFIRM_MS
+        )
+    }
 
     fun evaluate(
         pending: SoftwareUpdatePending?,
