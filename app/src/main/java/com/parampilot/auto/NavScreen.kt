@@ -1433,7 +1433,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             if (currentHome != null) {
                 startRoute(currentHome)
             } else {
-                CarToast.makeText(carContext, "Set Home in ParamAuto on your phone", CarToast.LENGTH_SHORT).show()
+                // Addendum 185: set Home right here in the car (pick
+                // mode) — Play's vc66 review flagged the old
+                // phone-direction toast under visual-info-on-phone.
+                screenManager.push(SearchScreen(carContext, client).apply { pickLabel = "home" })
             }
         }
         .build()
@@ -1447,7 +1450,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             if (currentOffice != null) {
                 startRoute(currentOffice)
             } else {
-                CarToast.makeText(carContext, "Set Work in ParamAuto on your phone", CarToast.LENGTH_SHORT).show()
+                // Addendum 185: set Work right here in the car (pick
+                // mode) — the flagged "Set Work in ParamAuto on your
+                // phone" banner came from this action.
+                screenManager.push(SearchScreen(carContext, client).apply { pickLabel = "work" })
             }
         }
         .build()

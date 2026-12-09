@@ -40,6 +40,18 @@ class SearchScreen(
     private var isLoading: Boolean = false
     private val searchResults = mutableListOf<NavDestination>()
 
+    /**
+     * Addendum 185: when non-null ("home" / "work"), this screen is
+     * picking a place to SAVE under that label instead of routing to
+     * it — the in-car set flow. Play's vc66 review flagged the old
+     * behavior ("Set Work in ParamAuto on your phone") under the
+     * visual-info-on-phone rule: no feature may send the driver to
+     * the phone, so Home/Work are set right here, through the same
+     * comma favorite write the phone uses. Set by whoever pushes the
+     * screen, or by tapping an unset Home/Work row below.
+     */
+    var pickLabel: String? = null
+
     // Auto-search after the text settles (voice fix, Param 2026-11-21):
     // Android Auto delivers a completed voice search as a text change
     // with no submission, so waiting for onSearchSubmitted left voice
@@ -281,7 +293,63 @@ class SearchScreen(
         }.start()
     }
 
+    /**
+     * Addendum 185: saves [dest] as the comma favorite labeled
+     * [label] ("home"/"work") — the same write the phone's set flow
+     * uses (NavigationManager.favoriteCommaPlaceSg) — then pops back
+     * with a confirmation. A failure keeps the screen open and says
+     * why, from the send error the write recorded.
+     */
+    private fun saveAsLabel(dest: NavDestination, label: String) {
+        cancelPendingAutoSearch()
+        val labelName = label.replaceFirstChar { it.uppercase() }
+        val target = client.getEffectiveNavigationEndpoint()
+        if (target.isNullOrBlank()) {
+            CarToast.makeText(
+                carContext,
+                "Connect to your comma to set $labelName",
+                CarToast.LENGTH_LONG
+            ).show()
+            return
+        }
+        isLoading = true
+        invalidate()
+        Thread {
+            val ok = navManager.favoriteCommaPlaceSg(
+                SgGalaxyClient.baseUrlFor(target), dest, label
+            )
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                isLoading = false
+                if (ok) {
+                    CarToast.makeText(
+                        carContext,
+                        "$labelName set to ${dest.name}",
+                        CarToast.LENGTH_LONG
+                    ).show()
+                    try { screenManager.pop() } catch (e: Exception) {
+                        android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}")
+                    }
+                } else {
+                    CarToast.makeText(
+                        carContext,
+                        NavigationManager.lastSendError
+                            ?: "Couldn't set $labelName — try again",
+                        CarToast.LENGTH_LONG
+                    ).show()
+                    invalidate()
+                }
+            }
+        }.start()
+    }
+
     private fun onDestinationSelected(dest: NavDestination) {
+        // Addendum 185: in pick mode a tap saves the place under the
+        // label instead of routing to it — and the destination queue
+        // lock below does not apply (nothing is being routed).
+        pickLabel?.let { label ->
+            saveAsLabel(dest, label)
+            return
+        }
         cancelPendingAutoSearch()
         // Queue lock (Param, 2026-11-21): while a destination is
         // queued, no NEW destination is accepted — the queued one
@@ -587,6 +655,15 @@ class SearchScreen(
             // (Addendum 158); the subtitle is a real haversine
             // distance from the current GPS (with a clearly-marked
             // "~" ETA estimate), never a canned value.
+            if (pickLabel != null) {
+                // Addendum 185: pick mode explains itself at the top.
+                listBuilder.addItem(
+                    Row.Builder()
+                        .setTitle("Pick a place to save as ${pickLabel!!.replaceFirstChar { it.uppercase() }}")
+                        .addText("Search above, then tap the place")
+                        .build()
+                )
+            }
             val homeDest = NavStateManager.commaHome
             val isHomeConfigured = homeDest != null
             val officeDest = NavStateManager.commaWork
@@ -606,9 +683,13 @@ class SearchScreen(
                 listBuilder.addItem(
                     Row.Builder()
                         .setTitle("Home")
-                        .addText("Set location on phone")
+                        .addText("Tap to set")
                         .setOnClickListener {
-                            CarToast.makeText(carContext, "Set Home in ParamAuto on your phone", CarToast.LENGTH_SHORT).show()
+                            // Addendum 185: set it here, in the car —
+                            // never send the driver to the phone.
+                            pickLabel = "home"
+                            CarToast.makeText(carContext, "Search for your home, then tap the place to set it", CarToast.LENGTH_LONG).show()
+                            invalidate()
                         }
                         .build()
                 )
@@ -627,9 +708,13 @@ class SearchScreen(
                 listBuilder.addItem(
                     Row.Builder()
                         .setTitle("Work")
-                        .addText("Set location on phone")
+                        .addText("Tap to set")
                         .setOnClickListener {
-                            CarToast.makeText(carContext, "Set Work in ParamAuto on your phone", CarToast.LENGTH_SHORT).show()
+                            // Addendum 185: set it here, in the car —
+                            // never send the driver to the phone.
+                            pickLabel = "work"
+                            CarToast.makeText(carContext, "Search for your work, then tap the place to set it", CarToast.LENGTH_LONG).show()
+                            invalidate()
                         }
                         .build()
                 )
