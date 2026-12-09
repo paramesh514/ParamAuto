@@ -374,8 +374,9 @@ class SearchScreen(
         if (isCommaSuggestion || candidate.hasCoordinates) return candidate
         SearchCache.findResolved(carContext, candidate)?.takeIf { it.hasCoordinates }
             ?.let { return it }
-        if (!token.isNullOrBlank()) {
-            navManager.retrievePlace(candidate, token)
+        val tk = token?.takeIf { it.isNotBlank() }
+        if (tk != null) {
+            navManager.retrievePlace(candidate, tk)
                 ?.takeIf { it.hasCoordinates }?.let { return it }
         }
         if (NavStateManager.isSgGalaxy) {
