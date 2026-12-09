@@ -3395,7 +3395,7 @@ class CommaClient(private val context: Context) {
                     // attempts or waits instead of completing.
                     val windowOnly = pending.attemptUnconfirmed &&
                         pending.acceptedAtMs == 0L && !pending.commaWentDown
-                    if (!windowOnly || !settleUnconfirmedWindow(client, pending, now)) {
+                    if (!windowOnly || !settleUnconfirmedWindow(client, pending, now, parked)) {
                         // The reboot cycle or an acceptance proves
                         // the update ran; a no-reboot window after an
                         // unconfirmed attempt only proves the state
@@ -3423,7 +3423,8 @@ class CommaClient(private val context: Context) {
      * lets [SoftwareUpdatePlan.reconcile] settle the intent from the
      * comma's own facts: a moved commit or an empty updater finishes
      * it here, a busy updater converts it to the wait-on-status path,
-     * and a still-ready update goes through a fresh attempt. Returns
+     * and a still-ready update re-anchors its unconfirmed streak so
+     * the cadence path retries it. Returns
      * true when the step was settled here; false when the status
      * could not be read at all — the case the no-reboot window
      * exists for (a restart the app never observed) — so the caller
@@ -3432,8 +3433,14 @@ class CommaClient(private val context: Context) {
     private fun settleUnconfirmedWindow(
         client: SgGalaxyClient,
         pending: SoftwareUpdatePending,
-        now: Long
+        now: Long,
+        parked: Boolean
     ): Boolean {
+        // Review fix (Addendum 184): installs are parked-only. While
+        // the car is moving this gate defers — no status read, no
+        // attempt — and the window stays open until a parked tick
+        // settles it.
+        if (!parked) return true
         val status = try {
             CommaSoftwareUpdate(client).fetchStatus()
         } catch (e: Exception) {
@@ -3470,7 +3477,22 @@ class CommaClient(private val context: Context) {
                 true
             }
             SoftwareUpdatePlan.Reconcile.PROCEED -> {
-                attemptPendingSoftwareInstall(client, pending, now)
+                // Review fix (Addendum 184): do NOT attempt inline.
+                // The status read just proved "not started, still
+                // ready", so re-anchor the unconfirmed streak on
+                // that proof and let the normal cadence path make
+                // the attempt. Attempting here looped: the attempt's
+                // own unconfirmed outcome preserved the expired
+                // anchor, the next heartbeat re-entered this gate,
+                // and the engine POSTed every second indefinitely.
+                SoftwareUpdateIntentStore.save(
+                    context,
+                    pending.copy(
+                        lastAttemptMs = now,
+                        attemptUnconfirmed = true,
+                        unconfirmedSinceMs = now
+                    )
+                )
                 true
             }
         }

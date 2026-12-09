@@ -7327,13 +7327,22 @@ class SettingsDialogs(private val activity: Activity) {
                                         }
                                         when {
                                             code in 200..299 -> {
-                                                SoftwareUpdateIntentStore.save(
-                                                    activity,
+                                                // Review fix (Addendum 184):
+                                                // merge with whatever the
+                                                // engine wrote while this
+                                                // thread was on the network
+                                                // (and skip the save if the
+                                                // intent was cleared or
+                                                // replaced meanwhile).
+                                                SoftwareUpdatePlan.mergeEngineState(
                                                     newPending.copy(
                                                         lastAttemptMs = attemptAt,
                                                         acceptedAtMs = attemptAt
-                                                    )
-                                                )
+                                                    ),
+                                                    SoftwareUpdateIntentStore.load(activity)
+                                                )?.let { merged ->
+                                                    SoftwareUpdateIntentStore.save(activity, merged)
+                                                }
                                                 activity.runOnUiThread {
                                                     Toast.makeText(activity, "Install started — the comma will reboot", Toast.LENGTH_LONG).show()
                                                 }
@@ -7342,13 +7351,15 @@ class SettingsDialogs(private val activity: Activity) {
                                                 // The comma's own status
                                                 // says the install is
                                                 // already running.
-                                                SoftwareUpdateIntentStore.save(
-                                                    activity,
+                                                SoftwareUpdatePlan.mergeEngineState(
                                                     newPending.copy(
                                                         lastAttemptMs = attemptAt,
                                                         serverBusy = true
-                                                    )
-                                                )
+                                                    ),
+                                                    SoftwareUpdateIntentStore.load(activity)
+                                                )?.let { merged ->
+                                                    SoftwareUpdateIntentStore.save(activity, merged)
+                                                }
                                                 activity.runOnUiThread {
                                                     Toast.makeText(activity, "Install started — the comma is updating", Toast.LENGTH_LONG).show()
                                                 }
@@ -7370,14 +7381,36 @@ class SettingsDialogs(private val activity: Activity) {
                                                 }
                                             }
                                             else -> {
-                                                SoftwareUpdateIntentStore.save(
-                                                    activity,
+                                                // Review fix (Addendum 184):
+                                                // a PROCEED confirm PROVED
+                                                // the install never
+                                                // started, so the record
+                                                // is a plain failed
+                                                // attempt (cadence retry),
+                                                // not an unconfirmed one;
+                                                // a truly unknown outcome
+                                                // anchors its streak at
+                                                // this attempt instead of
+                                                // leaving the anchor at 0
+                                                // for a later retry to
+                                                // slide forward.
+                                                val provenNotStarted =
+                                                    confirm == SoftwareUpdatePlan.Reconcile.PROCEED
+                                                SoftwareUpdatePlan.mergeEngineState(
                                                     newPending.copy(
                                                         lastAttemptMs = attemptAt,
-                                                        attemptUnconfirmed = unconfirmed,
+                                                        attemptUnconfirmed = unconfirmed && !provenNotStarted,
+                                                        unconfirmedSinceMs = if (unconfirmed && !provenNotStarted) {
+                                                            attemptAt
+                                                        } else {
+                                                            0L
+                                                        },
                                                         serverBusy = busyRefusal
-                                                    )
-                                                )
+                                                    ),
+                                                    SoftwareUpdateIntentStore.load(activity)
+                                                )?.let { merged ->
+                                                    SoftwareUpdateIntentStore.save(activity, merged)
+                                                }
                                                 activity.runOnUiThread {
                                                     if (unconfirmed) {
                                                         Toast.makeText(

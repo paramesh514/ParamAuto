@@ -102,6 +102,33 @@ object SoftwareUpdatePlan {
     const val DOWN_CONFIRM_MS = 10_000L
 
     /**
+     * Review fix (Addendum 184): merges a dialog-side save with the
+     * record the engine may have written while the dialog's network
+     * calls were in flight. Returns null when the save must be
+     * skipped — the stored intent was cleared (cancelled or
+     * finished) or replaced by a different intent. Engine-owned
+     * fields (the down streak, the went-down latch, an acceptance)
+     * always come from the stored record; the rest comes from the
+     * dialog's record.
+     */
+    fun mergeEngineState(
+        dialog: SoftwareUpdatePending,
+        stored: SoftwareUpdatePending?
+    ): SoftwareUpdatePending? {
+        if (stored == null) return null
+        if (stored.baseCommit != dialog.baseCommit ||
+            stored.requestedAtMs != dialog.requestedAtMs
+        ) {
+            return null
+        }
+        return dialog.copy(
+            downSinceMs = stored.downSinceMs,
+            commaWentDown = stored.commaWentDown,
+            acceptedAtMs = maxOf(dialog.acceptedAtMs, stored.acceptedAtMs)
+        )
+    }
+
+    /**
      * Addendum 184: folds one heartbeat observation into the pending
      * record's down streak. Up clears the streak; down starts it if
      * needed and latches [SoftwareUpdatePending.commaWentDown] only

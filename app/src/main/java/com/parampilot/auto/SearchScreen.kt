@@ -302,6 +302,10 @@ class SearchScreen(
      */
     private fun saveAsLabel(dest: NavDestination, label: String) {
         cancelPendingAutoSearch()
+        // Review fix (Addendum 185): an in-flight search completion
+        // must not clear this save's loading state — invalidate its
+        // generation before the save starts.
+        searchGeneration++
         val labelName = label.replaceFirstChar { it.uppercase() }
         val target = client.getEffectiveNavigationEndpoint()
         if (target.isNullOrBlank()) {
@@ -315,8 +319,15 @@ class SearchScreen(
         isLoading = true
         invalidate()
         Thread {
+            val token = client.mapboxToken ?: NavStateManager.mapboxToken
+                ?: carContext.getSharedPreferences("comma_client", android.content.Context.MODE_PRIVATE).getString("mapbox_token", null)
+            // Review fix (Addendum 185): resolve first, exactly as
+            // the routing path does — a raw Mapbox suggestion has no
+            // coordinates and favoriteCommaPlaceSg can only save a
+            // comma suggestion or a place with coordinates.
+            val resolved = resolveForSave(dest, target, token)
             val ok = navManager.favoriteCommaPlaceSg(
-                SgGalaxyClient.baseUrlFor(target), dest, label
+                SgGalaxyClient.baseUrlFor(target), resolved, label
             )
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 isLoading = false
@@ -340,6 +351,40 @@ class SearchScreen(
                 }
             }
         }.start()
+    }
+
+    /**
+     * Review fix (Addendum 185): resolves a picked search result to
+     * a saveable place, mirroring the routing path's resolution in
+     * [onDestinationSelected]: comma suggestions pass through (the
+     * favorite write resolves them server-side), then the resolved
+     * cache, then a Mapbox retrieve when a token exists, then the
+     * comma's own search as the fallback. Whatever cannot be
+     * resolved comes back as-is and the favorite write reports the
+     * honest "no coordinates" error.
+     */
+    private fun resolveForSave(
+        dest: NavDestination,
+        target: String?,
+        token: String?
+    ): NavDestination {
+        val candidate = SearchCache.applyResolved(dest)
+        val isCommaSuggestion = NavStateManager.isSgGalaxy && candidate.source == "comma" &&
+            candidate.mapboxId != null && candidate.sessionToken != null && !candidate.hasCoordinates
+        if (isCommaSuggestion || candidate.hasCoordinates) return candidate
+        SearchCache.findResolved(carContext, candidate)?.takeIf { it.hasCoordinates }
+            ?.let { return it }
+        if (!token.isNullOrBlank()) {
+            navManager.retrievePlace(candidate, token)
+                ?.takeIf { it.hasCoordinates }?.let { return it }
+        }
+        if (NavStateManager.isSgGalaxy) {
+            val matches = navManager.searchPlacesCommaSg(
+                candidate.name, SgGalaxyClient.baseUrlFor(target)
+            )
+            CommaPlaces.bestMatch(matches, candidate.name)?.let { return it }
+        }
+        return candidate
     }
 
     private fun onDestinationSelected(dest: NavDestination) {
@@ -613,11 +658,19 @@ class SearchScreen(
                             etaText?.let { addText(it) }
                         }
                         .setOnClickListener {
-                            screenManager.push(
-                                PlacePreviewScreen(carContext, dest) { chosen ->
-                                    onDestinationSelected(chosen)
-                                }
-                            )
+                            // Review fix (Addendum 185): in pick mode
+                            // there is no navigation preview — its
+                            // "Navigate" confirm would save instead.
+                            // A tap saves the place directly.
+                            if (pickLabel != null) {
+                                onDestinationSelected(dest)
+                            } else {
+                                screenManager.push(
+                                    PlacePreviewScreen(carContext, dest) { chosen ->
+                                        onDestinationSelected(chosen)
+                                    }
+                                )
+                            }
                         }
                         .build()
                 )
@@ -670,6 +723,10 @@ class SearchScreen(
             val isOfficeConfigured = officeDest != null
             val shortcutGps = NavStateManager.currentGps
 
+            // Review fix (Addendum 185): the Home/Work rows are route
+            // shortcuts — in pick mode they are hidden entirely, so
+            // a tap can never save one label as the other by mistake.
+            if (pickLabel == null) {
             // Home Row
             if (isHomeConfigured && homeDest != null) {
                 listBuilder.addItem(
@@ -718,6 +775,7 @@ class SearchScreen(
                         }
                         .build()
                 )
+            }
             }
 
             // Quick Filter Category Rows

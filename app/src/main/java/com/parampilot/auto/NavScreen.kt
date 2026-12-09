@@ -839,30 +839,47 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
      */
     fun handleNavigationIntent(intent: android.content.Intent?) {
         if (intent == null) return
-        val target = when {
-            intent.dataString != null ->
-                SharedTextParser.parseNavigationUri(intent.dataString)
-            intent.getStringExtra(android.content.Intent.EXTRA_TEXT) != null ->
-                SharedTextParser.parse(intent.getStringExtra(android.content.Intent.EXTRA_TEXT))
-            // Addendum 186: hosts may carry the place in the search
-            // query extra instead of EXTRA_TEXT — read it too.
-            intent.getStringExtra(android.app.SearchManager.QUERY) != null ->
-                SharedTextParser.parse(intent.getStringExtra(android.app.SearchManager.QUERY))
-            else -> SharedTarget.Unreadable
-        }
+        // Addendum 186 + review fix: try every source in precedence
+        // order and take the first that actually reads — a non-null
+        // but blank or unreadable dataString must not shadow a valid
+        // EXTRA_TEXT or SearchManager.QUERY riding in the same
+        // intent. (Hosts may carry the place in the search query
+        // extra instead of EXTRA_TEXT.)
+        val fromData = intent.dataString?.let { SharedTextParser.parseNavigationUri(it) }
+        val fromText = intent.getStringExtra(android.content.Intent.EXTRA_TEXT)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { SharedTextParser.parse(it) }
+        val fromQuery = intent.getStringExtra(android.app.SearchManager.QUERY)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { SharedTextParser.parse(it) }
+        val target = listOf(fromData, fromText, fromQuery)
+            .firstOrNull { it != null && it !is SharedTarget.Unreadable }
+            ?: SharedTarget.Unreadable
         when (target) {
-            is SharedTarget.Coords -> sendExternalDestination(
-                NavDestination(
-                    name = target.label ?: "Shared location",
-                    placeName = target.label ?: "",
-                    latitude = target.latitude,
-                    longitude = target.longitude,
-                    source = "assistant"
+            is SharedTarget.Coords -> {
+                // Review fix (Addendum 186): a dispatched intent
+                // supersedes anything still parked for onCreate.
+                pendingExternalQuery = null
+                pendingOpenSearch = false
+                sendExternalDestination(
+                    NavDestination(
+                        name = target.label ?: "Shared location",
+                        placeName = target.label ?: "",
+                        latitude = target.latitude,
+                        longitude = target.longitude,
+                        source = "assistant"
+                    )
                 )
-            )
+            }
             is SharedTarget.Query ->
-                if (screenReady) pushSearchForQuery(target.text)
-                else pendingExternalQuery = target.text
+                if (screenReady) {
+                    pushSearchForQuery(target.text)
+                } else {
+                    // The two parked outcomes are mutually exclusive:
+                    // the latest intent wins (review fix).
+                    pendingExternalQuery = target.text
+                    pendingOpenSearch = false
+                }
             else -> {
                 // Addendum 186: never swallow a navigation intent
                 // silently. Play's vc66 review failed the app with
@@ -870,8 +887,12 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 // unreadable request still gets a visible response:
                 // the search opens so the place can be picked.
                 Log.w("NavScreen", "Navigation intent not readable: ${intent.dataString}")
-                if (screenReady) openSearchForUnreadableIntent()
-                else pendingOpenSearch = true
+                if (screenReady) {
+                    openSearchForUnreadableIntent()
+                } else {
+                    pendingOpenSearch = true
+                    pendingExternalQuery = null
+                }
             }
         }
     }
