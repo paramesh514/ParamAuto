@@ -184,7 +184,12 @@ object SharedTextParser {
                     else part.substring(0, eq) to decode(part.substring(eq + 1))
                 }
                 .toMap()
+            // google.navigation carries the target as q= (a place
+            // name or coordinates) or ll= (coordinates) — accept
+            // both (Addendum 186; the ll= form used to fall to
+            // Unreadable and the request died silently).
             val q = params["q"]?.trim().orEmpty()
+                .ifEmpty { params["ll"]?.trim().orEmpty() }
             return if (q.isEmpty()) SharedTarget.Unreadable else parse(q)
         }
         return parse(raw)

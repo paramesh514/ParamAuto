@@ -439,6 +439,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             pendingExternalQuery = null
             pushSearchForQuery(query)
         }
+        if (pendingOpenSearch) {
+            pendingOpenSearch = false
+            openSearchForUnreadableIntent()
+        }
     }
 
     private fun startLocationUpdates() {
@@ -775,6 +779,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     /** An external place query waiting for this screen to be ready to push its search screen (NF-6). */
     private var pendingExternalQuery: String? = null
 
+    /** Addendum 186: an unreadable navigation intent waiting for this
+     * screen to be ready, so its visible fallback (open the search)
+     * can still happen once pushes are possible. */
+    private var pendingOpenSearch = false
+
     /** True once this screen's lifecycle onCreate has run (the screen is attached and can push). */
     private var screenReady = false
 
@@ -835,6 +844,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 SharedTextParser.parseNavigationUri(intent.dataString)
             intent.getStringExtra(android.content.Intent.EXTRA_TEXT) != null ->
                 SharedTextParser.parse(intent.getStringExtra(android.content.Intent.EXTRA_TEXT))
+            // Addendum 186: hosts may carry the place in the search
+            // query extra instead of EXTRA_TEXT — read it too.
+            intent.getStringExtra(android.app.SearchManager.QUERY) != null ->
+                SharedTextParser.parse(intent.getStringExtra(android.app.SearchManager.QUERY))
             else -> SharedTarget.Unreadable
         }
         when (target) {
@@ -850,7 +863,30 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             is SharedTarget.Query ->
                 if (screenReady) pushSearchForQuery(target.text)
                 else pendingExternalQuery = target.text
-            else -> Unit
+            else -> {
+                // Addendum 186: never swallow a navigation intent
+                // silently. Play's vc66 review failed the app with
+                // "does not respond to a navigation intent" — an
+                // unreadable request still gets a visible response:
+                // the search opens so the place can be picked.
+                Log.w("NavScreen", "Navigation intent not readable: ${intent.dataString}")
+                if (screenReady) openSearchForUnreadableIntent()
+                else pendingOpenSearch = true
+            }
+        }
+    }
+
+    /** Addendum 186: the visible fallback for an unreadable navigation intent. */
+    private fun openSearchForUnreadableIntent() {
+        CarToast.makeText(
+            carContext,
+            "Couldn't read that request — search for the place instead",
+            CarToast.LENGTH_LONG
+        ).show()
+        try {
+            screenManager.push(SearchScreen(carContext, client))
+        } catch (e: Exception) {
+            Log.w("NavScreen", "Failed to open search for unreadable intent: ${e.message}")
         }
     }
 
