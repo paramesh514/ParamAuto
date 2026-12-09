@@ -852,8 +852,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val fromQuery = intent.getStringExtra(android.app.SearchManager.QUERY)
             ?.takeIf { it.isNotBlank() }
             ?.let { SharedTextParser.parse(it) }
+        // Only Coords and Query are dispatchable in the car — a
+        // link subtype from a higher-precedence source must not
+        // shadow a usable target in a lower one (delta review).
         val target = listOf(fromData, fromText, fromQuery)
-            .firstOrNull { it != null && it !is SharedTarget.Unreadable }
+            .firstOrNull { it is SharedTarget.Coords || it is SharedTarget.Query }
             ?: SharedTarget.Unreadable
         when (target) {
             is SharedTarget.Coords -> {

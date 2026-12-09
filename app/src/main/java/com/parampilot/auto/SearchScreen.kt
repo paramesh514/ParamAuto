@@ -301,11 +301,6 @@ class SearchScreen(
      * why, from the send error the write recorded.
      */
     private fun saveAsLabel(dest: NavDestination, label: String) {
-        cancelPendingAutoSearch()
-        // Review fix (Addendum 185): an in-flight search completion
-        // must not clear this save's loading state — invalidate its
-        // generation before the save starts.
-        searchGeneration++
         val labelName = label.replaceFirstChar { it.uppercase() }
         val target = client.getEffectiveNavigationEndpoint()
         if (target.isNullOrBlank()) {
@@ -316,6 +311,18 @@ class SearchScreen(
             ).show()
             return
         }
+        // Review fix (Addendum 185): an in-flight search completion
+        // must not clear this save's loading state — invalidate its
+        // generation before the save starts. The search is abandoned
+        // for the save, so its pending state settles here too (a
+        // dropped completion must not leave "Searching…" up forever
+        // — delta review). This runs only once the save will
+        // actually start, so an early return leaves the search
+        // untouched.
+        cancelPendingAutoSearch()
+        searchGeneration++
+        searchPending = false
+        searchSettledQuery = searchQuery
         isLoading = true
         invalidate()
         Thread {
