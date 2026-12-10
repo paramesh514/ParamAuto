@@ -439,6 +439,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             pendingExternalQuery = null
             pushSearchForQuery(query)
         }
+        if (pendingOpenSearch) {
+            pendingOpenSearch = false
+            openSearchForUnreadableIntent()
+        }
     }
 
     private fun startLocationUpdates() {
@@ -775,6 +779,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     /** An external place query waiting for this screen to be ready to push its search screen (NF-6). */
     private var pendingExternalQuery: String? = null
 
+    /** Addendum 186: an unreadable navigation intent waiting for this
+     * screen to be ready, so its visible fallback (open the search)
+     * can still happen once pushes are possible. */
+    private var pendingOpenSearch = false
+
     /** True once this screen's lifecycle onCreate has run (the screen is attached and can push). */
     private var screenReady = false
 
@@ -830,27 +839,78 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
      */
     fun handleNavigationIntent(intent: android.content.Intent?) {
         if (intent == null) return
-        val target = when {
-            intent.dataString != null ->
-                SharedTextParser.parseNavigationUri(intent.dataString)
-            intent.getStringExtra(android.content.Intent.EXTRA_TEXT) != null ->
-                SharedTextParser.parse(intent.getStringExtra(android.content.Intent.EXTRA_TEXT))
-            else -> SharedTarget.Unreadable
-        }
+        // Addendum 186 + review fix: try every source in precedence
+        // order and take the first that actually reads — a non-null
+        // but blank or unreadable dataString must not shadow a valid
+        // EXTRA_TEXT or SearchManager.QUERY riding in the same
+        // intent. (Hosts may carry the place in the search query
+        // extra instead of EXTRA_TEXT.)
+        val fromData = intent.dataString?.let { SharedTextParser.parseNavigationUri(it) }
+        val fromText = intent.getStringExtra(android.content.Intent.EXTRA_TEXT)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { SharedTextParser.parse(it) }
+        val fromQuery = intent.getStringExtra(android.app.SearchManager.QUERY)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { SharedTextParser.parse(it) }
+        // Only Coords and Query are dispatchable in the car — a
+        // link subtype from a higher-precedence source must not
+        // shadow a usable target in a lower one (delta review).
+        val target = listOf(fromData, fromText, fromQuery)
+            .firstOrNull { it is SharedTarget.Coords || it is SharedTarget.Query }
+            ?: SharedTarget.Unreadable
         when (target) {
-            is SharedTarget.Coords -> sendExternalDestination(
-                NavDestination(
-                    name = target.label ?: "Shared location",
-                    placeName = target.label ?: "",
-                    latitude = target.latitude,
-                    longitude = target.longitude,
-                    source = "assistant"
+            is SharedTarget.Coords -> {
+                // Review fix (Addendum 186): a dispatched intent
+                // supersedes anything still parked for onCreate.
+                pendingExternalQuery = null
+                pendingOpenSearch = false
+                sendExternalDestination(
+                    NavDestination(
+                        name = target.label ?: "Shared location",
+                        placeName = target.label ?: "",
+                        latitude = target.latitude,
+                        longitude = target.longitude,
+                        source = "assistant"
+                    )
                 )
-            )
+            }
             is SharedTarget.Query ->
-                if (screenReady) pushSearchForQuery(target.text)
-                else pendingExternalQuery = target.text
-            else -> Unit
+                if (screenReady) {
+                    pushSearchForQuery(target.text)
+                } else {
+                    // The two parked outcomes are mutually exclusive:
+                    // the latest intent wins (review fix).
+                    pendingExternalQuery = target.text
+                    pendingOpenSearch = false
+                }
+            else -> {
+                // Addendum 186: never swallow a navigation intent
+                // silently. Play's vc66 review failed the app with
+                // "does not respond to a navigation intent" — an
+                // unreadable request still gets a visible response:
+                // the search opens so the place can be picked.
+                Log.w("NavScreen", "Navigation intent not readable: ${intent.dataString}")
+                if (screenReady) {
+                    openSearchForUnreadableIntent()
+                } else {
+                    pendingOpenSearch = true
+                    pendingExternalQuery = null
+                }
+            }
+        }
+    }
+
+    /** Addendum 186: the visible fallback for an unreadable navigation intent. */
+    private fun openSearchForUnreadableIntent() {
+        CarToast.makeText(
+            carContext,
+            "Couldn't read that request — search for the place instead",
+            CarToast.LENGTH_LONG
+        ).show()
+        try {
+            screenManager.push(SearchScreen(carContext, client))
+        } catch (e: Exception) {
+            Log.w("NavScreen", "Failed to open search for unreadable intent: ${e.message}")
         }
     }
 
@@ -1433,7 +1493,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             if (currentHome != null) {
                 startRoute(currentHome)
             } else {
-                CarToast.makeText(carContext, "Set Home in ParamAuto on your phone", CarToast.LENGTH_SHORT).show()
+                // Addendum 185: set Home right here in the car (pick
+                // mode) — Play's vc66 review flagged the old
+                // phone-direction toast under visual-info-on-phone.
+                screenManager.push(SearchScreen(carContext, client).apply { pickLabel = "home" })
             }
         }
         .build()
@@ -1447,7 +1510,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             if (currentOffice != null) {
                 startRoute(currentOffice)
             } else {
-                CarToast.makeText(carContext, "Set Work in ParamAuto on your phone", CarToast.LENGTH_SHORT).show()
+                // Addendum 185: set Work right here in the car (pick
+                // mode) — the flagged "Set Work in ParamAuto on your
+                // phone" banner came from this action.
+                screenManager.push(SearchScreen(carContext, client).apply { pickLabel = "work" })
             }
         }
         .build()

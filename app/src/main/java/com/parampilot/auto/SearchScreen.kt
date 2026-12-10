@@ -40,6 +40,18 @@ class SearchScreen(
     private var isLoading: Boolean = false
     private val searchResults = mutableListOf<NavDestination>()
 
+    /**
+     * Addendum 185: when non-null ("home" / "work"), this screen is
+     * picking a place to SAVE under that label instead of routing to
+     * it — the in-car set flow. Play's vc66 review flagged the old
+     * behavior ("Set Work in ParamAuto on your phone") under the
+     * visual-info-on-phone rule: no feature may send the driver to
+     * the phone, so Home/Work are set right here, through the same
+     * comma favorite write the phone uses. Set by whoever pushes the
+     * screen, or by tapping an unset Home/Work row below.
+     */
+    var pickLabel: String? = null
+
     // Auto-search after the text settles (voice fix, Param 2026-11-21):
     // Android Auto delivers a completed voice search as a text change
     // with no submission, so waiting for onSearchSubmitted left voice
@@ -281,7 +293,116 @@ class SearchScreen(
         }.start()
     }
 
+    /**
+     * Addendum 185: saves [dest] as the comma favorite labeled
+     * [label] ("home"/"work") — the same write the phone's set flow
+     * uses (NavigationManager.favoriteCommaPlaceSg) — then pops back
+     * with a confirmation. A failure keeps the screen open and says
+     * why, from the send error the write recorded.
+     */
+    private fun saveAsLabel(dest: NavDestination, label: String) {
+        val labelName = label.replaceFirstChar { it.uppercase() }
+        val target = client.getEffectiveNavigationEndpoint()
+        if (target.isNullOrBlank()) {
+            CarToast.makeText(
+                carContext,
+                "Connect to your comma to set $labelName",
+                CarToast.LENGTH_LONG
+            ).show()
+            return
+        }
+        // Review fix (Addendum 185): an in-flight search completion
+        // must not clear this save's loading state — invalidate its
+        // generation before the save starts. The search is abandoned
+        // for the save, so its pending state settles here too (a
+        // dropped completion must not leave "Searching…" up forever
+        // — delta review). This runs only once the save will
+        // actually start, so an early return leaves the search
+        // untouched.
+        cancelPendingAutoSearch()
+        searchGeneration++
+        searchPending = false
+        searchSettledQuery = searchQuery
+        isLoading = true
+        invalidate()
+        Thread {
+            val token = client.mapboxToken ?: NavStateManager.mapboxToken
+                ?: carContext.getSharedPreferences("comma_client", android.content.Context.MODE_PRIVATE).getString("mapbox_token", null)
+            // Review fix (Addendum 185): resolve first, exactly as
+            // the routing path does — a raw Mapbox suggestion has no
+            // coordinates and favoriteCommaPlaceSg can only save a
+            // comma suggestion or a place with coordinates.
+            val resolved = resolveForSave(dest, target, token)
+            val ok = navManager.favoriteCommaPlaceSg(
+                SgGalaxyClient.baseUrlFor(target), resolved, label
+            )
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                isLoading = false
+                if (ok) {
+                    CarToast.makeText(
+                        carContext,
+                        "$labelName set to ${dest.name}",
+                        CarToast.LENGTH_LONG
+                    ).show()
+                    try { screenManager.pop() } catch (e: Exception) {
+                        android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}")
+                    }
+                } else {
+                    CarToast.makeText(
+                        carContext,
+                        NavigationManager.lastSendError
+                            ?: "Couldn't set $labelName — try again",
+                        CarToast.LENGTH_LONG
+                    ).show()
+                    invalidate()
+                }
+            }
+        }.start()
+    }
+
+    /**
+     * Review fix (Addendum 185): resolves a picked search result to
+     * a saveable place, mirroring the routing path's resolution in
+     * [onDestinationSelected]: comma suggestions pass through (the
+     * favorite write resolves them server-side), then the resolved
+     * cache, then a Mapbox retrieve when a token exists, then the
+     * comma's own search as the fallback. Whatever cannot be
+     * resolved comes back as-is and the favorite write reports the
+     * honest "no coordinates" error.
+     */
+    private fun resolveForSave(
+        dest: NavDestination,
+        target: String,
+        token: String?
+    ): NavDestination {
+        val candidate = SearchCache.applyResolved(dest)
+        val isCommaSuggestion = NavStateManager.isSgGalaxy && candidate.source == "comma" &&
+            candidate.mapboxId != null && candidate.sessionToken != null && !candidate.hasCoordinates
+        if (isCommaSuggestion || candidate.hasCoordinates) return candidate
+        SearchCache.findResolved(carContext, candidate)?.takeIf { it.hasCoordinates }
+            ?.let { return it }
+        val tk = token?.takeIf { it.isNotBlank() }
+        if (tk != null) {
+            navManager.retrievePlace(candidate, tk)
+                ?.takeIf { it.hasCoordinates }?.let { return it }
+        }
+        if (NavStateManager.isSgGalaxy) {
+            val matches = navManager.searchPlacesCommaSg(
+                candidate.name, SgGalaxyClient.baseUrlFor(target)
+            )
+            CommaPlaces.bestMatch(matches, candidate.name)?.let { return it }
+        }
+        return candidate
+    }
+
     private fun onDestinationSelected(dest: NavDestination) {
+        // Addendum 185: in pick mode a tap saves the place under the
+        // label instead of routing to it — and the destination queue
+        // lock below does not apply (nothing is being routed).
+        pickLabel?.let { label ->
+            saveAsLabel(dest, label)
+            return
+        }
         cancelPendingAutoSearch()
         // Queue lock (Param, 2026-11-21): while a destination is
         // queued, no NEW destination is accepted — the queued one
@@ -545,11 +666,19 @@ class SearchScreen(
                             etaText?.let { addText(it) }
                         }
                         .setOnClickListener {
-                            screenManager.push(
-                                PlacePreviewScreen(carContext, dest) { chosen ->
-                                    onDestinationSelected(chosen)
-                                }
-                            )
+                            // Review fix (Addendum 185): in pick mode
+                            // there is no navigation preview — its
+                            // "Navigate" confirm would save instead.
+                            // A tap saves the place directly.
+                            if (pickLabel != null) {
+                                onDestinationSelected(dest)
+                            } else {
+                                screenManager.push(
+                                    PlacePreviewScreen(carContext, dest) { chosen ->
+                                        onDestinationSelected(chosen)
+                                    }
+                                )
+                            }
                         }
                         .build()
                 )
@@ -587,12 +716,25 @@ class SearchScreen(
             // (Addendum 158); the subtitle is a real haversine
             // distance from the current GPS (with a clearly-marked
             // "~" ETA estimate), never a canned value.
+            if (pickLabel != null) {
+                // Addendum 185: pick mode explains itself at the top.
+                listBuilder.addItem(
+                    Row.Builder()
+                        .setTitle("Pick a place to save as ${pickLabel!!.replaceFirstChar { it.uppercase() }}")
+                        .addText("Search above, then tap the place")
+                        .build()
+                )
+            }
             val homeDest = NavStateManager.commaHome
             val isHomeConfigured = homeDest != null
             val officeDest = NavStateManager.commaWork
             val isOfficeConfigured = officeDest != null
             val shortcutGps = NavStateManager.currentGps
 
+            // Review fix (Addendum 185): the Home/Work rows are route
+            // shortcuts — in pick mode they are hidden entirely, so
+            // a tap can never save one label as the other by mistake.
+            if (pickLabel == null) {
             // Home Row
             if (isHomeConfigured && homeDest != null) {
                 listBuilder.addItem(
@@ -606,9 +748,13 @@ class SearchScreen(
                 listBuilder.addItem(
                     Row.Builder()
                         .setTitle("Home")
-                        .addText("Set location on phone")
+                        .addText("Tap to set")
                         .setOnClickListener {
-                            CarToast.makeText(carContext, "Set Home in ParamAuto on your phone", CarToast.LENGTH_SHORT).show()
+                            // Addendum 185: set it here, in the car —
+                            // never send the driver to the phone.
+                            pickLabel = "home"
+                            CarToast.makeText(carContext, "Search for your home, then tap the place to set it", CarToast.LENGTH_LONG).show()
+                            invalidate()
                         }
                         .build()
                 )
@@ -627,12 +773,17 @@ class SearchScreen(
                 listBuilder.addItem(
                     Row.Builder()
                         .setTitle("Work")
-                        .addText("Set location on phone")
+                        .addText("Tap to set")
                         .setOnClickListener {
-                            CarToast.makeText(carContext, "Set Work in ParamAuto on your phone", CarToast.LENGTH_SHORT).show()
+                            // Addendum 185: set it here, in the car —
+                            // never send the driver to the phone.
+                            pickLabel = "work"
+                            CarToast.makeText(carContext, "Search for your work, then tap the place to set it", CarToast.LENGTH_LONG).show()
+                            invalidate()
                         }
                         .build()
                 )
+            }
             }
 
             // Quick Filter Category Rows
