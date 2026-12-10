@@ -244,6 +244,46 @@ class SgGalaxyClient(baseUrl: String) {
         postJson(PATH_RECORDINGS_ACTION, body)
 
     /**
+     * GET /api/recordings/detail?routeId=<id> with the HTTP code
+     * preserved, for the segments sheet: a 403 local_only or a 409
+     * inventory error must surface as itself, not as "no segments".
+     * Returns (httpCode, parsedJson?).
+     */
+    fun fetchRecordingDetailWithCode(routeId: String): Pair<Int, JSONObject?> {
+        val path = PATH_RECORDINGS_DETAIL + "?routeId=" +
+            URLEncoder.encode(routeId, "UTF-8")
+        val (code, body) = getRaw(path)
+        val json = body?.let { try { JSONObject(it) } catch (_: Exception) { null } }
+        return code to json
+    }
+
+    /**
+     * GET /api/recordings/segment-summary?segmentName=<name> (see
+     * [RecordingSegmentSummary.parse]). The comma reads and
+     * decodes the segment's rlog, so this can take seconds —
+     * longer than the usual read timeout. Returns
+     * (httpCode, parsedJson?); 409/503 carry the server's error.
+     */
+    fun fetchSegmentSummary(segmentName: String): Pair<Int, JSONObject?> {
+        val (code, body) = getRaw(
+            RecordingSegments.segmentSummaryPath(segmentName),
+            timeoutOverrideMs = TIMEOUT_SEGMENT_SUMMARY_MS
+        )
+        val json = body?.let { try { JSONObject(it) } catch (_: Exception) { null } }
+        return code to json
+    }
+
+    /**
+     * POST /api/recordings/delete-videos (see
+     * [RecordingSegments.deleteVideosPayload]). 200 carries
+     * {segmentName, deleted, freedBytes}; 409 means not parked or
+     * the segment is still recording — the caller surfaces the
+     * server's error and never assumes the videos went.
+     */
+    fun postDeleteSegmentVideos(body: JSONObject): Pair<Int, JSONObject?> =
+        postJson(PATH_RECORDINGS_DELETE_VIDEOS, body)
+
+    /**
      * GET /api/sentry/events with the HTTP code preserved (see
      * [SentryEvents]): 503 {"error": "Local motion events are
      * unavailable"} when the comma cannot read its store, which
@@ -573,6 +613,9 @@ class SgGalaxyClient(baseUrl: String) {
         path: String,
         dest: java.io.OutputStream,
         isCancelled: () -> Boolean,
+        // Log/archive downloads pass their own type; video keeps
+        // the historical default.
+        accept: String = "video/mp4",
         onProgress: (downloaded: Long, total: Long) -> Unit
     ): Pair<Int, String?> {
         if (isCloudBase && GalaxyCloudSession.currentToken() == null &&
@@ -593,7 +636,7 @@ class SgGalaxyClient(baseUrl: String) {
                 connectTimeout = 15_000
                 readTimeout = 60_000
                 useCaches = false
-                setRequestProperty("Accept", "video/mp4")
+                setRequestProperty("Accept", accept)
                 applySessionCookie(this)
             }
             val code = conn.responseCode
@@ -611,7 +654,10 @@ class SgGalaxyClient(baseUrl: String) {
                     ConnectionJournal.CAT_HTTP,
                     "GET $path (download) -> HTTP $code"
                 )
-                code to (msg ?: "HTTP $code")
+                // A cancel that landed while waiting for the
+                // response is a cancel, not a failure toast.
+                if (isCancelled()) -2 to "Cancelled"
+                else code to (msg ?: "HTTP $code")
             } else {
                 val total = conn.contentLengthLong
                 var downloaded = 0L
@@ -647,7 +693,8 @@ class SgGalaxyClient(baseUrl: String) {
                 ConnectionJournal.CAT_HTTP,
                 "GET $path (download) -> no answer"
             )
-            -1 to (e.message ?: "Download failed")
+            if (isCancelled()) -2 to "Cancelled"
+            else -1 to (e.message ?: "Download failed")
         } finally {
             conn?.disconnect()
         }
@@ -963,8 +1010,8 @@ class SgGalaxyClient(baseUrl: String) {
         return if (error.isEmpty()) "" else ": $error"
     }
 
-    private fun getRaw(path: String): Pair<Int, String?> {
-        val result = withReloginRetry { doGetRaw(path) }
+    private fun getRaw(path: String, timeoutOverrideMs: Int? = null): Pair<Int, String?> {
+        val result = withReloginRetry { doGetRaw(path, timeoutOverrideMs) }
         // The device-state GET is the heartbeat — it keeps its own
         // lost/recovered journal lines, so it is excluded here.
         if (result.first != 200 && path != PATH_DEVICE_STATE) {
@@ -976,7 +1023,7 @@ class SgGalaxyClient(baseUrl: String) {
         return result
     }
 
-    private fun doGetRaw(path: String): Pair<Int, String?> {
+    private fun doGetRaw(path: String, timeoutOverrideMs: Int? = null): Pair<Int, String?> {
         // Channel follows the heartbeat-identified transport only
         // (HeartbeatTransport): BLE when the heartbeat identified
         // Bluetooth, this client's HTTP base otherwise.
@@ -989,7 +1036,7 @@ class SgGalaxyClient(baseUrl: String) {
                     method = "GET",
                     path = path,
                     headers = mapOf("Accept" to "application/json"),
-                    timeoutMs = 10000
+                    timeoutMs = timeoutOverrideMs?.toLong() ?: 10000L
                 )
                 if (resp.status in 200..299) {
                     lastServedTransport = NavStateManager.TransportType.BLUETOOTH
@@ -1010,7 +1057,7 @@ class SgGalaxyClient(baseUrl: String) {
         return try {
             conn = (URL(baseUrl + path).openConnection() as HttpURLConnection).apply {
                 connectTimeout = timeoutMs
-                readTimeout = timeoutMs
+                readTimeout = timeoutOverrideMs ?: timeoutMs
                 useCaches = false
                 setRequestProperty("Accept", "application/json")
                 applySessionCookie(this)
@@ -1033,7 +1080,7 @@ class SgGalaxyClient(baseUrl: String) {
                             method = "GET",
                             path = path,
                             headers = mapOf("Accept" to "application/json"),
-                            timeoutMs = 4000
+                            timeoutMs = timeoutOverrideMs?.toLong() ?: 4000L
                         )
                         if (resp.status in 200..299) {
                             lastServedTransport = NavStateManager.TransportType.BLUETOOTH
@@ -1099,6 +1146,8 @@ class SgGalaxyClient(baseUrl: String) {
         private const val TIMEOUT_IMAGE_MS = 30000
         private const val TIMEOUT_RESTORE_MS = 30000
         private const val TIMEOUT_BLUETOOTH_MS = 15000
+        // Segment summary: the comma decodes a whole rlog (8 s server cap).
+        private const val TIMEOUT_SEGMENT_SUMMARY_MS = 20000
         private const val TIMEOUT_MS = 2500
         const val CLOUD_HOST = "galaxy.firestar.link"
         private const val PATH_NAV_STATUS = "/api/navigation/status"
@@ -1126,6 +1175,7 @@ class SgGalaxyClient(baseUrl: String) {
         const val PATH_RECORDINGS_LOCAL = "/api/recordings/local"
         const val PATH_RECORDINGS_ACTION = "/api/recordings/action"
         const val PATH_RECORDINGS_DETAIL = "/api/recordings/detail"
+        private const val PATH_RECORDINGS_DELETE_VIDEOS = "/api/recordings/delete-videos"
         const val PATH_SENTRY_EVENTS = "/api/sentry/events"
         const val PATH_SENTRY_EVENTS_DELETE = "/api/sentry/events/delete"
         const val PATH_SENTRY_NOTIFICATIONS = "/api/sentry/notifications"

@@ -49,6 +49,10 @@ import kotlin.math.roundToInt
  * into the phone's Downloads folder — see [RecordingMedia] for the
  * contract. Both are local-connection features: over Galaxy Cloud
  * the comma refuses recordings, and the row says so up front.
+ *
+ * Segments (Galaxy-parity gap #13): each row also opens
+ * [RecordingSegmentsDialog] — per-segment inventory, segment
+ * summary, segment/route log downloads, delete segment videos.
  */
 object RecordingsDialog {
 
@@ -145,8 +149,10 @@ object RecordingsDialog {
             listBox.removeAllViews()
             updateTotals()
             for (entry in entries) {
+                // Label on top, actions underneath: four inline
+                // buttons would crush the label in a portrait sheet.
                 val row = LinearLayout(activity).apply {
-                    orientation = LinearLayout.HORIZONTAL
+                    orientation = LinearLayout.VERTICAL
                     setPadding(0, dp(8), 0, dp(8))
                 }
                 val label = TextView(activity).apply {
@@ -154,12 +160,26 @@ object RecordingsDialog {
                     textSize = 13.5f
                     typeface = Typeface.create("sans-serif", Typeface.NORMAL)
                     setTextColor(pal.textPrimary)
-                    layoutParams = LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-                    )
                 }
                 rowLabels[entry.routeId] = label
                 row.addView(label)
+                val actionRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                }
+                row.addView(actionRow)
+                val segmentsBtn = TextView(activity).apply {
+                    text = "Segments"
+                    textSize = 13f
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    setTextColor(pal.accentBlue)
+                    setPadding(dp(8), dp(4), dp(2), dp(4))
+                    setOnClickListener {
+                        RecordingSegmentsDialog.show(activity, sg, entry) {
+                            load(activity, sg, dialog, status, listBox, ::render)
+                        }
+                    }
+                }
+                actionRow.addView(segmentsBtn)
                 val playBtn = TextView(activity).apply {
                     text = "Play"
                     textSize = 13f
@@ -180,7 +200,7 @@ object RecordingsDialog {
                         }
                     }
                 }
-                row.addView(playBtn)
+                actionRow.addView(playBtn)
                 val downloadBtn = TextView(activity).apply {
                     text = "Download"
                     textSize = 13f
@@ -201,7 +221,7 @@ object RecordingsDialog {
                         }
                     }
                 }
-                row.addView(downloadBtn)
+                actionRow.addView(downloadBtn)
                 val deleteBtn = TextView(activity).apply {
                     text = "Delete"
                     textSize = 13f
@@ -214,7 +234,7 @@ object RecordingsDialog {
                         }
                     }
                 }
-                row.addView(deleteBtn)
+                actionRow.addView(deleteBtn)
                 listBox.addView(row)
             }
             if (detailsPending > 0) loadDetails(generation, entries)
