@@ -80,6 +80,19 @@ class SgGalaxyClient(baseUrl: String) {
     fun fetchPlots(): JSONObject? = getJson(PATH_PLOTS_LIVE)
 
     /**
+     * GET /api/plots/live with the HTTP code preserved (see
+     * [LivePlots]): 503 {"error": "Live plots are unavailable"}
+     * when the comma cannot read control state, which getJson
+     * would flatten to null. Small JSON, so it rides any
+     * transport. Returns (httpCode, parsedJson?).
+     */
+    fun fetchPlotsWithCode(): Pair<Int, JSONObject?> {
+        val (code, body) = getRaw(PATH_PLOTS_LIVE)
+        val json = body?.let { try { JSONObject(it) } catch (_: Exception) { null } }
+        return code to json
+    }
+
+    /**
      * The transport the most recent HEARTBEAT (device-state fetch) was
      * served over, or null when that fetch failed and identified
      * nothing. Only the heartbeat's own fetch writes this — see
@@ -104,6 +117,22 @@ class SgGalaxyClient(baseUrl: String) {
         val json = getJson(PATH_SYSTEM_MONITOR) ?: return null
         UsageCounters.count(UsageCounters.SYSTEM_MONITOR)
         return json
+    }
+
+    /**
+     * GET /api/system/monitor with the HTTP code preserved (see
+     * [SystemMonitor]): 503 {"error": "System telemetry is
+     * unavailable"} when the comma cannot sample itself, which
+     * getJson would flatten to null. Returns (httpCode,
+     * parsedJson?).
+     */
+    fun fetchSystemMonitorWithCode(): Pair<Int, JSONObject?> {
+        val (code, body) = getRaw(PATH_SYSTEM_MONITOR)
+        val json = body?.let { try { JSONObject(it) } catch (_: Exception) { null } }
+        if (code in 200..299 && json != null) {
+            UsageCounters.count(UsageCounters.SYSTEM_MONITOR)
+        }
+        return code to json
     }
 
     /**

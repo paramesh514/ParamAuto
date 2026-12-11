@@ -107,6 +107,14 @@ object SettingsSearchIndex {
             listOf("history", "statistics", "totals", "records", "trips")
         ),
         Entry(
+            "live_charts", "Live plots & monitor", "Comma",
+            listOf(
+                "plots", "charts", "graph", "lateral", "longitudinal",
+                "acceleration", "cpu", "memory", "monitor", "processes",
+                "temperature", "match"
+            )
+        ),
+        Entry(
             "backup", "Settings backup & restore", "Comma",
             listOf("backup", "restore", "reset", "defaults", "export", "import")
         ),
