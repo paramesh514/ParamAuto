@@ -1095,7 +1095,10 @@ class MainActivity : Activity() {
     /** Registers [phoneLocationListener] on GPS/NETWORK (+ FUSED on API 31+). Identical to the startup registration. */
     @SuppressLint("MissingPermission")
     private fun registerPhoneLocationUpdates(lm: LocationManager) {
-        if (!NavStateManager.usePhoneLocation && !NavStateManager.usePhoneSpeed && !NavStateManager.usePhoneLocationToComma) return
+        // Always register when permitted: phone-only guidance
+        // (comma offline/unreachable) needs fixes even when every
+        // Phone Data toggle is off; the listener self-gates the
+        // toggle-governed uses.
         val fine = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val coarse = checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
         if (!fine && !coarse) return
@@ -1477,7 +1480,13 @@ class MainActivity : Activity() {
             System.currentTimeMillis()
         )
         if (!PhoneGuidance.shouldGuide(hasDestination = true, commaGuiding = commaGuiding)) return
-        if (loc.hasAccuracy() && loc.accuracy > 100f) return
+        if (loc.hasAccuracy() && loc.accuracy > 100f) {
+            // Coarse fix: no maneuver/position update, but still
+            // fetch the route so ETA/route line exist (stationary
+            // indoors was stuck on "ETA unavailable").
+            maybeFetchPhoneRoute(loc, dest, allowReroute = false)
+            return
+        }
         val gps = GpsPosition(
             latitude = loc.latitude,
             longitude = loc.longitude,
@@ -1543,7 +1552,9 @@ class MainActivity : Activity() {
      * displays. All-fail leaves guidance degraded and journals the
      * failure — never a fake route.
      */
-    private fun maybeFetchPhoneRoute(loc: Location, dest: NavDestination) {
+    private fun maybeFetchPhoneRoute(
+        loc: Location, dest: NavDestination, allowReroute: Boolean = true
+    ) {
         if (!dest.hasCoordinates) return
         // Matrix gate (Addendum 143): no phone internet, no phone
         // data fetches. Cloud gate: routingPlan is empty while
@@ -1572,6 +1583,7 @@ class MainActivity : Activity() {
             val distToDest = GuidanceMath.haversineM(
                 loc.latitude, loc.longitude, dest.latitude, dest.longitude
             )
+            if (!allowReroute) return
             if (!PhoneReroute.shouldReroute(
                     hasRoute = true,
                     deviationM = deviation,
@@ -2258,6 +2270,31 @@ class MainActivity : Activity() {
         hud.setNavActive(true); updateDestinationMarker(dest)
         updateTripInfo(dest, latestPacket)
         if (!sendToDevice) return
+        if (PhoneOnlyNav.shouldUsePhoneOnly(
+                NavStateManager.commaNetwork, NavStateManager.phoneInternet
+            )
+        ) {
+            // Comma offline, phone online: navigate on the phone
+            // only. Do not send the destination to the comma (it
+            // cannot route) and do not queue/out-of-sync it.
+            NavStateManager.isPhoneOnlyNav = true
+            refreshPhoneLocationRegistration()
+            Toast.makeText(
+                this, "Comma has no Internet — navigating on phone", Toast.LENGTH_LONG
+            ).show()
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "comma offline, phone online — phone-only navigation to '${dest.name}', not sent to comma"
+            )
+            val gps = currentGps ?: NavStateManager.currentGps
+            if (gps != null && gps.hasFix) {
+                val loc = Location("phone-only").apply {
+                    latitude = gps.latitude; longitude = gps.longitude
+                }
+                maybeFetchPhoneRoute(loc, dest)
+            }
+            return
+        }
         NavigationManager.startNavigationRefresh { client?.getEffectiveNavigationEndpoint() }
         val target = client?.getEffectiveNavigationEndpoint() ?: "192.168.68.9"
         val cookie = client?.getGalaxyCookie()
@@ -2289,6 +2326,21 @@ class MainActivity : Activity() {
                     // queued chip / banner row is the only popup, and
                     // the queue flushes itself when the comma connects.
                     val queued = notifySharedState && queueDestinationOnFailure(dest)
+                    if (queued) {
+                        // Phone is the navigator until the comma
+                        // accepts: fetch the phone route now, not
+                        // on some later GPS fix.
+                        refreshPhoneLocationRegistration()
+                        val gps = currentGps ?: NavStateManager.currentGps
+                        if (gps != null && gps.hasFix) {
+                            maybeFetchPhoneRoute(
+                                Location("queued").apply {
+                                    latitude = gps.latitude
+                                    longitude = gps.longitude
+                                }, dest
+                            )
+                        }
+                    }
                     if (!queued) {
                         rollbackUnconfirmedDestination(dest)
                         Toast.makeText(

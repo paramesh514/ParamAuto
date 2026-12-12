@@ -51,7 +51,9 @@ object SgSnapshot {
         val hasRouteGeometry: Boolean,
         val routeUnchanged: Boolean,
         val revision: String?,
-        val routeKey: String?
+        val routeKey: String?,
+        /** Comma internet state: "online" | "offline" | "unknown" | null. */
+        val network: String? = null
     )
 
     fun revisionOf(json: JSONObject): String? =
@@ -167,7 +169,9 @@ object SgSnapshot {
                 (alts != null && alts.length() > 0),
             routeUnchanged = json.optBoolean("routeUnchanged", false),
             revision = revisionOf(json),
-            routeKey = routeKeyOf(json)
+            routeKey = routeKeyOf(json),
+            network = if (json.isNull("network")) null else
+                json.optString("network", "").lowercase().ifEmpty { null }
         )
     }
 }

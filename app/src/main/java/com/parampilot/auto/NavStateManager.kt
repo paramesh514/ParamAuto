@@ -143,7 +143,8 @@ object NavStateManager {
             isQueued = isActiveDestinationQueued(),
             explicitEnded = explicitEnded,
             consecutiveEmptySnapshots = consecutiveEmptyDestinationSnapshots,
-            inPendingGrace = isDestinationPendingGrace()
+            inPendingGrace = isDestinationPendingGrace(),
+            isPhoneOnly = isPhoneOnlyNav
         )
         if (decision == DestinationClearGuard.Decision.CLEAR) {
             destinationSnapshotConfirmed = false
@@ -525,6 +526,14 @@ object NavStateManager {
      */
     @Volatile
     var phoneInternet: Boolean = true
+
+    /** Comma internet state from its nav snapshot: online/offline/unknown. */
+    @Volatile
+    var commaNetwork: String? = null
+
+    /** Active trip is phone-only (comma offline, not sent). */
+    @Volatile
+    var isPhoneOnlyNav: Boolean = false
 
     /** The comma's own recent destinations from the latest snapshot (Feature 8). */
     @Volatile
@@ -1220,6 +1229,7 @@ object NavStateManager {
         isGalaxyCloud = isCloud
         if (!found) {
             _deviceState = null
+            commaNetwork = null
         }
         notifyChanged()
     }
@@ -1239,6 +1249,7 @@ object NavStateManager {
         destinationSnapshotConfirmed = false
         consecutiveEmptyDestinationSnapshots = 0
         navClearedByUser = true
+        isPhoneOnlyNav = false
         hostParkedNavigation = false
         activeDestination = null
         activeRoutes = emptyList()

@@ -2010,6 +2010,12 @@ class NavigationManager {
      * the selected-route index, and the payload speed limit.
      */
     private fun applySnapshotMetadata(json: JSONObject) {
+        // Comma internet state — updated unconditionally on every
+        // snapshot (even navClearedByUser) for PhoneOnlyNav.
+        if (!json.isNull("network")) {
+            json.optString("network", "").lowercase().ifEmpty { null }
+                ?.let { NavStateManager.commaNetwork = it }
+        }
         // Comma Mapbox budget (Feature 6): the snapshot's mapboxUsage
         // object carries the comma's own monthly search usage; keep the
         // last known value when a snapshot doesn't carry it.
