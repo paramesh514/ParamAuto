@@ -201,6 +201,10 @@ class CarMapRenderer {
     private val paintRouteLine by lazy { Paint().apply { color = GoogleMapsLook.ROUTE_BLUE; strokeWidth = 11f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
     private val paintAltRouteCasing by lazy { Paint().apply { color = GoogleMapsLook.ALT_ROUTE_CASING; strokeWidth = 10.5f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
     private val paintAltRouteLine by lazy { Paint().apply { color = GoogleMapsLook.ALT_ROUTE; strokeWidth = 7.5f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
+    // RouteSync dual draw: comma route magenta, phone route blue.
+    private val paintCommaSyncCasing by lazy { Paint().apply { color = RouteSync.COMMA_ROUTE_CASING; strokeWidth = 13f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
+    private val paintCommaSyncLine by lazy { Paint().apply { color = RouteSync.COMMA_ROUTE_COLOR; strokeWidth = 9f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
+    private val paintRouteSyncBg by lazy { Paint().apply { color = RouteSync.COMMA_ROUTE_CASING; style = Paint.Style.FILL; isAntiAlias = true } }
     private val paintWatermark by lazy { Paint().apply { color = 0x66FFFFFF; textSize = 12f; typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.RIGHT; isAntiAlias = true } }
     private val paintStaleBg by lazy { Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xD9B3261E.toInt(); style = Paint.Style.FILL } }
     // No-map status + alternate-route labels (Addendum 153).
@@ -1011,6 +1015,7 @@ class CarMapRenderer {
         }
 
         drawStaleDataRibbon(canvas, area)
+        drawRouteSyncRibbon(canvas, area)
 
         // I-50: fixed left control rail, always visible (zoom,
         // re-centre, compass) — surface-drawn so the host cannot
@@ -1877,6 +1882,24 @@ class CarMapRenderer {
         }
     }
 
+    /** RouteSync out-of-sync ribbon (magenta, matching the
+     *  comma route); sits under the stale ribbon's slot. */
+    private fun drawRouteSyncRibbon(canvas: Canvas, area: CarVisibleArea) {
+        if (!NavStateManager.routeSyncOutOfSync) return
+        val text = NavStateManager.routeSyncMessage ?: return
+        // Below the maneuver card (top+12, ~110 tall) so it is
+        // never hidden under it; ellipsized to the visible width.
+        val top = area.top + 130f
+        if (top + 34f > area.bottom) return
+        canvas.drawRect(area.left, top, area.right, top + 34f, paintRouteSyncBg)
+        val fitted = android.text.TextUtils.ellipsize(
+            text, android.text.TextPaint(paintStaleText),
+            (area.width - 24f).coerceAtLeast(0f),
+            android.text.TextUtils.TruncateAt.END
+        ).toString()
+        canvas.drawText(fitted, area.centerX, top + 22f, paintStaleText)
+    }
+
     private fun drawStaleDataRibbon(canvas: Canvas, area: CarVisibleArea) {
         val ageMs = NavStateManager.dataAgeMs() ?: return
         // Staleness is graded per transport (StaleDataPolicy, layer 2):
@@ -2059,6 +2082,27 @@ class CarMapRenderer {
     ) {
         val allRoutes = NavStateManager.commaRoutesForActiveTrip()
         val selectedId = NavStateManager.selectedRouteId
+        // RouteSync dual draw: comma route magenta under the
+        // phone route blue, even on Mapbox frames (alternatesOnly)
+        // where the baked route cannot show both.
+        if (NavStateManager.routeSyncOutOfSync) {
+            val commaRoute = NavStateManager.commaSelectedRouteForActiveTrip()
+            val phoneRoute = NavStateManager.phoneRouteForActiveTrip()
+            if (commaRoute != null && commaRoute.points.size >= 2) {
+                drawRoutePath(
+                    canvas, w, h, commaRoute.points, centerLat, centerLng,
+                    zoom, isAlt = false, anchorX = anchorX, anchorY = anchorY,
+                    isCommaSync = true
+                )
+            }
+            if (phoneRoute != null && phoneRoute.points.size >= 2) {
+                drawRoutePath(
+                    canvas, w, h, phoneRoute.points, centerLat, centerLng,
+                    zoom, isAlt = false, anchorX = anchorX, anchorY = anchorY
+                )
+            }
+            return
+        }
         // Draw alternative routes first (in de-emphasized slate),
         // each with its time/distance label (Addendum 153, C3 —
         // they used to be anonymous lines with nothing to judge
@@ -2176,7 +2220,8 @@ class CarMapRenderer {
         isAlt: Boolean,
         anchorX: Float = w * 0.5f,
         anchorY: Float = h * 0.60f,
-        congestions: List<String> = emptyList()
+        congestions: List<String> = emptyList(),
+        isCommaSync: Boolean = false
     ): PointF? {
         if (pts.isEmpty()) return null
         val z = zoom.roundToInt().coerceIn(10, 18)
@@ -2198,7 +2243,7 @@ class CarMapRenderer {
         // just the one scratch path; capture them only when the
         // annotations actually align with the points (the phone's
         // rule in MainActivity).
-        val congestionAligned = !isAlt && congestions.size == pts.size - 1 && pts.size >= 2
+        val congestionAligned = !isAlt && !isCommaSync && congestions.size == pts.size - 1 && pts.size >= 2
         val projected = if (congestionAligned) FloatArray(pts.size * 2) else null
         val path = scratchRoutePath
         path.reset()
@@ -2222,7 +2267,10 @@ class CarMapRenderer {
             if (i == midIndex) midPoint = PointF(px, py)
         }
 
-        if (isAlt) {
+        if (isCommaSync) {
+            canvas.drawPath(path, paintCommaSyncCasing)
+            canvas.drawPath(path, paintCommaSyncLine)
+        } else if (isAlt) {
             canvas.drawPath(path, paintAltRouteCasing)
             canvas.drawPath(path, paintAltRouteLine)
         } else {

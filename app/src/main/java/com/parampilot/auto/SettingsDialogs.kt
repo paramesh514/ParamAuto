@@ -951,7 +951,11 @@ class SettingsDialogs(private val activity: Activity) {
         val searchResultsCard = createGroupCard(pal).apply { visibility = View.GONE }
         fun renderSearch(query: String) {
             searchResultsCard.removeAllViews()
-            val hits = SettingsSearchIndex.search(query)
+            // Standalone: comma-specific settings are hidden
+            // (search included) until a comma is connected.
+            val hits = SettingsSearchIndex.search(query).filter {
+                PhoneOnlyNav.settingVisible(it.id, NavStateManager.isConnected)
+            }
             if (query.isBlank()) {
                 searchResultsCard.visibility = View.GONE
                 return
@@ -1041,6 +1045,7 @@ class SettingsDialogs(private val activity: Activity) {
                 openSettingsEntry("map_keys", client, onStatusRefresh, onThemeChanged, onToggleSimulation)
             }
         )
+        if (PhoneOnlyNav.commaSettingsVisible(NavStateManager.isConnected)) {
         frequentCard.addView(createDivider(pal))
         frequentCard.addView(
             createSettingsRow(
@@ -1053,6 +1058,7 @@ class SettingsDialogs(private val activity: Activity) {
                 openSettingsEntry("software", client, onStatusRefresh, onThemeChanged, onToggleSimulation)
             }
         )
+        }
         body.addView(frequentCard)
 
         // Groups — each row opens a subscreen with the same title
@@ -1091,6 +1097,7 @@ class SettingsDialogs(private val activity: Activity) {
                 }
             }
         )
+        if (PhoneOnlyNav.commaSettingsVisible(NavStateManager.isConnected)) {
         groupsCard.addView(createDivider(pal))
         groupsCard.addView(
             createSettingsRow(
@@ -1105,6 +1112,7 @@ class SettingsDialogs(private val activity: Activity) {
                 }
             }
         )
+        }
         body.addView(groupsCard)
 
         dialog.show()
@@ -1122,6 +1130,14 @@ class SettingsDialogs(private val activity: Activity) {
         onThemeChanged: () -> Unit,
         onToggleSimulation: () -> Unit
     ) {
+        if (!PhoneOnlyNav.settingVisible(id, NavStateManager.isConnected)) {
+            Toast.makeText(
+                activity,
+                "Connect a comma to open its settings",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
         when (id) {
             "connection_mode" -> showConnectionModeDialog(client, onStatusRefresh)
             "wifi_networks" -> showNetworksDialog(client, onStatusRefresh)
@@ -1219,6 +1235,7 @@ class SettingsDialogs(private val activity: Activity) {
                 showConnectionModeDialog(client, onStatusRefresh)
             }
         )
+        if (PhoneOnlyNav.commaSettingsVisible(NavStateManager.isConnected)) {
         connCard.addView(createDivider(pal))
 
         // Wi-Fi manager (Param, 2026-11-19): the comma's saved Wi-Fi
@@ -1255,6 +1272,20 @@ class SettingsDialogs(private val activity: Activity) {
                 BluetoothDevicesDialog.show(activity, client)
             }
         )
+        } else {
+            connCard.addView(createDivider(pal))
+            connCard.addView(
+                createSettingsRow(
+                    iconKind = SettingsIconView.Kind.PHONE,
+                    title = "Standalone mode",
+                    subtitle = "No comma connected — search, navigation and phone settings work on the phone. Comma settings appear when a comma connects.",
+                    pal = pal
+                ) {
+                    host.dismiss()
+                    showConnectionModeDialog(client, onStatusRefresh)
+                }
+            )
+        }
         body.addView(connCard)
 
     }
@@ -1354,6 +1385,7 @@ class SettingsDialogs(private val activity: Activity) {
                 showPhoneDataDialog(client, onThemeChanged, onToggleSimulation)
             }
         )
+        if (PhoneOnlyNav.commaSettingsVisible(NavStateManager.isConnected)) {
         navCard.addView(createDivider(pal))
 
         navCard.addView(
@@ -1369,6 +1401,7 @@ class SettingsDialogs(private val activity: Activity) {
                 showSlcOffsetDialog(client)
             }
         )
+        }
         navCard.addView(createDivider(pal))
 
         navCard.addView(
