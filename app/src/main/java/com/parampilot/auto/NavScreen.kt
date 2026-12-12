@@ -617,6 +617,34 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             drawMapOnSurface()
             return
         }
+        // I-56: tap an alternate route line to make it active.
+        val gps = NavStateManager.currentGps
+        val routes = NavStateManager.commaRoutesForActiveTrip()
+        if (gps != null && routes.size > 1) {
+            // Renderer projects on an 800x480 virtual viewport at
+            // integer zoom — mirror that here (agy review).
+            val mpp = 156543.03 * kotlin.math.cos(Math.toRadians(gps.latitude)) /
+                Math.pow(2.0, currentZoom.roundToInt().coerceIn(10, 18).toDouble())
+            var dxM = (x / (w / 800.0) - 400.0) * mpp
+            var dyM = (y / (h / 480.0) - 288.0) * mpp
+            if (!isNorthUp) {
+                val b = Math.toRadians(gps.bearing)
+                val rx = dxM * kotlin.math.cos(b) - dyM * kotlin.math.sin(b)
+                val ry = dxM * kotlin.math.sin(b) + dyM * kotlin.math.cos(b)
+                dxM = rx; dyM = ry
+            }
+            val tapLat = gps.latitude - dyM / 110540.0
+            val tapLng = gps.longitude + dxM /
+                (111320.0 * kotlin.math.cos(Math.toRadians(gps.latitude)))
+            val alt = RouteTapPolicy.nearestAlternate(
+                routes, NavStateManager.selectedRouteId, tapLat, tapLng
+            )
+            if (alt != null) {
+                CarRouteSelection.select(carContext, client, alt) { invalidate() }
+                drawMapOnSurface()
+                return
+            }
+        }
         if (isRecenterActive()) {
             val isNavRunning = NavStateManager.activeDestination != null
             val hitRect = mapRenderer.getRecenterRect(w, h, isNavRunning)

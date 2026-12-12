@@ -251,7 +251,7 @@ object DestinationQueue {
 
     private fun saveEntry(context: Context, entry: Entry) {
         val record = toJson(entry.copy(queuedAtMs = System.currentTimeMillis()))
-        prefs(context).edit().putString(KEY_QUEUED_DESTINATION, record.toString()).apply()
+        prefs(context).edit().putString(KEY_QUEUED_DESTINATION, record.toString()).commit() // I-63 transactional
         lastFlushFailureAtMs = 0L
         // Navigation logging: the queue is one end of the destination
         // trace — a queued destination must be visible in the journal
@@ -311,7 +311,7 @@ object DestinationQueue {
     fun hasPending(context: Context): Boolean = loadEntry(context) != null
 
     fun clear(context: Context) {
-        prefs(context).edit().remove(KEY_QUEUED_DESTINATION).apply()
+        prefs(context).edit().remove(KEY_QUEUED_DESTINATION).commit() // I-63 transactional
         lastFlushFailureAtMs = 0L
     }
 

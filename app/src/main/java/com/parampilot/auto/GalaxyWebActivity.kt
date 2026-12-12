@@ -128,6 +128,7 @@ class GalaxyWebActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         }
         setContentView(root)
+        if (savedInstanceState != null) webView.restoreState(savedInstanceState)
 
         fetchJs = try {
             assets.open("bluetooth-fetch.js").bufferedReader().use { it.readText() }
@@ -205,7 +206,8 @@ class GalaxyWebActivity : Activity() {
             }
         }
         plantCloudSessionCookie(baseUrl)
-        webView.loadUrl(baseUrl)
+        // I-61: restored state already carries the page.
+        if (savedInstanceState == null) webView.loadUrl(baseUrl)
     }
 
     /**
@@ -408,6 +410,23 @@ class GalaxyWebActivity : Activity() {
         } else {
             super.onBackPressed()
         }
+    }
+
+    // I-61: forward lifecycle + persist WebView state so config
+    // change / process death restores history and SPA route.
+    override fun onPause() {
+        super.onPause()
+        if (this::webView.isInitialized) webView.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (this::webView.isInitialized) webView.onResume()
+    }
+
+    override fun onSaveInstanceState(outState: android.os.Bundle) {
+        super.onSaveInstanceState(outState)
+        if (this::webView.isInitialized) webView.saveState(outState)
     }
 
     override fun onDestroy() {

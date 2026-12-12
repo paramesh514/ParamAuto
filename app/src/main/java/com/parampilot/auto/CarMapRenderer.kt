@@ -161,11 +161,12 @@ class CarMapRenderer {
     private val paintManeuverDist by lazy { Paint().apply { color = Color.WHITE; textSize = 25f; typeface = Typeface.DEFAULT_BOLD; isAntiAlias = true } }
     private val paintManeuverAction by lazy { Paint().apply { color = 0xEEFFFFFF.toInt(); textSize = 15f; typeface = Typeface.DEFAULT_BOLD; isAntiAlias = true } }
     private val paintManeuverStreet by lazy { Paint().apply { color = Color.WHITE; textSize = 16f; typeface = Typeface.DEFAULT_BOLD; isAntiAlias = true } }
-    private val paintRouteCasing by lazy { Paint().apply { color = GoogleMapsLook.ROUTE_CASING; strokeWidth = 12f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
-    private val paintRouteGlow by lazy { Paint().apply { color = GoogleMapsLook.ROUTE_GLOW; strokeWidth = 16f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
-    private val paintRouteLine by lazy { Paint().apply { color = GoogleMapsLook.ROUTE_BLUE; strokeWidth = 8f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
-    private val paintAltRouteCasing by lazy { Paint().apply { color = GoogleMapsLook.ALT_ROUTE_CASING; strokeWidth = 8.5f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
-    private val paintAltRouteLine by lazy { Paint().apply { color = GoogleMapsLook.ALT_ROUTE; strokeWidth = 5.5f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
+    private val paintRouteCasing by lazy { Paint().apply { color = GoogleMapsLook.ROUTE_CASING; strokeWidth = 16f; // I-53 bolder route
+         style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
+    private val paintRouteGlow by lazy { Paint().apply { color = GoogleMapsLook.ROUTE_GLOW; strokeWidth = 22f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
+    private val paintRouteLine by lazy { Paint().apply { color = GoogleMapsLook.ROUTE_BLUE; strokeWidth = 11f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
+    private val paintAltRouteCasing by lazy { Paint().apply { color = GoogleMapsLook.ALT_ROUTE_CASING; strokeWidth = 10.5f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
+    private val paintAltRouteLine by lazy { Paint().apply { color = GoogleMapsLook.ALT_ROUTE; strokeWidth = 7.5f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
     private val paintWatermark by lazy { Paint().apply { color = 0x66FFFFFF; textSize = 12f; typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.RIGHT; isAntiAlias = true } }
     private val paintStaleBg by lazy { Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xD9B3261E.toInt(); style = Paint.Style.FILL } }
     // No-map status + alternate-route labels (Addendum 153).
@@ -1265,7 +1266,9 @@ class CarMapRenderer {
      */
     private fun laneItemsFor(nav: NavManeuver): List<LaneInfo> {
         if (nav.lanes.isNotEmpty()) return nav.lanes
-        if (nav.laneCount <= 0) return emptyList()
+        // I-57: no lane data from comma/Google — synthesize from
+        // the maneuver modifier so the turn card shows lanes.
+        if (nav.laneCount <= 0) return LaneSynthesis.synthesize(nav.modifier)
         return (0 until nav.laneCount).map { LaneInfo(listOf("straight"), it == nav.activeLaneIndex) }
     }
 

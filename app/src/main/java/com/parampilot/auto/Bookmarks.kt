@@ -31,7 +31,7 @@ object Bookmarks {
             }
             arr.put(item)
             while (arr.length() > MAX_ITEMS) arr.remove(0)
-            prefs.edit().putString(KEY, arr.toString()).apply()
+            prefs.edit().putString(KEY, arr.toString()).commit() // I-63 transactional
         } catch (_: Exception) {
             // Bookmarks are best-effort; never let them break navigation.
         }
