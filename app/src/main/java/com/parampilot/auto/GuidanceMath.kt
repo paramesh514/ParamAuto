@@ -101,6 +101,21 @@ object GuidanceMath {
 
     private const val METERS_PER_MILE = Units.METERS_PER_MILE
 
+    /**
+     * I-43: remaining minutes derived as arrival minus now, never
+     * from a separately computed duration — the car showed a
+     * minutes value that disagreed with its own (correct) arrival
+     * clock time. Every ETA surface computes the arrival instant
+     * once and derives the minutes from it through here, so the
+     * two numbers cannot drift apart. Rounds up (ceil, same as Units.durationMin)
+     * and never goes negative.
+     */
+    fun remainingMinutes(arrivalEpochMs: Long, nowEpochMs: Long): Long {
+        val ms = (arrivalEpochMs - nowEpochMs).coerceAtLeast(0L)
+        return if (ms == 0L) 0L else (ms + 59_999L) / 60_000L // ceil, matches Units
+    }
+
+
     fun haversineM(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
         val r = 6371000.0
         val dLat = Math.toRadians(lat2 - lat1)

@@ -28,7 +28,12 @@ object Units {
      *  provided none), any positive duration rounds UP to at least 1 —
      *  the RouteOption/ETA rule that was copy-pasted at 4+ sites. */
     fun durationMin(durationSec: Double): Int =
-        if (durationSec > 0.0) maxOf(1, (durationSec / 60.0).toInt()) else 0
+        if (durationSec > 0.0) {
+            maxOf(1, kotlin.math.ceil(durationSec / 60.0).toInt())
+        } else {
+            0
+        }
+
 
     /** Miles with one decimal, truncated (not rounded) — the
      *  RouteOption distance rule that was copy-pasted at 4 sites. */

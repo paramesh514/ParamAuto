@@ -29,7 +29,6 @@ import androidx.car.app.navigation.model.MessageInfo
 import androidx.car.app.navigation.model.Destination
 import androidx.car.app.navigation.model.Trip
 import androidx.car.app.navigation.model.NavigationTemplate
-import androidx.car.app.navigation.model.RoutingInfo
 import androidx.car.app.navigation.model.Step
 import androidx.car.app.navigation.model.TravelEstimate
 import androidx.lifecycle.DefaultLifecycleObserver
@@ -80,6 +79,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
      * 142); a change forces a template rebuild so the card appears
      * and clears without waiting for a navigation event. */
     private var lastNoticeText: String? = ""
+
+    /** I-37: notice text the driver dismissed; the same text
+     * stays hidden, a changed notice shows again. */
+    private var dismissedNoticeText: String? = null
 
     @Volatile
     private var interpolatedGps: GpsPosition? = null
@@ -588,11 +591,30 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     }
 
     override fun onVisibleAreaChanged(visibleArea: Rect) {
-        drawMapOnSurface()
+        // I-47: full <-> split layout change (music app opening or
+        // closing). Record the new visible area, redraw the surface
+        // inside it and rebuild the template so the host re-lays
+        // its own cards — handled, never thrown back at the host.
+        try {
+            mapRenderer.setVisibleArea(
+                visibleArea.left, visibleArea.top, visibleArea.right, visibleArea.bottom
+            )
+            drawMapOnSurface()
+            invalidate()
+        } catch (e: Exception) {
+            Log.w("NavScreen", "Visible area change failed: ${e.javaClass.simpleName}: ${e.message}")
+        }
     }
 
     override fun onStableAreaChanged(stableArea: Rect) {
-        drawMapOnSurface()
+        try {
+            mapRenderer.setStableArea(
+                stableArea.left, stableArea.top, stableArea.right, stableArea.bottom
+            )
+            drawMapOnSurface()
+        } catch (e: Exception) {
+            Log.w("NavScreen", "Stable area change failed: ${e.javaClass.simpleName}: ${e.message}")
+        }
     }
 
     override fun onSurfaceDestroyed(container: SurfaceContainer) {
@@ -607,6 +629,33 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val container = surfaceContainer
         val w = (container?.width ?: 800).toFloat()
         val h = (container?.height ?: 480).toFloat()
+        // I-50: fixed left control rail (surface-drawn by
+        // CarMapRenderer); hit-test the same rects it draws.
+        val railHit = CarControlRail.rects(mapRenderer.layoutArea(w, h))
+            .firstOrNull { it.contains(x, y) }
+        if (railHit != null) {
+            when (railHit.button) {
+                CarRailButton.ZOOM_IN -> {
+                    currentZoom = (currentZoom + 1.0).coerceAtMost(18.0)
+                    drawMapOnSurface()
+                }
+                CarRailButton.ZOOM_OUT -> {
+                    currentZoom = (currentZoom - 1.0).coerceAtLeast(10.0)
+                    drawMapOnSurface()
+                }
+                CarRailButton.RECENTER -> recenter()
+                CarRailButton.COMPASS -> {
+                    isNorthUp = !isNorthUp
+                    drawMapOnSurface()
+                    CarToast.makeText(
+                        carContext,
+                        if (isNorthUp) "Map: North Up" else "Map: Heading Up",
+                        CarToast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            return
+        }
         // No-map Retry pill (Addendum 153, B2): when the source
         // plan failed and the map is showing its failure state,
         // the pill is a real button — tapping it re-runs the plan.
@@ -627,11 +676,15 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 .contains(x, y)
         if (gps != null && routes.size > 1 && !recenterHit) {
             // Renderer projects on an 800x480 virtual viewport at
-            // integer zoom — mirror that here (agy review).
+            // integer zoom around the visible-area vehicle anchor —
+            // mirror that here (agy review).
             val mpp = 156543.03 * kotlin.math.cos(Math.toRadians(gps.latitude)) /
                 Math.pow(2.0, currentZoom.roundToInt().coerceIn(10, 18).toDouble())
-            var dxM = (x / (w / 800.0) - 400.0) * mpp
-            var dyM = (y / (h / 480.0) - 288.0) * mpp
+            // Vehicle anchor is the visible area's centre now
+            // (I-45/I-46), in the same 800x480 virtual units.
+            val (anchorX, anchorY) = mapRenderer.vehicleAnchor(w, h)
+            var dxM = (x / (w / 800.0) - anchorX / (w / 800.0)) * mpp
+            var dyM = (y / (h / 480.0) - anchorY / (h / 480.0)) * mpp
             if (!isNorthUp) {
                 val b = Math.toRadians(gps.bearing)
                 val rx = dxM * kotlin.math.cos(b) - dyM * kotlin.math.sin(b)
@@ -1315,28 +1368,47 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val route = NavStateManager.commaSelectedRouteForActiveTrip() ?: NavStateManager.phoneGuidanceRoute()
         val nav = pkt?.nav ?: NavManeuver()
 
-        val mapActionStrip = buildMapActionStrip()
         val searchAction = buildSearchAction()
         val homeAction = buildHomeAction()
         val workAction = buildWorkAction()
 
         val hasNav = dest != null
+        // Minimal host map action strip with PAN only: host touch
+        // delivery (SurfaceCallback) is tied to it; visible controls
+        // are the fixed left surface rail (I-50).
         val templateBuilder = NavigationTemplate.Builder()
-            .setMapActionStrip(mapActionStrip)
+            .setMapActionStrip(
+                ActionStrip.Builder().addAction(Action.PAN).build()
+            )
 
         if (!hasNav) {
-            val actionStrip = ActionStrip.Builder()
-                .addAction(searchAction)
-                .addAction(homeAction)
-                .addAction(workAction)
-                .build()
-
             // Addendum 142: when navigation cannot work right now
             // (a destination is queued, or the phone has no
             // internet), the idle template carries a MessageInfo
             // card saying so — until now this screen said nothing
             // and a failed send looked like nothing had happened.
-            val notice = currentNoticeText()
+            // I-37: the card is dismissible; dismissing hides
+            // this exact text until the notice changes.
+            val rawNotice = currentNoticeText()
+            if (rawNotice == null) dismissedNoticeText = null
+            val notice = rawNotice?.takeIf { it != dismissedNoticeText }
+            val actionStripBuilder = ActionStrip.Builder()
+                .addAction(searchAction)
+                .addAction(homeAction)
+                .addAction(workAction)
+            if (notice != null) {
+                actionStripBuilder.addAction(
+                    Action.Builder()
+                        .setIcon(endIcon) // icon-only: stay within title limits
+                        .setOnClickListener {
+                            dismissedNoticeText = notice
+                            lastNoticeText = null
+                            invalidate()
+                        }
+                        .build()
+                )
+            }
+            val actionStrip = actionStripBuilder.build()
             return templateBuilder
                 .apply {
                     if (notice != null) {
@@ -1390,7 +1462,14 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // The destination TravelEstimate exists only when a real distance
         // AND a real ETA back it; otherwise the template carries none.
         val estimate: TravelEstimate? = if (totalDistance != null && totalEtaSeconds != null) {
-            TravelEstimate.Builder(totalDistance, ZonedDateTime.now().plusSeconds(totalEtaSeconds))
+            // I-43: one arrival instant; the remaining seconds the
+            // host turns into "minutes" are derived as arrival
+            // minus now, so minutes and arrival clock agree.
+            // Real remaining duration from GuidanceMath (comma
+            // remaining / route progress); arrival = now + it.
+            TravelEstimate.Builder(
+                totalDistance, ZonedDateTime.now().plusSeconds(totalEtaSeconds)
+            )
                 .setRemainingTimeSeconds(totalEtaSeconds)
                 .setTripText(CarText.create(dest?.name ?: ""))
                 .build()
@@ -1398,17 +1477,15 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             null
         }
 
-        // RoutingInfo exists only when a real step distance backs it.
-        // The loading state is never used: the head unit draws a black
-        // loading card over our own surface maneuver card whenever the
-        // template reports loading (Param's photo, 2026-11-04), while
-        // the surface card already shows the real instruction. With no
-        // distance, the template simply carries no navigation info.
-        val routingInfo = if (distance != null) {
-            RoutingInfo.Builder().setCurrentStep(step, distance).build()
-        } else {
-            null
-        }
+        // I-35: dual-render suppression. The surface maneuver card
+        // (CarMapRenderer.drawActiveManeuverCard) is the one turn
+        // rendering — it carries the lanes and always draws — so
+        // the template no longer also carries a native RoutingInfo
+        // for the host to draw over/next to it. The step still
+        // reaches the cluster through the Trip push below. (The
+        // loading state was already never used: the head unit drew
+        // a black loading card over the surface card, Param's
+        // photo, 2026-11-04.)
 
         val bookmarkAction = Action.Builder()
             .setIcon(bookmarkIcon)
@@ -1421,8 +1498,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             .setOnClickListener { stopNavigation() }
             .build()
 
+        // I-50: no Search while navigation is running — it returns
+        // when navigation closes (the idle strip above). Alt/
+        // Routes or Bookmark, plus End, are the navigating strip.
         val actionStripBuilder = ActionStrip.Builder()
-            .addAction(searchAction)
 
         // Alternate routes (Addendum 153, C3/C4): the Alt action
         // cycles through EVERY route in order and is titled with
@@ -1475,7 +1554,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
         return templateBuilder
             .apply {
-                if (routingInfo != null) setNavigationInfo(routingInfo)
+                // No setNavigationInfo(RoutingInfo): I-35 above.
                 // No destination travel estimate when nothing real backs it.
                 if (estimate != null) setDestinationTravelEstimate(estimate)
             }
@@ -1483,51 +1562,6 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             .build()
     }
 
-
-    /**
-     * buildNavTemplate, map action strip (extracted 2026-11-08):
-     * the always-present zoom / recenter / compass controls.
-     */
-    private fun buildMapActionStrip(): ActionStrip {
-        val zoomInAction = Action.Builder()
-            .setIcon(zoomInIcon)
-            .setOnClickListener {
-                currentZoom = (currentZoom + 1.0).coerceAtMost(18.0)
-                drawMapOnSurface()
-            }
-            .build()
-
-        val zoomOutAction = Action.Builder()
-            .setIcon(zoomOutIcon)
-            .setOnClickListener {
-                currentZoom = (currentZoom - 1.0).coerceAtLeast(10.0)
-                drawMapOnSurface()
-            }
-            .build()
-
-        val recenterAction = Action.Builder()
-            .setIcon(recenterIcon)
-            .setOnClickListener {
-                recenter()
-            }
-            .build()
-
-        val compassAction = Action.Builder()
-            .setIcon(compassIcon)
-            .setOnClickListener {
-                isNorthUp = !isNorthUp
-                drawMapOnSurface()
-                CarToast.makeText(carContext, if (isNorthUp) "Map: North Up" else "Map: Heading Up", CarToast.LENGTH_SHORT).show()
-            }
-            .build()
-
-        return ActionStrip.Builder()
-            .addAction(zoomInAction)
-            .addAction(zoomOutAction)
-            .addAction(recenterAction)
-            .addAction(compassAction)
-            .build()
-    }
 
     /** buildNavTemplate, Search action (extracted 2026-11-08). */
     private fun buildSearchAction(): Action = Action.Builder()
@@ -1634,7 +1668,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 tripBuilder.addDestination(tripDest, estimate)
             }
             if (distance != null && stepDurationSec != null) {
-                val stepEstimate = TravelEstimate.Builder(distance, ZonedDateTime.now().plusSeconds(stepDurationSec))
+                val stepEstimate = TravelEstimate.Builder(
+                    distance, ZonedDateTime.now().plusSeconds(stepDurationSec)
+                )
                     .setRemainingTimeSeconds(stepDurationSec)
                     .build()
                 tripBuilder.addStep(step, stepEstimate)

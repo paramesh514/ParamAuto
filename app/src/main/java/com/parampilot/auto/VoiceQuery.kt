@@ -33,13 +33,19 @@ object VoiceSearch {
      * recognition intent. On Android 11+ this relies on the manifest's
      * <queries> declaration for the recognition action.
      */
+    @Volatile
+    private var cachedAvailable: Boolean? = null
+
     fun isAvailable(context: Context): Boolean {
+        cachedAvailable?.let { return it }
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-        return try {
+        val available = try {
             context.packageManager.queryIntentActivities(intent, 0).isNotEmpty()
         } catch (_: Exception) {
             false
         }
+        cachedAvailable = available
+        return available
     }
 
     /** The intent MainActivity launches for a voice search round-trip. */

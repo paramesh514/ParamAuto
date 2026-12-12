@@ -68,7 +68,17 @@ object SettingsSearchIndex {
         ),
         Entry(
             "comma_settings", "Comma settings", "Comma",
-            listOf("lane", "torque", "display", "galaxy settings", "device settings", "tuning")
+            // I-40/I-41/I-42 parity remainder: vehicle, PIP/V-ASM,
+            // StarPort, Spotify and tmux have no native screens
+            // yet (docs/PARITY_REMAINDER.md); searching those
+            // words lands on the generic Galaxy settings pages /
+            // WebView fallback instead of finding nothing.
+            listOf(
+                "lane", "torque", "display", "galaxy settings",
+                "device settings", "tuning", "vehicle", "pip",
+                "vasm", "blind spot", "starport", "spotify",
+                "tmux", "console", "sentry sensitivity"
+            )
         ),
         Entry(
             "personality", "Driving personality", "Comma",
@@ -80,7 +90,10 @@ object SettingsSearchIndex {
         ),
         Entry(
             "software", "Comma Software", "Comma",
-            listOf("update", "version", "reboot", "restart", "upgrade", "install")
+            listOf(
+                "update", "version", "reboot", "restart", "upgrade",
+                "install", "branch", "rollback", "schedule"
+            )
         ),
         Entry(
             "health", "Comma health & caches", "Comma",

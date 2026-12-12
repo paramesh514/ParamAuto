@@ -58,6 +58,7 @@ class TopSearchBar(
     private var queuedShownSync: Boolean = false
     private var onQueuedCancel: (() -> Unit)? = null
     private lateinit var quickChipsRow: LinearLayout
+    private lateinit var quickChipsScroll: android.widget.HorizontalScrollView
     private lateinit var resultsCard: ScrollView
     private lateinit var resultsList: LinearLayout
     private lateinit var searchLoadingRow: LinearLayout
@@ -227,9 +228,18 @@ class TopSearchBar(
             layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply {
                 setMargins(dp(2), 0, 0, 0)
             }
-            visibility = if (VoiceSearch.isAvailable(context)) View.VISIBLE else View.GONE
+            // I-33: queryIntentActivities is a binder round-trip;
+            // keep it off the startup/main-thread path. The mic
+            // appears a frame later when a recognizer exists.
+            visibility = View.GONE
             setOnClickListener { onVoiceSearchRequested() }
         }
+        Thread {
+            val available = VoiceSearch.isAvailable(context)
+            micBtn.post {
+                micBtn.visibility = if (available) View.VISIBLE else View.GONE
+            }
+        }.start()
         searchBar.addView(micBtn)
         rootContainer.addView(searchBar)
 
@@ -268,18 +278,28 @@ class TopSearchBar(
         })
         rootContainer.addView(queuedRow)
 
-        // 2. Google Maps Quick Shortcut Chips Row (Home, Work, Saved) below Search Bar
+        // 2. Google Maps Quick Shortcut Chips Row (Home, Work, Saved,
+        // POI categories) below Search Bar. Horizontally scrollable
+        // (I-38) so the category chips never clip off-screen.
         quickChipsRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        quickChipsScroll = android.widget.HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
                 setMargins(dp(2), dp(8), dp(2), 0)
             }
+            addView(quickChipsRow)
         }
-        rootContainer.addView(quickChipsRow)
+        rootContainer.addView(quickChipsScroll)
         rebuildQuickChips()
 
         // 3. Google Maps Suggestions Dropdown Sheet
@@ -401,6 +421,17 @@ class TopSearchBar(
             quickChipsRow.addView(makeQuickChip(firstSaved.name.take(14), PlaceVectorIconView.IconKind.STAR_FILLED) {
                 selectDestinationDirect(firstSaved)
             })
+        }
+
+        // I-38: POI category chips (Gas/Coffee/EV/Parking),
+        // shared with the car SearchScreen rows. A tap runs the
+        // category query through the normal search path.
+        for (category in PoiCategories.all) {
+            quickChipsRow.addView(
+                makeQuickChip(category.label, PlaceVectorIconView.IconKind.PIN) {
+                    submitExternalQuery(category.query)
+                }
+            )
         }
     }
 
@@ -545,7 +576,7 @@ class TopSearchBar(
         }
 
         resultsCard.visibility = View.VISIBLE
-        quickChipsRow.visibility = View.GONE
+        quickChipsScroll.visibility = View.GONE
         refreshSearchChrome()
     }
 
@@ -743,25 +774,48 @@ class TopSearchBar(
         searchLoadingRow.visibility = if (loading) View.VISIBLE else View.GONE
         if (loading && isUserTyping) {
             resultsCard.visibility = View.VISIBLE
-            quickChipsRow.visibility = View.GONE
+            quickChipsScroll.visibility = View.GONE
         }
     }
 
     fun showResults(destinations: List<NavDestination>) {
-        lastRenderedResults = destinations
+        // I-48: favorites/recents matching any word chunk of the
+        // typed/voice query ride on top of the network results —
+        // and are still offered when the whole-phrase network
+        // search found nothing.
+        val queryText = if (::searchInput.isInitialized) {
+            searchInput.text?.toString().orEmpty()
+        } else {
+            ""
+        }
+        val favoriteMatches = VoiceChunkSearch.matchFavorites(
+            NavStateManager.commaFavorites + NavStateManager.commaRecents, queryText
+        )
+        val merged = if (favoriteMatches.isEmpty()) {
+            destinations
+        } else {
+            val seen = HashSet<String>()
+            (favoriteMatches + destinations).filter { dest ->
+                seen.add(
+                    dest.name.lowercase() + "|" +
+                        dest.latitude + "|" + dest.longitude
+                )
+            }
+        }
+        lastRenderedResults = merged
         if (!isUserTyping) {
             hideResults()
             resultsList.removeAllViews()
             return
         }
         resultsList.removeAllViews()
-        if (destinations.isEmpty()) {
+        if (merged.isEmpty()) {
             // A search still in flight keeps the card open with just
             // the spinner — an empty card here would read as "no
             // results" while the real answer is still coming.
             if (searchLoading) {
                 resultsCard.visibility = View.VISIBLE
-                quickChipsRow.visibility = View.GONE
+                quickChipsScroll.visibility = View.GONE
             } else {
                 hideResults()
             }
@@ -772,7 +826,7 @@ class TopSearchBar(
         val textPrimary = if (isNight) 0xFFE3E3E3.toInt() else HudOverlay.COLOR_TEXT_PRIMARY_LIGHT
         val textMuted = if (isNight) HudOverlay.COLOR_TEXT_MUTED else HudOverlay.COLOR_TEXT_MUTED_LIGHT
 
-        for (dest in destinations) {
+        for (dest in merged) {
             // Star state = saved on the comma (Addendum 158).
             val isStarred = CommaPlaces.isFavorite(NavStateManager.commaFavorites, dest)
             val row = createDestinationRow(
@@ -788,7 +842,7 @@ class TopSearchBar(
             resultsList.addView(row)
         }
         resultsCard.visibility = View.VISIBLE
-        quickChipsRow.visibility = View.GONE
+        quickChipsScroll.visibility = View.GONE
         refreshSearchChrome()
     }
 
@@ -912,8 +966,8 @@ class TopSearchBar(
         searchLoading = false
         if (::searchLoadingRow.isInitialized) searchLoadingRow.visibility = View.GONE
         resultsCard.visibility = View.GONE
-        if (::quickChipsRow.isInitialized) {
-            quickChipsRow.visibility = View.VISIBLE
+        if (::quickChipsScroll.isInitialized) {
+            quickChipsScroll.visibility = View.VISIBLE
         }
         refreshSearchChrome()
     }
@@ -1000,9 +1054,13 @@ class TopSearchBar(
 
     private fun shortcutSubtitle(gps: GpsPosition?, dest: NavDestination): String? {
         if (gps == null || !dest.hasCoordinates) return null
-        val miles = GuidanceMath.haversineM(gps.latitude, gps.longitude, dest.latitude, dest.longitude) / Units.METERS_PER_MILE
-        val etaMin = (miles / 25.0 * 60.0).roundToInt().coerceAtLeast(1)
-        return "$etaMin min · ${"%.1f".format(miles)} mi"
+        // I-34: one shared ETA/distance estimate (SearchRowText),
+        // the same line the car search rows show.
+        return SearchRowText.etaDistanceText(
+            GuidanceMath.haversineM(
+                gps.latitude, gps.longitude, dest.latitude, dest.longitude
+            )
+        )
     }
 
 
