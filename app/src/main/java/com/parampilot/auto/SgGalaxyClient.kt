@@ -55,10 +55,25 @@ class SgGalaxyClient(baseUrl: String) {
      * returned snapshot as their first nav status instead of refetching:
      * the probe already paid for the full GET.
      */
-    fun probe(): JSONObject? {
+    fun probe(): JSONObject? = probeWithCode().second
+
+    /** Probe preserving the HTTP code (H4): callers must tell a
+     *  definitive 404/405 (not SG) from an IO failure (-1). */
+    fun probeWithCode(): Pair<Int, JSONObject?> {
         val (code, body) = getRaw(PATH_NAV_STATUS)
-        if (code != 200 || body == null) return null
-        return try { JSONObject(body) } catch (_: Exception) { null }
+        if (code != 200 || body == null) return code to null
+        return code to try {
+            JSONObject(body)
+        } catch (e: Exception) {
+            // I-31: HTTP 200 with an unparseable body is evidence
+            // (wrong device at this address / corrupt payload),
+            // not a silent "not SG".
+            Log.w(TAG, "SG probe: 200 but unparseable nav status: ${e.message}")
+            ConnectionJournal.recordError(
+                ConnectionJournal.CAT_HTTP, "SG probe parse ($baseUrl)", e
+            )
+            null
+        }
     }
 
     /**
@@ -673,8 +688,7 @@ class SgGalaxyClient(baseUrl: String) {
             }
             val code = conn.responseCode
             if (code !in 200..299) {
-                val errText = conn.errorStream?.bufferedReader()
-                    ?.use { it.readText() }
+                val errText = conn.errorStream?.let { BoundedIo.readText(it, BoundedIo.MAX_ERROR_BYTES) }
                 val msg = errText?.let {
                     try {
                         JSONObject(it).optString("error", "")
@@ -897,7 +911,7 @@ class SgGalaxyClient(baseUrl: String) {
             conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader()?.use { it.readText() }
+            val text = stream?.let { BoundedIo.readText(it) }
             val json = text?.let { try { JSONObject(it) } catch (_: Exception) { null } }
             code to json
         } catch (e: Exception) {
@@ -943,10 +957,13 @@ class SgGalaxyClient(baseUrl: String) {
             conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val bytes = stream?.use { it.readBytes() }
+            val bytes = stream?.let { BoundedIo.readBytes(it) }
             code to bytes
         } catch (e: Exception) {
             Log.w(TAG, "POST $path (bytes) error: ${e.message}")
+            ConnectionJournal.recordError(
+                ConnectionJournal.CAT_HTTP, "POST $path (bytes)", e
+            )
             -1 to null
         } finally {
             conn?.disconnect()
@@ -981,10 +998,13 @@ class SgGalaxyClient(baseUrl: String) {
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val bytes = stream?.use { it.readBytes() }
+            val bytes = stream?.let { BoundedIo.readBytes(it) }
             code to bytes
         } catch (e: Exception) {
             Log.w(TAG, "GET $path (bytes) error: ${e.message}")
+            ConnectionJournal.recordError(
+                ConnectionJournal.CAT_HTTP, "GET $path (bytes)", e
+            )
             -1 to null
         } finally {
             conn?.disconnect()
@@ -1075,7 +1095,13 @@ class SgGalaxyClient(baseUrl: String) {
                     return Pair(resp.status, resp.bodyText())
                 }
             } catch (e: Exception) {
-                // fall through to network
+                // I-31: fall through to network, but journal why —
+                // a silently failing BLE path looks exactly like a
+                // healthy LAN path until the LAN goes away.
+                Log.w(TAG, "GET $path via BLE failed, falling back to network: ${e.message}")
+                ConnectionJournal.recordError(
+                    ConnectionJournal.CAT_BLE, "GET $path via BLE", e
+                )
             }
         }
         if (isCloudBase && GalaxyCloudSession.currentToken() == null && GalaxyCloudSession.hasPassword()) {
@@ -1096,7 +1122,7 @@ class SgGalaxyClient(baseUrl: String) {
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader()?.use { it.readText() }
+            val body = stream?.let { BoundedIo.readText(it) }
             if (code in 200..299) {
                 // Record only — the heartbeat identifies the transport.
                 lastServedTransport = HeartbeatTransport.httpTransport(isCloudBase)
@@ -1122,6 +1148,9 @@ class SgGalaxyClient(baseUrl: String) {
                         }
                     } catch (be: Exception) {
                         Log.w(TAG, "Fallback GET $path via BLE failed: ${be.message}")
+                        ConnectionJournal.recordError(
+                            ConnectionJournal.CAT_BLE, "fallback GET $path via BLE", be
+                        )
                     }
                 }
             }
@@ -1223,13 +1252,33 @@ class SgGalaxyClient(baseUrl: String) {
             }
         }
 
-        /** Builds an SG base URL from a bare IP, host:port, or http(s) endpoint string. */
+        /**
+         * Builds an SG base URL from a bare IP, host:port, or http(s)
+         * endpoint string.
+         *
+         * I-30 cleartext scoping: Android's networkSecurityConfig
+         * cannot express "cleartext only to RFC1918/LAN hosts"
+         * (domain-config matches hostnames, not CIDR ranges, and
+         * the comma's DHCP address is arbitrary), so the config
+         * must permit cleartext globally and the scoping lives in
+         * code: the cloud tunnel is forced to HTTPS here, LAN
+         * cleartext is only ever constructed for comma endpoints,
+         * and a cleartext base for a non-private host is journaled
+         * as the anomaly it is (a public hostname would receive
+         * the local session cookie over plain HTTP).
+         */
         fun baseUrlFor(endpoint: String): String {
             if (endpoint.contains(CLOUD_HOST)) {
                 // Device-specific Galaxy links carry a slug path that routes
                 // to one comma — preserve the full URL, never collapse it to
                 // the bare host (the generic host cannot log in to a device).
-                val withScheme = if (endpoint.startsWith("http")) endpoint else "https://$endpoint"
+                // I-30: the tunnel is HTTPS-only; an http:// spelling
+                // of it must never carry the session cookie cleartext.
+                val withScheme = if (endpoint.startsWith("https://")) {
+                    endpoint
+                } else {
+                    "https://" + endpoint.removePrefix("http://")
+                }
                 return withScheme.removeSuffix("/")
             }
             val host = endpoint
@@ -1238,6 +1287,12 @@ class SgGalaxyClient(baseUrl: String) {
                 .removeSuffix("/")
                 .substringBefore(":")
                 .substringBefore("/")
+            if (!PrivateHostPolicy.isPrivateLanHost(host)) {
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_HTTP,
+                    "cleartext Galaxy base for non-private host '$host' (I-30)"
+                )
+            }
             return "http://$host:8082"
         }
 
@@ -1637,7 +1692,7 @@ object GalaxyCloudSession {
                 setRequestProperty("Cookie", "$COOKIE_NAME=$local")
             }
             if (conn.responseCode != 200) return false
-            val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+            val json = JSONObject(BoundedIo.readText(conn.inputStream))
             val key = json.optString("sessionToken", "")
             if (!json.optBoolean("paired", false) || key.isEmpty()) return false
             sessionToken = key

@@ -19,12 +19,18 @@ object GooglePlaces {
 
     data class Suggestion(val placeId: String, val name: String, val address: String)
 
-    /** Autocomplete request body: the query biased to a 50 km circle around the car. */
-    fun autocompleteBody(query: String, lat: Double, lng: Double, sessionToken: String): JSONObject =
-        JSONObject()
+    /**
+     * Autocomplete request body: the query biased to a 50 km circle
+     * around the car. I-18: NaN lat/lng = no anchor known — the
+     * locationBias is omitted rather than biasing to an invented
+     * point (JSONObject would also reject NaN outright).
+     */
+    fun autocompleteBody(query: String, lat: Double?, lng: Double?, sessionToken: String): JSONObject {
+        val body = JSONObject()
             .put("input", query)
             .put("sessionToken", sessionToken)
-            .put(
+        if (lat != null && lng != null && lat.isFinite() && lng.isFinite()) {
+            body.put(
                 "locationBias",
                 JSONObject().put(
                     "circle",
@@ -36,6 +42,9 @@ object GooglePlaces {
                         .put("radius", 50000.0)
                 )
             )
+        }
+        return body
+    }
 
     /** Field mask for the autocomplete call (headers, not body). */
     const val AUTOCOMPLETE_FIELD_MASK =

@@ -1823,7 +1823,7 @@ class SettingsDialogs(private val activity: Activity) {
             val currentIp = client?.getUserLocalIp()
                 ?: client?.getLastScannedIp()
                 ?: client?.getSavedIp()?.takeIf { !it.contains("galaxy.firestar.link") }
-                ?: "192.168.68.9"
+                ?: GalaxyLinks.HOTSPOT_GATEWAY
 
             val modes = listOf(
                 Triple(CommaClient.MODE_AUTO, "Automatic", "Priority: " + TransportReadiness.autoOrderText(hasBleKey, hasGalaxyUrl, hasGalaxyPassword)),
@@ -1849,7 +1849,7 @@ class SettingsDialogs(private val activity: Activity) {
                 setTextColor(pal.textSecondary)
                 setPadding(dp(4), 0, 0, dp(6))
             }
-            val ipInput = createInputBox(currentIp, "e.g. 192.168.68.9", pal)
+            val ipInput = createInputBox(currentIp, "e.g. 192.168.1.50", pal)
             ipSection.addView(ipLabel)
             ipSection.addView(ipInput)
 
@@ -2202,8 +2202,10 @@ class SettingsDialogs(private val activity: Activity) {
         val input = createInputBox(savedHex ?: "", "Pairing JSON or 64-char hex key", pal, isPassword = true)
         body.addView(input)
 
+        // I-18: saved address or the generic hotspot gateway,
+        // never a personal LAN address.
         val commaIp = client?.commaIp ?: activity.getSharedPreferences("comma_client", Context.MODE_PRIVATE)
-            .getString("comma_ip", null) ?: "192.168.68.16"
+            .getString("comma_ip", null) ?: GalaxyLinks.HOTSPOT_GATEWAY
 
         val btControlRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2642,7 +2644,7 @@ class SettingsDialogs(private val activity: Activity) {
             "Saved Wi-Fi, cellular data & link preference on the comma"
         )
         val endpoint = client?.getEffectiveNavigationEndpoint()
-        val baseUrl = SgGalaxyClient.baseUrlFor(endpoint ?: "192.168.68.9")
+        val baseUrl = SgGalaxyClient.baseUrlFor(endpoint ?: GalaxyLinks.HOTSPOT_GATEWAY)
         val navManager = NavigationManager()
         val joinPollHandler = android.os.Handler(android.os.Looper.getMainLooper())
         var forgetArmedUuid: String? = null
@@ -3421,7 +3423,7 @@ class SettingsDialogs(private val activity: Activity) {
             "Mapbox and Google keys — usage, or how to get one"
         )
         val baseUrl = SgGalaxyClient.baseUrlFor(
-            client?.getEffectiveNavigationEndpoint() ?: "192.168.68.9"
+            client?.getEffectiveNavigationEndpoint() ?: GalaxyLinks.HOTSPOT_GATEWAY
         )
         var tab = initialTab
         var mapboxDraft: String? = null
@@ -4239,7 +4241,7 @@ class SettingsDialogs(private val activity: Activity) {
         var renderSections: (() -> Unit)? = null
         run {
             val modeBaseUrl = SgGalaxyClient.baseUrlFor(
-                client?.getEffectiveNavigationEndpoint() ?: "192.168.68.9"
+                client?.getEffectiveNavigationEndpoint() ?: GalaxyLinks.HOTSPOT_GATEWAY
             )
             val modeClient = SgGalaxyClient(modeBaseUrl)
             var modeSaveInFlight = false
@@ -4400,7 +4402,7 @@ class SettingsDialogs(private val activity: Activity) {
             "Comma setting — saved on the comma"
         )
         val baseUrl = SgGalaxyClient.baseUrlFor(
-            client?.getEffectiveNavigationEndpoint() ?: "192.168.68.9"
+            client?.getEffectiveNavigationEndpoint() ?: GalaxyLinks.HOTSPOT_GATEWAY
         )
         val sgClient = SgGalaxyClient(baseUrl)
         var currentPage: GalaxySettings.Page? = null
@@ -5152,7 +5154,7 @@ class SettingsDialogs(private val activity: Activity) {
             "Visual settings — saved on the comma"
         )
         val baseUrl = SgGalaxyClient.baseUrlFor(
-            client?.getEffectiveNavigationEndpoint() ?: "192.168.68.9"
+            client?.getEffectiveNavigationEndpoint() ?: GalaxyLinks.HOTSPOT_GATEWAY
         )
         val sgClient = SgGalaxyClient(baseUrl)
         val pages = LinkedHashMap<String, GalaxySettings.Page>()
@@ -6073,7 +6075,7 @@ class SettingsDialogs(private val activity: Activity) {
 
         fun applyProviderPatch(patch: JSONObject) {
             val endpoint = client?.getEffectiveNavigationEndpoint()
-            val baseUrl = SgGalaxyClient.baseUrlFor(endpoint ?: "192.168.68.9")
+            val baseUrl = SgGalaxyClient.baseUrlFor(endpoint ?: GalaxyLinks.HOTSPOT_GATEWAY)
             Thread {
                 val (code, error) = NavigationManager()
                     .configureNavSettingsSg(baseUrl, patch)

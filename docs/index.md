@@ -15,6 +15,8 @@ Read this index first; each entry is one concept with a one-sentence description
 - [Galaxy BLE bridge protocol](companion/ble-bridge-protocol.md) — The Bluetooth LE protocol the companion apps use to tunnel Galaxy API requests.
 
 ## ParamAuto
+- [Release reproducibility](RELEASE.md) — toolchain pins, release flow, bus-factor notes (I-27/I-28).
+- Phone navigation: Google Routes API -> Mapbox driving-traffic -> OSM; phone-trip sends full route to comma (StarPilot testing).
 - [Startup Analysis, Phone vs. Auto UI Comparison & Features to Implement](feature-to-implement.md) — Root-cause analysis of startup bottlenecks, UI layer comparison between Phone and Android Auto, and prioritized P0–P2 implementation roadmap.
 - [Feature Gap Analysis: Galaxy Web vs ParamAuto](paramauto/feature-gap-analysis.md) — Side-by-side capability matrix comparing Galaxy web features with ParamAuto native capabilities and prioritization.
 - [Code Flow, Concurrency, Hang Bug & Optimization Review](paramauto/code-flow-and-optimization-review.md) — Deep architectural review of all 43 Kotlin source files, thread pools, race conditions, hang bugs, and applied fixes.

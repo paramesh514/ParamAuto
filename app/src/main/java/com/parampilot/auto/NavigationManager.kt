@@ -29,10 +29,22 @@ class NavigationManager {
     /**
      * Searches places via Mapbox SearchBox suggest API, returning nearby POIs and addresses.
      */
+    /** "&proximity=lng,lat" for a real anchor, "" for NaN (I-18). */
+    private fun proximityParam(lat: Double?, lng: Double?): String =
+        if (lat == null || lng == null || !lat.isFinite() || !lng.isFinite()) ""
+        else "&proximity=$lng,$lat"
+
+    /**
+     * Mapbox SearchBox suggest. I-18: a NaN proximity means "no
+     * anchor known" — the proximity bias is omitted entirely
+     * instead of searching around an invented point. The same
+     * convention applies to [searchPlacesGoogle] and
+     * [searchPlacesPhoton].
+     */
     fun searchPlaces(
         query: String,
-        proximityLat: Double,
-        proximityLng: Double,
+        proximityLat: Double?,
+        proximityLng: Double?,
         token: String
     ): List<NavDestination> {
         val trimmed = query.trim()
@@ -54,14 +66,14 @@ class NavigationManager {
         try {
             val enc = URLEncoder.encode(trimmed, "UTF-8")
             val urlStr = "https://api.mapbox.com/search/searchbox/v1/suggest" +
-                "?access_token=$token&session_token=$activeSessionToken&q=$enc&limit=8&types=poi,address,place&proximity=$proximityLng,$proximityLat"
+                "?access_token=$token&session_token=$activeSessionToken&q=$enc&limit=8&types=poi,address,place${proximityParam(proximityLat, proximityLng)}"
             UsageCounters.count(UsageCounters.MAPBOX_SUGGEST)
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 4000
                 readTimeout = 4000
             }
             if (conn.responseCode == 200) {
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val body = BoundedIo.readText(conn.inputStream)
                 val root = JSONObject(body)
                 val suggestions = root.optJSONArray("suggestions")
                 if (suggestions != null && suggestions.length() > 0) {
@@ -145,11 +157,11 @@ class NavigationManager {
                 readTimeout = 5000
             }
             if (conn.responseCode != 200) {
-                val err = conn.errorStream?.bufferedReader()?.use { it.readText() }
+                val err = conn.errorStream?.let { BoundedIo.readText(it, BoundedIo.MAX_ERROR_BYTES) }
                 Log.w(TAG, "Mapbox route limits fetch failed HTTP ${conn.responseCode}: $err")
                 return null
             }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val body = BoundedIo.readText(conn.inputStream)
             val routes = JSONObject(body).optJSONArray("routes") ?: return null
             if (routes.length() == 0) return null
             val parsed = MaxspeedAnnotations.parseDirectionsRoute(routes.optJSONObject(0))
@@ -174,8 +186,8 @@ class NavigationManager {
      */
     fun searchPlacesGoogle(
         query: String,
-        proximityLat: Double,
-        proximityLng: Double,
+        proximityLat: Double?,
+        proximityLng: Double?,
         key: String
     ): List<NavDestination> {
         val trimmed = query.trim()
@@ -215,7 +227,7 @@ class NavigationManager {
                 Log.w(TAG, "Google autocomplete failed HTTP ${conn.responseCode}")
                 return emptyList()
             }
-            val text = conn.inputStream.bufferedReader().use { it.readText() }
+            val text = BoundedIo.readText(conn.inputStream)
             GooglePlaces.parseAutocomplete(JSONObject(text)).take(5).map { s ->
                 NavDestination(
                     name = s.name,
@@ -254,7 +266,7 @@ class NavigationManager {
                 Log.w(TAG, "Google place details failed HTTP ${conn.responseCode}")
                 return null
             }
-            val text = conn.inputStream.bufferedReader().use { it.readText() }
+            val text = BoundedIo.readText(conn.inputStream)
             val parsed = GooglePlaces.parseDetails(JSONObject(text)) ?: return null
             val resolved = if (parsed.name.isBlank() || parsed.name == parsed.placeName) {
                 parsed.copy(name = dest.name)
@@ -333,7 +345,7 @@ class NavigationManager {
                 Log.w(TAG, "Google Roads failed HTTP ${conn.responseCode}")
                 return null
             }
-            JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+            JSONObject(BoundedIo.readText(conn.inputStream))
         } catch (e: Exception) {
             Log.w(TAG, "Google Roads error: ${e.message}")
             null
@@ -370,7 +382,7 @@ class NavigationManager {
                 Log.w(TAG, "Google tiles session failed HTTP ${conn.responseCode}")
                 return false
             }
-            val text = conn.inputStream.bufferedReader().use { it.readText() }
+            val text = BoundedIo.readText(conn.inputStream)
             val session = GoogleTiles.parseSession(JSONObject(text)) ?: return false
             NavStateManager.googleTilesSession = session.token
             NavStateManager.googleTilesSessionExpirySec = session.expiryEpochSec
@@ -417,7 +429,7 @@ class NavigationManager {
                     Log.w(TAG, "Tilequery signals fetch failed HTTP ${conn.responseCode} at ${p.latitude},${p.longitude}")
                     continue
                 }
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val body = BoundedIo.readText(conn.inputStream)
                 found.addAll(RouteFeatures.parseTilequerySignals(JSONObject(body)))
                 anyOk = true
             } catch (e: Exception) {
@@ -459,11 +471,11 @@ class NavigationManager {
             val payload = "data=" + URLEncoder.encode(ql, "UTF-8")
             conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
             if (conn.responseCode != 200) {
-                val err = conn.errorStream?.bufferedReader()?.use { it.readText() }
+                val err = conn.errorStream?.let { BoundedIo.readText(it, BoundedIo.MAX_ERROR_BYTES) }
                 Log.w(TAG, "Overpass stops fetch failed HTTP ${conn.responseCode}: $err")
                 return null
             }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val body = BoundedIo.readText(conn.inputStream)
             val stops = RouteFeatures.parseOverpassStops(JSONObject(body))
             Log.i(TAG, "Route stops loaded: ${stops.size} from ${samples.size} samples")
             stops
@@ -507,11 +519,11 @@ class NavigationManager {
             val payload = "data=" + URLEncoder.encode(ql, "UTF-8")
             conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
             if (conn.responseCode != 200) {
-                val err = conn.errorStream?.bufferedReader()?.use { it.readText() }
+                val err = conn.errorStream?.let { BoundedIo.readText(it, BoundedIo.MAX_ERROR_BYTES) }
                 Log.w(TAG, "Overpass maxspeed fetch failed HTTP ${conn.responseCode}: $err")
                 return null
             }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val body = BoundedIo.readText(conn.inputStream)
             val series = OsmMaxspeed.buildSeries(
                 routePoints, OsmMaxspeed.parseWays(JSONObject(body))
             )
@@ -542,7 +554,7 @@ class NavigationManager {
                 readTimeout = 4000
             }
             if (conn.responseCode != 200) return null
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val body = BoundedIo.readText(conn.inputStream)
             val root = JSONObject(body)
             val features = root.optJSONArray("features") ?: return null
             if (features.length() == 0) return null
@@ -588,22 +600,23 @@ class NavigationManager {
 
     private fun fallbackGeocodeV5(
         trimmed: String,
-        proximityLat: Double,
-        proximityLng: Double,
+        proximityLat: Double?,
+        proximityLng: Double?,
         token: String
     ): List<NavDestination> {
         var conn: HttpURLConnection? = null
         try {
             val enc = URLEncoder.encode(trimmed, "UTF-8")
             val urlStr = "https://api.mapbox.com/geocoding/v5/mapbox.places/$enc.json" +
-                "?proximity=$proximityLng,$proximityLat&types=poi,address,place&limit=5&access_token=$token"
+                "?types=poi,address,place&limit=5&access_token=$token" +
+                proximityParam(proximityLat, proximityLng)
             UsageCounters.count(UsageCounters.MAPBOX_GEOCODE)
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 4000
                 readTimeout = 4000
             }
             if (conn.responseCode != 200) return searchPlacesPhoton(trimmed, proximityLat, proximityLng)
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val body = BoundedIo.readText(conn.inputStream)
             val root = JSONObject(body)
             val features = root.optJSONArray("features") ?: return searchPlacesPhoton(trimmed, proximityLat, proximityLng)
             val results = ArrayList<NavDestination>()
@@ -640,15 +653,22 @@ class NavigationManager {
      */
     fun searchPlacesPhoton(
         query: String,
-        proximityLat: Double,
-        proximityLng: Double
+        proximityLat: Double?,
+        proximityLng: Double?
     ): List<NavDestination> {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return emptyList()
         var conn: HttpURLConnection? = null
         return try {
             val enc = URLEncoder.encode(trimmed, "UTF-8")
-            val urlStr = "https://photon.komoot.io/api/?q=$enc&lat=$proximityLat&lon=$proximityLng&limit=8"
+            val bias = if (proximityLat == null || proximityLng == null ||
+                !proximityLat.isFinite() || !proximityLng.isFinite()
+            ) {
+                ""
+            } else {
+                "&lat=$proximityLat&lon=$proximityLng"
+            }
+            val urlStr = "https://photon.komoot.io/api/?q=$enc$bias&limit=8"
             UsageCounters.count(UsageCounters.PHOTON_SEARCH)
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 4000
@@ -656,7 +676,7 @@ class NavigationManager {
                 setRequestProperty("User-Agent", "ParamAuto/1.0")
             }
             if (conn.responseCode == 200) {
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val body = BoundedIo.readText(conn.inputStream)
                 val root = JSONObject(body)
                 val features = root.optJSONArray("features") ?: return emptyList()
                 val results = ArrayList<NavDestination>()
@@ -723,7 +743,7 @@ class NavigationManager {
                 setRequestProperty("User-Agent", "ParamAuto/1.0")
             }
             if (conn.responseCode != 200) return null
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val body = BoundedIo.readText(conn.inputStream)
             val features = JSONObject(body).optJSONArray("features")
                 ?: return null
             if (features.length() == 0) return null
@@ -923,11 +943,11 @@ class NavigationManager {
                 readTimeout = 8000
             }
             if (conn.responseCode != 200) {
-                val err = conn.errorStream?.bufferedReader()?.use { it.readText() }
+                val err = conn.errorStream?.let { BoundedIo.readText(it, BoundedIo.MAX_ERROR_BYTES) }
                 Log.w(TAG, "Mapbox routing failed HTTP ${conn.responseCode}: $err")
                 return emptyList()
             }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val body = BoundedIo.readText(conn.inputStream)
             val routes = PhoneRoutes.parseMapboxDirections(JSONObject(body))
             Log.i(TAG, "Mapbox routing loaded: ${routes.size} route(s), ${routes.firstOrNull()?.steps?.size ?: 0} steps")
             routes
@@ -962,11 +982,11 @@ class NavigationManager {
                 readTimeout = 8000
             }
             if (conn.responseCode != 200) {
-                val err = conn.errorStream?.bufferedReader()?.use { it.readText() }
+                val err = conn.errorStream?.let { BoundedIo.readText(it, BoundedIo.MAX_ERROR_BYTES) }
                 Log.w(TAG, "OSRM routing failed HTTP ${conn.responseCode}: $err")
                 return emptyList()
             }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val body = BoundedIo.readText(conn.inputStream)
             val routes = PhoneRoutes.parseOsrmRoutes(JSONObject(body))
             Log.i(TAG, "OSRM routing loaded: ${routes.size} route(s), ${routes.firstOrNull()?.steps?.size ?: 0} steps")
             routes
@@ -1023,11 +1043,11 @@ class NavigationManager {
                 .toString()
             conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
             if (conn.responseCode != 200) {
-                val err = conn.errorStream?.bufferedReader()?.use { it.readText() }
+                val err = conn.errorStream?.let { BoundedIo.readText(it, BoundedIo.MAX_ERROR_BYTES) }
                 Log.w(TAG, "Google routing failed HTTP ${conn.responseCode}: $err")
                 return emptyList()
             }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val body = BoundedIo.readText(conn.inputStream)
             val json = JSONObject(body)
             val routes = PhoneRoutes.parseGoogleRoutesApi(json)
             if (routes.isEmpty()) {
@@ -2164,18 +2184,16 @@ class NavigationManager {
         if (statusStr == "arrived") {
             NavStateManager.noteCommaArrival()
         }
-        if (NavStateManager.activeRoutes.isNotEmpty()) {
-            NavStateManager.activeRoutes = emptyList()
-            NavStateManager.selectedRouteId = 0
-        }
+        // I-14: shared route-end display cleanup — the same
+        // subset the poll writer clears (this path used to skip
+        // the turn cue; the poll path skipped signals/stops).
+        val displayChanged = NavStateManager.clearEndedTripDisplayState()
         if (NavStateManager.activeDestination != null) {
             NavStateManager.activeDestination = null
             NavStateManager.setNavClearedByUser(false)
             NavStateManager.clearedDestination = null
-            NavStateManager.currentStreet = null
-            NavStateManager.routeLimitSeries = null
-            NavStateManager.routeSignals = emptyList()
-            NavStateManager.routeStops = emptyList()
+            NavStateManager.notifyChanged()
+        } else if (displayChanged) {
             NavStateManager.notifyChanged()
         }
     }
@@ -2198,12 +2216,12 @@ class NavigationManager {
             val cue = if (navManeuver.street.isNotEmpty()) {
                 if (navManeuver.type.isNotEmpty()) "${navManeuver.type} on ${navManeuver.street}" else navManeuver.street
             } else null
-            if (cue != null) {
-                NavStateManager.activeTurnCue = cue
-            }
-            if (navManeuver.street.isNotEmpty()) {
-                NavStateManager.currentStreet = navManeuver.street
-            }
+            // I-16: assign unconditionally — a street-less
+            // instruction clears the previous cue/street instead
+            // of leaving stale guidance on screen.
+            NavStateManager.activeTurnCue = cue
+            NavStateManager.currentStreet =
+                navManeuver.street.ifEmpty { null }
         }
 
         val loc = json.optJSONObject("location")

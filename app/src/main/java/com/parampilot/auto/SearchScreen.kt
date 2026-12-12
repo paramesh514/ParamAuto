@@ -234,11 +234,13 @@ class SearchScreen(
                 ?: carContext.getSharedPreferences("comma_client", android.content.Context.MODE_PRIVATE).getString("mapbox_token", null)
             // Proximity anchor when there is no GPS: the comma's
             // Home coordinates when it has one labeled, else the
-            // Phoenix anchor the old phone-side fallback used.
+            // active destination, else none (NaN — providers omit
+            // the bias; I-18 removed the hard-coded Phoenix anchor).
             val anchor = NavStateManager.commaHome
+                ?: NavStateManager.activeDestination
             val gps = NavStateManager.currentGps
-            val lat = gps?.latitude ?: anchor?.latitude ?: 33.4484
-            val lng = gps?.longitude ?: anchor?.longitude ?: -112.0740
+            val lat = gps?.latitude ?: anchor?.latitude
+            val lng = gps?.longitude ?: anchor?.longitude
 
             var source = "photon"
             val commaEndpoint = client.commaIp ?: NavStateManager.commaIp

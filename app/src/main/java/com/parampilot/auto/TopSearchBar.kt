@@ -131,6 +131,7 @@ class TopSearchBar(
             layoutParams = LinearLayout.LayoutParams(dp(24), dp(24)).apply {
                 setMargins(0, 0, dp(10), 0)
             }
+            contentDescription = "Search destinations"
             setOnClickListener {
                 // In BACK mode the leading icon is the search's close
                 // button; in SEARCH mode it just focuses the field.
@@ -145,6 +146,7 @@ class TopSearchBar(
 
         searchInput = EditText(context).apply {
             hint = "Search here"
+            contentDescription = "Search here"
             setHintTextColor(HudOverlay.COLOR_TEXT_MUTED)
             setTextColor(Color.WHITE)
             textSize = 16f
