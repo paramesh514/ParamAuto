@@ -42,6 +42,7 @@ class TripInfoBar(
     private lateinit var secondaryMetaText: TextView
     private lateinit var closeBtn: CloseCircleButtonView
     private var isNight: Boolean = true
+    private var lastAnnouncedEtaMin: Int = Int.MIN_VALUE / 2
 
     fun attachTo(dock: LinearLayout) {
         container = LinearLayout(ctx).apply {
@@ -123,6 +124,14 @@ class TripInfoBar(
 
         primaryTimeText.text = NavFormatter.formatDuration(durationMin)
         secondaryMetaText.text = "$distStr · $etaStr"
+        // I-79: announce ETA to TalkBack only when it moves by
+        // 2+ minutes — a live region would chatter every tick.
+        if (kotlin.math.abs(durationMin - lastAnnouncedEtaMin) >= 2) {
+            lastAnnouncedEtaMin = durationMin
+            container.announceForAccessibility(
+                "Arrival in ${NavFormatter.formatDuration(durationMin)}, $distStr"
+            )
+        }
     }
 
     /**

@@ -48,8 +48,10 @@ object ThemeManager {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun getTheme(context: Context): AppTheme {
-        val key = getPrefs(context).getString(KEY_THEME, AppTheme.DARK.key)
-        return AppTheme.values().firstOrNull { it.key == key } ?: AppTheme.DARK
+        // I-74: fresh installs follow the system theme; an
+        // explicitly saved choice is always honored.
+        val key = getPrefs(context).getString(KEY_THEME, AppTheme.SYSTEM.key)
+        return AppTheme.values().firstOrNull { it.key == key } ?: AppTheme.SYSTEM
     }
 
     fun setTheme(context: Context, theme: AppTheme) {

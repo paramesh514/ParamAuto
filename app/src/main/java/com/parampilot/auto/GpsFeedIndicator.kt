@@ -23,6 +23,10 @@ object GpsFeedIndicator {
         return phase < PERIOD_MS / 2
     }
 
-    /** Icon alpha for the phase: bright 255, dim 110. */
-    fun alpha(nowMs: Long): Int = if (isBrightPhase(nowMs)) 255 else 110
+    /**
+     * Icon alpha: constant (I-70 reduced motion — a pulsing pin
+     * while driving is a distraction; the indicator stays visible
+     * and static). Phase helpers remain for callers/tests.
+     */
+    fun alpha(nowMs: Long): Int = 255
 }

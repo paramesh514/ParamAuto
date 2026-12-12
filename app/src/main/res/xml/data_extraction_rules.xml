@@ -11,9 +11,31 @@
         <exclude domain="sharedpref" path="comma_client.xml" />
         <exclude domain="sharedpref" path="galaxy_ble.xml" />
         <exclude domain="sharedpref" path="bookmarks.xml" />
+        <exclude domain="sharedpref" path="search_cache.xml" />
+        <exclude domain="sharedpref" path="comma_widget.xml" />
+        <exclude domain="sharedpref" path="app_crash_report.xml" />
+        <exclude domain="sharedpref" path="anr_report.xml" />
+        <exclude domain="sharedpref" path="usage_counters.xml" />
+        <exclude domain="sharedpref" path="comma_branch.xml" />
+        <exclude domain="sharedpref" path="software_update_intent.xml" />
+        <exclude domain="file" path="anr_freeze_report.txt" />
+        <exclude domain="file" path="anr_freeze_reports.log" />
+        <exclude domain="file" path="connection_journal.log" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="comma_client.xml" />
         <exclude domain="sharedpref" path="galaxy_ble.xml" />
+        <!-- I-82: saved places stay off device transfer too. -->
+        <exclude domain="sharedpref" path="bookmarks.xml" />
+        <exclude domain="sharedpref" path="search_cache.xml" />
+        <exclude domain="sharedpref" path="comma_widget.xml" />
+        <exclude domain="sharedpref" path="app_crash_report.xml" />
+        <exclude domain="sharedpref" path="anr_report.xml" />
+        <exclude domain="sharedpref" path="usage_counters.xml" />
+        <exclude domain="sharedpref" path="comma_branch.xml" />
+        <exclude domain="sharedpref" path="software_update_intent.xml" />
+        <exclude domain="file" path="anr_freeze_report.txt" />
+        <exclude domain="file" path="anr_freeze_reports.log" />
+        <exclude domain="file" path="connection_journal.log" />
     </device-transfer>
 </data-extraction-rules>

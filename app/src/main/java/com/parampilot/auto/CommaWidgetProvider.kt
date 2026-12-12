@@ -1,9 +1,11 @@
 package com.parampilot.auto
 
+import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.widget.RemoteViews
 
 /**
@@ -45,6 +47,15 @@ class CommaWidgetProvider : AppWidgetProvider() {
             views.setTextViewText(viewId("widget_line2"), lines[1])
             views.setTextViewText(viewId("widget_line3"), lines[2])
             views.setTextViewText(viewId("widget_line4"), lines[3])
+            // I-26: tapping the widget opens the app.
+            val launch = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pending = PendingIntent.getActivity(
+                context, 0, launch,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            views.setOnClickPendingIntent(viewId("widget_root"), pending)
             return views
         }
     }

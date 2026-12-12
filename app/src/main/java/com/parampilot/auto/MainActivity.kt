@@ -245,6 +245,23 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         UsageCounters.init(this)
+        // I-64 predictive back; I-65 StrictMode in debug builds.
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT
+            ) { if (!handleBack()) moveTaskToBack(false) }
+        }
+        if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            android.os.StrictMode.setThreadPolicy(
+                android.os.StrictMode.ThreadPolicy.Builder()
+                    .detectDiskReads().detectDiskWrites().detectNetwork()
+                    .penaltyLog().build()
+            )
+        }
+        AppNotifications.ensureChannel(this)
+        // POST_NOTIFICATIONS is not requested at launch: it would
+        // cancel the location/Bluetooth permission requests and
+        // re-prompt deniers every launch (GeminiClaude review).
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
@@ -283,9 +300,12 @@ class MainActivity : Activity() {
         driveSummaryCard = DriveSummaryView(this, onDoneClick = { driveSummaryCard.hide() })
         lastDriveCard = LastDriveCardView(this, onDismissClick = { lastDriveCard.hide() })
         hud = HudOverlay(this,
-            onStatusClick = { dialogs.showConnectionModeDialog(client) { updateStatus() } },
+            onStatusClick = { if (unlockedOrToast()) dialogs.showConnectionModeDialog(client) { updateStatus() } },
             onSettingsClick = {
-                dialogs.showSettingsMenu(
+                // I-84: the map may show over the lock screen for
+                // driving, but settings/pairing/destination changes
+                // require an unlocked phone.
+                if (unlockedOrToast()) dialogs.showSettingsMenu(
                     client,
                     { recenterToVehicle() },
                     { openExternalMap() },
@@ -300,8 +320,8 @@ class MainActivity : Activity() {
             onRecenterClick = { recenterToVehicle() },
             onSpeedCardClick = { recenterToVehicle() },
             onCompassClick = { toggleNorthUp() },
-            onUpdateBadgeClick = { dialogs.showSoftwareUpdateDialog(client) },
-            onSpeedLimitLongPress = { dialogs.showOffsetsGlanceDialog(client) },
+            onUpdateBadgeClick = { if (unlockedOrToast()) dialogs.showSoftwareUpdateDialog(client) },
+            onSpeedLimitLongPress = { if (unlockedOrToast()) dialogs.showOffsetsGlanceDialog(client) },
             onGpuClick = { GpuDialog.show(this) }
         )
 
@@ -342,6 +362,13 @@ class MainActivity : Activity() {
         installTileHttpClient()
         vehicleIcon = try { IconFactory.getInstance(this).fromBitmap(VehicleChevron(this).createBitmap()) } catch (_: Exception) { null }
         createMapView(savedInstanceState)
+        // I-59: render-from-state on cold start. addListener does
+        // not replay, so a trip already live in shared state
+        // (started from the car/comma before the phone opened)
+        // never reached the phone mirror until an unrelated state
+        // change fired. Hydrate BEFORE the launch intents so a
+        // shared/view intent still takes precedence (agy review).
+        navStateListener()
         handleSharedIntent(intent)
         handleViewIntent(intent)
         // First-run onboarding (Param, 2026-11-20): two steps —
@@ -453,7 +480,16 @@ class MainActivity : Activity() {
                         return@addInterceptor response
                     }
 
-                    if (isCommaTile || urlStr.contains(":8082")) {
+                    // I-07: attach the Galaxy session cookie only
+                    // to comma tiles or an exact private-LAN :8082
+                    // host — never to any URL containing ":8082".
+                    val isPrivate8082 = req.url.port == 8082 &&
+                        PrivateHostPolicy.isPrivateLanHost(req.url.host)
+                    // A tile path on an untrusted host must not
+                    // receive the session cookie either (agy review).
+                    val cookieHostAllowed =
+                        PrivateHostPolicy.isGalaxyNavigationAllowed(req.url.scheme, req.url.host)
+                    if ((isCommaTile && cookieHostAllowed) || isPrivate8082) {
                         var token = GalaxyCloudSession.currentLocalToken()
                             ?: GalaxyCloudSession.currentToken()
                         val newReq = if (!token.isNullOrEmpty()) {
@@ -713,24 +749,44 @@ class MainActivity : Activity() {
                 isSyncingNavState = true
                 try {
                     if (dest != null) {
-                        if (!isNavClearedByUser) {
+                        // I-59: the SHARED cleared latch is the
+                        // authority, not this activity's local copy.
+                        // A car/search selection resets only the
+                        // shared latch (markDestinationSelected), so
+                        // gating on the local copy left a destination
+                        // cleared on the phone and restarted from the
+                        // car showing on the car forever and never on
+                        // the phone. applyDestination resets the
+                        // local latch; clear the cleared record too.
+                        if (PhoneNavSyncPolicy.shouldApplySharedDestination(
+                                sharedDestinationPresent = true,
+                                sharedCleared = NavStateManager.navClearedByUser
+                            )
+                        ) {
+                            lastClearedDestination = null
                             applyDestination(dest, notifySharedState = false, sendToDevice = false)
                         }
                     } else if (cur != null) {
-                        clearNavigation(notifySharedState = false)
+                        // Mirror-only clear: shared state already
+                        // ended this trip — never send another clear
+                        // to the comma (agy I-59 review).
+                        clearNavigation(notifySharedState = false, sendClearToComma = false)
                     }
                 } finally {
                     isSyncingNavState = false
                 }
-                // agy round-4 F2: the route-sync block below runs
-                // only when the destination did NOT change — clear
-                // the mirror + polylines here so the old trip's
-                // routes never linger into the new one; the next
-                // sync draws the new trip's routes.
+                // Clear the mirror + polylines so the old trip's
+                // routes never linger into the new one; the
+                // route-sync block below then draws the adopted
+                // trip's already-present routes in the same pass
+                // (agy I-59 review: skipping it on adoption left
+                // cold-start/warm-resume with no polyline until an
+                // unrelated notify).
                 activeRoutes = emptyList()
                 selectedRouteId = 0
                 drawRoutesOnMap(emptyList(), -1)
-            } else {
+            }
+            if (activeDestination != null) {
                 // If route changed without destination changing (e.g. from comma status polling)
                 // Addendum 162: while phone guidance navigates on a
                 // phone-fetched route and the comma has supplied no
@@ -889,6 +945,11 @@ class MainActivity : Activity() {
         // same gap reopened after any onStop (e.g. places edited in
         // Galaxy while this activity was stopped).
         topBar.refreshSuggestions()
+        // I-59: same render-from-state catch-up for the destination
+        // mirror after any onStop (trip started/restarted from the
+        // car while the phone was stopped). Cold start is covered
+        // in finishStartup, once the views exist.
+        if (startupFinished) navStateListener()
         updateStatus(); hud.updateVoltage(NavStateManager.latestPower)
         // BLE configure runs AFTER the first frame (2026-11-08
         // startup debug): adapter checks + bonding prefs sat on the
@@ -974,9 +1035,26 @@ class MainActivity : Activity() {
     }
     override fun onLowMemory() { super.onLowMemory(); mapView?.onLowMemory() }
     override fun onSaveInstanceState(outState: Bundle) { super.onSaveInstanceState(outState); mapView?.onSaveInstanceState(outState) }
+    private var lastUiModeNight: Int = -1
+
+    /** I-84: mutation surfaces require an unlocked phone. */
+    private fun unlockedOrToast(): Boolean {
+        val km = getSystemService(android.app.KeyguardManager::class.java)
+        if (km?.isKeyguardLocked == true) {
+            Toast.makeText(this, "Unlock your phone first", Toast.LENGTH_SHORT).show()
+            return false
+        }
+        return true
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (ThemeManager.getTheme(this) == ThemeManager.AppTheme.SYSTEM) {
+        // I-74/I-78: only a night-mode flip re-themes; resizes and
+        // rotations must not reload the map style.
+        val night = newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val nightChanged = night != lastUiModeNight
+        lastUiModeNight = night
+        if (ThemeManager.getTheme(this) == ThemeManager.AppTheme.SYSTEM && nightChanged) {
             applyCurrentTheme()
         }
     }
@@ -1056,6 +1134,30 @@ class MainActivity : Activity() {
                 grantResults.all { it == PackageManager.PERMISSION_GRANTED }
             }
             PermissionFlow.handleResult(requestCode, granted)
+            // I-81: permanent denial is not a dead end — offer the
+            // system app-settings page where it can be re-granted.
+            if (!granted && permissions.withIndex().any { (i, perm) ->
+                    grantResults.getOrNull(i) != PackageManager.PERMISSION_GRANTED &&
+                        !shouldShowRequestPermissionRationale(perm)
+                }
+            ) {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Permission needed")
+                    .setMessage(
+                        "ParamAuto needs this permission for that feature. " +
+                            "You can grant it in system Settings."
+                    )
+                    .setPositiveButton("Open Settings") { _, _ ->
+                        startActivity(
+                            android.content.Intent(
+                                android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                android.net.Uri.parse("package:$packageName")
+                            )
+                        )
+                    }
+                    .setNegativeButton("Not now", null)
+                    .show()
+            }
             if (granted && requestCode == PermissionFlow.REQUEST_LOCATION) startLocationUpdates()
             if (granted && requestCode == PermissionFlow.REQUEST_BLUETOOTH) {
                 if (NavStateManager.bleStatus.startsWith("Permission")) {
@@ -1211,6 +1313,7 @@ class MainActivity : Activity() {
         NavStateManager.softwareUpdateCompletionNote?.let { note ->
             NavStateManager.softwareUpdateCompletionNote = null
             Toast.makeText(this, note, Toast.LENGTH_LONG).show()
+            AppNotifications.post(this, AppNotifications.ID_UPDATE, "ParamAuto update", note)
         }
         maybeShowLastDriveCard()
         checkAndApplyMapStyle()
@@ -1295,19 +1398,30 @@ class MainActivity : Activity() {
         // cleared records must disagree with the packet's
         // destination (agy round-9 NEW-2): the packet carrying
         // the trip the user ended is not a new destination.
-        val anyCleared = isNavClearedByUser || NavStateManager.navClearedByUser
-        val hasClearedRecord = lastClearedDestination != null ||
-            NavStateManager.clearedDestination != null
-        if (commaLive && pktDest != null && anyCleared && hasClearedRecord &&
-            lastClearedDestination?.isSameAs(pktDest) != true &&
+        // I-59 (agy review): gate on the SHARED latch + record
+        // only — a stale phone-local cleared record must not veto
+        // unlocking for a different comma-started destination.
+        if (commaLive && pktDest != null && NavStateManager.navClearedByUser &&
+            NavStateManager.clearedDestination != null &&
             NavStateManager.clearedDestination?.isSameAs(pktDest) != true
         ) {
             isNavClearedByUser = false
             NavStateManager.setNavClearedByUser(false)
+            NavStateManager.clearedDestination = null
             lastClearedDestination = null
         }
 
-        if (commaLive && pktDest != null && !isNavClearedByUser && !NavStateManager.navClearedByUser && (activeDestination?.isSameAs(pktDest) != true)) {
+        // I-59: same shared-latch authority as the state listener —
+        // a packet destination the shared state accepts must adopt
+        // even if this activity's local cleared latch is stale
+        // (cleared on phone, restarted from car).
+        if (commaLive && pktDest != null && PhoneNavSyncPolicy.shouldApplySharedDestination(
+                sharedDestinationPresent = true,
+                sharedCleared = NavStateManager.navClearedByUser
+            ) && (activeDestination?.isSameAs(pktDest) != true)
+        ) {
+            isNavClearedByUser = false
+            lastClearedDestination = null
             activeDestination = pktDest
             NavStateManager.activeDestination = pktDest
             // A destination the app accepts supersedes any end state.
@@ -2316,7 +2430,12 @@ class MainActivity : Activity() {
         arrivalEndAttemptDest = null
         arrivalEndAttemptAtMs = 0L
         isNavClearedByUser = true
-        NavStateManager.setNavClearedByUser(true)   // block NSM from re-applying stale Comma dest
+        // Only a real user clear latches shared state (via
+        // NavStateManager.clear() below); a mirror-only sync clear
+        // must not latch it or the next trip is blocked (agy I-59).
+        if (notifySharedState) {
+            NavStateManager.setNavClearedByUser(true)   // block NSM from re-applying stale Comma dest
+        }
         // Mirror NavStateManager.clear()'s guard (agy round-10
         // F1): a STUCK retry clears with no active destination —
         // overwriting the record with null would erase the only
@@ -3755,16 +3874,23 @@ class MainActivity : Activity() {
         return super.dispatchTouchEvent(ev)
     }
 
-    override fun onBackPressed() {
+    // I-64: predictive back (API 33+); onBackPressed is the
+    // pre-33 fallback. Registered in onCreate.
+    private fun handleBack(): Boolean {
         if (::topBar.isInitialized && topBar.isShowingSuggestions()) {
             topBar.collapse(activeDestination)
-            return
+            return true
         }
         if (currentMapPickMode != null) {
             exitMapPickMode()
-            return
+            return true
         }
-        super.onBackPressed()
+        return false
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (!handleBack()) super.onBackPressed()
     }
 
     /**

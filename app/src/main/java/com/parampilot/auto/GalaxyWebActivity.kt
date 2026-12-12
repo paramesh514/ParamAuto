@@ -103,6 +103,12 @@ class GalaxyWebActivity : Activity() {
 
     @Volatile
     private var bleActive: Boolean = false
+
+    // Current page URL, tracked on the UI thread: the BLE bridge
+    // checks origin from the JavaBridge thread, where reading
+    // webView.url directly can throw (agy I-07 review).
+    @Volatile
+    private var currentPageUrl: String? = null
     private var fetchJs: String? = null
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -128,6 +134,11 @@ class GalaxyWebActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         }
         setContentView(root)
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT
+            ) { if (!handleBack()) finish() }
+        }
 
         fetchJs = try {
             assets.open("bluetooth-fetch.js").bufferedReader().use { it.readText() }
@@ -171,23 +182,41 @@ class GalaxyWebActivity : Activity() {
         }
         bleBridge?.let { bridge ->
             bridge.isOriginAllowed = {
-                val curUrl = webView.url
+                val curUrl = currentPageUrl
                 if (curUrl == null) false
                 else {
-                    val host = android.net.Uri.parse(curUrl).host?.lowercase() ?: ""
-                    host == "galaxy.firestar.link" || host == "127.0.0.1" || host == "localhost" ||
-                    host.startsWith("192.168.") || host.startsWith("10.") || host.startsWith("172.")
+                    // I-07: exact tunnel host / private-LAN scoping
+                    // — the old 172.* prefix also allowed public
+                    // 172.32-255, and arbitrary firestar subdomains
+                    // must not get the bridge.
+                    val uri = android.net.Uri.parse(curUrl)
+                    PrivateHostPolicy.isGalaxyNavigationAllowed(uri.scheme, uri.host) &&
+                        PrivateHostPolicy.isGalaxyBridgeHostAllowed(uri.host)
                 }
             }
             webView.addJavascriptInterface(bridge, "StarPilotBLE")
         }
         webView.webViewClient = object : WebViewClient() {
+            // I-07: the Galaxy shell may only navigate to the
+            // tunnel or the private LAN — a page/link must not be
+            // able to walk the WebView (with its session cookie
+            // and BLE bridge) onto the public internet.
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: android.webkit.WebResourceRequest?
+            ): Boolean {
+                val url = request?.url ?: return true
+                return !PrivateHostPolicy.isGalaxyNavigationAllowed(url.scheme, url.host)
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                currentPageUrl = url
                 // The page's fetch-id sequence restarts on each load.
                 bleBridge?.resetCancellations()
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
+                currentPageUrl = url
                 if (bleActive) injectFetchBridge()
             }
 
@@ -205,7 +234,10 @@ class GalaxyWebActivity : Activity() {
             }
         }
         plantCloudSessionCookie(baseUrl)
-        webView.loadUrl(baseUrl)
+        // I-61: restore after client/bridge/cookie setup; fall
+        // back to a fresh load when there is nothing to restore.
+        val restored = savedInstanceState?.let { webView.restoreState(it) }
+        if (restored == null) webView.loadUrl(baseUrl)
     }
 
     /**
@@ -401,13 +433,36 @@ class GalaxyWebActivity : Activity() {
         title = "Galaxy"
     }
 
-    @Suppress("DEPRECATION")
-    override fun onBackPressed() {
+    // I-64: predictive back (API 33+ OnBackInvokedCallback);
+    // onBackPressed remains the pre-33 fallback.
+    private fun handleBack(): Boolean {
         if (this::webView.isInitialized && webView.canGoBack()) {
             webView.goBack()
-        } else {
-            super.onBackPressed()
+            return true
         }
+        return false
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (!handleBack()) super.onBackPressed()
+    }
+
+    // I-61: forward lifecycle + persist WebView state so config
+    // change / process death restores history and SPA route.
+    override fun onPause() {
+        super.onPause()
+        if (this::webView.isInitialized) webView.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (this::webView.isInitialized) webView.onResume()
+    }
+
+    override fun onSaveInstanceState(outState: android.os.Bundle) {
+        super.onSaveInstanceState(outState)
+        if (this::webView.isInitialized) webView.saveState(outState)
     }
 
     override fun onDestroy() {
