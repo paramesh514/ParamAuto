@@ -35,6 +35,31 @@ object PhoneRoutes {
      * overview polyline; steps carry html_instructions and an
      * optional maneuver string ("turn-left", "ramp-right", ...).
      */
+    /** Google Routes API (computeRoutes) JSON — StarPilot parity. */
+    fun parseGoogleRoutesApi(json: JSONObject): List<RouteOption> {
+        val routesArr = json.optJSONArray("routes") ?: return emptyList()
+        val out = ArrayList<RouteOption>()
+        for (r in 0 until routesArr.length()) {
+            val route = routesArr.optJSONObject(r) ?: continue
+            val polyline = route.optJSONObject("polyline")
+                ?.optString("encodedPolyline").orEmpty()
+            val points = NavigationManager.decodePolyline(polyline)
+            if (points.size < 2) continue
+            val distanceM = route.optDouble("distanceMeters", 0.0)
+            val durationSec = route.optString("duration")
+                .removeSuffix("s").toDoubleOrNull() ?: 0.0
+            out.add(
+                RouteOption(
+                    id = r, points = points,
+                    durationMin = (durationSec / 60.0).toInt().coerceAtLeast(1),
+                    distanceMiles = distanceM / 1609.344,
+                    summary = "Google", steps = emptyList()
+                )
+            )
+        }
+        return out
+    }
+
     fun parseGoogleDirections(json: JSONObject): List<RouteOption> {
         if (json.optString("status") != "OK") return emptyList()
         val routesArr = json.optJSONArray("routes") ?: return emptyList()
