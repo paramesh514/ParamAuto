@@ -1628,18 +1628,30 @@ class MainActivity : Activity() {
     private fun maybeFetchPhoneRoute(
         loc: Location, dest: NavDestination, allowReroute: Boolean = true
     ) {
-        if (!dest.hasCoordinates) return
+        if (!dest.hasCoordinates) {
+            ConnectionJournal.record(ConnectionJournal.CAT_HTTP,
+                "phone route gate: no coordinates for ${dest.name}")
+            return
+        }
         // Matrix gate (Addendum 143): no phone internet, no phone
         // data fetches. Cloud gate: routingPlan is empty while
         // phone data is not allowed on the transport.
-        if (!NavStateManager.phoneInternet) return
+        if (!NavStateManager.phoneInternet) {
+            ConnectionJournal.record(ConnectionJournal.CAT_HTTP,
+                "phone route gate: phoneInternet=false")
+            return
+        }
         // The comma's own routes guide when it supplied them FOR
         // THIS TRIP (agy review of Addendum 182 + round-3 F1): a
         // phone fetch during a mere packet gap on a healthy comma
         // trip is wasted quota — the phone route only fills the
         // no-comma-route state, and a previous trip's leftover
         // routes must not block it.
-        if (NavStateManager.commaRoutesForActiveTrip().isNotEmpty()) return
+        if (NavStateManager.commaRoutesForActiveTrip().isNotEmpty()) {
+            ConnectionJournal.record(ConnectionJournal.CAT_HTTP,
+                "phone route gate: comma routes present")
+            return
+        }
         val now = System.currentTimeMillis()
         val route = NavStateManager.phoneRoute
             ?.takeIf { NavStateManager.phoneRouteDestination?.isSameAs(dest) == true }
@@ -1678,6 +1690,8 @@ class MainActivity : Activity() {
             // gates only data sent TO the comma.
             phoneDataAllowed = true
         )
+        ConnectionJournal.record(ConnectionJournal.CAT_HTTP,
+            "phone route fetch start: plan=$plan dest=${dest.name}")
         if (plan.isEmpty()) return
         if (!phoneRouteFetchInFlight.compareAndSet(false, true)) return
         lastPhoneRouteAttemptAtMs = now
@@ -1717,6 +1731,8 @@ class MainActivity : Activity() {
                         )
                     }
                     if (stillCurrent && !commaGuiding) {
+                        ConnectionJournal.record(ConnectionJournal.CAT_HTTP,
+                            "phone route installed: ${fetched.distanceMiles}mi ${fetched.durationMin}min")
                         NavStateManager.setPhoneRoute(fetched, dest)
                         if (isReroute) lastPhoneRerouteAtMs = System.currentTimeMillis()
                     }

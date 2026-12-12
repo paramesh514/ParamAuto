@@ -135,7 +135,7 @@ class NavigationManager {
         var conn: HttpURLConnection? = null
         return try {
             val coordsStr = String.format(java.util.Locale.US, "%.6f,%.6f;%.6f,%.6f", originLng, originLat, destLng, destLat)
-            val urlStr = "https://api.mapbox.com/directions/v5/mapbox/driving/" +
+            val urlStr = "https://api.mapbox.com/directions/v5/mapbox/driving-traffic/" +
                 coordsStr +
                 "?annotations=maxspeed&overview=full&geometries=geojson&steps=false" +
                 "&access_token=$cleanToken"
@@ -913,7 +913,7 @@ class NavigationManager {
         var conn: HttpURLConnection? = null
         return try {
             val coordsStr = String.format(java.util.Locale.US, "%.6f,%.6f;%.6f,%.6f", startLng, startLat, destLng, destLat)
-            val urlStr = "https://api.mapbox.com/directions/v5/mapbox/driving/" +
+            val urlStr = "https://api.mapbox.com/directions/v5/mapbox/driving-traffic/" +
                 coordsStr +
                 "?steps=true&geometries=geojson&overview=full&banner_instructions=true" +
                 "&access_token=$cleanToken"
@@ -953,7 +953,7 @@ class NavigationManager {
         var conn: HttpURLConnection? = null
         return try {
             val coordsStr = String.format(java.util.Locale.US, "%.6f,%.6f;%.6f,%.6f", startLng, startLat, destLng, destLat)
-            val urlStr = "https://router.project-osrm.org/route/v1/driving/" +
+            val urlStr = "https://routing.openstreetmap.de/routed-car/route/v1/driving/" +
                 coordsStr +
                 "?overview=full&geometries=geojson&steps=true"
             UsageCounters.count(UsageCounters.OSRM_DIRECTIONS)
@@ -998,16 +998,30 @@ class NavigationManager {
         if (cleanKey.isEmpty()) return emptyList()
         var conn: HttpURLConnection? = null
         return try {
-            val origin = String.format(java.util.Locale.US, "%.6f,%.6f", startLat, startLng)
-            val destination = String.format(java.util.Locale.US, "%.6f,%.6f", destLat, destLng)
-            val urlStr = "https://maps.googleapis.com/maps/api/directions/json" +
-                "?origin=$origin&destination=$destination" +
-                "&key=${URLEncoder.encode(cleanKey, "UTF-8")}"
+            // Google Routes API (StarPilot parity); legacy
+            // Directions cannot be enabled on new projects.
             UsageCounters.count(UsageCounters.GOOGLE_DIRECTIONS)
-            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            conn = (URL("https://routes.googleapis.com/directions/v2:computeRoutes")
+                .openConnection() as HttpURLConnection).apply {
                 connectTimeout = 8000
                 readTimeout = 8000
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("X-Goog-Api-Key", cleanKey)
+                setRequestProperty(
+                    "X-Goog-FieldMask",
+                    "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline"
+                )
             }
+            val payload = JSONObject()
+                .put("origin", JSONObject().put("location", JSONObject().put(
+                    "latLng", JSONObject().put("latitude", startLat).put("longitude", startLng))))
+                .put("destination", JSONObject().put("location", JSONObject().put(
+                    "latLng", JSONObject().put("latitude", destLat).put("longitude", destLng))))
+                .put("travelMode", "DRIVE")
+                .toString()
+            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
             if (conn.responseCode != 200) {
                 val err = conn.errorStream?.bufferedReader()?.use { it.readText() }
                 Log.w(TAG, "Google routing failed HTTP ${conn.responseCode}: $err")
@@ -1015,9 +1029,9 @@ class NavigationManager {
             }
             val body = conn.inputStream.bufferedReader().use { it.readText() }
             val json = JSONObject(body)
-            val routes = PhoneRoutes.parseGoogleDirections(json)
+            val routes = PhoneRoutes.parseGoogleRoutesApi(json)
             if (routes.isEmpty()) {
-                Log.w(TAG, "Google routing returned no route (status=${json.optString("status")})")
+                ConnectionJournal.record(ConnectionJournal.CAT_HTTP, "google routes: no route ${json.optJSONObject("error")?.optString("message")}")
             } else {
                 Log.i(TAG, "Google routing loaded: ${routes.size} route(s), ${routes.firstOrNull()?.steps?.size ?: 0} steps")
             }
@@ -1067,7 +1081,8 @@ class NavigationManager {
                 return route
             }
         }
-        lastPhoneRouteError = "no provider in the routing plan returned a route"
+        lastPhoneRouteError =
+            "no provider returned a route (plan=$plan googleKey=${googleKey != null} mapboxToken=${mapboxToken != null})"
         return null
     }
 
