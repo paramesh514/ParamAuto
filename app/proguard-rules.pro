@@ -60,9 +60,14 @@
 # -----------------------------------------------------------------------------
 # Strip Debug Logging in Release Builds
 # -----------------------------------------------------------------------------
+# I-83: release builds strip v/d/i/w — info/warn logs carried
+# destination names, coordinates, BLE MACs and LAN IPs. Errors
+# stay for crash-adjacent diagnostics.
 -assumenosideeffects class android.util.Log {
     public static boolean isLoggable(java.lang.String, int);
     public static int v(...);
     public static int d(...);
+    public static int i(...);
+    public static int w(...);
 }
 

@@ -283,9 +283,12 @@ class MainActivity : Activity() {
         driveSummaryCard = DriveSummaryView(this, onDoneClick = { driveSummaryCard.hide() })
         lastDriveCard = LastDriveCardView(this, onDismissClick = { lastDriveCard.hide() })
         hud = HudOverlay(this,
-            onStatusClick = { dialogs.showConnectionModeDialog(client) { updateStatus() } },
+            onStatusClick = { if (unlockedOrToast()) dialogs.showConnectionModeDialog(client) { updateStatus() } },
             onSettingsClick = {
-                dialogs.showSettingsMenu(
+                // I-84: the map may show over the lock screen for
+                // driving, but settings/pairing/destination changes
+                // require an unlocked phone.
+                if (unlockedOrToast()) dialogs.showSettingsMenu(
                     client,
                     { recenterToVehicle() },
                     { openExternalMap() },
@@ -300,8 +303,8 @@ class MainActivity : Activity() {
             onRecenterClick = { recenterToVehicle() },
             onSpeedCardClick = { recenterToVehicle() },
             onCompassClick = { toggleNorthUp() },
-            onUpdateBadgeClick = { dialogs.showSoftwareUpdateDialog(client) },
-            onSpeedLimitLongPress = { dialogs.showOffsetsGlanceDialog(client) },
+            onUpdateBadgeClick = { if (unlockedOrToast()) dialogs.showSoftwareUpdateDialog(client) },
+            onSpeedLimitLongPress = { if (unlockedOrToast()) dialogs.showOffsetsGlanceDialog(client) },
             onGpuClick = { GpuDialog.show(this) }
         )
 
@@ -974,9 +977,27 @@ class MainActivity : Activity() {
     }
     override fun onLowMemory() { super.onLowMemory(); mapView?.onLowMemory() }
     override fun onSaveInstanceState(outState: Bundle) { super.onSaveInstanceState(outState); mapView?.onSaveInstanceState(outState) }
+    private var lastUiModeNight: Int = -1
+
+    /** I-84: mutation surfaces require an unlocked phone. */
+    private fun unlockedOrToast(): Boolean {
+        val km = getSystemService(android.app.KeyguardManager::class.java)
+        if (km?.isKeyguardLocked == true) {
+            Toast.makeText(this, "Unlock your phone first", Toast.LENGTH_SHORT).show()
+            return false
+        }
+        return true
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (ThemeManager.getTheme(this) == ThemeManager.AppTheme.SYSTEM) {
+        // I-74/I-78: only a night-mode flip re-themes; resizes and
+        // rotations must not reload the map style.
+        val night = newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        if (ThemeManager.getTheme(this) == ThemeManager.AppTheme.SYSTEM &&
+            night != lastUiModeNight
+        ) {
+            lastUiModeNight = night
             applyCurrentTheme()
         }
     }
@@ -1056,6 +1077,30 @@ class MainActivity : Activity() {
                 grantResults.all { it == PackageManager.PERMISSION_GRANTED }
             }
             PermissionFlow.handleResult(requestCode, granted)
+            // I-81: permanent denial is not a dead end — offer the
+            // system app-settings page where it can be re-granted.
+            if (!granted && permissions.withIndex().any { (i, perm) ->
+                    grantResults.getOrNull(i) != PackageManager.PERMISSION_GRANTED &&
+                        !shouldShowRequestPermissionRationale(perm)
+                }
+            ) {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Permission needed")
+                    .setMessage(
+                        "ParamAuto needs this permission for that feature. " +
+                            "You can grant it in system Settings."
+                    )
+                    .setPositiveButton("Open Settings") { _, _ ->
+                        startActivity(
+                            android.content.Intent(
+                                android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                android.net.Uri.parse("package:$packageName")
+                            )
+                        )
+                    }
+                    .setNegativeButton("Not now", null)
+                    .show()
+            }
             if (granted && requestCode == PermissionFlow.REQUEST_LOCATION) startLocationUpdates()
             if (granted && requestCode == PermissionFlow.REQUEST_BLUETOOTH) {
                 if (NavStateManager.bleStatus.startsWith("Permission")) {

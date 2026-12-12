@@ -72,7 +72,8 @@ Release signing uses a local `keystore.properties` (see
 ParamAuto's privacy policy: https://bogala.in/privacy/paramauto.html
 
 Your map keys stay on your phone and your comma. The app has no analytics,
-no ads and no accounts.
+no ads and no accounts. Search/routing/map requests go to the providers
+listed in docs/PRIVACY_DATA_SAFETY.md, only to serve the feature you used.
 
 ## Check out Muse
 

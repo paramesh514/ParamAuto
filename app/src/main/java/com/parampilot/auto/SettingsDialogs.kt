@@ -251,8 +251,14 @@ class SettingsDialogs(private val activity: Activity) {
         dialog.window?.apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             decorView.setPadding(0, 0, 0, 0)
-            setLayout(activity.resources.displayMetrics.widthPixels, WindowManager.LayoutParams.WRAP_CONTENT)
-            setGravity(Gravity.BOTTOM)
+            // I-78: cap sheet width on tablets/foldables instead
+            // of stretching full width.
+            val maxSheetPx = (640 * activity.resources.displayMetrics.density).toInt()
+            setLayout(
+                minOf(activity.resources.displayMetrics.widthPixels, maxSheetPx),
+                WindowManager.LayoutParams.WRAP_CONTENT
+            )
+            setGravity(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
             attributes = attributes?.apply {
                 dimAmount = 0.45f
             }
@@ -260,6 +266,15 @@ class SettingsDialogs(private val activity: Activity) {
         }
 
         return Triple(dialog, contentBody, pal)
+    }
+
+    /** I-77: theme ripple for pressed/focused feedback. */
+    private fun rippleForeground(): android.graphics.drawable.Drawable? {
+        val out = android.util.TypedValue()
+        return if (activity.theme.resolveAttribute(
+                android.R.attr.selectableItemBackgroundBorderless, out, true
+            )
+        ) activity.getDrawable(out.resourceId) else null
     }
 
     private fun createSectionHeader(title: String, pal: M3Palette): TextView {
@@ -349,6 +364,8 @@ class SettingsDialogs(private val activity: Activity) {
             setPadding(dp(12), dp(11), dp(12), dp(11))
             isClickable = true
             isFocusable = true
+            // I-77: pressed/focused ripple feedback.
+            foreground = rippleForeground()
             setOnClickListener { onClick() }
 
             val iconView = SettingsIconView(
@@ -625,6 +642,7 @@ class SettingsDialogs(private val activity: Activity) {
             setTextColor(pal.textPrimary)
             gravity = Gravity.CENTER
             background = HudOverlay.makeCardBg(activity, pal.inputBg, 22, pal.border, 1)
+            foreground = rippleForeground()
             setPadding(dp(16), dp(11), dp(16), dp(11))
             isClickable = true
             isFocusable = true

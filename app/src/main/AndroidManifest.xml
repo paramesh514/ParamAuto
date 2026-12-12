@@ -54,6 +54,7 @@
             android:screenOrientation="sensorPortrait"
             android:showWhenLocked="true"
             android:turnScreenOn="true"
+            android:resizeableActivity="true"
             android:configChanges="uiMode|orientation|screenSize|screenLayout|smallestScreenSize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
