@@ -71,7 +71,11 @@ data class NavDestination(
      *  phone-side store for them anymore. */
     val commaLabel: String? = null,
 ) {
-    val hasCoordinates: Boolean get() = latitude != 0.0 && longitude != 0.0
+    // I-17: a single zero is a real coordinate (equator / Greenwich
+    // meridian); only the both-zero pair is the unset sentinel.
+    val hasCoordinates: Boolean
+        get() = latitude in -90.0..90.0 && longitude in -180.0..180.0 &&
+            !(latitude == 0.0 && longitude == 0.0)
 
     /**
      * Determines whether two NavDestination instances refer to the same geographical place,

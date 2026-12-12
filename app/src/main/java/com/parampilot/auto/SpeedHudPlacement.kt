@@ -26,10 +26,10 @@ object SpeedHudPlacement {
     data class Anchor(val startX: Float, val bottomY: Float)
 
     fun anchor(w: Float, h: Float, isNavRunning: Boolean): Anchor {
-        return if (isNavRunning) {
-            Anchor(startX = w - EDGE - CLUSTER_W, bottomY = h - BOTTOM_MARGIN)
-        } else {
-            Anchor(startX = EDGE, bottomY = h - BOTTOM_MARGIN)
-        }
+        // I-58: speed limit + current speed together at the top,
+        // fully visible below the host bar in both layouts.
+        return Anchor(startX = w - EDGE - CLUSTER_W, bottomY = TOP_BOTTOM_Y)
     }
+
+    const val TOP_BOTTOM_Y = 204f // below 120f host top band
 }

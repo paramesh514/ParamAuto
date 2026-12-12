@@ -90,6 +90,27 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
     fun getDownloadState(): ModelDownloadState? = ModelDownload.parse(lastManagerJson)
 
     /**
+     * Fresh download gate for the three model mutations (Param,
+     * 2026-12-11): while a model download is in progress the comma
+     * cannot set, download, or delete a model. The UI disables the
+     * actions, but a stale sheet / already-open confirm / download
+     * started elsewhere must not bypass it, so every mutation
+     * re-fetches the manager payload and refuses while downloading.
+     * Returns the blocking state, or null when actions may proceed.
+     */
+    private fun downloadBlockingActions(): ModelDownloadState? {
+        fetchAllModels()
+        return getDownloadState()
+    }
+
+    private fun downloadInProgressFailure(action: String): Result<Boolean> =
+        Result.failure(
+            IllegalStateException(
+                "Model download in progress — wait for it to finish before you $action a model."
+            )
+        )
+
+    /**
      * Parses every model entry from /api/models/manager, keeping only entries
      * with a non-empty model id, in the device's own order.
      */
@@ -205,6 +226,7 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
         if (state != "parked") {
             return Result.failure(IllegalStateException("Vehicle must be parked to change driving models."))
         }
+        if (downloadBlockingActions() != null) return downloadInProgressFailure("set")
         return try {
             val profile = ActiveModel.profileFor(small)
             val payload = JSONObject().put("profile", profile).put("model", modelId)
@@ -239,6 +261,7 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
         if (!isVehicleParked(currentDeviceState)) {
             return Result.failure(IllegalStateException("Vehicle must be parked to download models."))
         }
+        if (downloadBlockingActions() != null) return downloadInProgressFailure("download")
         return try {
             val payload = JSONObject().put("model", modelId)
             val (code, response) = client.postJson(PATH_MODELS_DOWNLOAD, payload)
@@ -264,6 +287,7 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
         if (!isVehicleParked(currentDeviceState)) {
             return Result.failure(IllegalStateException("Vehicle must be parked to delete models."))
         }
+        if (downloadBlockingActions() != null) return downloadInProgressFailure("delete")
         return try {
             val payload = JSONObject().put("model", modelId)
             val (code, response) = client.postJson(PATH_MODELS_DELETE, payload)

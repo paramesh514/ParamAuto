@@ -251,8 +251,14 @@ class SettingsDialogs(private val activity: Activity) {
         dialog.window?.apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             decorView.setPadding(0, 0, 0, 0)
-            setLayout(activity.resources.displayMetrics.widthPixels, WindowManager.LayoutParams.WRAP_CONTENT)
-            setGravity(Gravity.BOTTOM)
+            // I-78: cap sheet width on tablets/foldables instead
+            // of stretching full width.
+            val maxSheetPx = (640 * activity.resources.displayMetrics.density).toInt()
+            setLayout(
+                minOf(activity.resources.displayMetrics.widthPixels, maxSheetPx),
+                WindowManager.LayoutParams.WRAP_CONTENT
+            )
+            setGravity(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
             attributes = attributes?.apply {
                 dimAmount = 0.45f
             }
@@ -260,6 +266,15 @@ class SettingsDialogs(private val activity: Activity) {
         }
 
         return Triple(dialog, contentBody, pal)
+    }
+
+    /** I-77: theme ripple for pressed/focused feedback. */
+    private fun rippleForeground(): android.graphics.drawable.Drawable? {
+        val out = android.util.TypedValue()
+        return if (activity.theme.resolveAttribute(
+                android.R.attr.selectableItemBackgroundBorderless, out, true
+            )
+        ) activity.getDrawable(out.resourceId) else null
     }
 
     private fun createSectionHeader(title: String, pal: M3Palette): TextView {
@@ -340,6 +355,7 @@ class SettingsDialogs(private val activity: Activity) {
         iconTileBg: Int? = null,
         trailingActionText: String? = null,
         onTrailingAction: (() -> Unit)? = null,
+        enabled: Boolean = true,
         pal: M3Palette,
         onClick: () -> Unit
     ): LinearLayout {
@@ -347,9 +363,15 @@ class SettingsDialogs(private val activity: Activity) {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(11), dp(12), dp(11))
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { onClick() }
+            // Disabled rows (e.g. model actions during a download)
+            // dim and take no taps — row or trailing pill.
+            alpha = if (enabled) 1f else 0.45f
+            isEnabled = enabled
+            isClickable = enabled
+            isFocusable = enabled
+            // I-77: pressed/focused ripple feedback.
+            foreground = rippleForeground()
+            if (enabled) setOnClickListener { onClick() }
 
             val iconView = SettingsIconView(
                 activity, iconKind,
@@ -416,9 +438,10 @@ class SettingsDialogs(private val activity: Activity) {
                     setTextColor(if (pal.isNight) 0xFFF2B8B5.toInt() else 0xFFB3261E.toInt())
                     background = HudOverlay.makeCardBg(activity, pal.inputBg, 11)
                     setPadding(dp(10), dp(5), dp(10), dp(5))
-                    isClickable = true
-                    isFocusable = true
-                    setOnClickListener { onTrailingAction() }
+                    isEnabled = enabled
+                    isClickable = enabled
+                    isFocusable = enabled
+                    if (enabled) setOnClickListener { onTrailingAction() }
                     layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
                         setMargins(dp(6), 0, dp(2), 0)
                     }
@@ -617,7 +640,12 @@ class SettingsDialogs(private val activity: Activity) {
         }
     }
 
-    private fun createTonalButton(label: String, pal: M3Palette, onClick: () -> Unit): TextView {
+    private fun createTonalButton(
+        label: String,
+        pal: M3Palette,
+        enabled: Boolean = true,
+        onClick: () -> Unit
+    ): TextView {
         return TextView(activity).apply {
             text = label
             dpText(14f)
@@ -625,10 +653,13 @@ class SettingsDialogs(private val activity: Activity) {
             setTextColor(pal.textPrimary)
             gravity = Gravity.CENTER
             background = HudOverlay.makeCardBg(activity, pal.inputBg, 22, pal.border, 1)
+            foreground = rippleForeground()
             setPadding(dp(16), dp(11), dp(16), dp(11))
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { onClick() }
+            alpha = if (enabled) 1f else 0.45f
+            isEnabled = enabled
+            isClickable = enabled
+            isFocusable = enabled
+            if (enabled) setOnClickListener { onClick() }
         }
     }
 
@@ -6683,7 +6714,8 @@ class SettingsDialogs(private val activity: Activity) {
                 } ?: activeModel?.second ?: activeModel?.first ?: "Default"
                 val (dialog, body, pal) = createM3Dialog(
                     "Driving models",
-                    "Active: $activeLabel · ${if (isParked) "Parked" else "Locked while driving"}"
+                    "Active: $activeLabel · ${if (isParked) "Parked" else "Locked while driving"}" +
+                        if (downloadState != null) " · Downloading — set/download/delete disabled" else ""
                 )
 
                 // Addendum 135: a model download running on the comma
@@ -6721,8 +6753,18 @@ class SettingsDialogs(private val activity: Activity) {
                 // Addendum 137: per-model Delete button (Param,
                 // 2026-11-22) — always behind a confirmation, same
                 // wording and flow as the delete-models list.
+                // While a model download is in progress, set /
+                // download / delete are all disabled (Param,
+                // 2026-12-11): the comma cannot do any of them
+                // mid-download. Rows dim and take no taps; the
+                // handlers below also guard, so a stale sheet can
+                // never fire one. The 3 s poll reopens this dialog
+                // when the download ends, re-enabling everything.
+                val downloadInProgress = downloadState != null
                 val confirmDeleteModel: (GalaxyModelItem) -> Unit = { m ->
-                    if (!isParked) {
+                    if (downloadInProgress) {
+                        Toast.makeText(activity, "Model download in progress — wait for it to finish", Toast.LENGTH_SHORT).show()
+                    } else if (!isParked) {
                         Toast.makeText(activity, "Shift into Park to delete models", Toast.LENGTH_SHORT).show()
                     } else {
                         showSheetConfirm(
@@ -6764,8 +6806,13 @@ class SettingsDialogs(private val activity: Activity) {
                                 badgeActive = badge != null,
                                 trailingActionText = if (m.installed && !m.builtin) "Delete" else null,
                                 onTrailingAction = { confirmDeleteModel(m) },
+                                enabled = !downloadInProgress,
                                 pal = pal
                             ) {
+                                if (downloadInProgress) {
+                                    Toast.makeText(activity, "Model download in progress — wait for it to finish", Toast.LENGTH_SHORT).show()
+                                    return@createSettingsRow
+                                }
                                 if (!isParked) {
                                     Toast.makeText(activity, "Shift into Park to switch models", Toast.LENGTH_SHORT).show()
                                     return@createSettingsRow
@@ -6830,9 +6877,13 @@ class SettingsDialogs(private val activity: Activity) {
                                 badgeActive = activeBadge != null || m.installed,
                                 trailingActionText = if (m.installed && !m.builtin) "Delete" else null,
                                 onTrailingAction = { confirmDeleteModel(m) },
+                                enabled = !downloadInProgress,
                                 pal = pal
                             ) {
                                 when {
+                                    downloadInProgress -> {
+                                        Toast.makeText(activity, "Model download in progress — wait for it to finish", Toast.LENGTH_SHORT).show()
+                                    }
                                     isDownloadingThis -> {
                                         Toast.makeText(activity, "Already downloading — ${dlThis?.displayText() ?: "Downloading…"}", Toast.LENGTH_SHORT).show()
                                     }
@@ -6847,6 +6898,12 @@ class SettingsDialogs(private val activity: Activity) {
                                             message = "Download ${m.label}$sizeText to the comma now?",
                                             positiveLabel = "Download",
                                             onPositive = {
+                                                // Close the lab sheet while the
+                                                // download POST is in flight so
+                                                // no second action can fire
+                                                // (agy review); it reopens with
+                                                // actions disabled on success.
+                                                dialog.dismiss()
                                                 Thread {
                                                     val res = repo.downloadModel(m.value, if (isParked) "parked" else null)
                                                     activity.runOnUiThread {
@@ -6896,9 +6953,12 @@ class SettingsDialogs(private val activity: Activity) {
 
                 val deletableModels = allModels.filter { it.installed && !it.builtin }
                 if (deletableModels.isNotEmpty()) {
-                    val deleteBtn = createTonalButton("Delete downloaded models", pal) {
+                    val deleteBtn = createTonalButton(
+                        "Delete downloaded models", pal,
+                        enabled = !downloadInProgress
+                    ) {
                         dialog.dismiss()
-                        showDeleteModelsDialog(repo, client, deletableModels, isParked)
+                        showDeleteModelsDialog(repo, client, deletableModels, isParked, downloadInProgress)
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                             setMargins(0, dp(10), 0, 0)
@@ -6954,11 +7014,16 @@ class SettingsDialogs(private val activity: Activity) {
         repo: ModelManagerRepository,
         client: CommaClient?,
         deletable: List<GalaxyModelItem>,
-        isParked: Boolean
+        isParked: Boolean,
+        downloadInProgress: Boolean = false
     ) {
         val (dialog, body, pal) = createM3Dialog(
             "Delete downloaded models",
-            if (isParked) "Tap a model to delete it from the comma" else "Parked only"
+            when {
+                downloadInProgress -> "Model download in progress — delete disabled"
+                isParked -> "Tap a model to delete it from the comma"
+                else -> "Parked only"
+            }
         )
         val card = createGroupCard(pal)
         deletable.forEachIndexed { idx, m ->
@@ -6973,8 +7038,13 @@ class SettingsDialogs(private val activity: Activity) {
                     subtitle = if (sizeMb > 0) "$sizeMb MB" else m.value,
                     badgeText = null,
                     badgeActive = false,
+                    enabled = !downloadInProgress,
                     pal = pal
                 ) {
+                    if (downloadInProgress) {
+                        Toast.makeText(activity, "Model download in progress — wait for it to finish", Toast.LENGTH_SHORT).show()
+                        return@createSettingsRow
+                    }
                     if (!isParked) {
                         Toast.makeText(activity, "Shift into Park to delete models", Toast.LENGTH_SHORT).show()
                         return@createSettingsRow

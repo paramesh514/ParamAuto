@@ -1384,7 +1384,10 @@ class CommaClient(private val context: Context) {
             locationManager?.removeUpdates(locationListener)
         } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
         locationManager = null
-        thread?.join(1000)
+        // I-66: never join on the caller's (often main) thread —
+        // the generation guard already makes a lingering poll
+        // iteration harmless; interrupt and let it exit itself.
+        thread?.interrupt()
         thread = null
         packetListeners.clear()
     }

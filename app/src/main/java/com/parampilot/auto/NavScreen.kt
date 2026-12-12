@@ -174,7 +174,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
         // NF-7: in test-drive mode, a destination becoming active
         // starts its simulated drive.
-        if (autoDriveEnabled && hasNav && !SimulationEngine.isSimulating) {
+        if (autoDriveEnabled && hasNav &&
+            (!SimulationEngine.isSimulating || simulatingDefaultDestination)
+        ) {
             mainHandler.post { maybeStartAutoDriveSimulation() }
         }
 
@@ -425,7 +427,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             val carNavManager = carContext.getCarService(androidx.car.app.navigation.NavigationManager::class.java)
             carNavManager.setNavigationManagerCallback(carNavCallback)
             val hasNav = NavStateManager.activeDestination != null
-            if (hasNav) {
+            if (hasNav && !hostStopped) {
                 isCarNavActive = true
                 carNavManager.navigationStarted()
             }
@@ -617,6 +619,38 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             drawMapOnSurface()
             return
         }
+        // I-56: tap an alternate route line to make it active.
+        val gps = NavStateManager.currentGps
+        val routes = NavStateManager.commaRoutesForActiveTrip()
+        val recenterHit = isRecenterActive() &&
+            mapRenderer.getRecenterRect(w, h, NavStateManager.activeDestination != null)
+                .contains(x, y)
+        if (gps != null && routes.size > 1 && !recenterHit) {
+            // Renderer projects on an 800x480 virtual viewport at
+            // integer zoom — mirror that here (agy review).
+            val mpp = 156543.03 * kotlin.math.cos(Math.toRadians(gps.latitude)) /
+                Math.pow(2.0, currentZoom.roundToInt().coerceIn(10, 18).toDouble())
+            var dxM = (x / (w / 800.0) - 400.0) * mpp
+            var dyM = (y / (h / 480.0) - 288.0) * mpp
+            if (!isNorthUp) {
+                val b = Math.toRadians(gps.bearing)
+                val rx = dxM * kotlin.math.cos(b) - dyM * kotlin.math.sin(b)
+                val ry = dxM * kotlin.math.sin(b) + dyM * kotlin.math.cos(b)
+                dxM = rx; dyM = ry
+            }
+            val tapLat = gps.latitude - dyM / 110540.0
+            val tapLng = gps.longitude + dxM /
+                (111320.0 * kotlin.math.cos(Math.toRadians(gps.latitude)))
+            val alt = RouteTapPolicy.nearestAlternate(
+                routes, NavStateManager.selectedRouteId, tapLat, tapLng,
+                maxDistanceM = 48.0 * mpp
+            )
+            if (alt != null) {
+                CarRouteSelection.select(carContext, client, alt) { invalidate() }
+                drawMapOnSurface()
+                return
+            }
+        }
         if (isRecenterActive()) {
             val isNavRunning = NavStateManager.activeDestination != null
             val hitRect = mapRenderer.getRecenterRect(w, h, isNavRunning)
@@ -763,7 +797,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
      * app owns turn-by-turn). The comma route is untouched in this
      * state; see [stopNavigationFromHost].
      */
-    private var hostStopped = false
+    // I-68: parked state survives screen recreation (stored on
+    // NavStateManager); explicit selection clears it there.
+    private var hostStopped: Boolean
+        get() = NavStateManager.hostParkedNavigation
+        set(value) { NavStateManager.hostParkedNavigation = value }
 
     /**
      * NF-7 test-drive mode (Car App Quality): true once the host
@@ -821,9 +859,23 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
      * already running. The selected route's points drive it when
      * a route is on screen; otherwise the engine's default drive.
      */
+    private var simulatingDefaultDestination = false
+
     private fun maybeStartAutoDriveSimulation() {
-        if (!autoDriveEnabled || SimulationEngine.isSimulating) return
-        val dest = NavStateManager.activeDestination ?: return
+        if (!autoDriveEnabled) return
+        val active = NavStateManager.activeDestination
+        if (SimulationEngine.isSimulating &&
+            !(simulatingDefaultDestination && active != null &&
+                active.name != SimulationEngine.DEFAULT_DESTINATION.name)
+        ) return
+        simulatingDefaultDestination = active == null
+        // I-69: test-drive must start even with no comma and no
+        // active destination (reviewer flow) — drive to the
+        // engine's default destination without sending to a comma.
+        val dest = active
+            ?: SimulationEngine.DEFAULT_DESTINATION.also {
+                NavStateManager.markDestinationSelected(it)
+            }
         SimulationEngine.start(NavStateManager.commaSelectedRouteForActiveTrip()?.points, dest)
     }
 
@@ -943,6 +995,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             return
         }
         NavStateManager.markDestinationSelected(dest)
+        CarToast.makeText(carContext, "Sending ${dest.name}…", CarToast.LENGTH_SHORT).show()
         val feederTarget = client.getEffectiveNavigationEndpoint()
         if (NavStateManager.usePhoneLocationToComma && !feederTarget.isNullOrBlank()) {
             PhoneGpsFeeder.start(feederTarget)
@@ -1131,6 +1184,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             return
         }
         NavStateManager.markDestinationSelected(dest)
+        CarToast.makeText(carContext, "Sending ${dest.name}…", CarToast.LENGTH_SHORT).show()
         val feederTarget = client.getEffectiveNavigationEndpoint()
         if (NavStateManager.usePhoneLocationToComma && !feederTarget.isNullOrBlank()) {
             PhoneGpsFeeder.start(feederTarget)
@@ -1564,6 +1618,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         step: Step,
         stepDurationSec: Long?
     ) {
+        // I-72: never push an empty Trip (no destination estimate
+        // and no step) — the cluster renders it as a blank trip.
+        if (estimate == null && (distance == null || stepDurationSec == null)) return
         try {
             val carNavManager = carContext.getCarService(androidx.car.app.navigation.NavigationManager::class.java)
             val tripDest = Destination.Builder()

@@ -529,7 +529,7 @@ object PendingPlaces {
             conflict.label?.let { put("label", it) }
             conflict.commaLabel?.let { put("commaLabel", it) }
         }
-        prefs(context).edit().putString(KEY_NAME_CONFLICT, json.toString()).apply()
+        prefs(context).edit().putString(KEY_NAME_CONFLICT, json.toString()).commit() // I-63 transactional
         NavStateManager.pendingPlaceConflict = conflict
     }
 
@@ -562,7 +562,7 @@ object PendingPlaces {
 
     /** Clears the parked conflict (caller holds [storeLock]). */
     private fun clearNameConflictLocked(context: Context) {
-        prefs(context).edit().remove(KEY_NAME_CONFLICT).apply()
+        prefs(context).edit().remove(KEY_NAME_CONFLICT).commit() // I-63 transactional
         NavStateManager.pendingPlaceConflict = null
     }
 
@@ -666,7 +666,7 @@ object PendingPlaces {
     /** Persists [ops] and refreshes the merged view's cache. */
     fun saveOps(context: Context, ops: List<Op>) {
         prefs(context).edit()
-            .putString(KEY_PENDING_PLACES, toJson(ops).toString()).apply()
+            .putString(KEY_PENDING_PLACES, toJson(ops).toString()).commit() // I-63 transactional
         NavStateManager.pendingPlaceOps = ops
     }
 
