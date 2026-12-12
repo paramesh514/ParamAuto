@@ -205,6 +205,10 @@ class MainActivity : Activity() {
                 hud.updateFreshness(NavStateManager.lastPacketReceivedAtMs)
             }
             updateKeepScreenOn()
+            // Event-driven initial phone route (GeminiClaude F1):
+            // destination may restore after startup; retry cheaply
+            // until a route exists (backoff/in-flight guards inside).
+            if (NavStateManager.phoneRoute == null) ensureInitialPhoneRoute()
             freshnessHandler.postDelayed(this, 1000L)
         }
     }
@@ -1571,15 +1575,9 @@ class MainActivity : Activity() {
 
     /** Route fetch from the best last-known fix (no fresh fix needed). */
     private fun fetchPhoneRouteFromLastKnown(dest: NavDestination) {
-        val gps = currentGps ?: NavStateManager.currentGps
-        if (gps != null && gps.hasFix) {
-            maybeFetchPhoneRoute(
-                Location("last-known").apply {
-                    latitude = gps.latitude; longitude = gps.longitude
-                }, dest, allowReroute = false
-            )
-            return
-        }
+        // Phone's own last-known fix first (GeminiClaude F3):
+        // NavStateManager.currentGps may be the comma's stale
+        // snapshot position. Snapshot GPS is last resort only.
         try {
             val lm = locationManager ?: return
             val providers = mutableListOf(
@@ -1592,9 +1590,20 @@ class MainActivity : Activity() {
             val best = providers.mapNotNull { provider ->
                 try { lm.getLastKnownLocation(provider) } catch (e: Exception) { null }
             }.maxByOrNull { it.time }
-            if (best != null) maybeFetchPhoneRoute(best, dest, allowReroute = false)
+            if (best != null) {
+                maybeFetchPhoneRoute(best, dest, allowReroute = false)
+                return
+            }
         } catch (e: Exception) {
             Log.w("MainActivity", "last-known route fetch failed: ${e.message}")
+        }
+        val gps = currentGps ?: NavStateManager.currentGps
+        if (gps != null && gps.hasFix) {
+            maybeFetchPhoneRoute(
+                Location("last-known").apply {
+                    latitude = gps.latitude; longitude = gps.longitude
+                }, dest, allowReroute = false
+            )
         }
     }
 
