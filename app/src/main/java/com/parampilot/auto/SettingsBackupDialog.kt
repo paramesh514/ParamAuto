@@ -1,6 +1,7 @@
 package com.parampilot.auto
 
 import android.app.Activity
+import android.content.ClipData
 import android.content.Intent
 import android.graphics.Typeface
 import android.net.Uri
@@ -9,7 +10,9 @@ import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStream
 import kotlin.math.roundToInt
 
@@ -24,9 +27,12 @@ import kotlin.math.roundToInt
  * changed from its StarPilot default, reset the chosen ones).
  *
  * - Backup: GET /api/settings/backup, then Share sends the
- *   JSON as text (like the connection log) so Param can keep
- *   it wherever he keeps files — the app writes no files to
- *   shared storage and asks for no storage permission.
+ *   JSON as a cacheDir file via FileProvider (EXTRA_STREAM) so
+ *   Param can keep it wherever he keeps files — a 256 KiB backup
+ *   pretty-printed into EXTRA_TEXT can exceed the Binder
+ *   transaction buffer and crash with TransactionTooLargeException.
+ *   The app writes no files to shared storage and asks for no
+ *   storage permission.
  * - Restore: the system file picker (ACTION_OPEN_DOCUMENT)
  *   reads a backup, the dialog reviews it (date, toggle count,
  *   vehicle, layout, units) and POSTs it verbatim to
@@ -56,15 +62,45 @@ object SettingsBackupDialog {
     var pendingPick: ((Uri?) -> Unit)? = null
 
     /**
+     * A picked restore Uri whose sheet/activity was gone when the
+     * picker returned (recreation/process death). Uri only — no
+     * Activity/Dialog reference — consumed by the next [show].
+     */
+    private var pendingRestoreUri: Uri? = null
+
+    /**
      * MainActivity's onActivityResult hands the picker result
      * here. True when this request code was ours (handled or
      * not); false so the caller can try the next handler.
      */
-    fun handleActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+    fun handleActivityResult(
+        activity: Activity,
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?
+    ): Boolean {
         if (requestCode != REQ_PICK_BACKUP) return false
         val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
-        pendingPick?.invoke(uri)
+        val callback = pendingPick
         pendingPick = null
+        if (callback != null) {
+            callback(uri)
+        } else if (uri != null) {
+            // Sheet/activity was recreated while the picker was
+            // open: keep the Uri (with a persistable grant when the
+            // picker offered one) instead of dropping it silently.
+            try {
+                activity.contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) { /* temporary grant may still work */ }
+            pendingRestoreUri = uri
+            Toast.makeText(
+                activity,
+                "Backup file picked — reopen Settings backup & restore to review it",
+                Toast.LENGTH_LONG
+            ).show()
+        }
         return true
     }
 
@@ -246,7 +282,7 @@ object SettingsBackupDialog {
                     }
                 )
             )
-            cdialog.show()
+            if (!activity.isFinishing && !activity.isDestroyed) cdialog.show()
         }
 
         fun reviewSelected(ids: List<Int>) {
@@ -321,15 +357,33 @@ object SettingsBackupDialog {
         }
 
         fun shareBackup() {
-            val text = downloaded?.toString(2) ?: return
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_SUBJECT, "ParamAuto settings backup")
-                putExtra(Intent.EXTRA_TEXT, text)
+            val backup = downloaded ?: return
+            try {
+                val dir = File(activity.cacheDir, "shared").apply { mkdirs() }
+                val file = File(dir, "paramauto-settings-backup.json")
+                file.writeText(backup.toString(2))
+                val uri = FileProvider.getUriForFile(
+                    activity, "${activity.packageName}.fileprovider", file
+                )
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/json"
+                    putExtra(Intent.EXTRA_SUBJECT, "ParamAuto settings backup")
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    clipData = ClipData.newUri(
+                        activity.contentResolver, "ParamAuto settings backup", uri
+                    )
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                activity.startActivity(
+                    Intent.createChooser(intent, "Share settings backup")
+                )
+            } catch (e: Exception) {
+                Toast.makeText(
+                    activity,
+                    "Couldn't share the backup: ${e.message}",
+                    Toast.LENGTH_LONG
+                ).show()
             }
-            activity.startActivity(
-                Intent.createChooser(intent, "Share settings backup")
-            )
         }
 
         fun restorePicked() {
@@ -381,7 +435,12 @@ object SettingsBackupDialog {
             Thread {
                 val (backup, error) = readBackupFile(activity, uri)
                 activity.runOnUiThread {
-                    if (!dialog.isShowing) return@runOnUiThread
+                    if (!dialog.isShowing) {
+                        // Sheet closed while reading: keep the Uri
+                        // for the next open instead of dropping it.
+                        pendingRestoreUri = uri
+                        return@runOnUiThread
+                    }
                     if (error != null) {
                         picked = null
                         restoreBtn.isEnabled = false
@@ -437,9 +496,16 @@ object SettingsBackupDialog {
             M3Sheet.buttonRow(
                 activity,
                 M3Sheet.tonalButton(activity, pal, "Choose backup file…") {
-                    pickBackupFile(activity) { uri ->
+                    val onPicked: (Uri?) -> Unit = { uri ->
                         if (uri != null) readPickedFile(uri)
                     }
+                    // Dismissing the sheet (incl. activity destroy
+                    // while the picker is open) must not leave a
+                    // static closure over this Activity/Dialog.
+                    dialog.setOnDismissListener {
+                        if (pendingPick === onPicked) pendingPick = null
+                    }
+                    pickBackupFile(activity, onPicked)
                 },
                 restoreBtn
             )
@@ -495,9 +561,14 @@ object SettingsBackupDialog {
                 M3Sheet.primaryButton(activity, pal, "Done") { dialog.dismiss() }
             )
         )
+        if (activity.isFinishing || activity.isDestroyed) return
         dialog.show()
 
         loadNonDefaults()
+        pendingRestoreUri?.let { uri ->
+            pendingRestoreUri = null
+            readPickedFile(uri)
+        }
     }
 
     /** Opens the system picker for a backup JSON file; [onPicked] runs with the chosen Uri, or null. */

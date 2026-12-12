@@ -60,6 +60,31 @@ class CommaClient(private val context: Context) {
      */
     @Volatile private var loopGeneration = 0
     private var thread: Thread? = null
+
+    // Tracked background workers (transport-mutating ones): stop()
+    // interrupts them instead of leaving untracked threads to mutate
+    // endpoint/transport state after detach. Most other Thread sites
+    // are single-flight/cadence guarded; new transport work should
+    // go through here.
+    private val workers: MutableSet<Thread> =
+        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<Thread, Boolean>())
+
+    private fun launchWorker(name: String, block: () -> Unit) {
+        if (workers.size >= 64) {
+            Log.w(TAG, "Refusing worker '$name': ${workers.size} already running")
+            return
+        }
+        lateinit var t: Thread
+        t = Thread({
+            try {
+                block()
+            } finally {
+                workers.remove(t)
+            }
+        }, name).apply { isDaemon = true }
+        workers.add(t)
+        t.start()
+    }
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activeClients: Int = 0
     @Volatile private var failures = 0
@@ -154,13 +179,25 @@ class CommaClient(private val context: Context) {
 
     /** Applies a pure [TransportHealth] transition to the table and
      *  persists it when it actually changed. */
+    @Volatile
+    private var lastTransportTablePersistMs = 0L
+
     private fun updateTransportTable(transform: (TransportHealth.Table) -> TransportHealth.Table) {
         synchronized(transportTableLock) {
             val next = transform(transportTable)
             if (next == transportTable) return
+            val now = System.currentTimeMillis()
+            // I-10: a beat timestamp alone is not worth a prefs
+            // write every poll cycle; persist on semantic change
+            // (configured/address/healthy set) or every 30 s.
+            val persist = !TransportHealth.sameSemantics(transportTable, next, now) ||
+                now - lastTransportTablePersistMs >= 30_000L
             transportTable = next
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putString(KEY_TRANSPORT_TABLE, TransportHealth.encode(next)).apply()
+            if (persist) {
+                lastTransportTablePersistMs = now
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit().putString(KEY_TRANSPORT_TABLE, TransportHealth.encode(next)).apply()
+            }
         }
     }
 
@@ -211,6 +248,9 @@ class CommaClient(private val context: Context) {
     // Beat discipline: short per-path timeouts and a per-path
     // in-flight guard — a beat never piles up behind a slow one.
 
+    /** I-10: last explicit beat launch per path (cadence gate). */
+    private val lastBeatLaunchMs = java.util.concurrent.ConcurrentHashMap<TransportHealth.Path, Long>()
+
     private val localBeatInFlight = AtomicBoolean(false)
     private val btBeatInFlight = AtomicBoolean(false)
     private val cloudBeatInFlight = AtomicBoolean(false)
@@ -243,15 +283,26 @@ class CommaClient(private val context: Context) {
     private fun launchTransportBeat(path: TransportHealth.Path) {
         val guard = beatGuard(path)
         if (!guard.compareAndSet(false, true)) return
-        Thread({
+        lastBeatLaunchMs[path] = System.currentTimeMillis()
+        launchWorker("comma-beat-$path") {
+            var ok = false
             try {
-                beatPathOnce(path)
+                ok = beatPathOnce(path)
             } catch (e: Exception) {
                 Log.w(TAG, "Transport beat for $path failed: ${e.message}")
             } finally {
                 guard.set(false)
             }
-        }, "comma-beat-$path").apply { isDaemon = true }.start()
+            // Wake the poll loop when Bluetooth proof LANDS, not
+            // when the beat launches (review H3): interrupting at
+            // launch made the loop re-check before health updated
+            // and wait a full extra cycle.
+            if (ok && path == TransportHealth.Path.BLUETOOTH &&
+                getConnectionMode() == MODE_AUTO
+            ) {
+                thread?.interrupt()
+            }
+        }
     }
 
     /**
@@ -267,7 +318,7 @@ class CommaClient(private val context: Context) {
         val candidates = LinkedHashSet<String>()
         transportTable.local.localIp?.let { candidates.add(it) }
         lastLocalAccessIp?.let { candidates.add(it) }
-        getSavedIp()?.takeIf { !it.contains("galaxy.firestar.link") }?.let { candidates.add(it) }
+        getSavedIp()?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }?.let { candidates.add(it) }
         getLastScannedIp()?.let { candidates.add(it) }
         getUserLocalIp()?.let { candidates.add(it) }
         for (candidate in candidates) {
@@ -300,6 +351,67 @@ class CommaClient(private val context: Context) {
         }
     }
 
+    /**
+     * I-10: Bluetooth counts as usable only when a device-state
+     * request over the bridge has succeeded — GATT-connected alone
+     * proves nothing about the comma answering. True when the
+     * health table already holds a fresh Bluetooth success, or one
+     * explicit beat now succeeds (cadence-gated so a dead bridge is
+     * not re-beaten every poll cycle).
+     */
+    private fun bluetoothProven(): Boolean {
+        if (!BleBridgeClient.isSharedClientConnected()) return false
+        fun healthyNow() = TransportHealth.isHealthy(
+            transportSnapshot(), TransportHealth.Path.BLUETOOTH,
+            System.currentTimeMillis()
+        )
+        if (healthyNow()) return true
+        // Review H3/H4: every Bluetooth beat runs under the same
+        // in-flight guard. If a beat is already running (e.g. the
+        // one onConnectionStateChanged just launched), WAIT for
+        // it (bounded by the beat timeout) and read its result —
+        // never start a second concurrent GATT request, and never
+        // report "not proven" merely because proof is in flight.
+        // Non-blocking: a beat in flight will land in the health
+        // table and wake the poll loop; never stall polling here.
+        if (btBeatInFlight.get()) return healthyNow()
+        val now = System.currentTimeMillis()
+        if (now - (lastBeatLaunchMs[TransportHealth.Path.BLUETOOTH] ?: 0L) <
+            TransportHealth.beatIntervalMs(TransportHealth.Path.BLUETOOTH)
+        ) return false
+        if (!btBeatInFlight.compareAndSet(false, true)) {
+            // Lost the race to a just-launched beat: its result
+            // lands in the table; do not double-beat.
+            return healthyNow()
+        }
+        lastBeatLaunchMs[TransportHealth.Path.BLUETOOTH] = now
+        return try {
+            beatPathOnce(TransportHealth.Path.BLUETOOTH)
+        } finally {
+            btBeatInFlight.set(false)
+        }
+    }
+
+    /** Poll-thread-safe [bluetoothProven]: table lookup only; when
+     * unproven, launches the cadence-gated beat in the background
+     * (its landing wakes the poll loop) instead of blocking polling
+     * behind BleBridgeClient.clientMutex for a maintainer connect. */
+    private fun bluetoothProvenNonBlocking(): Boolean {
+        if (!BleBridgeClient.isSharedClientConnected()) return false
+        if (TransportHealth.isHealthy(
+                transportSnapshot(), TransportHealth.Path.BLUETOOTH,
+                System.currentTimeMillis()
+            )
+        ) return true
+        val now = System.currentTimeMillis()
+        if (now - (lastBeatLaunchMs[TransportHealth.Path.BLUETOOTH] ?: 0L) >=
+            TransportHealth.beatIntervalMs(TransportHealth.Path.BLUETOOTH)
+        ) {
+            launchTransportBeat(TransportHealth.Path.BLUETOOTH)
+        }
+        return false
+    }
+
     /** One GET /api/local-access over the Galaxy Cloud session with
      *  beat-sized timeouts. Returns (httpCode, reportedIps?). */
     private fun cloudLocalAccessBeatRequest(): Pair<Int, List<String>?> {
@@ -317,7 +429,7 @@ class CommaClient(private val context: Context) {
             }
             val code = conn.responseCode
             if (code != 200) return Pair(code, null)
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val body = BoundedIo.readText(conn.inputStream)
             Pair(200, BleFailover.parseLocalAccessIps(JSONObject(body)))
         } catch (e: Exception) {
             Log.d(TAG, "Cloud transport beat failed: ${e.message}")
@@ -367,11 +479,16 @@ class CommaClient(private val context: Context) {
         if (NavStateManager.softwareUpdatePending) return
         val serving = servingTransportPath()
         val table = transportSnapshot()
-        if (table.bluetooth.configured && serving != TransportHealth.Path.BLUETOOTH) {
-            launchTransportBeat(TransportHealth.Path.BLUETOOTH)
-        }
-        if (table.cloud.configured && serving != TransportHealth.Path.CLOUD) {
-            launchTransportBeat(TransportHealth.Path.CLOUD)
+        val now = System.currentTimeMillis()
+        // I-10: spaced beats, never the serving path (its poll fetch
+        // is the heartbeat), never every poll cycle.
+        for (path in listOf(TransportHealth.Path.BLUETOOTH, TransportHealth.Path.CLOUD)) {
+            if (TransportHealth.shouldBeat(
+                    table, path, serving, lastBeatLaunchMs[path] ?: 0L, now
+                )
+            ) {
+                launchTransportBeat(path)
+            }
         }
     }
 
@@ -385,6 +502,51 @@ class CommaClient(private val context: Context) {
      * the table the transport layer's identifier: availability is
      * proven by each path's own beats, not inferred at send time.
      */
+    /**
+     * Review H5: commit a transport switch ARBITER-FIRST. The
+     * rejectable sources (PROMOTION/SELECTION/EVENT) go through
+     * here: endpoint state (commaIp/isGalaxyCloud/KEY_IP via
+     * [saveIp]), commaFound/failures and the "switched" diagnostic
+     * are applied ONLY when the arbiter accepts — a rejected
+     * promotion can no longer strand polls on the rejected
+     * transport's endpoint while activeTransport stays put.
+     * Authoritative sources (MANUAL/MODE_PIN/STARTUP/HEARTBEAT/
+     * FAILOVER) cannot be rejected by construction (see
+     * TransportArbiter.decide), so their call sites may set state
+     * directly.
+     */
+    private fun commitTransportSwitch(
+        transport: NavStateManager.TransportType,
+        source: TransportArbiter.Source,
+        endpoint: String? = null,
+        saveEndpoint: Boolean = false,
+        diagnostic: String? = null,
+        apply: () -> Unit = {}
+    ): Boolean {
+        // Endpoint first, then transport commit, under one lock so
+        // observers never see new transport + old endpoint; roll
+        // the endpoint back if the arbiter rejects.
+        synchronized(transportSwitchLock) {
+            val prevIp = commaIp; val prevCloud = isGalaxyCloud
+            if (endpoint != null) {
+                commaIp = endpoint
+                isGalaxyCloud = GalaxyCloudHost.isCloudEndpoint(endpoint)
+            }
+            if (!NavStateManager.setActiveTransport(transport, source)) {
+                commaIp = prevIp; isGalaxyCloud = prevCloud
+                Log.i(TAG, "Transport switch to $transport ($source) rejected: " +
+                    NavStateManager.lastTransportRejection)
+                return false
+            }
+            if (endpoint != null && saveEndpoint) saveIp(endpoint)
+            commaFound = true
+            failures = 0
+            apply()
+        }
+        diagnostic?.let { notifyDiagnostic(it) }
+        return true
+    }
+
     private fun applyTransportSelection() {
         if (getConnectionMode() != MODE_AUTO) return
         val selected = TransportHealth.select(transportSnapshot(), System.currentTimeMillis())
@@ -400,38 +562,37 @@ class CommaClient(private val context: Context) {
         when (selected) {
             TransportHealth.Path.LOCAL -> {
                 val ip = transportSnapshot().local.localIp ?: lastProbedLocalIp ?: return
-                commaIp = ip
-                isGalaxyCloud = false
-                saveIp(ip)
-                saveLastScannedIp(ip)
-                commaFound = true
-                failures = 0
-                NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
-                notifyDiagnostic("Transport layer: Local is healthy — switched to Local ($ip:8082)")
+                commitTransportSwitch(
+                    NavStateManager.TransportType.IP,
+                    TransportArbiter.Source.SELECTION,
+                    endpoint = ip, saveEndpoint = true,
+                    diagnostic = "Transport layer: Local is healthy — switched to Local ($ip:8082)"
+                ) { saveLastScannedIp(ip) }
             }
             TransportHealth.Path.BLUETOOTH -> {
                 if (!BleBridgeClient.isSharedClientConnected()) return
-                NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
-                commaFound = true
-                failures = 0
-                if (isGalaxyCloud) {
-                    isGalaxyCloud = false
-                    commaIp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                        .getString(KEY_IP, null)?.takeIf { !it.contains("galaxy.firestar.link") }
-                        ?: "127.0.0.1"
+                commitTransportSwitch(
+                    NavStateManager.TransportType.BLUETOOTH,
+                    TransportArbiter.Source.SELECTION,
+                    diagnostic = "Transport layer: Bluetooth is healthy — switched to Bluetooth"
+                ) {
+                    if (isGalaxyCloud) {
+                        isGalaxyCloud = false
+                        commaIp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                            .getString(KEY_IP, null)?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
+                            ?: "127.0.0.1"
+                    }
+                    lastLocalAccessLearnMs = 0L; lastHeartbeatLearnMs = 0L
                 }
-                lastLocalAccessLearnMs = 0L
-                notifyDiagnostic("Transport layer: Bluetooth is healthy — switched to Bluetooth")
             }
             TransportHealth.Path.CLOUD -> {
                 val cloudUrl = getGalaxyCloudBase()
-                commaIp = cloudUrl
-                isGalaxyCloud = true
-                saveIp(cloudUrl)
-                commaFound = true
-                failures = 0
-                NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
-                notifyDiagnostic("Transport layer: Galaxy Cloud is healthy — switched to Galaxy Cloud")
+                commitTransportSwitch(
+                    NavStateManager.TransportType.CLOUD,
+                    TransportArbiter.Source.SELECTION,
+                    endpoint = cloudUrl, saveEndpoint = true,
+                    diagnostic = "Transport layer: Galaxy Cloud is healthy — switched to Galaxy Cloud"
+                )
             }
         }
     }
@@ -454,6 +615,7 @@ class CommaClient(private val context: Context) {
                 latch.countDown()
                 continue
             }
+            lastBeatLaunchMs[path] = System.currentTimeMillis()
             Thread({
                 try {
                     beatPathOnce(path)
@@ -481,10 +643,10 @@ class CommaClient(private val context: Context) {
         }
         TransportHealth.Path.BLUETOOTH -> {
             // A Bluetooth send rides the bridge; its client base is
-            // the comma's local base (postJson picks the BLE channel
-            // from the heartbeat-identified transport).
+            // the comma's local base and the CHANNEL is carried
+            // explicitly in the RescueTarget (I-03).
             val savedLocal = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(KEY_IP, null)?.takeIf { !it.contains("galaxy.firestar.link") }
+                .getString(KEY_IP, null)?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
                 ?: "127.0.0.1"
             SgGalaxyClient.baseUrlFor(savedLocal)
         }
@@ -501,12 +663,16 @@ class CommaClient(private val context: Context) {
      * Null means no rescue exists; the caller keeps its -1 and the
      * send queues as before.
      */
-    fun nextHealthyEndpoint(failedBase: String): String? {
-        val failedPath = if (failedBase.contains("galaxy.firestar.link")) {
-            TransportHealth.Path.CLOUD
-        } else {
-            TransportHealth.Path.LOCAL
-        }
+    fun nextHealthyEndpoint(
+        failedBase: String,
+        failedChannel: SgGalaxyClient.Channel
+    ): RescueTarget? {
+        // I-03: the failed path comes from the channel the attempt
+        // actually used — a BLE send's base is a local URL and used
+        // to be misread as a Local failure.
+        val failedPath = RescueTarget.failedPath(
+            failedChannel, failedBase, NavStateManager.activeTransport
+        )
         var candidates = TransportHealth.healthyPaths(
             transportSnapshot(), System.currentTimeMillis()
         ).filter { it != failedPath }
@@ -518,11 +684,16 @@ class CommaClient(private val context: Context) {
         }
         for (path in candidates) {
             val endpoint = endpointForSendPath(path) ?: continue
-            if (endpoint == failedBase) continue
+            // Same base on a DIFFERENT channel is a real rescue
+            // (e.g. HTTP to the local base failed, BLE to the same
+            // base is a different path); same base + same channel
+            // is not.
+            val target = RescueTarget.forPath(path, endpoint)
+            if (endpoint == failedBase && target.channel == failedChannel) continue
             notifyDiagnostic(
-                "Transport layer: send never arrived — rescuing once via $path"
+                "Transport layer: send never arrived — rescuing once via $path (${target.channel})"
             )
-            return endpoint
+            return target
         }
         return null
     }
@@ -710,7 +881,7 @@ class CommaClient(private val context: Context) {
 
     fun setManualIp(ip: String) {
         val trimmed = ip.trim()
-        val clean = if (trimmed.contains("galaxy.firestar.link")) {
+        val clean = if (GalaxyCloudHost.isCloudEndpoint(trimmed)) {
             // Galaxy links are device-specific: the slug path routes to one
             // comma. Keep the FULL URL — collapsing to the bare host loses
             // the device and the generic host cannot log in to it.
@@ -720,22 +891,22 @@ class CommaClient(private val context: Context) {
             trimmed.removePrefix("http://").removePrefix("https://").removeSuffix("/").split(":")[0]
         }
         Log.i(TAG, "Manual endpoint set to: $clean")
-        setCloudPinnedByUser(clean.contains("galaxy.firestar.link"))
-        if (clean.contains("galaxy.firestar.link")) saveGalaxyCloudBase(clean)
+        setCloudPinnedByUser(GalaxyCloudHost.isCloudEndpoint(clean))
+        if (GalaxyCloudHost.isCloudEndpoint(clean)) saveGalaxyCloudBase(clean)
         if (clean.isNotEmpty()) {
             saveIp(clean)
-            if (clean.contains("galaxy.firestar.link")) {
+            if (GalaxyCloudHost.isCloudEndpoint(clean)) {
                 commaFound = true
-                NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
+                NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD, TransportArbiter.Source.MANUAL)
             } else {
-                NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
+                NavStateManager.setActiveTransport(NavStateManager.TransportType.IP, TransportArbiter.Source.MANUAL)
             }
         } else {
             commaIp = null
             setCloudPinnedByUser(false)
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit().remove(KEY_IP).apply()
-            NavStateManager.setActiveTransport(NavStateManager.TransportType.NONE)
+            NavStateManager.setActiveTransport(NavStateManager.TransportType.NONE, TransportArbiter.Source.MANUAL)
             triggerStartupConnectionSequence()
         }
         thread?.interrupt()
@@ -743,15 +914,15 @@ class CommaClient(private val context: Context) {
 
     fun saveIp(ip: String) {
         commaIp = ip
-        isGalaxyCloud = ip.contains("galaxy.firestar.link")
+        isGalaxyCloud = GalaxyCloudHost.isCloudEndpoint(ip)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putString(KEY_IP, ip).apply()
         NavStateManager.updateConnection(ip, true, isGalaxyCloud)
-        if (isGalaxyCloud) {
-            NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
-        } else {
-            NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
-        }
+        // I-09: persisting an endpoint is NOT a transport decision.
+        // saveIp used to flip activeTransport as a side effect (an
+        // unowned writer racing the AUTO systems); every caller that
+        // means to switch transport now says so explicitly through
+        // the arbiter with its source.
     }
 
     fun getSavedIp(): String? {
@@ -760,12 +931,12 @@ class CommaClient(private val context: Context) {
 
     fun getUserLocalIp(): String? {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_USER_LOCAL_IP, null)?.takeIf { !it.contains("galaxy.firestar.link") }
+            .getString(KEY_USER_LOCAL_IP, null)?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
     }
 
     fun saveUserLocalIp(ip: String?) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (ip.isNullOrBlank() || ip.contains("galaxy.firestar.link")) {
+        if (ip.isNullOrBlank() || GalaxyCloudHost.isCloudEndpoint(ip)) {
             prefs.edit().remove(KEY_USER_LOCAL_IP).apply()
         } else {
             prefs.edit().putString(KEY_USER_LOCAL_IP, ip.trim()).apply()
@@ -774,13 +945,13 @@ class CommaClient(private val context: Context) {
 
     fun getLastScannedIp(): String? {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        return prefs.getString(KEY_LAST_SCANNED_IP, null)?.takeIf { !it.contains("galaxy.firestar.link") }
-            ?: prefs.getString(KEY_IP, null)?.takeIf { !it.contains("galaxy.firestar.link") }
+        return prefs.getString(KEY_LAST_SCANNED_IP, null)?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
+            ?: prefs.getString(KEY_IP, null)?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
     }
 
     fun saveLastScannedIp(ip: String?) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (!ip.isNullOrBlank() && !ip.contains("galaxy.firestar.link")) {
+        if (!ip.isNullOrBlank() && !GalaxyCloudHost.isCloudEndpoint(ip)) {
             prefs.edit().putString(KEY_LAST_SCANNED_IP, ip.trim()).apply()
         }
     }
@@ -795,10 +966,12 @@ class CommaClient(private val context: Context) {
     fun getGalaxyCloudBase(): String {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val dedicated = prefs.getString(KEY_GALAXY_URL, null)
-        if (!dedicated.isNullOrBlank()) return forceHttpsCloud(dedicated)
+        if (!dedicated.isNullOrBlank() && GalaxyCloudHost.isCloudEndpoint(dedicated)) {
+            return forceHttpsCloud(dedicated)
+        }
         val saved = prefs.getString(KEY_IP, null)
-        if (saved != null && saved.contains("galaxy.firestar.link")) {
-            return forceHttpsCloud(saved)
+        if (GalaxyCloudHost.isCloudEndpoint(saved)) {
+            return forceHttpsCloud(saved!!)
         }
         return DEFAULT_GALAXY_URL
     }
@@ -851,7 +1024,7 @@ class CommaClient(private val context: Context) {
     fun configureGalaxyFromScan(callback: (Boolean, String) -> Unit) {
         Thread({
             val savedIp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(KEY_IP, null)?.takeIf { !it.contains("galaxy.firestar.link") }
+                .getString(KEY_IP, null)?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
             val found = scanner.discover(savedIp)
             val result: Pair<Boolean, String> = when {
                 found == null -> false to
@@ -921,14 +1094,15 @@ class CommaClient(private val context: Context) {
                 setCloudPinnedByUser(false)
                 isGalaxyCloud = false
                 commaIp = "127.0.0.1"
-                NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
+                NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH, TransportArbiter.Source.MANUAL)
                 if (BleBridgeClient.hasPairingKey(context)) {
                     BleBridgeClient.startIfPaired(context)
                     Thread {
                         try {
                             val ble = BleBridgeClient.getSharedClient(context)
                             ble.connect(timeoutMs = 10000)
-                            commaFound = ble.isConnected()
+                            // I-10: found only on device-state proof.
+                            commaFound = ble.isConnected() && bluetoothProven()
                         } catch (e: Exception) {
                             Log.w(TAG, "Bluetooth connect error: ${e.message}")
                             commaFound = false
@@ -952,7 +1126,7 @@ class CommaClient(private val context: Context) {
                     ?: GalaxyLinks.HOTSPOT_GATEWAY
                 commaIp = fallbackIp
                 saveIp(fallbackIp)
-                NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
+                NavStateManager.setActiveTransport(NavStateManager.TransportType.IP, TransportArbiter.Source.MANUAL)
                 triggerStartupConnectionSequence()
                 thread?.interrupt()
             }
@@ -963,7 +1137,7 @@ class CommaClient(private val context: Context) {
                 isGalaxyCloud = true
                 saveIp(cloudUrl)
                 setCloudPinnedByUser(true)
-                NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
+                NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD, TransportArbiter.Source.MANUAL)
                 thread?.interrupt()
             }
         }
@@ -1155,7 +1329,7 @@ class CommaClient(private val context: Context) {
     fun getEffectiveNavigationEndpoint(): String {
         val current = commaIp
         return if (!current.isNullOrEmpty()) {
-            if (current.contains("galaxy.firestar.link")) getGalaxyCloudBase() else current
+            if (GalaxyCloudHost.isCloudEndpoint(current)) getGalaxyCloudBase() else current
         } else {
             if (isGalaxyCloud) getGalaxyCloudBase() else GalaxyLinks.HOTSPOT_GATEWAY
         }
@@ -1174,50 +1348,43 @@ class CommaClient(private val context: Context) {
     fun triggerImmediateAutoFailover() {
         if (getConnectionMode() != MODE_AUTO) return
         if (!autoFailoverInFlight.compareAndSet(false, true)) return
-        Thread({
+        launchWorker("auto-failover-thread") {
             try {
                 // Priority 1: Check if Local is reachable
                 val quickLan = scanner.quickCheckLan()
                 if (quickLan != null) {
-                    commaIp = quickLan
-                    isGalaxyCloud = false
-                    saveIp(quickLan)
-                    saveLastScannedIp(quickLan)
-                    commaFound = true
-                    failures = 0
-                    NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
-                    notifyDiagnostic("Switched to Local comma ($quickLan:8082)")
+                    commitTransportSwitch(
+                        NavStateManager.TransportType.IP, TransportArbiter.Source.FAILOVER,
+                        endpoint = quickLan, saveEndpoint = true,
+                        diagnostic = "Switched to Local comma ($quickLan:8082)"
+                    ) { saveLastScannedIp(quickLan) }
                     thread?.interrupt()
-                    return@Thread
+                    return@launchWorker
                 }
 
-                // Priority 2: Check Bluetooth
-                if (BleBridgeClient.isSharedClientConnected()) {
+                // Priority 2: Check Bluetooth (device-state proven, I-10)
+                if (bluetoothProven()) {
                     val savedLocal = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                        .getString(KEY_IP, null)?.takeIf { !it.contains("galaxy.firestar.link") }
+                        .getString(KEY_IP, null)?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
                         ?: "127.0.0.1"
-                    commaIp = savedLocal
-                    isGalaxyCloud = false
-                    commaFound = true
-                    failures = 0
-                    NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
-                    notifyDiagnostic("Switched to Bluetooth")
+                    commitTransportSwitch(
+                        NavStateManager.TransportType.BLUETOOTH, TransportArbiter.Source.FAILOVER,
+                        endpoint = savedLocal, diagnostic = "Switched to Bluetooth"
+                    )
                     thread?.interrupt()
-                    return@Thread
+                    return@launchWorker
                 }
 
                 // Priority 3: Fallback to Galaxy Cloud
                 if (isCloudConfigured()) {
                     val cloudUrl = getGalaxyCloudBase()
-                    commaIp = cloudUrl
-                    isGalaxyCloud = true
-                    saveIp(cloudUrl)
-                    commaFound = true
-                    failures = 0
-                    NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
-                    notifyDiagnostic("Switched to Galaxy Cloud")
+                    commitTransportSwitch(
+                        NavStateManager.TransportType.CLOUD, TransportArbiter.Source.FAILOVER,
+                        endpoint = cloudUrl, saveEndpoint = true,
+                        diagnostic = "Switched to Galaxy Cloud"
+                    )
                     thread?.interrupt()
-                    return@Thread
+                    return@launchWorker
                 }
 
                 notifyDiagnostic("Auto failover: no configured fallback transport available")
@@ -1226,7 +1393,7 @@ class CommaClient(private val context: Context) {
             } finally {
                 autoFailoverInFlight.set(false)
             }
-        }, "auto-failover-thread").start()
+        }
     }
 
     /**
@@ -1275,15 +1442,15 @@ class CommaClient(private val context: Context) {
                                 Thread.sleep(300)
                                 val found = scanner.quickCheckLan()
                                 if (found != null && getConnectionMode() == MODE_AUTO) {
-                                    commaIp = found
-                                    isGalaxyCloud = false
-                                    saveIp(found)
-                                    saveLastScannedIp(found)
-                                    commaFound = true
-                                    failures = 0
-                                    NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
-                                    notifyDiagnostic("Network available — switched immediately to Local ($found:8082)")
-                                    thread?.interrupt()
+                                    if (commitTransportSwitch(
+                                            NavStateManager.TransportType.IP,
+                                            TransportArbiter.Source.PROMOTION,
+                                            endpoint = found, saveEndpoint = true,
+                                            diagnostic = "Network available — switched immediately to Local ($found:8082)"
+                                        ) { saveLastScannedIp(found) }
+                                    ) {
+                                        thread?.interrupt()
+                                    }
                                 }
                             } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
                         }, "network-available-check").start()
@@ -1321,20 +1488,20 @@ class CommaClient(private val context: Context) {
         val initialMode = getConnectionMode()
         NavStateManager.connectionMode = initialMode
         val saved = prefs.getString(KEY_IP, null)
-        val isCloud = saved != null && saved.contains("galaxy.firestar.link")
+        val isCloud = GalaxyCloudHost.isCloudEndpoint(saved)
         if (saved != null && (!isCloud || isCloudPinnedByUser())) {
             commaIp = saved
             isGalaxyCloud = isCloud
             NavStateManager.updateConnection(saved, false, isGalaxyCloud)
             when (initialMode) {
-                MODE_BLUETOOTH -> NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
-                MODE_LOCAL -> NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
-                MODE_CLOUD -> NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
+                MODE_BLUETOOTH -> NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH, TransportArbiter.Source.STARTUP)
+                MODE_LOCAL -> NavStateManager.setActiveTransport(NavStateManager.TransportType.IP, TransportArbiter.Source.STARTUP)
+                MODE_CLOUD -> NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD, TransportArbiter.Source.STARTUP)
                 else -> {
                     if (isGalaxyCloud) {
-                        NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
+                        NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD, TransportArbiter.Source.STARTUP)
                     } else {
-                        NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
+                        NavStateManager.setActiveTransport(NavStateManager.TransportType.IP, TransportArbiter.Source.STARTUP)
                     }
                 }
             }
@@ -1386,29 +1553,26 @@ class CommaClient(private val context: Context) {
             }
         }
         BleBridgeClient.onConnectionStateChanged = { isConnected ->
-            // The bridge's own state is the Bluetooth path's beat
-            // signal between explicit beats: a connect means the
-            // comma's bridge answered; a drop means it stopped.
-            recordTransportBeat(TransportHealth.Path.BLUETOOTH, isConnected)
+            // I-10: a GATT connect alone does NOT mark Bluetooth
+            // healthy — only a device-state success does. A drop is
+            // a failed beat; a connect triggers one explicit beat
+            // (GET /api/device/state over the bridge) and health
+            // follows its outcome.
+            if (isConnected) {
+                launchTransportBeat(TransportHealth.Path.BLUETOOTH)
+            } else {
+                recordTransportBeat(TransportHealth.Path.BLUETOOTH, false)
+            }
             if (getConnectionMode() == MODE_AUTO) {
                 if (isConnected) {
-                    val curTransport = NavStateManager.activeTransport
-                    if (curTransport == NavStateManager.TransportType.CLOUD ||
-                        (curTransport == NavStateManager.TransportType.IP && (!commaFound || failures > 0))
-                    ) {
-                        NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
-                        commaFound = true
-                        failures = 0
-                        if (isGalaxyCloud) {
-                            isGalaxyCloud = false
-                            commaIp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                                .getString(KEY_IP, null)?.takeIf { !it.contains("galaxy.firestar.link") }
-                                ?: "127.0.0.1"
-                        }
-                        lastLocalAccessLearnMs = 0L
-                        notifyDiagnostic("Bluetooth connected — switched immediately to Bluetooth")
-                        thread?.interrupt()
-                    }
+                    // I-09/I-10: no immediate switch on GATT connect.
+                    // The beat above proves device-state; then
+                    // applyTransportSelection promotes over Cloud and
+                    // syncTransportForMode fails over from a failing
+                    // Local — both through the arbiter, both proven.
+                    notifyDiagnostic("Bluetooth connected — verifying device state")
+                    // Poll wake happens on beat completion (see
+                    // launchTransportBeat), not at launch.
                 } else {
                     if (NavStateManager.activeTransport == NavStateManager.TransportType.BLUETOOTH) {
                         notifyDiagnostic("Bluetooth disconnected — triggering immediate failover")
@@ -1428,7 +1592,9 @@ class CommaClient(private val context: Context) {
         // sends that never arrived retry once on the next healthy
         // transport; CommaClient answers where (see
         // nextHealthyEndpoint). Cleared in stop().
-        NavigationManager.sendRescueProvider = { failedBase -> nextHealthyEndpoint(failedBase) }
+        NavigationManager.sendRescueProvider = { failedBase, failedChannel ->
+            nextHealthyEndpoint(failedBase, failedChannel)
+        }
         triggerStartupConnectionSequence()
     }
 
@@ -1457,6 +1623,7 @@ class CommaClient(private val context: Context) {
         // iteration harmless; interrupt and let it exit itself.
         thread?.interrupt()
         thread = null
+        for (w in workers) w.interrupt()
         packetListeners.clear()
     }
 
@@ -1506,7 +1673,7 @@ class CommaClient(private val context: Context) {
             Log.d(TAG, "Startup connection sequence already running")
             return
         }
-        Thread({
+        launchWorker("comma-connect-sequence") {
             try {
                 runStartupConnectionSequence(preferLan, quickDiscovery)
             } catch (e: Exception) {
@@ -1514,7 +1681,7 @@ class CommaClient(private val context: Context) {
             } finally {
                 isConnecting.set(false)
             }
-        }, "comma-connect-sequence").start()
+        }
     }
 
     private fun runStartupConnectionSequence(
@@ -1547,7 +1714,7 @@ class CommaClient(private val context: Context) {
             commaIp = cloudUrl
             isGalaxyCloud = true
             saveIp(cloudUrl)
-            NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
+            NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD, TransportArbiter.Source.STARTUP)
             commaFound = true
             return
         }
@@ -1561,7 +1728,7 @@ class CommaClient(private val context: Context) {
                 return
             }
             notifyDiagnostic("Bluetooth mode selected — connecting BLE...")
-            NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
+            NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH, TransportArbiter.Source.STARTUP)
             val hasKey = BleBridgeClient.hasPairingKey(context)
             val missingPermissions = BleBridgeClient.missingPermissions(context)
             val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager
@@ -1570,7 +1737,7 @@ class CommaClient(private val context: Context) {
                 try {
                     val ble = BleBridgeClient.getSharedClient(context)
                     ble.connect(timeoutMs = 10000)
-                    if (ble.isConnected()) {
+                    if (ble.isConnected() && bluetoothProven()) {
                         BleBridgeClient.startIfPaired(context)
                         commaFound = true
                         commaIp = "127.0.0.1"
@@ -1599,7 +1766,7 @@ class CommaClient(private val context: Context) {
         if (mode == MODE_LOCAL) {
             BleBridgeClient.stopMaintainer()
             notifyDiagnostic("Local mode selected — scanning network for Comma...")
-            NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
+            NavStateManager.setActiveTransport(NavStateManager.TransportType.IP, TransportArbiter.Source.STARTUP)
             val userProvided = getUserLocalIp()
             val lastScanned = getLastScannedIp()
             val fallbackIp = userProvided ?: lastScanned ?: GalaxyLinks.HOTSPOT_GATEWAY
@@ -1681,7 +1848,7 @@ class CommaClient(private val context: Context) {
             isGalaxyCloud = true
             saveIp(cloudUrl)
             commaFound = true
-            NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
+            NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD, TransportArbiter.Source.STARTUP)
             notifyDiagnostic(
                 when {
                     searching -> "Using Galaxy Cloud while Bluetooth is searched — Bluetooth takes over when it connects"
@@ -1700,10 +1867,10 @@ class CommaClient(private val context: Context) {
             try {
                 val ble = BleBridgeClient.getSharedClient(context)
                 ble.connect(timeoutMs = 10000)
-                if (ble.isConnected()) {
+                if (ble.isConnected() && bluetoothProven()) {
                     bluetoothConnected = true
                     BleBridgeClient.startIfPaired(context)
-                    NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
+                    NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH, TransportArbiter.Source.STARTUP)
                     notifyDiagnostic("Connected via Bluetooth")
                 }
             } catch (e: Exception) {
@@ -1721,13 +1888,13 @@ class CommaClient(private val context: Context) {
 
         if (bluetoothConnected) {
             val savedLocal = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(KEY_IP, null)?.takeIf { !it.contains("galaxy.firestar.link") }
+                .getString(KEY_IP, null)?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
                 ?: "127.0.0.1"
             commaIp = savedLocal
             isGalaxyCloud = false
             commaFound = true
             NavStateManager.updateConnection(savedLocal, true, false)
-            NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
+            NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH, TransportArbiter.Source.STARTUP)
             return
         }
 
@@ -1823,7 +1990,7 @@ class CommaClient(private val context: Context) {
                 saveLastScannedIp(ip)
                 commaFound = true
                 failures = 0
-                NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
+                NavStateManager.setActiveTransport(NavStateManager.TransportType.IP, TransportArbiter.Source.STARTUP)
                 notifyDiagnostic("Transport layer: parallel beats — Local is healthy ($ip:8082)")
                 if (BleBridgeClient.hasPairingKey(context)) {
                     BleBridgeClient.startIfPaired(context)
@@ -1832,14 +1999,14 @@ class CommaClient(private val context: Context) {
             }
             TransportHealth.Path.BLUETOOTH -> {
                 val savedLocal = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                    .getString(KEY_IP, null)?.takeIf { !it.contains("galaxy.firestar.link") }
+                    .getString(KEY_IP, null)?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
                     ?: "127.0.0.1"
                 commaIp = savedLocal
                 isGalaxyCloud = false
                 commaFound = true
                 failures = 0
                 NavStateManager.updateConnection(savedLocal, true, false)
-                NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
+                NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH, TransportArbiter.Source.STARTUP)
                 notifyDiagnostic("Transport layer: parallel beats — Bluetooth is healthy")
                 true
             }
@@ -1850,7 +2017,7 @@ class CommaClient(private val context: Context) {
                 saveIp(cloudUrl)
                 commaFound = true
                 failures = 0
-                NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
+                NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD, TransportArbiter.Source.STARTUP)
                 notifyDiagnostic("Transport layer: parallel beats — Galaxy Cloud is healthy")
                 true
             }
@@ -1870,7 +2037,7 @@ class CommaClient(private val context: Context) {
     ): Boolean {
         notifyDiagnostic("Searching local network & hotspot for port 8082...")
         val savedIp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_IP, null)?.takeIf { !it.contains("galaxy.firestar.link") }
+            .getString(KEY_IP, null)?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
         val foundLocal = if (quickOnly) {
             scanner.quickCheckLan()
         } else {
@@ -1883,13 +2050,11 @@ class CommaClient(private val context: Context) {
                 if (!cloudUrl.isNullOrBlank()) saveGalaxyCloudBase(cloudUrl)
             } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
         }.start()
-        commaIp = foundLocal
-        isGalaxyCloud = false
-        saveIp(foundLocal)
-        saveLastScannedIp(foundLocal)
-        commaFound = true
-        failures = 0
-        NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
+        commitTransportSwitch(
+            NavStateManager.TransportType.IP,
+            TransportArbiter.Source.PROMOTION,
+            endpoint = foundLocal, saveEndpoint = true
+        ) { saveLastScannedIp(foundLocal) }
         // If Bluetooth key is ready, start maintainer so Bluetooth is standby
         if (BleBridgeClient.hasPairingKey(context) && isBtEnabled && missingPermissions.isEmpty()) {
             BleBridgeClient.startIfPaired(context)
@@ -1998,7 +2163,7 @@ class CommaClient(private val context: Context) {
         ) return
         if (!bleFailoverInFlight.compareAndSet(false, true)) return
         lastBleFailoverAttemptMs = now
-        Thread({
+        launchWorker("comma-ble-failover") {
             try {
                 // 1. Direct probes — no scanning. The learned address
                 // comes first: the comma reported it about itself, so
@@ -2021,25 +2186,22 @@ class CommaClient(private val context: Context) {
                     if (ip == null) ip = scanner.discover(null)
                 }
                 if (ip != null) {
-                    commaIp = ip
-                    isGalaxyCloud = false
-                    saveIp(ip)
-                    saveLastScannedIp(ip)
-                    commaFound = true
-                    NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
-                    notifyDiagnostic(
-                        if (fromLearned) "Bluetooth offline — switched to LAN $ip (learned over Bluetooth)"
-                        else "Bluetooth offline — switched to LAN $ip"
-                    )
+                    commitTransportSwitch(
+                        NavStateManager.TransportType.IP, TransportArbiter.Source.FAILOVER,
+                        endpoint = ip, saveEndpoint = true,
+                        diagnostic = if (fromLearned) {
+                            "Bluetooth offline — switched to LAN $ip (learned over Bluetooth)"
+                        } else {
+                            "Bluetooth offline — switched to LAN $ip"
+                        }
+                    ) { saveLastScannedIp(ip) }
                 } else if (isCloudConfigured()) {
                     val cloudUrl = getGalaxyCloudBase()
-                    commaIp = cloudUrl
-                    isGalaxyCloud = true
-                    saveIp(cloudUrl)
-                    commaFound = true
-                    failures = 0
-                    NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
-                    notifyDiagnostic("Bluetooth offline and no LAN comma — switched to Galaxy Cloud")
+                    commitTransportSwitch(
+                        NavStateManager.TransportType.CLOUD, TransportArbiter.Source.FAILOVER,
+                        endpoint = cloudUrl, saveEndpoint = true,
+                        diagnostic = "Bluetooth offline and no LAN comma — switched to Galaxy Cloud"
+                    )
                     thread?.interrupt()
                 } else {
                     notifyDiagnostic("Bluetooth offline — no LAN comma found")
@@ -2049,7 +2211,7 @@ class CommaClient(private val context: Context) {
             } finally {
                 bleFailoverInFlight.set(false)
             }
-        }, "comma-ble-failover").start()
+        }
     }
 
     /**
@@ -2075,8 +2237,9 @@ class CommaClient(private val context: Context) {
         if (!isCloudConfigured()) return null
         val token = GalaxyCloudSession.currentToken()?.takeIf { it.isNotEmpty() } ?: return null
         val base = getGalaxyCloudBase().trimEnd('/')
+        var conn: HttpURLConnection? = null
         val body = try {
-            val conn = (URL("$base/api/local-access").openConnection() as HttpURLConnection).apply {
+            conn = (URL("$base/api/local-access").openConnection() as HttpURLConnection).apply {
                 connectTimeout = 4000
                 readTimeout = 4000
                 instanceFollowRedirects = false
@@ -2087,12 +2250,21 @@ class CommaClient(private val context: Context) {
                 Log.d(TAG, "local-access over Cloud returned HTTP ${conn.responseCode}")
                 return null
             }
-            conn.inputStream.bufferedReader().use { it.readText() }
+            BoundedIo.readText(conn.inputStream)
         } catch (e: Exception) {
             Log.d(TAG, "local-access over Cloud failed: ${e.message}")
             return null
+        } finally {
+            conn?.disconnect()
         }
-        return BleFailover.parseLocalAccessIps(JSONObject(body))
+        // A 200 captive-portal/HTML page must not throw JSONException
+        // out of the beat/failover callers.
+        return try {
+            BleFailover.parseLocalAccessIps(JSONObject(body))
+        } catch (e: Exception) {
+            Log.d(TAG, "local-access over Cloud was not JSON: ${e.message}")
+            null
+        }
     }
 
     private fun probeCloudReportedAddresses(): String? {
@@ -2336,9 +2508,23 @@ class CommaClient(private val context: Context) {
      * heartbeat-only, so no learn runs. Learning never moves the
      * live transport or endpoint; only the existing rank logic does.
      */
+    private val transportSwitchLock = Any()
+    @Volatile
+    private var lastHeartbeatLearnMs = 0L
+
     private fun maybeLearnLocalIpOnHeartbeat() {
         if (NavStateManager.softwareUpdatePending) return
-        when (NavStateManager.activeTransport) {
+        // I-10: the local-access learn duplicated the Cloud beat /
+        // BLE learn probe on every poll cycle; space it (a DHCP move
+        // is still picked up within seconds, and the transport
+        // beats keep health current in between).
+        val transport = NavStateManager.activeTransport
+        if (transport != NavStateManager.TransportType.BLUETOOTH &&
+            transport != NavStateManager.TransportType.CLOUD) return
+        val now = System.currentTimeMillis()
+        if (now - lastHeartbeatLearnMs < 15_000L) return
+        lastHeartbeatLearnMs = now
+        when (transport) {
             NavStateManager.TransportType.BLUETOOTH -> learnLocalAccessOverBleNow()
             NavStateManager.TransportType.CLOUD -> learnLocalAccessOverCloudNow()
             else -> Unit
@@ -2391,9 +2577,26 @@ class CommaClient(private val context: Context) {
                 )
                 val endpoint = getEffectiveNavigationEndpoint()
                 val baseUrl = SgGalaxyClient.baseUrlFor(endpoint)
+                val coordsDest = if (queued.kind == DestinationQueue.Kind.COORDS) {
+                    queued.coordsDestination()
+                } else {
+                    null
+                }
+                if (queued.kind == DestinationQueue.Kind.COORDS && coordsDest == null) {
+                    // Malformed queued entry: drop it instead of
+                    // NPE-crashing the flush every retry interval.
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "dropping malformed queued destination '${queued.name}' (no coordinates)"
+                    )
+                    DestinationQueue.clear(context)
+                    NavStateManager.queuedDestination = null
+                    NavStateManager.notifyChanged()
+                    return@Thread
+                }
                 val ok = when (queued.kind) {
                     DestinationQueue.Kind.COORDS -> NavigationManager().sendToCommaSg(
-                        baseUrl, queued.coordsDestination()!!, NavStateManager.sgRevision
+                        baseUrl, coordsDest!!, NavStateManager.sgRevision
                     )
                     DestinationQueue.Kind.COMMA_PLACE -> flushQueuedCommaPlace(baseUrl, queued)
                 }
@@ -2702,18 +2905,18 @@ class CommaClient(private val context: Context) {
         if (curLoopMode == MODE_BLUETOOTH) {
             if (BleBridgeClient.isSharedClientConnected()) {
                 if (NavStateManager.activeTransport != NavStateManager.TransportType.BLUETOOTH) {
-                    NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
+                    NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH, TransportArbiter.Source.MODE_PIN)
                     commaFound = true
                     if (isGalaxyCloud) {
                         isGalaxyCloud = false
                         commaIp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                            .getString(KEY_IP, null)?.takeIf { !it.contains("galaxy.firestar.link") }
+                            .getString(KEY_IP, null)?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
                             ?: "127.0.0.1"
                     }
                     // Fresh Bluetooth transport: learn the comma's
                     // LAN address right away instead of waiting out
                     // the periodic learn interval.
-                    lastLocalAccessLearnMs = 0L
+                    lastLocalAccessLearnMs = 0L; lastHeartbeatLearnMs = 0L
                 }
                 // While Bluetooth is healthy, keep the learned LAN
                 // address fresh (flip pass + at most once a minute)
@@ -2729,78 +2932,67 @@ class CommaClient(private val context: Context) {
                 // Local is Priority 1; stay on IP transport when working.
                 // If Local is unreachable/failing, switch immediately to next available transport:
                 if (!commaFound || failures > 0) {
-                    if (bleConnected) {
-                        NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
-                        commaFound = true
-                        failures = 0
-                        commaIp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                            .getString(KEY_IP, null)?.takeIf { !it.contains("galaxy.firestar.link") }
+                    // Non-blocking proof: this is the poll thread; a
+                    // synchronous BLE beat can park behind the bridge
+                    // mutex for a whole maintainer connect.
+                    if (bluetoothProvenNonBlocking()) {
+                        val savedLocal = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                            .getString(KEY_IP, null)?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
                             ?: "127.0.0.1"
-                        isGalaxyCloud = false
-                        lastLocalAccessLearnMs = 0L
-                        notifyDiagnostic("Local unreachable — switched immediately to Bluetooth")
+                        commitTransportSwitch(
+                            NavStateManager.TransportType.BLUETOOTH, TransportArbiter.Source.FAILOVER,
+                            endpoint = savedLocal,
+                            diagnostic = "Local unreachable — switched immediately to Bluetooth"
+                        ) { lastLocalAccessLearnMs = 0L; lastHeartbeatLearnMs = 0L }
                     } else if (failures >= 2 && isCloudConfigured()) {
                         val cloudUrl = getGalaxyCloudBase()
-                        commaIp = cloudUrl
-                        isGalaxyCloud = true
-                        saveIp(cloudUrl)
-                        commaFound = true
-                        failures = 0
-                        NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
-                        notifyDiagnostic("Local unreachable and Bluetooth not connected — switched immediately to Galaxy Cloud")
+                        commitTransportSwitch(
+                            NavStateManager.TransportType.CLOUD, TransportArbiter.Source.FAILOVER,
+                            endpoint = cloudUrl, saveEndpoint = true,
+                            diagnostic = "Local unreachable and Bluetooth not connected — switched immediately to Galaxy Cloud"
+                        )
                     }
                 }
             } else if (curTransport == NavStateManager.TransportType.BLUETOOTH) {
                 if (bleConnected) {
                     maybeLearnLocalAccessOverBle()
                 } else {
-                    // Bluetooth dropped: check LAN or Cloud immediately
-                    val quickLan = scanner.quickCheckLan()
-                    if (quickLan != null) {
-                        commaIp = quickLan
-                        isGalaxyCloud = false
-                        saveIp(quickLan)
-                        saveLastScannedIp(quickLan)
-                        commaFound = true
-                        failures = 0
-                        NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
-                        notifyDiagnostic("Bluetooth dropped — switched immediately to Local ($quickLan:8082)")
-                    } else if (isCloudConfigured()) {
-                        val cloudUrl = getGalaxyCloudBase()
-                        commaIp = cloudUrl
-                        isGalaxyCloud = true
-                        saveIp(cloudUrl)
-                        commaFound = true
-                        failures = 0
-                        NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
-                        notifyDiagnostic("Bluetooth dropped — switched immediately to Galaxy Cloud")
-                    } else {
-                        maybeBleFailoverToLan()
-                    }
+                    // Bluetooth dropped: background failover only —
+                    // learned LAN address first, then quick check,
+                    // scan, then Cloud (maybeBleFailoverToLan). The
+                    // old synchronous quickCheckLan on the poll thread
+                    // stalled telemetry and its immediate Cloud switch
+                    // made the learned-address path dead code whenever
+                    // Cloud was configured.
+                    maybeBleFailoverToLan()
                 }
             } else {
-                // Currently on Cloud or unassigned: promote to Bluetooth (Priority 2 over 3) if connected
-                if (bleConnected) {
-                    NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
-                    commaFound = true
-                    failures = 0
-                    if (isGalaxyCloud) {
-                        isGalaxyCloud = false
-                        commaIp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                            .getString(KEY_IP, null)?.takeIf { !it.contains("galaxy.firestar.link") }
-                            ?: "127.0.0.1"
+                // Currently on Cloud or unassigned: promote to Bluetooth
+                // (Priority 2 over 3) once device-state proven (I-10).
+                // Poll thread: table-only proof, beat runs in background.
+                if (bluetoothProvenNonBlocking()) {
+                    commitTransportSwitch(
+                        NavStateManager.TransportType.BLUETOOTH,
+                        TransportArbiter.Source.PROMOTION,
+                        diagnostic = "Bluetooth connected — switched to Bluetooth"
+                    ) {
+                        if (isGalaxyCloud) {
+                            isGalaxyCloud = false
+                            commaIp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                                .getString(KEY_IP, null)?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
+                                ?: "127.0.0.1"
+                        }
+                        lastLocalAccessLearnMs = 0L; lastHeartbeatLearnMs = 0L
                     }
-                    lastLocalAccessLearnMs = 0L
-                    notifyDiagnostic("Bluetooth connected — switched to Bluetooth")
                 }
             }
         } else if (curLoopMode == MODE_LOCAL) {
             if (NavStateManager.activeTransport != NavStateManager.TransportType.IP) {
-                NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
+                NavStateManager.setActiveTransport(NavStateManager.TransportType.IP, TransportArbiter.Source.MODE_PIN)
             }
         } else if (curLoopMode == MODE_CLOUD) {
             if (NavStateManager.activeTransport != NavStateManager.TransportType.CLOUD) {
-                NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
+                NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD, TransportArbiter.Source.MODE_PIN)
             }
         }
         return curLoopMode
@@ -2815,8 +3007,7 @@ class CommaClient(private val context: Context) {
      * [TransportReadiness.shouldProbeLocal] — every cycle while a
      * lower-priority transport serves, single-flight so an
      * unanswered probe self-throttles. While Local itself serves,
-     * the heartbeat keeps [localAvailable] true (see
-     * fetchSgTelemetry).
+     * the heartbeat records the serving path (see fetchSgTelemetry).
      */
     private fun trackLocalAvailability(curLoopMode: String) {
         if (!TransportReadiness.shouldProbeLocal(
@@ -2826,16 +3017,18 @@ class CommaClient(private val context: Context) {
                 localProbeInFlight.get()
             )
         ) return
+        // I-10: spaced like the other non-serving beats instead of
+        // probing the LAN on every poll cycle.
+        val now = System.currentTimeMillis()
+        if (now - (lastBeatLaunchMs[TransportHealth.Path.LOCAL] ?: 0L) <
+            TransportHealth.beatIntervalMs(TransportHealth.Path.LOCAL)
+        ) return
         if (!localProbeInFlight.compareAndSet(false, true)) return
-        Thread({
+        lastBeatLaunchMs[TransportHealth.Path.LOCAL] = now
+        launchWorker("comma-local-probe") {
             try {
                 val found = scanner.quickCheckLan()
-                if (found != null) {
-                    lastProbedLocalIp = found
-                    localAvailable = true
-                } else {
-                    localAvailable = false
-                }
+                if (found != null) lastProbedLocalIp = found
                 // Transport table: the probe is the Local path's
                 // heartbeat while another transport serves.
                 recordTransportBeat(TransportHealth.Path.LOCAL, found != null, found)
@@ -2844,37 +3037,6 @@ class CommaClient(private val context: Context) {
             } finally {
                 localProbeInFlight.set(false)
             }
-        }, "comma-local-probe").apply { isDaemon = true }.start()
-    }
-
-    /**
-     * AUTO's per-heartbeat choice (Param, 2026-11-12: "Auto choose
-     * every second while heartbeat"): from the tracked
-     * availability of all three transports, serve on the
-     * highest-priority one ([TransportReadiness.autoChoice]).
-     * Upward moves apply immediately; downward moves stay with the
-     * existing failure-driven paths. Bluetooth promotion already
-     * happens in the transport sync; the choice adds the Local
-     * promotion the sync never had.
-     */
-    private fun applyAutoChoice() {
-        if (getConnectionMode() != MODE_AUTO) return
-        val choice = TransportReadiness.autoChoice(
-            localAvailable,
-            BleBridgeClient.isSharedClientConnected(),
-            isCloudConfigured()
-        )
-        if (!TransportReadiness.outranks(choice, NavStateManager.activeTransport)) return
-        if (choice == NavStateManager.TransportType.IP) {
-            val ip = lastProbedLocalIp ?: return
-            commaIp = ip
-            isGalaxyCloud = false
-            saveIp(ip)
-            saveLastScannedIp(ip)
-            commaFound = true
-            failures = 0
-            NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
-            notifyDiagnostic("Local is available — switched to Local (Local has priority)")
         }
     }
 
@@ -2889,7 +3051,10 @@ class CommaClient(private val context: Context) {
 
             val curLoopMode = syncTransportForMode()
             trackLocalAvailability(curLoopMode)
-            applyAutoChoice()
+            // Local promotion is owned by applyTransportSelection
+            // below (health table; trackLocalAvailability records
+            // the Local beat into it) — the old tracked-availability
+            // applyAutoChoice duplicated that one move.
             // Transport layer (Param, 2026-11-29): beat the
             // non-serving paths in parallel and let the health
             // table's priority selection promote among the healthy.
@@ -2904,10 +3069,10 @@ class CommaClient(private val context: Context) {
                     continue
                 }
                 val saved = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_IP, null)
-                if (saved != null && saved.contains("galaxy.firestar.link") && isCloudPinnedByUser()) {
+                if (GalaxyCloudHost.isCloudEndpoint(saved) && isCloudPinnedByUser()) {
                     commaIp = saved
                     isGalaxyCloud = true
-                    NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
+                    NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD, TransportArbiter.Source.STARTUP)
                 } else {
                     triggerStartupConnectionSequence()
                     dispatchPowerFallback()
@@ -2915,7 +3080,7 @@ class CommaClient(private val context: Context) {
                     continue
                 }
             } else {
-                isGalaxyCloud = commaIp?.contains("galaxy.firestar.link") == true
+                isGalaxyCloud = GalaxyCloudHost.isCloudEndpoint(commaIp)
             }
 
             val endpoint = commaIp ?: continue
@@ -2980,7 +3145,7 @@ class CommaClient(private val context: Context) {
                     recordTransportBeat(
                         path, ok = true,
                         reachedIp = if (path == TransportHealth.Path.LOCAL) {
-                            endpoint.takeIf { !it.contains("galaxy.firestar.link") }
+                            endpoint.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
                         } else {
                             null
                         }
@@ -3059,11 +3224,12 @@ class CommaClient(private val context: Context) {
                 }
 
                 // If on Galaxy Cloud or on Bluetooth in AUTO mode, check for local Wi-Fi comma (Priority 1)
-                val checkLan = if (curLoopMode == MODE_AUTO) {
-                    NavStateManager.activeTransport == NavStateManager.TransportType.BLUETOOTH || isGalaxyCloud
-                } else {
+                // I-10: in AUTO the Local probe already runs in
+                // trackLocalAvailability + applyTransportSelection;
+                // this quick-check only remains for pinned-Cloud
+                // sessions, so the LAN is not probed twice per cycle.
+                val checkLan = curLoopMode != MODE_AUTO &&
                     isGalaxyCloud && !isCloudPinnedByUser()
-                }
                 if (checkLan) {
                     lanCooldown++
                     if (lanCooldown >= 3) {
@@ -3071,14 +3237,12 @@ class CommaClient(private val context: Context) {
                         if (lanQuickCheckInFlight.compareAndSet(false, true)) Thread({
                             val lanCandidate = try { scanner.quickCheckLan() } finally { lanQuickCheckInFlight.set(false) }
                             if (lanCandidate != null) {
-                                commaIp = lanCandidate
-                                isGalaxyCloud = false
-                                saveIp(lanCandidate)
-                                saveLastScannedIp(lanCandidate)
-                                commaFound = true
-                                failures = 0
-                                NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
-                                notifyDiagnostic("Local comma appeared! Switched to $lanCandidate:8082")
+                                commitTransportSwitch(
+                                    NavStateManager.TransportType.IP,
+                                    TransportArbiter.Source.PROMOTION,
+                                    endpoint = lanCandidate, saveEndpoint = true,
+                                    diagnostic = "Local comma appeared! Switched to $lanCandidate:8082"
+                                ) { saveLastScannedIp(lanCandidate) }
                             }
                         }, "comma-lan-quick-check").start()
                     }
@@ -3112,12 +3276,12 @@ class CommaClient(private val context: Context) {
                 dispatchPowerFallback()
 
                 if (curLoopMode == MODE_AUTO) {
-                    if (NavStateManager.activeTransport == NavStateManager.TransportType.IP && BleBridgeClient.isSharedClientConnected()) {
-                        NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
+                    if (NavStateManager.activeTransport == NavStateManager.TransportType.IP && bluetoothProven()) {
+                        NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH, TransportArbiter.Source.FAILOVER)
                         commaFound = true
                         failures = 0
                         commaIp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                            .getString(KEY_IP, null)?.takeIf { !it.contains("galaxy.firestar.link") }
+                            .getString(KEY_IP, null)?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
                             ?: "127.0.0.1"
                         isGalaxyCloud = false
                         notifyDiagnostic("Local fetch failed — switched immediately to Bluetooth")
@@ -3153,7 +3317,7 @@ class CommaClient(private val context: Context) {
     }
 
     private fun sgClientFor(endpoint: String): SgGalaxyClient {
-        val base = if (endpoint.contains("galaxy.firestar.link")) {
+        val base = if (GalaxyCloudHost.isCloudEndpoint(endpoint)) {
             getGalaxyCloudBase()
         } else {
             "http://$endpoint:${NetworkScanner.PORT}"
@@ -3383,12 +3547,11 @@ class CommaClient(private val context: Context) {
                 client.lastHeartbeatTransport, NavStateManager.activeTransport
             )
             if (identifiedTransport != NavStateManager.activeTransport) {
-                NavStateManager.setActiveTransport(identifiedTransport)
+                NavStateManager.setActiveTransport(identifiedTransport, TransportArbiter.Source.HEARTBEAT)
             }
             if (identifiedTransport == NavStateManager.TransportType.IP) {
                 // Local is serving: its tracked availability is
                 // proven by the heartbeat itself.
-                localAvailable = true
                 commaIp?.let { lastProbedLocalIp = it }
             }
             val state = deviceState?.optString("state", "")?.ifEmpty { null }
@@ -4298,7 +4461,6 @@ class CommaClient(private val context: Context) {
 
     private val routeLimitsInFlight = AtomicBoolean(false)
     private val localProbeInFlight = AtomicBoolean(false)
-    @Volatile private var localAvailable = false
     @Volatile private var lastProbedLocalIp: String? = null
 
     /** Pause before re-attempting a failed feature fetch. */
@@ -4429,7 +4591,7 @@ class CommaClient(private val context: Context) {
                 if (resp.status == 200) {
                     // Direct heartbeat served over BLE: this identifies
                     // the app transport (Param, 2026-11-04).
-                    NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
+                    NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH, TransportArbiter.Source.HEARTBEAT)
                     val body = resp.bodyText()
                     val json = JSONObject(body)
                     val state = json.optString("state", "").ifEmpty { null }
@@ -4458,8 +4620,8 @@ class CommaClient(private val context: Context) {
             if (conn.responseCode == 200) {
                 // Direct heartbeat served over LAN: this identifies
                 // the app transport (Param, 2026-11-04).
-                NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                NavStateManager.setActiveTransport(NavStateManager.TransportType.IP, TransportArbiter.Source.HEARTBEAT)
+                val body = BoundedIo.readText(conn.inputStream)
                 val json = JSONObject(body)
                 val state = json.optString("state", "").ifEmpty { null }
                 val volt = json.optDouble("batteryVoltage", json.optDouble("voltage", Double.NaN))
@@ -4541,7 +4703,7 @@ class CommaClient(private val context: Context) {
                 return null
             }
             if (conn.responseCode != 200) return null
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val body = BoundedIo.readText(conn.inputStream)
 
             val pkt = TelemetryPacket.fromParams(body, gpsSpeedMs)
             val newMbToken = pkt?.mapboxToken
@@ -4569,7 +4731,7 @@ class CommaClient(private val context: Context) {
                             timeoutMs = 4000
                         )
                         if (resp.status == 200) {
-                            NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
+                            NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH, TransportArbiter.Source.HEARTBEAT)
                             val body = resp.bodyText()
                             return TelemetryPacket.fromParams(body, gpsSpeedMs)
                         }

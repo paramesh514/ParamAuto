@@ -167,11 +167,17 @@ object GalaxyBle {
         private val data = java.io.ByteArrayOutputStream()
         private var sequence = 0
         private var expectedLength: Int? = null
+        // First 4 payload bytes (length prefix), captured as they
+        // arrive so append() never copies the whole buffer just to
+        // learn the expected length (was O(N^2) per frame).
+        private val header = ByteArray(4)
+        private var headerLen = 0
 
         fun reset() {
             data.reset()
             sequence = 0
             expectedLength = null
+            headerLen = 0
         }
 
         fun append(packet: ByteArray): ByteArray? {
@@ -187,17 +193,21 @@ object GalaxyBle {
             require(data.size() + packet.size - 5 <= MAX_FRAME + 4) {
                 "Frame exceeds $MAX_FRAME-byte cap"
             }
+            if (headerLen < 4) {
+                val take = minOf(4 - headerLen, packet.size - 5)
+                System.arraycopy(packet, 5, header, headerLen, take)
+                headerLen += take
+                if (headerLen == 4 && expectedLength == null) {
+                    expectedLength = ByteBuffer.wrap(header, 0, 4).int
+                    require(expectedLength!! in 28..MAX_FRAME)
+                }
+            }
             data.write(packet, 5, packet.size - 5)
 
-            val bytes = data.toByteArray()
-            if (expectedLength == null && bytes.size >= 4) {
-                expectedLength = ByteBuffer.wrap(bytes, 0, 4).int
-            }
             val exp = expectedLength ?: return null
-            require(exp in 28..MAX_FRAME)
-            if (bytes.size >= exp + 4) {
-                require(bytes.size == exp + 4) { "Trailing frame bytes" }
-                val result = bytes.copyOfRange(4, exp + 4)
+            if (data.size() >= exp + 4) {
+                require(data.size() == exp + 4) { "Trailing frame bytes" }
+                val result = data.toByteArray().copyOfRange(4, exp + 4)
                 reset()
                 return result
             }

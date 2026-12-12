@@ -142,11 +142,24 @@ class SearchScreen(
                 NavStateManager.commaFavorites + NavStateManager.commaRecents, searchText
             )
             searchResults.addAll(localMatches)
-            val cached = SearchCache.filterCached(carContext, searchText).let { list ->
-                if (!ConnectivityMatrix.useCommaSearch(
-                        ConnectivityMatrix.current(), NavStateManager.usePhoneSearch
-                    )
-                ) list else list.filter { it.source == "comma" }
+            // HIGH (2026-12-12): the instant-results cache scope must
+            // be the SAME scope performSearch writes/looks up
+            // (SearchCache.commaScopeForContext). This used to build
+            // "comma:<ip>" by hand, which never matched the stored
+            // scope, so comma-cached results never appeared while
+            // typing.
+            val useCommaSearch = ConnectivityMatrix.useCommaSearch(
+                ConnectivityMatrix.current(), NavStateManager.usePhoneSearch
+            )
+            val cached = SearchCache.filterCached(
+                carContext, searchText,
+                scope = if (useCommaSearch) {
+                    SearchCache.commaScopeForContext(carContext)
+                } else {
+                    "phone"
+                }
+            ).let { list ->
+                if (!useCommaSearch) list else list.filter { it.source == "comma" }
             }
             for (c in cached) {
                 if (searchResults.none { it.latitude == c.latitude && it.longitude == c.longitude }) {
@@ -192,10 +205,27 @@ class SearchScreen(
     private fun performSearch(query: String) {
         cancelPendingAutoSearch()
         val generation = ++searchGeneration
-        val cached = SearchCache.lookup(carContext, query)?.takeIf { results ->
-            !ConnectivityMatrix.useCommaSearch(
-                ConnectivityMatrix.current(), NavStateManager.usePhoneSearch
-            ) || (results.isNotEmpty() && results.all { it.source == "comma" })
+        val scenario = ConnectivityMatrix.current()
+        val useComma = ConnectivityMatrix.useCommaSearch(
+            scenario, NavStateManager.usePhoneSearch
+        )
+        val cacheScope = if (useComma) {
+            SearchCache.commaScopeForContext(carContext)
+        } else {
+            "phone"
+        }
+        // ONE proximity anchor for lookup AND put (review H4).
+        val cacheAnchorDest = NavStateManager.commaHome?.takeIf { it.hasCoordinates }
+            ?: NavStateManager.activeDestination?.takeIf { it.hasCoordinates }
+        val cacheLat = NavStateManager.currentGps?.latitude
+            ?: cacheAnchorDest?.latitude
+        val cacheLng = NavStateManager.currentGps?.longitude
+            ?: cacheAnchorDest?.longitude
+        val cached = SearchCache.lookup(
+            carContext, query, cacheLat, cacheLng, cacheScope
+        )?.takeIf { results ->
+            !useComma ||
+                (results.isNotEmpty() && results.all { it.source == "comma" })
         }
         if (cached != null && cached.isNotEmpty()) {
             // Cache hit: render instantly, no spinner, no network.
@@ -217,7 +247,6 @@ class SearchScreen(
         // sides offline) has no network search to run — land on
         // the empty state at once; the row names the blocker.
         // Scenario 2 forces the comma branch below.
-        val scenario = ConnectivityMatrix.current()
         if (!ConnectivityMatrix.searchAllowed(scenario)) {
             searchResults.clear()
             noResultsForQuery = query
@@ -241,11 +270,9 @@ class SearchScreen(
             // Home coordinates when it has one labeled, else the
             // active destination, else none (NaN — providers omit
             // the bias; I-18 removed the hard-coded Phoenix anchor).
-            val anchor = NavStateManager.commaHome
-                ?: NavStateManager.activeDestination
-            val gps = NavStateManager.currentGps
-            val lat = gps?.latitude ?: anchor?.latitude
-            val lng = gps?.longitude ?: anchor?.longitude
+            // Same anchor the cache lookup used.
+            val lat = cacheLat
+            val lng = cacheLng
 
             var source = "photon"
             val commaEndpoint = client.commaIp ?: NavStateManager.commaIp
@@ -302,7 +329,10 @@ class SearchScreen(
             }
 
             if (results.isNotEmpty()) {
-                SearchCache.put(carContext, query, results, source)
+                val putScope = if (source == "comma") SearchCache.commaScopeForContext(carContext) else "phone"
+                SearchCache.put(
+                    carContext, query, results, source, lat, lng, putScope
+                )
                 for (d in results) {
                     if (d.hasCoordinates) {
                         SearchCache.putResolved(carContext, d)
@@ -388,9 +418,7 @@ class SearchScreen(
                         "$labelName set to ${dest.name}",
                         CarToast.LENGTH_LONG
                     ).show()
-                    try { screenManager.pop() } catch (e: Exception) {
-                        android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}")
-                    }
+                    popSelf()
                 } else {
                     CarToast.makeText(
                         carContext,
@@ -437,6 +465,25 @@ class SearchScreen(
             CommaPlaces.bestMatch(matches, candidate.name)?.let { return it }
         }
         return candidate
+    }
+
+    /**
+     * Pop only when this screen is still on top (full-review fix,
+     * same guard as RoutesScreen.popSelf): async completions
+     * (destination send, Home/Work save) land after the driver may
+     * already have pressed Back — an unconditional pop() would
+     * then pop whatever screen replaced this one (Nav/Search).
+     * Callers reset [isLoading] before calling, so a guarded-out
+     * pop never strands this screen on its spinner.
+     */
+    private fun popSelf() {
+        try {
+            if (screenManager.top === this) {
+                screenManager.pop()
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}")
+        }
     }
 
     private fun onDestinationSelected(dest: NavDestination) {
@@ -560,6 +607,11 @@ class SearchScreen(
             }
 
             android.os.Handler(android.os.Looper.getMainLooper()).post {
+                // The send is over either way: never leave the
+                // loading spinner set — if popSelf() is guarded
+                // out (driver already backed out), this screen
+                // must not come back stranded on "loading".
+                isLoading = false
                 if (sendOk) {
                     // A live send of the queued destination itself
                     // clears the queue — it is no longer waiting.
@@ -588,7 +640,7 @@ class SearchScreen(
                         else "Navigating to ${resolved.name}",
                         CarToast.LENGTH_SHORT
                     ).show()
-                    try { screenManager.pop() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
+                    popSelf()
                 } else {
                     // Addendum 122/123: queue on ANY send failure —
                     // offline, or connected but not accepted (out of
@@ -621,7 +673,7 @@ class SearchScreen(
                             ),
                             CarToast.LENGTH_LONG
                         ).show()
-                        try { screenManager.pop() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
+                        popSelf()
                     } else {
                         // Addendum 154 (D1): this branch used to
                         // leave isLoading set, stranding the

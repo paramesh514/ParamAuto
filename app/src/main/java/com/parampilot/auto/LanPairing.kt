@@ -26,7 +26,7 @@ object LanPairing {
      */
     private fun originFor(commaHost: String): String? {
         val host = commaHost.trim()
-        if (host.isEmpty() || host.contains("galaxy.firestar.link")) return null
+        if (host.isEmpty() || GalaxyCloudHost.isCloudEndpoint(host)) return null
         return if (host.startsWith("http://") || host.startsWith("https://")) {
             host
         } else {
@@ -56,7 +56,7 @@ object LanPairing {
                 val body = BoundedIo.readText(conn.inputStream)
                 val json = org.json.JSONObject(body)
                 val cloudUrl = json.optString("url", "").ifEmpty { null }
-                if (cloudUrl != null && cloudUrl.contains("galaxy.firestar.link")) {
+                if (cloudUrl != null && GalaxyCloudHost.isCloudEndpoint(cloudUrl)) {
                     Log.i(TAG, "Fetched Galaxy Cloud URL from comma: $cloudUrl")
                     cloudUrl
                 } else null

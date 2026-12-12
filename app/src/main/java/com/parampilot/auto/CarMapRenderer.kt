@@ -26,7 +26,8 @@ import kotlin.math.roundToInt
  *   route baked in as an overlay), with a flat OpenStreetMap tile stitch as fallback
  * - Google Maps 3D vehicle chevron (cyan glow, vibrant blue circle, white 3D triangle arrow)
  * - Google Maps current street name pill directly below chevron ([ NW 17th Ave ] / [ W Yorkshire Dr ])
- * - Google Maps left control rail (Settings gear, Audio speaker, rotating Compass, Zoom +/- pill)
+ * - Left control rail (20c): status/Bluetooth + GPS pills, Zoom +/-, re-centre, compass/north;
+ *   only the speed-limit sign + current speed sit on the right
  * - Google Maps floating Search & Destinations card on top-left (Home 5 min · 1.3 mi, Work 10 min · 2.5 mi)
  * - Active turn-by-turn maneuver banner when navigating
  * - Digital speedometer & US MUTCD Speed Limit sign on right edge
@@ -101,6 +102,31 @@ class CarMapRenderer {
 
     /** Vehicle anchor for tap projection in NavScreen: the middle
      *  of the visible navigation area (I-45/I-46 item 17). */
+    @Volatile private var lastSurfaceW = 0f
+    @Volatile private var lastSurfaceH = 0f
+
+    /** Seeds the surface size synchronously from the host container
+     *  (HIGH, 2026-12-12): [lastSurfaceW]/[lastSurfaceH] used to be
+     *  populated only inside render() on the render executor, so a
+     *  split-screen start whose visible-area callback beat the first
+     *  frame built the host template as non-compact (full action
+     *  strip + large ETA card over the compact surface) and nothing
+     *  invalidated it afterwards. NavScreen calls this from
+     *  onSurfaceAvailable / area callbacks before invalidate(). */
+    fun noteSurfaceSize(w: Int, h: Int) {
+        if (w > 0 && h > 0) {
+            lastSurfaceW = w.toFloat()
+            lastSurfaceH = h.toFloat()
+        }
+    }
+
+    fun isCompact(w: Float, h: Float): Boolean =
+        CarCompactMode.isCompact(layoutArea(w, h), w, h)
+
+    /** Compact state at the last rendered surface size (AA template). */
+    fun isCompactLast(): Boolean =
+        lastSurfaceW > 0f && isCompact(lastSurfaceW, lastSurfaceH)
+
     fun vehicleAnchor(w: Float, h: Float): Pair<Float, Float> {
         val area = layoutArea(w, h)
         return area.vehicleX to area.vehicleY
@@ -177,9 +203,6 @@ class CarMapRenderer {
     // width is chosen per frame (speeding state, status pills) stay local.
     private val paintDropShadow by lazy { Paint().apply { color = 0x66000000; style = Paint.Style.FILL; isAntiAlias = true } }
     private val paintDropShadowSoft by lazy { Paint().apply { color = 0x55000000; style = Paint.Style.FILL; isAntiAlias = true } }
-    private val paintRecenterBg by lazy { Paint().apply { color = GoogleMapsLook.CARD_DAY; style = Paint.Style.FILL; isAntiAlias = true } }
-    private val paintRecenterBorder by lazy { Paint().apply { color = GoogleMapsLook.CARD_OUTLINE_DAY; strokeWidth = 1.6f; style = Paint.Style.STROKE; isAntiAlias = true } }
-    private val paintRecenterText by lazy { Paint().apply { color = 0xFF3C4043.toInt(); textSize = 14f; typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER; isAntiAlias = true } }
     private val paintGrid by lazy { Paint().apply { color = 0x2238BDF8.toInt(); strokeWidth = 2f; style = Paint.Style.STROKE; isAntiAlias = true } }
     private val paintChevronGlow by lazy { Paint().apply { style = Paint.Style.FILL; isAntiAlias = true } }
     private val paintChevronDisc by lazy { Paint().apply { color = 0xFF1A73E8.toInt(); style = Paint.Style.FILL; isAntiAlias = true } }
@@ -205,7 +228,21 @@ class CarMapRenderer {
     private val paintCommaSyncCasing by lazy { Paint().apply { color = RouteSync.COMMA_ROUTE_CASING; strokeWidth = 13f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
     private val paintCommaSyncLine by lazy { Paint().apply { color = RouteSync.COMMA_ROUTE_COLOR; strokeWidth = 9f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
     private val paintRouteSyncBg by lazy { Paint().apply { color = RouteSync.COMMA_ROUTE_CASING; style = Paint.Style.FILL; isAntiAlias = true } }
-    private val paintWatermark by lazy { Paint().apply { color = 0x66FFFFFF; textSize = 12f; typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.RIGHT; isAntiAlias = true } }
+    private val paintWatermark by lazy { Paint().apply { color = 0x66FFFFFF; textSize = 12f; typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.LEFT; isAntiAlias = true } }
+    // Compact attribution is smaller but more opaque: it is the only
+    // credit on screen in split-screen and must stay legible.
+    private val paintWatermarkCompact by lazy { Paint().apply { color = 0xCCFFFFFF.toInt(); textSize = 11f; typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.LEFT; isAntiAlias = true } }
+
+    /** Ellipsizes [text] to [maxWidth] in [paint]'s metrics so card
+     *  text can never draw outside its card (HIGH, 2026-12-12). */
+    private fun ellipsizeTo(text: String, paint: Paint, maxWidth: Float): String {
+        if (maxWidth <= 0f) return ""
+        if (paint.measureText(text) <= maxWidth) return text
+        return android.text.TextUtils.ellipsize(
+            text, android.text.TextPaint(paint), maxWidth,
+            android.text.TextUtils.TruncateAt.END
+        ).toString()
+    }
     private val paintStaleBg by lazy { Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xD9B3261E.toInt(); style = Paint.Style.FILL } }
     // No-map status + alternate-route labels (Addendum 153).
     private val paintMapStatusBg by lazy { Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xCC1E1F20.toInt(); style = Paint.Style.FILL } }
@@ -267,7 +304,15 @@ class CarMapRenderer {
      * dropping the reference lets the GC reclaim it safely.
      */
     private fun setCachedMapBitmap(bmp: Bitmap, source: BitmapSource) {
-        currentFrame.set(MapFrame(bmp, source))
+        // Every publish supersedes any stitch drain still filling an
+        // older frame: the drain's claimed epoch no longer matches
+        // [stitchGeneration], so it stops instead of publishing over
+        // this frame. Synchronized with publishStitchCopy's
+        // check-and-set so the two cannot interleave.
+        synchronized(stitchPublishLock) {
+            stitchGeneration.incrementAndGet()
+            currentFrame.set(MapFrame(bmp, source))
+        }
     }
 
     // Double-buffered stitch targets (audit finding 24): a stitch
@@ -275,18 +320,86 @@ class CarMapRenderer {
     // Two buffers alternate; the one not on screen is overwritten.
     private val stitchBuffers = arrayOfNulls<Bitmap>(2)
 
+    // HIGH (2026-12-12): a published stitch frame must be IMMUTABLE.
+    // The progressive stitch used to publish the work bitmap itself
+    // and keep drawing late tiles into it (first-phase loop + drain
+    // executor) while render() drew that same bitmap on the render
+    // executor — unsynchronized concurrent pixel write/read on one
+    // Bitmap (torn tiles, Skia crash risk). Now tiles accumulate in
+    // a pooled WORK buffer that is never published; publishing swaps
+    // in a copy, so every bitmap render() can reach is read-only.
+    // [stitchGeneration] identifies the newest stitch: a drain from
+    // a superseded stitch must not publish over a newer frame.
+    // [stitchBuffersInUse] keeps a work buffer out of the pool while
+    // its drain is still writing it (a newer fetch must not acquire
+    // and overwrite it mid-drain).
+    private val stitchGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private val stitchPublishLock = Any()
+    private val stitchBuffersInUse: MutableSet<Bitmap> =
+        java.util.Collections.synchronizedSet(
+            java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Bitmap, Boolean>())
+        )
+
+    /** Acquires a stitch work buffer and marks it in use; the caller
+     *  must [releaseStitchBitmap] it once no writer can touch it. */
     private fun acquireStitchBitmap(w: Int, h: Int): Bitmap {
         val current = currentFrame.get()?.bitmap
         for (b in stitchBuffers) {
-            if (b != null && b !== current && !b.isRecycled && b.width == w && b.height == h) {
+            if (b != null && b !== current && b !in stitchBuffersInUse &&
+                !b.isRecycled && b.width == w && b.height == h
+            ) {
+                stitchBuffersInUse.add(b)
                 return b
             }
         }
         val fresh = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565)
-        val slot = if (stitchBuffers[0] === current) 1 else 0
-        // I-06: evicted pool buffer is dropped, never recycled.
-        stitchBuffers[slot] = fresh
+        // Pool it only in a slot that is neither on screen nor being
+        // written; if both slots are busy the fresh buffer simply
+        // stays unpooled (GC reclaims it after release).
+        val slot = stitchBuffers.indices.firstOrNull { i ->
+            val b = stitchBuffers[i]
+            b == null || (b !== current && b !in stitchBuffersInUse)
+        }
+        if (slot != null) {
+            // I-06: evicted pool buffer is dropped, never recycled.
+            stitchBuffers[slot] = fresh
+        }
+        stitchBuffersInUse.add(fresh)
         return fresh
+    }
+
+    private fun releaseStitchBitmap(b: Bitmap) {
+        stitchBuffersInUse.remove(b)
+    }
+
+    /** Publishes an immutable copy of stitch work buffer [work] as
+     *  the displayed frame. [claimedEpoch] is the epoch this stitch
+     *  claimed at its first publish (null before that): a stitch
+     *  whose epoch no longer matches [stitchGeneration] has been
+     *  superseded by a newer frame and must not publish over it.
+     *  Returns the epoch to claim for the next publish, or null
+     *  when superseded / the copy failed. */
+    private fun publishStitchCopy(work: Bitmap, source: BitmapSource, claimedEpoch: Long?): Long? {
+        if (work.isRecycled) return null
+        val copy = try {
+            work.copy(Bitmap.Config.RGB_565, false)
+        } catch (e: Exception) {
+            null
+        } ?: return null
+        synchronized(stitchPublishLock) {
+            if (claimedEpoch != null && claimedEpoch != stitchGeneration.get()) return null
+            setCachedMapBitmap(copy, source)
+            return stitchGeneration.get()
+        }
+    }
+
+    /** Bearing input for [MapDisplayOptions.staticPitch]: 0 is the
+     *  north-up sentinel (render passes bearing 0), so a heading-up
+     *  bearing that merely rounds to 0/360 must still pitch. */
+    private fun pitchBearingDeg(bearing: Double): Int {
+        if (bearing == 0.0) return 0
+        val normalized = Math.floorMod(bearing.roundToInt(), 360)
+        return if (normalized == 0) 1 else normalized
     }
 
     fun requestMapUpdate(
@@ -330,7 +443,12 @@ class CarMapRenderer {
 
         val distMoved = GuidanceMath.haversineM(lat, lng, lastFetchLat, lastFetchLng)
         val zoomDiff = kotlin.math.abs(zoom - lastFetchZoom)
-        val bearingDiff = kotlin.math.abs(bearing - lastFetchBearing)
+        // Shortest angular distance (HIGH, 2026-12-12): driving due
+        // North, 358° -> 2° is a 4° jitter, not a 356° turn — the
+        // raw difference bypassed this gate and thrashed the Mapbox
+        // Static API on every heading wobble across 0°.
+        val rawBearingDiff = kotlin.math.abs(bearing - lastFetchBearing) % 360.0
+        val bearingDiff = minOf(rawBearingDiff, 360.0 - rawBearingDiff)
 
         // Zoom-scaled refetch distance (review A3): refetch after moving ~25%
         // of the visible viewport height instead of a flat 40 m, clamped to
@@ -480,9 +598,7 @@ class CarMapRenderer {
         // The key names the actual frame: style follows the Traffic
         // toggle, pitch follows the 3D toggle (MapDisplayOptions).
         val style = GoogleMapsLook.staticStyleId(isNight, NavStateManager.usePhoneTraffic)
-        val pitch = MapDisplayOptions.staticPitch(
-            if (bearing != 0.0) bearing.roundToInt() else 0
-        )
+        val pitch = MapDisplayOptions.staticPitch(pitchBearingDeg(bearing))
         val routeHash = routePolyline?.hashCode() ?: 0
         return "$latR,$lngR,$zoomR,$bearingBucket,$style,$pitch,$routeHash,$markerKey"
     }
@@ -513,8 +629,38 @@ class CarMapRenderer {
         // serving one with another route's markers baked in.
         val markerSignals = if (NavStateManager.usePhoneSignals) NavStateManager.routeSignals else emptyList()
         val markerStops = if (NavStateManager.usePhoneStops) NavStateManager.routeStops else emptyList()
-        val emojiOverlay = RouteFeatures.staticEmojiOverlay(markerSignals, markerStops)
-        val markerKey = RouteFeatures.markerSetKey(markerSignals, markerStops)
+        // Vehicle's along-route position (full-review fix): markers
+        // behind it are dropped so the 24-marker budget goes to
+        // markers still ahead, and a 250 m progress bucket joins
+        // the cache key so a cached frame cannot keep serving the
+        // old marker window. Markers are fetched for the comma's
+        // selected route (CommaClient.isStillSelectedRoute), so
+        // progress is measured on that route from the frame centre
+        // (the vehicle position this frame is centred on). Unknown
+        // route/progress keeps the legacy all-markers overlay.
+        val aheadFromM = if (markerSignals.isEmpty() && markerStops.isEmpty()) {
+            Double.NEGATIVE_INFINITY
+        } else {
+            val route = NavStateManager.commaSelectedRouteForActiveTrip()
+            val progress = route?.takeIf { it.points.size >= 2 }?.let {
+                RouteProgress.compute(it.points, lat, lng)
+            }
+            when {
+                progress == null -> Double.NEGATIVE_INFINITY
+                progress.fractionRemaining > 0.0 ->
+                    progress.remainingM / progress.fractionRemaining - progress.remainingM
+                // At the route end every marker is behind.
+                else -> Double.POSITIVE_INFINITY
+            }
+        }
+        val emojiOverlay = RouteFeatures.staticEmojiOverlay(markerSignals, markerStops, aheadFromM)
+        val progressBucket = when {
+            aheadFromM == Double.NEGATIVE_INFINITY -> "none"
+            aheadFromM == Double.POSITIVE_INFINITY -> "end"
+            else -> (aheadFromM / 250.0).toInt().toString()
+        }
+        val markerKey = RouteFeatures.markerSetKey(markerSignals, markerStops) +
+            "@" + progressBucket
         val key = staticImageCacheKey(lat, lng, zoom, bearing, isNight, routePolyline, markerKey)
         val hit = staticImageCache.get(key)
         if (hit != null && !hit.isRecycled) {
@@ -537,9 +683,11 @@ class CarMapRenderer {
         }
 
         val styleId = GoogleMapsLook.staticStyleId(isNight, NavStateManager.usePhoneTraffic)
-        val b = if (bearing != 0.0) bearing.roundToInt() else 0
+        // Normalized to [0, 360) (HIGH, 2026-12-12): a raw rounded
+        // bearing can be 360 or negative, which Mapbox rejects.
+        val b = Math.floorMod(bearing.roundToInt(), 360)
         val z = zoom.roundToInt().coerceIn(10, 18)
-        val pitch = MapDisplayOptions.staticPitch(b)
+        val pitch = MapDisplayOptions.staticPitch(pitchBearingDeg(bearing))
 
         val pathOnlyPart = if (!routePolyline.isNullOrBlank()) {
             val enc = URLEncoder.encode(routePolyline, "UTF-8")
@@ -638,100 +786,135 @@ class CarMapRenderer {
         val maxTy = kotlin.math.floor((topPx + bmpH) / 256.0).toInt()
 
         val stitched = acquireStitchBitmap(bmpW, bmpH)
-        val c = Canvas(stitched)
-        c.drawColor(if (isNight) ThemeManager.COLOR_MD_BG else 0xFFF8F9FA.toInt())
+        var drainScheduled = false
+        try {
+            val c = Canvas(stitched)
+            c.drawColor(if (isNight) ThemeManager.COLOR_MD_BG else 0xFFF8F9FA.toInt())
 
-        val tileCoords = ArrayList<Pair<Int, Int>>()
-        for (tx in minTx..maxTx) {
-            for (ty in minTy..maxTy) {
-                tileCoords.add(tx to ty)
+            val tileCoords = ArrayList<Pair<Int, Int>>()
+            for (tx in minTx..maxTx) {
+                for (ty in minTy..maxTy) {
+                    tileCoords.add(tx to ty)
+                }
             }
-        }
-        val totalExpected = tileCoords.size
-        if (totalExpected == 0) {
+            val totalExpected = tileCoords.size
+            if (totalExpected == 0) {
+                // I-06: never recycle — see setCachedMapBitmap.
+                return false
+            }
+
+            // Progressive stitch (Addendum 153, B3/B4): tiles are
+            // drawn into the work buffer AS THEY ARRIVE, and an
+            // immutable copy is published as soon as it passes
+            // StitchPolicy's threshold — the first usable frame
+            // appears fast instead of the whole stitch being
+            // discarded when the slowest tiles miss one shared
+            // deadline. Tiles still outstanding at the deadline keep
+            // filling the work buffer via the drain below, which
+            // republishes a copy (coalesced), rather than the
+            // partial frame sitting patchy until some movement gate
+            // triggers a refetch. The work buffer itself is never
+            // published (HIGH, 2026-12-12): render() must never read
+            // a bitmap another executor is still drawing into, and
+            // onBitmapReady fires once per publish, not per tile.
+            val completion = java.util.concurrent.ExecutorCompletionService<Triple<Int, Int, MapTileProvider.TileResult?>>(tileStitchExecutor)
+            for ((tx, ty) in tileCoords) {
+                completion.submit(java.util.concurrent.Callable {
+                    Triple(tx, ty, tileProvider.getTileResult(z, tx, ty, isNight, commaOnly))
+                })
+            }
+            val publishAt = StitchPolicy.publishThreshold(totalExpected, hasCurrentFrame = currentFrame.get() != null)
+            var tilesLoaded = 0
+            var tilesCompleted = 0
+            var commaTileCount = 0
+            var stitchEpoch: Long? = null
+            var tilesAtLastPublish = 0
+            fun stitchSource(): BitmapSource =
+                if (commaTileCount == tilesLoaded && commaTileCount > 0) {
+                    BitmapSource.COMMA_LOCAL
+                } else {
+                    BitmapSource.OSM
+                }
+            val deadline = System.currentTimeMillis() + StitchPolicy.FIRST_PHASE_DEADLINE_MS
+            while (tilesCompleted < totalExpected) {
+                val remainingMs = deadline - System.currentTimeMillis()
+                if (remainingMs <= 0L) break
+                val future = try {
+                    completion.poll(remainingMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+                } catch (e: InterruptedException) {
+                    break
+                } ?: break
+                tilesCompleted++
+                val (tx, ty, res) = try {
+                    future.get()
+                } catch (e: Exception) {
+                    continue
+                }
+                if (res != null && !res.bitmap.isRecycled && !stitched.isRecycled) {
+                    val dstX = (tx * 256.0 - leftPx).toFloat()
+                    val dstY = (ty * 256.0 - topPx).toFloat()
+                    c.drawBitmap(res.bitmap, dstX, dstY, null)
+                    tilesLoaded++
+                    if (res.isCommaLocal) commaTileCount++
+                    if (stitchEpoch == null && tilesLoaded >= publishAt) {
+                        stitchEpoch = publishStitchCopy(stitched, stitchSource(), null)
+                        if (stitchEpoch != null) {
+                            recordFetch(lat, lng, zoom, bearing, routePolyline)
+                            tilesAtLastPublish = tilesLoaded
+                            onBitmapReady()
+                        }
+                    }
+                }
+            }
+
+            val usable = StitchPolicy.isUsable(tilesLoaded, totalExpected)
+            val epoch = stitchEpoch
+            if (epoch != null) {
+                android.util.Log.i("CarMapRenderer", "Map stitched ($tilesLoaded/$totalExpected tiles, comma=$commaTileCount): ${bmpW}x${bmpH}")
+                // One coalesced republish with every tile that landed
+                // after the threshold publish (or the final frame).
+                var currentEpoch = epoch
+                if (tilesLoaded > tilesAtLastPublish) {
+                    publishStitchCopy(stitched, stitchSource(), currentEpoch)?.let {
+                        currentEpoch = it
+                        onBitmapReady()
+                    }
+                }
+                if (tilesCompleted < totalExpected) {
+                    drainScheduled = scheduleStitchDrain(
+                        completion, totalExpected - tilesCompleted, c, stitched,
+                        leftPx, topPx, currentEpoch ?: epoch ?: 0L, tilesLoaded, commaTileCount,
+                        onBitmapReady
+                    )
+                }
+                return usable
+            }
+            // Never published: nothing arrived (the plan falls
+            // through to its next source, B1) or a displayed frame
+            // stays up because this stitch never reached the bar for
+            // replacing it.
             // I-06: never recycle — see setCachedMapBitmap.
             return false
+        } finally {
+            // The drain owns the work buffer until it finishes;
+            // otherwise no writer can touch it after this return.
+            if (!drainScheduled) releaseStitchBitmap(stitched)
         }
-
-        // Progressive stitch (Addendum 153, B3/B4): tiles are
-        // drawn into the frame AS THEY ARRIVE, and the frame is
-        // published as soon as it passes StitchPolicy's threshold
-        // — the first usable frame appears fast instead of the
-        // whole stitch being discarded when the slowest tiles
-        // miss one shared deadline. Tiles still outstanding at
-        // the deadline keep filling the published frame in via
-        // the drain below, rather than the partial frame sitting
-        // patchy until some movement gate triggers a refetch.
-        val completion = java.util.concurrent.ExecutorCompletionService<Triple<Int, Int, MapTileProvider.TileResult?>>(tileStitchExecutor)
-        for ((tx, ty) in tileCoords) {
-            completion.submit(java.util.concurrent.Callable {
-                Triple(tx, ty, tileProvider.getTileResult(z, tx, ty, isNight, commaOnly))
-            })
-        }
-        val publishAt = StitchPolicy.publishThreshold(totalExpected, hasCurrentFrame = currentFrame.get() != null)
-        var tilesLoaded = 0
-        var tilesCompleted = 0
-        var commaTileCount = 0
-        var published = false
-        val deadline = System.currentTimeMillis() + StitchPolicy.FIRST_PHASE_DEADLINE_MS
-        while (tilesCompleted < totalExpected) {
-            val remainingMs = deadline - System.currentTimeMillis()
-            if (remainingMs <= 0L) break
-            val future = try {
-                completion.poll(remainingMs, java.util.concurrent.TimeUnit.MILLISECONDS)
-            } catch (e: InterruptedException) {
-                break
-            } ?: break
-            tilesCompleted++
-            val (tx, ty, res) = try {
-                future.get()
-            } catch (e: Exception) {
-                continue
-            }
-            if (res != null && !res.bitmap.isRecycled && !stitched.isRecycled) {
-                val dstX = (tx * 256.0 - leftPx).toFloat()
-                val dstY = (ty * 256.0 - topPx).toFloat()
-                c.drawBitmap(res.bitmap, dstX, dstY, null)
-                tilesLoaded++
-                if (res.isCommaLocal) commaTileCount++
-                if (!published && tilesLoaded >= publishAt) {
-                    val src = if (commaTileCount == tilesLoaded && commaTileCount > 0) BitmapSource.COMMA_LOCAL else BitmapSource.OSM
-                    setCachedMapBitmap(stitched, src)
-                    recordFetch(lat, lng, zoom, bearing, routePolyline)
-                    published = true
-                }
-                if (published) onBitmapReady()
-            }
-        }
-
-        val usable = StitchPolicy.isUsable(tilesLoaded, totalExpected)
-        if (published) {
-            android.util.Log.i("CarMapRenderer", "Map stitched ($tilesLoaded/$totalExpected tiles, comma=$commaTileCount): ${bmpW}x${bmpH}")
-            if (tilesCompleted < totalExpected) {
-                scheduleStitchDrain(
-                    completion, totalExpected - tilesCompleted, c, stitched,
-                    leftPx, topPx, onBitmapReady
-                )
-            }
-            return usable
-        }
-        // Never published: nothing arrived (the plan falls
-        // through to its next source, B1) or a displayed frame
-        // stays up because this stitch never reached the bar for
-        // replacing it.
-        // I-06: never recycle — see setCachedMapBitmap.
-        return false
     }
 
     /**
      * Background fill-in for a published partial stitch
      * (Addendum 153, B4): keeps consuming the stitch's tile
-     * completions and draws late tiles into the SAME bitmap the
-     * driver is already looking at, so a half-blank map completes
+     * completions and draws late tiles into the stitch's WORK
+     * buffer, republishing an immutable copy (coalesced: every few
+     * tiles and once at the end) so a half-blank map completes
      * itself instead of waiting for a movement-gated refetch.
-     * Stops when the frame is replaced, recycled, or the drain
-     * deadline passes; tiles that never arrive stay background —
-     * visibly unfinished only until the next gated refetch.
+     * Stops when a newer frame supersedes this stitch's epoch, the
+     * buffer is recycled, or the drain deadline passes; tiles that
+     * never arrive stay background — visibly unfinished only until
+     * the next gated refetch. Owns [stitched] until it finishes
+     * (releases it back to the pool); returns false when the drain
+     * could not be scheduled and ownership stays with the caller.
      */
     private fun scheduleStitchDrain(
         completion: java.util.concurrent.ExecutorCompletionService<Triple<Int, Int, MapTileProvider.TileResult?>>,
@@ -740,36 +923,78 @@ class CarMapRenderer {
         stitched: Bitmap,
         leftPx: Double,
         topPx: Double,
+        epoch: Long,
+        initialTilesLoaded: Int,
+        initialCommaTileCount: Int,
         onBitmapReady: () -> Unit
-    ) {
-        tileStitchExecutor.execute {
-            var left = remainingTiles
-            val drainDeadline = System.currentTimeMillis() + StitchPolicy.DRAIN_DEADLINE_MS
-            while (left > 0) {
-                if (stitched.isRecycled) return@execute
-                if (currentFrame.get()?.bitmap !== stitched) return@execute
-                val remainMs = drainDeadline - System.currentTimeMillis()
-                if (remainMs <= 0L) return@execute
-                val future = try {
-                    completion.poll(remainMs, java.util.concurrent.TimeUnit.MILLISECONDS)
-                } catch (e: InterruptedException) {
-                    return@execute
-                } ?: return@execute
-                left--
-                val (tx, ty, res) = try {
-                    future.get()
-                } catch (e: Exception) {
-                    continue
+    ): Boolean {
+        return try {
+            tileStitchExecutor.execute {
+                var left = remainingTiles
+                var tilesLoaded = initialTilesLoaded
+                var commaTileCount = initialCommaTileCount
+                var currentEpoch = epoch
+                var dirtyTiles = 0
+                fun flush() {
+                    if (dirtyTiles == 0) return
+                    dirtyTiles = 0
+                    val src = if (commaTileCount == tilesLoaded && commaTileCount > 0) {
+                        BitmapSource.COMMA_LOCAL
+                    } else {
+                        BitmapSource.OSM
+                    }
+                    publishStitchCopy(stitched, src, currentEpoch)?.let {
+                        currentEpoch = it
+                        onBitmapReady()
+                    }
                 }
-                if (res != null && !res.bitmap.isRecycled && !stitched.isRecycled &&
-                    currentFrame.get()?.bitmap === stitched
-                ) {
-                    val dstX = (tx * 256.0 - leftPx).toFloat()
-                    val dstY = (ty * 256.0 - topPx).toFloat()
-                    canvas.drawBitmap(res.bitmap, dstX, dstY, null)
-                    onBitmapReady()
+                try {
+                    val drainDeadline = System.currentTimeMillis() + StitchPolicy.DRAIN_DEADLINE_MS
+                    while (left > 0) {
+                        if (stitched.isRecycled) break
+                        if (currentEpoch != stitchGeneration.get()) break
+                        val remainMs = drainDeadline - System.currentTimeMillis()
+                        if (remainMs <= 0L) break
+                        val future = try {
+                            completion.poll(remainMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        } catch (e: InterruptedException) {
+                            break
+                        } ?: break
+                        left--
+                        val (tx, ty, res) = try {
+                            future.get()
+                        } catch (e: Exception) {
+                            continue
+                        }
+                        if (res != null && !res.bitmap.isRecycled && !stitched.isRecycled &&
+                            currentEpoch == stitchGeneration.get()
+                        ) {
+                            val dstX = (tx * 256.0 - leftPx).toFloat()
+                            val dstY = (ty * 256.0 - topPx).toFloat()
+                            canvas.drawBitmap(res.bitmap, dstX, dstY, null)
+                            tilesLoaded++
+                            if (res.isCommaLocal) commaTileCount++
+                            dirtyTiles++
+                            // Coalesce redraws: a publish + redraw
+                            // every few tiles, not per tile.
+                            if (dirtyTiles >= 4) flush()
+                        }
+                    }
+                } finally {
+                    // Final coalesced publish (a no-op when superseded:
+                    // publishStitchCopy rejects a stale epoch), then
+                    // the work buffer returns to the pool.
+                    try {
+                        flush()
+                    } finally {
+                        releaseStitchBitmap(stitched)
+                    }
                 }
             }
+            true
+        } catch (e: Exception) {
+            android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}")
+            false
         }
     }
 
@@ -841,6 +1066,8 @@ class CarMapRenderer {
         // the map layers, the route projection and the chevron, and
         // never covered by a label (item 17).
         val area = layoutArea(w, h)
+        lastSurfaceW = w; lastSurfaceH = h
+        val compact = CarCompactMode.isCompact(area, w, h)
         val carX = area.vehicleX
         val carY = area.vehicleY
 
@@ -959,7 +1186,7 @@ class CarMapRenderer {
 
         if (mapRotated) canvas.restore()
 
-        drawMapWatermark(canvas, area, bmpSource, hasBitmap)
+        drawMapWatermark(canvas, area, bmpSource, hasBitmap, compact)
 
         // ------------------------------------------------------------------------
         // LAYER 4 (Z=4): Vehicle Position & Orientation Layer (Section 7.2)
@@ -974,7 +1201,7 @@ class CarMapRenderer {
         // vehicle anchor — the turn card is the one guidance
         // rendering while a destination is active.
         val street = NavStateManager.currentStreet
-        if (dest == null && !street.isNullOrBlank()) {
+        if (!compact && dest == null && !street.isNullOrBlank()) {
             drawCurrentStreetPill(canvas, carX, carY + 36f, street)
         }
 
@@ -986,10 +1213,9 @@ class CarMapRenderer {
         val isNavRunning = dest != null
 
         val slcOffset = NavStateManager.getSlcOffsetMph(speedLimitMph)
-        // Placement is a layer-2 decision (SpeedHudPlacement): while
-        // navigating, the AA host's destination/ETA card owns the
-        // bottom-left and was burying the sign + hiding the speed box
-        // (Param's photo, 2026-11-05), so the cluster sits bottom-right.
+        // Placement is a layer-2 decision (SpeedHudPlacement): the
+        // speed-limit sign + current speed are the only elements on
+        // the right (20c); every control/status pill is on the left rail.
         val hudAnchor = SpeedHudPlacement.anchor(w, h, isNavRunning, area)
         hudDrawer.draw(
             canvas = canvas,
@@ -1008,20 +1234,23 @@ class CarMapRenderer {
             )
         )
 
-        drawStatusPills(canvas, area, power, commaIp)
-
-        if (kotlin.math.abs(zoom - 16.0) > 0.1 || isNorthUp) {
-            drawRecenterPill(canvas, w, h, isNavRunning)
+        if (!compact) {
+            drawStatusPills(canvas, area, power, commaIp)
+            drawStaleDataRibbon(canvas, area)
+            drawRouteSyncRibbon(canvas, area)
         }
 
-        drawStaleDataRibbon(canvas, area)
-        drawRouteSyncRibbon(canvas, area)
-
-        // I-50: fixed left control rail, always visible (zoom,
-        // re-centre, compass) — surface-drawn so the host cannot
-        // fade it or move it to the right edge. NavScreen hit-tests
-        // taps against CarControlRail.rects for the same area.
-        drawControlRail(canvas, area, isNorthUp)
+        // I-50/20c: fixed left control rail, always visible (status
+        // pills above zoom, re-centre, compass — one column, see
+        // CarControlRail) — surface-drawn so the host cannot fade it
+        // or move it to the right edge. NavScreen hit-tests taps
+        // against CarControlRail.rects for the same area. There is
+        // no second bottom-centre Re-center pill any more; the rail
+        // button tints while the view is off the default instead.
+        if (!compact) drawControlRail(
+            canvas, area, isNorthUp,
+            recenterActive = kotlin.math.abs(zoom - 16.0) > 0.1 || isNorthUp
+        )
 
         // Turn-by-turn banner on the surface itself: the native
         // NavigationTemplate banner never rendered on Param's head unit
@@ -1029,19 +1258,21 @@ class CarMapRenderer {
         // that job - was never wired into render(). Draw it whenever a
         // destination is active.
         if (dest != null) {
-            drawActiveManeuverCard(canvas, area, dest, route)
+            drawActiveManeuverCard(canvas, area, dest, route, compact)
             // I-49/I-35: fallback ETA pill when no destination
             // estimate backs the host's ETA card, so the ETA never
             // simply vanishes while a destination is active.
-            drawFallbackEtaPill(canvas, area, dest, route, gps, speedMs)
+            drawFallbackEtaPill(canvas, area, dest, route, gps, speedMs, compact)
         }
 
         // Same transient states the phone shows (Param, 2026-11-03:
         // everything except Settings also belongs on the car screen).
-        drawReroutingPill(canvas, area, isNavRunning)
-        drawEndRoutePill(canvas, area, isNavRunning)
-        drawGpsFeedPill(canvas)
-        if (dest == null) {
+        if (!compact) {
+            drawReroutingPill(canvas, area, isNavRunning)
+            drawEndRoutePill(canvas, area, isNavRunning)
+            drawGpsFeedPill(canvas, area)
+        }
+        if (!compact && dest == null) {
             // Drive summary on the car screen (Day 5, display parity):
             // with a fresh arrival it rides as a "Driven:" line on the
             // arrival card; with no fresh arrival (e.g. user End Route)
@@ -1076,34 +1307,6 @@ class CarMapRenderer {
                 drawEndRouteCard(canvas, area, endTop)
             }
         }
-    }
-
-    fun getRecenterRect(w: Float, h: Float, isNavRunning: Boolean = false): RectF {
-        // Centred on the visible area, above its bottom edge so it
-        // never sits behind Google's bar (I-44/I-45/I-46).
-        val area = layoutArea(w, h)
-        val cx = area.centerX
-        val cy = area.bottom - if (area.reported) 42f else if (isNavRunning) 110f else 65f
-        val pillW = 140f
-        val pillH = 46f
-        return RectF(cx - pillW * 0.5f, cy - pillH * 0.5f, cx + pillW * 0.5f, cy + pillH * 0.5f)
-    }
-
-    private fun drawRecenterPill(canvas: Canvas, w: Float, h: Float, isNavRunning: Boolean) {
-        val area = layoutArea(w, h)
-        val cx = area.centerX
-        val cy = area.bottom - if (area.reported) 42f else if (isNavRunning) 110f else 65f
-        val pillW = 116f
-        val pillH = 34f
-        val rect = RectF(cx - pillW * 0.5f, cy - pillH * 0.5f, cx + pillW * 0.5f, cy + pillH * 0.5f)
-
-        canvas.drawRoundRect(RectF(rect.left, rect.top + 2f, rect.right, rect.bottom + 2f), 17f, 17f, paintDropShadow)
-        paintRecenterBg.color = 0xFF1E1F20.toInt()
-        paintRecenterBorder.color = 0xFF3C4043.toInt()
-        paintRecenterText.color = 0xFF8AB4F8.toInt()
-        canvas.drawRoundRect(rect, 17f, 17f, paintRecenterBg)
-        canvas.drawRoundRect(rect, 17f, 17f, paintRecenterBorder)
-        canvas.drawText("Re-center", cx, cy + 5f, paintRecenterText)
     }
 
     private fun drawPerspectiveGrid(canvas: Canvas, w: Float, h: Float) {
@@ -1203,19 +1406,28 @@ class CarMapRenderer {
     /**
      * Active Turn Maneuver Card (Google Maps Green Navigation Banner at top-left)
      */
-    private fun drawActiveManeuverCard(canvas: Canvas, area: CarVisibleArea, dest: NavDestination, route: RouteOption?) {
+    private fun drawActiveManeuverCard(canvas: Canvas, area: CarVisibleArea, dest: NavDestination, route: RouteOption?, compact: Boolean = false) {
         // I-45/I-46: inside the visible area, right of the fixed
         // left control rail, width clamped to the navigation half
         // so it never runs under the split-screen music panel.
-        val left = area.left + CarControlRail.RESERVED
+        val left = area.left + if (compact) 10f else CarControlRail.RESERVED
         val top = if (area.reported) area.top + 12f else 22f
-        val cardW = min(380f, area.right - left - SpeedHudPlacement.CLUSTER_W - SpeedHudPlacement.EDGE - 12f).coerceIn(120f, maxOf(120f, area.right - left - 12f))
+        // Width stops short of the speed HUD cluster (HIGH,
+        // 2026-12-12): the old coerceIn(120f, ...) floor forced the
+        // card under the speed-limit sign on narrow split-screen
+        // areas. The only floor left is a minimal readable card,
+        // and the card never extends past the visible right edge.
+        val availableW = area.right - left - SpeedHudPlacement.CLUSTER_W -
+            SpeedHudPlacement.EDGE - 12f
+        val cardW = min(if (compact) 290f else 380f, availableW)
+            .coerceAtLeast(80f)
+            .coerceAtMost(maxOf(80f, area.right - left - 12f))
 
         val effectiveNav = NavStateManager.getEffectiveManeuver()
         // Lane strip (the phone banner has always drawn one; the car
         // card gains it here — same lanes, same source).
-        val laneItems = laneItemsFor(effectiveNav)
-        val cardH = if (laneItems.isNotEmpty()) 140f else 96f
+        val laneItems = if (CarCompactMode.laneStripVisible(compact, effectiveNav.distanceM, NavStateManager.speedMs)) laneItemsFor(effectiveNav) else emptyList()
+        val cardH = if (compact) 68f else if (laneItems.isNotEmpty()) 140f else 96f
         val rect = RectF(left, top, left + cardW, top + cardH)
 
         // Drop shadow
@@ -1223,6 +1435,11 @@ class CarMapRenderer {
 
         // Google Navigation Green background
         canvas.drawRoundRect(rect, 20f, 20f, paintManeuverBg)
+        // Nothing in the card may draw outside it (HIGH, 2026-12-12):
+        // arrow, text and lane strip are clipped to the card rect,
+        // and the text lines below are ellipsized to fit as well.
+        canvas.save()
+        canvas.clipRect(rect)
         val mod = effectiveNav.modifier.lowercase().trim()
         val t = effectiveNav.type.lowercase().trim()
         val isLeft = mod.contains("left")
@@ -1236,8 +1453,8 @@ class CarMapRenderer {
         val arrowPaint = paintManeuverArrow
         val arrowFillPaint = paintManeuverArrowFill
 
-        val ax = left + 40f
-        val ay = top + 48f
+        val ax = left + if (compact) 28f else 40f
+        val ay = top + if (compact) 34f else 48f
 
         if (isArrive) {
             val pinPath = Path().apply {
@@ -1338,20 +1555,36 @@ class CarMapRenderer {
             else -> "Continue onto"
         }
 
-        canvas.drawText(distText, left + 76f, top + 42f, paintManeuverDist)
-
+        val textX = left + if (compact) 54f else 76f
+        val distY = top + if (compact) 30f else 42f
+        // Text sizes are set explicitly for both modes on every draw
+        // (never mutate-then-restore: a throw between the two left
+        // the shared paints at compact size).
+        paintManeuverDist.textSize = if (compact) 18f else 25f
+        paintManeuverAction.textSize = if (compact) 13f else 15f
+        paintManeuverStreet.textSize = if (compact) 14f else 16f
+        val textAvailW = (rect.right - textX - 12f).coerceAtLeast(0f)
+        val fittedDist = ellipsizeTo(distText, paintManeuverDist, textAvailW)
+        canvas.drawText(fittedDist, textX, distY, paintManeuverDist)
         val shortAction = actionText.substringBefore(" onto")
-        val distWidth = paintManeuverDist.measureText(distText)
-        canvas.drawText("· $shortAction", left + 86f + distWidth, top + 42f, paintManeuverAction)
-
+        val distWidth = paintManeuverDist.measureText(fittedDist)
+        val actionAvailW = textAvailW - distWidth - 10f
+        if (actionAvailW >= 30f) {
+            val fittedAction = ellipsizeTo("· $shortAction", paintManeuverAction, actionAvailW)
+            canvas.drawText(fittedAction, textX + 10f + distWidth, distY, paintManeuverAction)
+        }
         val targetName = effectiveNav.street.ifEmpty {
             route?.summary?.ifEmpty { null } ?: dest.placeName.ifEmpty { dest.name }
-        }.take(32)
-        canvas.drawText(targetName, left + 76f, top + 72f, paintManeuverStreet)
+        }
+        canvas.drawText(
+            ellipsizeTo(targetName, paintManeuverStreet, textAvailW),
+            textX, top + if (compact) 54f else 72f, paintManeuverStreet
+        )
 
         if (laneItems.isNotEmpty()) {
             drawLaneStrip(canvas, left + 76f, top + 114f, laneItems)
         }
+        canvas.restore()
     }
 
     /**
@@ -1360,6 +1593,7 @@ class CarMapRenderer {
      * synthesized from the lane count with the active index lit.
      */
     private fun laneItemsFor(nav: NavManeuver): List<LaneInfo> {
+        if (!ManeuverLogic.shouldShowLaneGuidance(nav.distanceM, NavStateManager.speedMs)) return emptyList()
         if (nav.lanes.isNotEmpty()) return nav.lanes
         // I-57: no lane data from comma/Google — synthesize from
         // the maneuver modifier so the turn card shows lanes.
@@ -1427,10 +1661,19 @@ class CarMapRenderer {
         }
     }
 
+    /** Maneuver card height for the current frame (lane strip or not). */
+    private fun maneuverCardHeightForFrame(): Float {
+        val pkt = NavStateManager.latestPacket
+        val hasLanes = pkt != null &&
+            laneItemsFor(NavStateManager.getEffectiveManeuver(pkt)).isNotEmpty()
+        return StatusPillPlacement.maneuverCardHeight(hasLanes)
+    }
+
     /**
-     * "Rerouting…" pill, top-center, shown for the same 3 s window the
-     * phone banner uses after the route changes under an unchanged
-     * destination.
+     * "Rerouting…" pill, left-aligned under the maneuver card (20c:
+     * status pills live on the left, not top-centre), shown for the
+     * same 3 s window the phone banner uses after the route changes
+     * under an unchanged destination.
      */
     private fun drawReroutingPill(canvas: Canvas, area: CarVisibleArea, isNavRunning: Boolean) {
         if (!isNavRunning) return
@@ -1443,8 +1686,9 @@ class CarMapRenderer {
         }
         val text = "Rerouting…"
         val pillW = textPaint.measureText(text) + 32f
-        val top = area.cardTop
-        val rect = RectF(area.centerX - pillW / 2f, top, area.centerX + pillW / 2f, top + 34f)
+        val top = StatusPillPlacement.transientTop(area, maneuverCardHeightForFrame(), slot = 0)
+        val left = StatusPillPlacement.transientLeft(area)
+        val rect = RectF(left, top, left + pillW, top + StatusPillPlacement.PILL_H)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xE61E1F20.toInt()
             style = Paint.Style.FILL
@@ -1457,29 +1701,23 @@ class CarMapRenderer {
     /**
      * Phone-GPS feed pill — a pulsing location pin, no text: shown only while
      * the phone is actively feeding its location to the comma
-     * (Param, 2026-11-04 — a status icon with animation). Sits in the
-     * left-end stack under the status pill (Param, 2026-11-06), clear of the head
-     * unit's button band; the pulse phase comes from
-     * [GpsFeedIndicator] and the surface's regular redraws animate it.
+     * (Param, 2026-11-04 — a status icon with animation). Sits in
+     * its reserved slot in the left control rail, under the status
+     * pill (20c); the pulse phase comes from [GpsFeedIndicator]
+     * and the surface's regular redraws animate it.
      */
-    private fun drawGpsFeedPill(canvas: Canvas) {
+    private fun drawGpsFeedPill(canvas: Canvas, area: CarVisibleArea) {
         if (!GpsFeedIndicator.shouldShow(PhoneGpsFeeder.isFeeding)) return
         val now = System.currentTimeMillis()
         // Icon only (Param, 2026-11-05: "Convert texts into icons") — the
         // pulsing location pin alone says the phone is feeding GPS.
-        // Left-end stack under the transport chip (Param, 2026-11-06;
-        // StatusPillPlacement decides, drawStatusPills ran first).
-        val pillW = 38f
-        val top = StatusPillPlacement.gpsTop(statusStackTop)
-        val rect = RectF(
-            statusStackLeft, top,
-            statusStackLeft + pillW, top + 26f
-        )
+        val slot = CarControlRail.pillRect(area, CarRailPill.GPS)
+        val rect = RectF(slot.left, slot.top, slot.right, slot.bottom)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xFF1E1F20.toInt()
             style = Paint.Style.FILL
         }
-        canvas.drawRoundRect(rect, 13f, 13f, bgPaint)
+        canvas.drawRoundRect(rect, rect.height() / 2f, rect.height() / 2f, bgPaint)
         val pinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xFF8AB4F8.toInt()
             style = Paint.Style.FILL
@@ -1500,8 +1738,8 @@ class CarMapRenderer {
     /**
      * "Ending route…" pill while the End Route clear is in flight
      * (backlog #3) — the car-screen counterpart of the phone banner's
-     * ENDING state. Sits below the rerouting pill's slot so the two
-     * never overlap.
+     * ENDING state. Left-aligned under the maneuver card, below the
+     * rerouting pill's slot so the two never overlap (20c).
      */
     private fun drawEndRoutePill(canvas: Canvas, area: CarVisibleArea, isNavRunning: Boolean) {
         if (!isNavRunning) return
@@ -1513,8 +1751,9 @@ class CarMapRenderer {
         }
         val text = "Ending route…"
         val pillW = textPaint.measureText(text) + 32f
-        val top = area.cardTop + 38f
-        val rect = RectF(area.centerX - pillW / 2f, top, area.centerX + pillW / 2f, top + 34f)
+        val top = StatusPillPlacement.transientTop(area, maneuverCardHeightForFrame(), slot = 1)
+        val left = StatusPillPlacement.transientLeft(area)
+        val rect = RectF(left, top, left + pillW, top + StatusPillPlacement.PILL_H)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xE61E1F20.toInt()
             style = Paint.Style.FILL
@@ -1536,9 +1775,15 @@ class CarMapRenderer {
         val destName = NavStateManager.endRouteDestName
             ?: NavStateManager.clearedDestination?.name ?: return
         val detail = EndRouteConfidence.cardDetail(state) ?: return
-        val cardW = min(380f, area.width - CarControlRail.RESERVED - 24f).coerceAtLeast(200f)
+        // No width floor beyond a minimal card (HIGH, 2026-12-12):
+        // the old coerceAtLeast(200f) pushed the card past the
+        // visible right edge (under the speed HUD) on narrow areas.
+        val cardW = min(380f, (area.width - CarControlRail.RESERVED - 24f).coerceAtLeast(80f))
         val cardH = 96f
-        val left = (area.centerX - cardW / 2f).coerceAtLeast(area.left + CarControlRail.RESERVED)
+        val left = (area.centerX - cardW / 2f).coerceIn(
+            area.left + CarControlRail.RESERVED,
+            maxOf(area.left + CarControlRail.RESERVED, area.right - cardW - 12f)
+        )
         val rect = RectF(left, top, left + cardW, top + cardH)
         canvas.drawRoundRect(RectF(rect.left, rect.top + 3f, rect.right, rect.bottom + 3f), 20f, 20f, paintDropShadow)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1546,6 +1791,8 @@ class CarMapRenderer {
             style = Paint.Style.FILL
         }
         canvas.drawRoundRect(rect, 20f, 20f, bgPaint)
+        canvas.save()
+        canvas.clipRect(rect)
         val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xFFFFFFFF.toInt()
             textSize = 20f
@@ -1561,9 +1808,11 @@ class CarMapRenderer {
             textSize = 14f
             typeface = Typeface.create("sans-serif", Typeface.NORMAL)
         }
-        canvas.drawText(title, left + 24f, top + 32f, titlePaint)
-        canvas.drawText(destName.take(34), left + 24f, top + 58f, subPaint)
-        canvas.drawText(detail, left + 24f, top + 80f, detailPaint)
+        val textW = (cardW - 48f).coerceAtLeast(0f)
+        canvas.drawText(ellipsizeTo(title, titlePaint, textW), left + 24f, top + 32f, titlePaint)
+        canvas.drawText(ellipsizeTo(destName, subPaint, textW), left + 24f, top + 58f, subPaint)
+        canvas.drawText(ellipsizeTo(detail, detailPaint, textW), left + 24f, top + 80f, detailPaint)
+        canvas.restore()
     }
 
     /**
@@ -1582,9 +1831,15 @@ class CarMapRenderer {
                 System.currentTimeMillis() - NavStateManager.lastDriveSummaryAtMs
             )
         ) AaDriveSummary.drivenLine(NavStateManager.lastDriveSummary) else null
-        val cardW = min(380f, area.width - CarControlRail.RESERVED - 24f).coerceAtLeast(200f)
+        // No width floor beyond a minimal card (HIGH, 2026-12-12):
+        // the old coerceAtLeast(200f) pushed the card past the
+        // visible right edge (under the speed HUD) on narrow areas.
+        val cardW = min(380f, (area.width - CarControlRail.RESERVED - 24f).coerceAtLeast(80f))
         val cardH = if (driven != null) 118f else 96f
-        val left = (area.centerX - cardW / 2f).coerceAtLeast(area.left + CarControlRail.RESERVED)
+        val left = (area.centerX - cardW / 2f).coerceIn(
+            area.left + CarControlRail.RESERVED,
+            maxOf(area.left + CarControlRail.RESERVED, area.right - cardW - 12f)
+        )
         val top = area.cardTop
         val rect = RectF(left, top, left + cardW, top + cardH)
         canvas.drawRoundRect(RectF(rect.left, rect.top + 3f, rect.right, rect.bottom + 3f), 20f, 20f, paintDropShadow)
@@ -1593,6 +1848,8 @@ class CarMapRenderer {
             style = Paint.Style.FILL
         }
         canvas.drawRoundRect(rect, 20f, 20f, bgPaint)
+        canvas.save()
+        canvas.clipRect(rect)
         val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xFFFFFFFF.toInt()
             textSize = 20f
@@ -1608,12 +1865,14 @@ class CarMapRenderer {
             textSize = 14f
             typeface = Typeface.create("sans-serif", Typeface.NORMAL)
         }
-        canvas.drawText("Arrived", left + 24f, top + 32f, titlePaint)
-        canvas.drawText(summary.destinationName.take(34), left + 24f, top + 58f, subPaint)
-        canvas.drawText(summary.detailText(), left + 24f, top + 80f, detailPaint)
+        val textW = (cardW - 48f).coerceAtLeast(0f)
+        canvas.drawText(ellipsizeTo("Arrived", titlePaint, textW), left + 24f, top + 32f, titlePaint)
+        canvas.drawText(ellipsizeTo(summary.destinationName, subPaint, textW), left + 24f, top + 58f, subPaint)
+        canvas.drawText(ellipsizeTo(summary.detailText(), detailPaint, textW), left + 24f, top + 80f, detailPaint)
         if (driven != null) {
-            canvas.drawText(driven, left + 24f, top + 102f, detailPaint)
+            canvas.drawText(ellipsizeTo(driven, detailPaint, textW), left + 24f, top + 102f, detailPaint)
         }
+        canvas.restore()
     }
 
     /**
@@ -1629,9 +1888,15 @@ class CarMapRenderer {
                 System.currentTimeMillis() - NavStateManager.lastDriveSummaryAtMs
             )
         ) return
-        val cardW = min(380f, area.width - CarControlRail.RESERVED - 24f).coerceAtLeast(200f)
+        // No width floor beyond a minimal card (HIGH, 2026-12-12):
+        // the old coerceAtLeast(200f) pushed the card past the
+        // visible right edge (under the speed HUD) on narrow areas.
+        val cardW = min(380f, (area.width - CarControlRail.RESERVED - 24f).coerceAtLeast(80f))
         val cardH = 96f
-        val left = (area.centerX - cardW / 2f).coerceAtLeast(area.left + CarControlRail.RESERVED)
+        val left = (area.centerX - cardW / 2f).coerceIn(
+            area.left + CarControlRail.RESERVED,
+            maxOf(area.left + CarControlRail.RESERVED, area.right - cardW - 12f)
+        )
         val top = area.cardTop
         val rect = RectF(left, top, left + cardW, top + cardH)
         canvas.drawRoundRect(RectF(rect.left, rect.top + 3f, rect.right, rect.bottom + 3f), 20f, 20f, paintDropShadow)
@@ -1640,6 +1905,8 @@ class CarMapRenderer {
             style = Paint.Style.FILL
         }
         canvas.drawRoundRect(rect, 20f, 20f, bgPaint)
+        canvas.save()
+        canvas.clipRect(rect)
         val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xFFFFFFFF.toInt()
             textSize = 20f
@@ -1655,46 +1922,25 @@ class CarMapRenderer {
             textSize = 14f
             typeface = Typeface.create("sans-serif", Typeface.NORMAL)
         }
-        canvas.drawText("Drive summary", left + 24f, top + 32f, titlePaint)
-        canvas.drawText(summary.destinationName.take(34), left + 24f, top + 58f, subPaint)
-        canvas.drawText(summary.detailText(), left + 24f, top + 80f, detailPaint)
+        val textW = (cardW - 48f).coerceAtLeast(0f)
+        canvas.drawText(ellipsizeTo("Drive summary", titlePaint, textW), left + 24f, top + 32f, titlePaint)
+        canvas.drawText(ellipsizeTo(summary.destinationName, subPaint, textW), left + 24f, top + 58f, subPaint)
+        canvas.drawText(ellipsizeTo(summary.detailText(), detailPaint, textW), left + 24f, top + 80f, detailPaint)
+        canvas.restore()
     }
 
     /**
-     * Renders the connection icon chip at top-right: a transport glyph
-     * (house / Bluetooth rune / cloud) plus the status dot. No text,
-     * no voltage (Param, 2026-11-05).
+     * Renders the connection icon chip in its slot at the top of
+     * the left control rail (20c): a transport glyph (house /
+     * Bluetooth rune / cloud) plus the status dot. No text, no
+     * voltage (Param, 2026-11-05). Placement is a layer-2 decision
+     * ([CarControlRail.pillRects]); the GPS pill takes the slot
+     * under it in the same column.
      */
-    // The legacy top band below the host's own buttons now lives
-    // in CarVisibleArea.cardTop, applied only until the host
-    // reports a visible area (I-45/I-46).
-
-    /** Top of the left-end status stack for the current frame, set by
-     *  drawStatusPills and consumed by drawGpsFeedPill (same pass). */
-    private var statusStackTop: Float = StatusPillPlacement.TOP_BAND
-    private var statusStackLeft: Float = StatusPillPlacement.LEFT
-
     private fun drawStatusPills(canvas: Canvas, area: CarVisibleArea, power: PowerState?, commaIp: String?) {
-        // Left-end stack (Param, 2026-11-06: "Move Bluetooth and gps
-        // icons move left end. Instead of middle"). Placement is a
-        // layer-2 decision (StatusPillPlacement): below the maneuver
-        // card while navigating, at the top band while idle.
-        // drawGpsFeedPill stacks under this chip in the same frame.
-        val navigating = NavStateManager.activeDestination != null
-        val pkt = NavStateManager.latestPacket
-        val hasLanes = pkt != null &&
-            laneItemsFor(NavStateManager.getEffectiveManeuver(pkt)).isNotEmpty()
-        // I-45/I-46: stack inside the visible area, right of the
-        // control rail; below the maneuver card while navigating.
-        val maneuverTop = if (area.reported) area.top + 12f else StatusPillPlacement.MANEUVER_TOP
-        val topY = if (navigating) {
-            maneuverTop + StatusPillPlacement.maneuverCardHeight(hasLanes) + 10f
-        } else {
-            area.cardTop
-        }
-        statusStackTop = topY
-        statusStackLeft = area.left + CarControlRail.RESERVED
-        val pillH = 26f
+        val slot = CarControlRail.pillRect(area, CarRailPill.STATUS)
+        val topY = slot.top
+        val pillH = slot.bottom - slot.top
 
         val shadowPaint = paintDropShadowSoft
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1755,23 +2001,23 @@ class CarMapRenderer {
         // glyph keeps its usual spot; the status dot keeps its
         // corner.
         val updateReady = NavStateManager.softwareUpdateReady
-        val pillW = if (updateReady) 70f else 46f
-        val pillBox = RectF(
-            statusStackLeft, topY,
-            statusStackLeft + pillW, topY + pillH
-        )
+        // Rail-width slot (20c): the update glyph shares the slot
+        // with the transport glyph instead of widening the pill
+        // out of the rail column.
+        val pillBox = RectF(slot.left, topY, slot.right, topY + pillH)
+        val radius = pillH / 2f
 
-        canvas.drawRoundRect(RectF(pillBox.left, pillBox.top + 2f, pillBox.right, pillBox.bottom + 2f), 13f, 13f, shadowPaint)
-        canvas.drawRoundRect(pillBox, 13f, 13f, bgPaint)
-        canvas.drawRoundRect(pillBox, 13f, 13f, borderPaint)
+        canvas.drawRoundRect(RectF(pillBox.left, pillBox.top + 2f, pillBox.right, pillBox.bottom + 2f), radius, radius, shadowPaint)
+        canvas.drawRoundRect(pillBox, radius, radius, bgPaint)
+        canvas.drawRoundRect(pillBox, radius, radius, borderPaint)
 
-        val glyphCx = if (updateReady) pillBox.left + 23f else pillBox.centerX()
+        val glyphCx = if (updateReady) pillBox.left + pillBox.width() * 0.32f else pillBox.centerX()
         drawTransportGlyph(canvas, status.kind, glyphCx, pillBox.centerY())
         if (updateReady) {
-            drawUpdateGlyph(canvas, pillBox.left + 52f, pillBox.centerY())
+            drawUpdateGlyph(canvas, pillBox.left + pillBox.width() * 0.62f, pillBox.centerY() + pillH * 0.06f)
         }
         dotPaint.color = dotColor
-        canvas.drawCircle(pillBox.right - 8f, pillBox.top + 7f, 3.2f, dotPaint)
+        canvas.drawCircle(pillBox.right - pillH * 0.18f, pillBox.top + pillH * 0.18f, pillH * 0.075f, dotPaint)
     }
 
     /** The amber download glyph the state pill gains while a comma
@@ -1914,22 +2160,45 @@ class CarMapRenderer {
         canvas.drawText("⚠ STALE DATA — last update $ageText ago", area.centerX, area.top + 22f, paintStaleText)
     }
 
-    private fun drawMapWatermark(canvas: Canvas, area: CarVisibleArea, source: BitmapSource, hasBitmap: Boolean) {
+    private fun drawMapWatermark(
+        canvas: Canvas,
+        area: CarVisibleArea,
+        source: BitmapSource,
+        hasBitmap: Boolean,
+        compact: Boolean = false
+    ) {
         // Attribution follows the tile source actually on screen (review B4);
-        // the no-bitmap grid fallback shows none.
+        // the no-bitmap grid fallback shows none. Compact mode keeps a
+        // minimal credit (B1, 2026-12-12): the tiles are still on
+        // screen in split-screen, so hiding the attribution entirely
+        // was a licence/ToS risk, not a controls preference.
         if (!hasBitmap) return
         val text = when (source) {
-            BitmapSource.COMMA_LOCAL -> "⚡ Comma Local Storage"
-            BitmapSource.MAPBOX -> "© Mapbox © OpenStreetMap"
-            BitmapSource.OSM -> "© OpenStreetMap contributors"
+            BitmapSource.COMMA_LOCAL -> if (compact) "⚡ Comma" else "⚡ Comma Local Storage"
+            BitmapSource.MAPBOX -> if (compact) "© Mapbox © OSM" else "© Mapbox © OpenStreetMap"
+            BitmapSource.OSM -> if (compact) "© OSM" else "© OpenStreetMap contributors"
             BitmapSource.NONE -> return
         }
-        canvas.drawText(text, area.right - 24f, area.bottom - 22f, paintWatermark)
+        if (compact) {
+            // Bottom-left, above the compact ETA pill's slot
+            // (bottom-16, 30 tall) so the two never clash.
+            val fitted = ellipsizeTo(text, paintWatermarkCompact, area.width - 20f)
+            canvas.drawText(fitted, area.left + 10f, area.bottom - 54f, paintWatermarkCompact)
+            return
+        }
+        // 20c: attribution on the left too — only speed limit +
+        // current speed sit on the right. Above the fallback ETA
+        // pill's slot (bottom-left, 40 tall) so the two never clash.
+        canvas.drawText(
+            text, area.left + CarControlRail.RESERVED, area.bottom - 64f, paintWatermark
+        )
     }
 
     /**
-     * I-50: the fixed left control rail — zoom in/out, re-centre,
-     * compass — always visible at the left edge of the visible
+     * I-50/20c: the fixed left control rail — status/GPS pills
+     * (drawn by drawStatusPills/drawGpsFeedPill in the slots above
+     * these buttons), zoom in/out, re-centre, compass — always
+     * visible at the left edge of the visible
      * area like Google Maps. Surface-drawn because the host's map
      * action strip fades when the template is not refreshed and
      * sits on the right; NavScreen hit-tests the same rects.
@@ -1937,7 +2206,8 @@ class CarMapRenderer {
     private fun drawControlRail(
         canvas: Canvas,
         area: CarVisibleArea,
-        isNorthUp: Boolean
+        isNorthUp: Boolean,
+        recenterActive: Boolean = false
     ) {
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xE61E1F20.toInt()
@@ -1950,11 +2220,12 @@ class CarMapRenderer {
         }
         val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = 22f
+            textSize = 22f // scaled per-rect below
             typeface = Typeface.DEFAULT_BOLD
             textAlign = Paint.Align.CENTER
         }
         for (rect in CarControlRail.rects(area)) {
+            glyphPaint.textSize = (rect.bottom - rect.top) * 0.46f
             val box = RectF(rect.left, rect.top, rect.right, rect.bottom)
             canvas.drawRoundRect(
                 RectF(box.left, box.top + 2f, box.right, box.bottom + 2f),
@@ -1968,8 +2239,13 @@ class CarMapRenderer {
                 CarRailButton.RECENTER -> "◎"
                 CarRailButton.COMPASS -> if (isNorthUp) "N" else "↑"
             }
-            // Compass needle tint: north-up is the latched state.
-            glyphPaint.color = if (rect.button == CarRailButton.COMPASS && isNorthUp) {
+            // Latched-state tint: north-up compass, and re-centre
+            // while the view is off the default zoom/orientation
+            // (the affordance the old bottom-centre pill carried).
+            glyphPaint.color = if (
+                (rect.button == CarRailButton.COMPASS && isNorthUp) ||
+                (rect.button == CarRailButton.RECENTER && recenterActive)
+            ) {
                 0xFF8AB4F8.toInt()
             } else {
                 Color.WHITE
@@ -1994,7 +2270,8 @@ class CarMapRenderer {
         dest: NavDestination,
         route: RouteOption?,
         gps: GpsPosition?,
-        speedMs: Double
+        speedMs: Double,
+        compact: Boolean = false
     ) {
         val pkt = NavStateManager.latestPacket
         // Same inputs NavScreen's estimate uses, so "estimate is
@@ -2021,8 +2298,11 @@ class CarMapRenderer {
             ?: guidance.totalDistanceM?.let { it * Units.METERS_TO_MILES }
         val etaSeconds = guidance.totalEtaSeconds
         // A real distance AND ETA back the host's own ETA card;
-        // drawing ours too would duplicate it.
-        if (totalMiles != null && etaSeconds != null) return
+        // drawing ours too would duplicate it — except in compact
+        // mode, where the host ETA card is omitted and this
+        // smaller pill IS the ETA (Param, 2026-12-12).
+        if (!CarCompactMode.surfaceEtaAlwaysDrawn(compact) &&
+            totalMiles != null && etaSeconds != null) return
 
         val nowMs = System.currentTimeMillis()
         val parts = mutableListOf<String>()
@@ -2042,13 +2322,14 @@ class CarMapRenderer {
 
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = 16f
+            textSize = if (compact) 13f else 16f
             typeface = Typeface.DEFAULT_BOLD
         }
-        val pillH = 40f
-        val maxW = (area.centerX - area.left - CarControlRail.RESERVED - 70f).coerceAtLeast(120f) // stop left of recenter pill
+        val pillH = if (compact) 30f else 40f
+        val reserved = if (compact) 10f else CarControlRail.RESERVED
+        val maxW = (area.right - area.left - reserved - 24f).coerceAtLeast(120f)
         val pillW = min(textPaint.measureText(text) + 32f, maxW)
-        val left = area.left + CarControlRail.RESERVED
+        val left = area.left + reserved
         val bottom = area.bottom - 16f
         val rect = RectF(left, bottom - pillH, left + pillW, bottom)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

@@ -9,14 +9,14 @@ package com.parampilot.auto
  *   connection (the pairing window + BLE claim run over LAN).
  * - Galaxy Cloud needs the device's Galaxy link, which is fetched
  *   from the comma over a Local connection (or pasted by the user),
- *   plus the Galaxy password.
+ *   plus the paired App Key (fetched automatically over a Local connection; no password is ever entered).
  *
  * Until a transport's prerequisites exist there is no use trying it:
  * Local is the safe bet for a first-time connection. The user can
  * select only Auto or Local until the key and the Galaxy link +
- * password are configured; selecting Bluetooth is disabled until the
+ * App Key are configured; selecting Bluetooth is disabled until the
  * pairing key exists, and selecting Cloud is disabled until the link
- * and password exist. Once the first connection is done, Auto tries
+ * and App Key exist. Once the first connection is done, Auto tries
  * in priority order: Local -> Bluetooth -> Galaxy — with one serving
  * refinement (Param, 2026-11-12): after Local, a configured Galaxy
  * Cloud serves immediately while Bluetooth is searched in the
@@ -29,7 +29,7 @@ object TransportReadiness {
     /** Bluetooth is ready once its pairing key has been fetched and saved. */
     fun bluetoothReady(hasPairingKey: Boolean): Boolean = hasPairingKey
 
-    /** Cloud is ready once the device Galaxy link AND the password exist. */
+    /** Cloud is ready once the device Galaxy link AND the paired App Key exist. */
     fun cloudReady(hasGalaxyUrl: Boolean, hasPassword: Boolean): Boolean =
         hasGalaxyUrl && hasPassword
 
@@ -74,7 +74,7 @@ object TransportReadiness {
             !hasGalaxyUrl ->
                 "Not set up — needs your Galaxy link. Use Scan in the Galaxy setup below, or connect over Local once and the app fetches it."
             !hasPassword ->
-                "Not set up — needs the Galaxy password (Settings → Galaxy Cloud & Web)."
+                "Not set up — needs the Galaxy App Key. Connect over Local (LAN/hotspot) once and the app pairs it automatically; no password is entered."
             else -> null
         }
         else -> null
@@ -129,7 +129,7 @@ object TransportReadiness {
             else "Bluetooth skipped — pairing key not configured yet"
         CommaClient.MODE_CLOUD -> when {
             !hasGalaxyUrl -> "Galaxy Cloud skipped — Galaxy link not configured yet"
-            !hasPassword -> "Galaxy Cloud skipped — Galaxy password not configured yet"
+            !hasPassword -> "Galaxy Cloud skipped — Galaxy App Key not paired yet (connect over Local once to pair automatically)"
             else -> null
         }
         else -> null

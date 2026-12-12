@@ -91,7 +91,7 @@ object ConnectionIpDisplay {
     /** A displayable address, or null for blanks and non-addresses. */
     private fun clean(raw: String?): String? {
         val value = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        if (value.contains("galaxy.firestar.link")) return null
+        if (GalaxyCloudHost.isCloudEndpoint(value)) return null
         if (value.contains("://") || value.contains('/') || value.contains(' ')) return null
         return value
     }

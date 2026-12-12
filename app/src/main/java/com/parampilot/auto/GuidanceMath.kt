@@ -123,7 +123,10 @@ object GuidanceMath {
         val a = kotlin.math.sin(dLat / 2) * kotlin.math.sin(dLat / 2) +
             kotlin.math.cos(Math.toRadians(lat1)) * kotlin.math.cos(Math.toRadians(lat2)) *
             kotlin.math.sin(dLon / 2) * kotlin.math.sin(dLon / 2)
-        val c = 2 * kotlin.math.atan2(kotlin.math.sqrt(a), kotlin.math.sqrt(1 - a))
+        // Clamp: rounding can push `a` just past 1.0 near antipodes,
+        // and sqrt(1 - a) would be NaN.
+        val aClamped = a.coerceIn(0.0, 1.0)
+        val c = 2 * kotlin.math.atan2(kotlin.math.sqrt(aClamped), kotlin.math.sqrt(1 - aClamped))
         return r * c
     }
 
@@ -131,13 +134,10 @@ object GuidanceMath {
         // Step distance — directly to the upcoming maneuver turn.
         var stepM: Double? = null
         var stepMiles: Double? = null
-        when {
-            i.effNavValid && i.effNavDistanceM > 0 -> stepM = i.effNavDistanceM
-            i.routeDistanceMiles != null && i.routeDistanceMiles > 0 -> stepMiles = i.routeDistanceMiles
-            i.destDistanceM != null && i.destDistanceM > 0 -> stepMiles = i.destDistanceM / METERS_PER_MILE
-            i.destHasCoordinates && i.gpsLat != null && i.gpsLng != null ->
-                stepMiles = haversineM(i.gpsLat, i.gpsLng, i.destLat, i.destLng) / METERS_PER_MILE
-        }
+        // Step = distance to NEXT maneuver only (2026-12-12 flicker:
+        // route/destination totals here alternated with the real
+        // step distance). Totals are computed separately below.
+        if (i.effNavValid && i.effNavDistanceM > 0) stepM = i.effNavDistanceM
 
         // Distance the speed-based ETA runs on: the raw maneuver's
         // when it carries one, else the effective maneuver's. A
@@ -163,7 +163,8 @@ object GuidanceMath {
                 (etaDistanceM / i.rawSpeedMs).roundToInt().toLong()
             i.routeDurationMin != null && i.routeDurationMin > 0 ->
                 (i.routeDurationMin * 60).toLong()
-            i.destHasCoordinates && i.rawSpeedMs >= 2.0 && i.gpsLat != null && i.gpsLng != null ->
+            i.destHasCoordinates && i.rawSpeedMs >= 2.0 && i.gpsLat != null && i.gpsLng != null &&
+                i.gpsLat.isFinite() && i.gpsLng.isFinite() ->
                 (haversineM(i.gpsLat, i.gpsLng, i.destLat, i.destLng) / i.rawSpeedMs)
                     .roundToInt().toLong()
             else -> null
@@ -183,11 +184,30 @@ object GuidanceMath {
         } else if (i.progressRemainingM != null && i.progressRemainingM > 0.0) {
             totalM = i.progressRemainingM
             totalMiles = null
+        } else if (i.routeDistanceMiles != null && i.routeDistanceMiles > 0) {
+            totalM = null; totalMiles = i.routeDistanceMiles
+        } else if (i.destDistanceM != null && i.destDistanceM > 0) {
+            totalM = null; totalMiles = i.destDistanceM / METERS_PER_MILE
+        } else if (i.destHasCoordinates && i.gpsLat != null && i.gpsLng != null &&
+            i.gpsLat.isFinite() && i.gpsLng.isFinite()
+        ) {
+            totalM = null
+            totalMiles = haversineM(i.gpsLat, i.gpsLng, i.destLat, i.destLng) / METERS_PER_MILE
         } else {
             totalM = stepM
             totalMiles = stepMiles
         }
-        val totalEta: Long? = if (i.commaRemainingSec > 0.0) {
+        // Full-review fix (Gemini H6 / Claude H4): the trip-total
+        // ETA must come from trip-level data only. The old fallback
+        // reused `safeEta`, which at speed is etaDistanceM / speed —
+        // the time to the NEXT TURN — so the destination ETA
+        // flickered between ~1 min moving and the full route
+        // duration stopped. Fall back to the route duration, then
+        // to remaining-distance-at-speed (progress, else straight
+        // line to the destination), else no number at all.
+        val gpsUsable = i.gpsLat != null && i.gpsLng != null &&
+            i.gpsLat.isFinite() && i.gpsLng.isFinite()
+        val totalEta: Long? = if (i.commaRemainingSec > 0.0 && i.commaRemainingSec.isFinite()) {
             i.commaRemainingSec.roundToInt().toLong()
         } else if (
             i.progressRemainingM != null && i.progressFractionRemaining != null &&
@@ -196,14 +216,26 @@ object GuidanceMath {
             val scaled = (i.routeDurationMin * 60.0 * i.progressFractionRemaining)
                 .roundToInt().toLong()
             maxOf(scaled, if (i.progressRemainingM > 50.0) 30L else 0L)
+        } else if (i.routeDurationMin != null && i.routeDurationMin > 0) {
+            (i.routeDurationMin * 60).toLong()
+        } else if (i.progressRemainingM != null && i.progressRemainingM > 0.0 &&
+            i.rawSpeedMs >= 2.0 && i.rawSpeedMs.isFinite()
+        ) {
+            (i.progressRemainingM / i.rawSpeedMs).roundToInt().toLong()
+        } else if (i.destHasCoordinates && gpsUsable && i.rawSpeedMs >= 2.0) {
+            (haversineM(i.gpsLat!!, i.gpsLng!!, i.destLat, i.destLng) / i.rawSpeedMs)
+                .roundToInt().toLong()
         } else {
-            safeEta
+            null
         }
 
+        // Step duration is step-level too: no total-ETA stand-in
+        // when stopped (that told the host the turn was a whole
+        // trip away). No speed, no number.
         val stepDuration: Long? = when {
-            i.rawSpeedMs > 1.0 && i.effNavDistanceM > 0 ->
+            i.effNavValid && i.rawSpeedMs > 1.0 && i.rawSpeedMs.isFinite() &&
+                i.effNavDistanceM > 0 && i.effNavDistanceM.isFinite() ->
                 (i.effNavDistanceM / i.rawSpeedMs).roundToInt().toLong()
-            totalEta != null -> totalEta
             else -> null
         }
 

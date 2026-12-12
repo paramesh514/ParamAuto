@@ -53,8 +53,8 @@ class NetworkScanner(
             return null
         }
         val prefs = context.getSharedPreferences("comma_client", Context.MODE_PRIVATE)
-        val userIp = prefs.getString("user_local_ip", null)?.takeIf { !it.contains("galaxy.firestar.link") }
-        val lastScanned = prefs.getString("last_scanned_ip", null)?.takeIf { !it.contains("galaxy.firestar.link") }
+        val userIp = prefs.getString("user_local_ip", null)?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
+        val lastScanned = prefs.getString("last_scanned_ip", null)?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
 
         // 1. First try the saved last-known IPs (Wi-Fi scope, then Hotspot scope),
         // then cached / user-provided / last-scanned — scan only if none answers.
@@ -259,7 +259,7 @@ class NetworkScanner(
      */
     fun rememberLastKnown(ip: String?) {
         val t = ip?.trim()
-        if (t.isNullOrEmpty() || t.contains("galaxy.firestar.link")) return
+        if (t.isNullOrEmpty() || GalaxyCloudHost.isCloudEndpoint(t)) return
         val scope = LanScanScope.scopeOf(t, scanPlan()) ?: return
         try {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

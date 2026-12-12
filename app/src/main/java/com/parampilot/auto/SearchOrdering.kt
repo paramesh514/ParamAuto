@@ -39,12 +39,15 @@ object SearchOrdering {
         fromLat: Double,
         fromLng: Double
     ): List<NavDestination> = results.sortedBy { dest ->
-        if (dest.hasCoordinates) {
-            GuidanceMath.haversineM(
+        // I-08: unresolved suggestions with a known distance
+        // interleave by that distance instead of every coordinate
+        // result sorting ahead of every suggestion.
+        when {
+            dest.hasCoordinates -> GuidanceMath.haversineM(
                 fromLat, fromLng, dest.latitude, dest.longitude
             )
-        } else {
-            Double.MAX_VALUE
+            dest.distanceM != null -> dest.distanceM
+            else -> Double.MAX_VALUE
         }
     }
 }

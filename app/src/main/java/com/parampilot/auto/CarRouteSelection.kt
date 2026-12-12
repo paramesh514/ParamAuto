@@ -1,28 +1,26 @@
 package com.parampilot.auto
 
-import android.os.Handler
-import android.os.Looper
+import androidx.core.content.ContextCompat
 import androidx.car.app.CarContext
 import androidx.car.app.CarToast
 
 /**
- * Route selection from the car screens (Addendum 153, diagnosis
- * C4) — the one path both the NavScreen Alt action and the
- * Routes chooser go through.
+ * Route selection from the car screens — the one path both the
+ * NavScreen Alt action and the Routes chooser go through.
  *
- * The choice itself stays in layer 2, exactly where the phone's
- * route taps put it: [NavStateManager.selectedRouteId] is set
- * optimistically, then [NavigationManager.selectRouteSg] asks
- * the comma. The pre-153 car code DISCARDED that call's result:
- * when the comma rejected or never answered, the car kept
- * showing the new route as selected while the comma kept
- * guiding the old one, until the next snapshot silently flipped
- * the display back. Here the result is honored — on failure the
- * local selection reverts to what it was and the comma's error
- * is shown, so the car never displays a route the comma
- * refused.
+ * Fully transactional (2026-12-12 batch, routes-picker rollback):
+ * the local selection is NOT changed — and the picker is not
+ * dismissed ([onDone] not called) — until the comma confirms the
+ * pick via [NavigationManager.selectRouteSg]. On rejection or no
+ * answer, the previous selection simply stands (it was never
+ * left) and the comma's error is shown, so the car never displays
+ * a route the comma refused, not even briefly. A second pick
+ * while one is in flight is refused.
  */
 object CarRouteSelection {
+
+    // Shared with the phone picker: one pick in flight, period.
+    private val transaction get() = RoutePickCoordinator.transaction
 
     fun select(
         carContext: CarContext,
@@ -31,40 +29,65 @@ object CarRouteSelection {
         onDone: () -> Unit
     ) {
         val previousId = NavStateManager.selectedRouteId
-        NavStateManager.selectedRouteId = route.id
-        NavStateManager.notifyChanged()
+        // Ownership token (full-review ABA fix): a late settle
+        // from an expired pick must not settle its replacement.
+        val pickToken = transaction.beginTicket(previousId, route.id)
+        if (pickToken == null) {
+            CarToast.makeText(
+                carContext,
+                "Route change already in progress…",
+                CarToast.LENGTH_SHORT
+            ).show()
+            return
+        }
         val ip = NavStateManager.commaIp ?: client.commaIp
         if (ip.isNullOrBlank()) {
-            // No comma to confirm with: an unconfirmed selection
-            // must not stand.
-            NavStateManager.selectedRouteId = previousId
-            NavStateManager.notifyChanged()
+            // No comma to confirm with: the pick never applies.
+            transaction.settle(pickToken, confirmed = false)
             CarToast.makeText(
                 carContext,
                 "Route not changed — comma not connected",
                 CarToast.LENGTH_LONG
             ).show()
-            onDone()
+            // Picker stays open: the pick was NOT applied.
             return
         }
+        // Capture trip identity + revision on the calling thread.
+        val destAtPick = NavStateManager.activeDestination
+        val revisionAtPick = NavStateManager.sgRevision
+        CarToast.makeText(carContext, "Selecting route…", CarToast.LENGTH_SHORT).show()
         Thread {
-            val ok = NavigationManager().selectRouteSg(
-                SgGalaxyClient.baseUrlFor(ip),
-                route.id,
-                NavStateManager.sgRevision
-            )
-            Handler(Looper.getMainLooper()).post {
-                if (!ok) {
-                    NavStateManager.selectedRouteId = previousId
+            var ok = false
+            var standing: Int? = null
+            try {
+                ok = NavigationManager().selectRouteSg(
+                    SgGalaxyClient.baseUrlFor(ip), route.id, revisionAtPick
+                )
+            } catch (e: Throwable) {
+                ok = false
+            } finally {
+                // Settle on the worker, never only in a UI post.
+                standing = transaction.settle(pickToken, confirmed = ok)
+                if (ok && standing != null &&
+                    NavStateManager.activeDestination == destAtPick) {
+                    NavStateManager.selectedRouteId = standing!!
                     NavStateManager.notifyChanged()
-                    CarToast.makeText(
+                }
+            }
+            val stale = NavStateManager.activeDestination != destAtPick
+            ContextCompat.getMainExecutor(carContext).execute {
+                when {
+                    ok && standing != null && !stale -> onDone()
+                    ok && stale -> Unit // trip changed; shared state already guarded
+                    ok -> CarToast.makeText(carContext,
+                        "Route change already settled", CarToast.LENGTH_SHORT).show()
+                    else -> CarToast.makeText(
                         carContext,
                         "Route change rejected — " +
                             (NavigationManager.lastSendError ?: "comma didn't answer"),
                         CarToast.LENGTH_LONG
                     ).show()
                 }
-                onDone()
             }
         }.start()
     }

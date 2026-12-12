@@ -132,6 +132,13 @@ object SettingsSearchIndex {
             listOf("backup", "restore", "reset", "defaults", "export", "import")
         ),
         Entry(
+            "recommended_settings", "Recommended comma settings", "Comma",
+            listOf(
+                "force stop", "stop distance", "slc offsets",
+                "model stop time", "recommended"
+            )
+        ),
+        Entry(
             "speed_limit_maps", "Speed Limit Maps", "Comma",
             listOf("offline", "speed limit", "curve", "maps", "regions", "download")
         )

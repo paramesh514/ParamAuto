@@ -1004,18 +1004,61 @@ object NavStateManager {
     val activeTransport: TransportType
         get() = _activeTransport
 
-    fun setActiveTransport(transport: TransportType) {
-        if (_activeTransport != transport) {
-            val previous = _activeTransport
-            _activeTransport = transport
-            // The journal's transport record (2026-11-19): this setter
-            // is the ONE place the serving transport changes.
-            ConnectionJournal.record(
-                ConnectionJournal.CAT_TRANSPORT,
-                "transport: $previous -> $transport"
+    // I-09: arbiter bookkeeping — the transport we last left and
+    // when, so promotion/event writers cannot flap straight back.
+    @Volatile
+    private var previousTransport: TransportType? = null
+
+    @Volatile
+    private var lastTransportChangeMs: Long = 0L
+
+    /** Why the arbiter last rejected a transition (diagnostics). */
+    @Volatile
+    var lastTransportRejection: String? = null
+        private set
+
+    /**
+     * The ONE writer of the active transport (I-09). Every caller
+     * declares its [TransportArbiter.Source]; the arbiter accepts
+     * authoritative transitions (manual/startup/heartbeat/failover)
+     * and upward-only, dwell-gated promotions from the overlapping
+     * AUTO systems. Returns true when [transport] is now active.
+     */
+    @Synchronized
+    fun setActiveTransport(
+        transport: TransportType,
+        source: TransportArbiter.Source
+    ): Boolean {
+        if (_activeTransport == transport) return true
+        val now = System.currentTimeMillis()
+        val decision = TransportArbiter.decide(
+            current = _activeTransport,
+            proposed = transport,
+            source = source,
+            previous = previousTransport,
+            lastChangeMs = lastTransportChangeMs,
+            nowMs = now
+        )
+        if (!decision.accept) {
+            lastTransportRejection = decision.reason
+            android.util.Log.i(
+                "NavStateManager",
+                "Transport transition rejected: ${decision.reason}"
             )
-            notifyChanged()
+            return false
         }
+        val previous = _activeTransport
+        previousTransport = previous
+        lastTransportChangeMs = now
+        _activeTransport = transport
+        // The journal's transport record (2026-11-19): this setter
+        // is the ONE place the serving transport changes.
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_TRANSPORT,
+            "transport: $previous -> $transport ($source)"
+        )
+        notifyChanged()
+        return true
     }
 
     @Volatile
@@ -1437,6 +1480,7 @@ object NavStateManager {
     }
 
     fun clear() {
+        ManeuverStabilizer.reset()
         // Only a live destination replaces the cleared record: a
         // STUCK retry confirms with no active destination, and
         // wiping the record to null would disarm the
@@ -1622,13 +1666,42 @@ object NavStateManager {
             // comma (turns, ramps, merges, arrivals) are shown exactly
             // as issued.
             if (ManeuverLogic.isPassThrough(pNav.type, pNav.modifier)) {
-                deriveNextTurnFromSteps(dest, chosenRoute, car)?.let { return it }
+                deriveNextTurnFromSteps(dest, chosenRoute, car)?.let {
+                    return stabilized(it, ManeuverStabilizer.Source.DERIVED_TURN, dest, pNav, surfaceKey = "comma")
+                }
+                return stabilized(pNav, ManeuverStabilizer.Source.COMMA_PASS_THROUGH, dest, pNav, surfaceKey = "comma")
             }
-            return pNav
+            return stabilized(pNav, ManeuverStabilizer.Source.COMMA_TURN, dest, pNav, surfaceKey = "comma")
         }
 
         // 2 + 3. No live instruction: derive from the route itself.
-        return deriveFromRoute(dest, chosenRoute, car)
+        val (m, src) = deriveFromRoute(dest, chosenRoute, car)
+        return stabilized(m, src, dest, pNav, surfaceKey = "comma")
+    }
+
+    /** Shared phone/car banner stabilization (2026-12-12 flicker):
+     *  next-maneuver distance held against total/pass-through swaps;
+     *  source transitions journaled. [surfaceKey] isolates the
+     *  comma-telemetry surface ("comma", getEffectiveManeuver) from
+     *  phone-only GPS guidance ("phone", phoneManeuver) so a held
+     *  comma turn cannot leak into — or be released by — the phone
+     *  surface (full-review fix). */
+    private fun stabilized(
+        m: NavManeuver,
+        src: ManeuverStabilizer.Source,
+        dest: NavDestination?,
+        pNav: NavManeuver?,
+        surfaceKey: String
+    ): NavManeuver {
+        val out = ManeuverStabilizer.stabilize(
+            candidate = m, source = src,
+            destKey = dest?.let { "${it.name}|${it.latitude}|${it.longitude}" },
+            totalRemainingM = pNav?.remainingDistanceM ?: 0.0,
+            speedMs = speedMs, nowMs = System.currentTimeMillis(),
+            surfaceKey = surfaceKey
+        )
+        out.transition?.let { ConnectionJournal.record(ConnectionJournal.CAT_NAV, it) }
+        return out.maneuver
     }
 
     /**
@@ -1649,7 +1722,8 @@ object NavStateManager {
         // the phone-fetched route only when the comma supplied
         // none for it.
         val chosenRoute = commaSelectedRouteForActiveTrip() ?: phoneGuidanceRoute()
-        return deriveFromRoute(dest, chosenRoute, car)
+        val (m, src) = deriveFromRoute(dest, chosenRoute, car)
+        return stabilized(m, src, dest, latestPacket?.nav, surfaceKey = "phone")
     }
 
     /** Branches 2–3 of [getEffectiveManeuver], shared with
@@ -1659,10 +1733,12 @@ object NavStateManager {
         dest: NavDestination?,
         chosenRoute: RouteOption?,
         car: GpsPosition?
-    ): NavManeuver {
+    ): Pair<NavManeuver, ManeuverStabilizer.Source> {
         // 2. Derive the upcoming maneuver from the route steps ahead
         // of the vehicle.
-        deriveNextTurnFromSteps(dest, chosenRoute, car)?.let { return it }
+        deriveNextTurnFromSteps(dest, chosenRoute, car)?.let {
+            return it to ManeuverStabilizer.Source.DERIVED_TURN
+        }
 
         // 3. Fallback if destination is active
 
@@ -1690,17 +1766,21 @@ object NavStateManager {
 
             if (d > 0.0 || (car != null && dest.hasCoordinates)) {
                 val isArrive = d in 0.1..60.0
+                // Straight fallback distance is the TOTAL remaining,
+                // not a next maneuver — tagged so the stabilizer
+                // never lets it displace a recent real turn.
                 return NavManeuver(
                         valid = true,
                         type = if (isArrive) "arrive" else "straight",
                         modifier = if (isArrive) "arrive" else "straight",
                         distanceM = d,
                         street = dest.name
-                    )
+                    ) to if (isArrive) ManeuverStabilizer.Source.DERIVED_TURN
+                         else ManeuverStabilizer.Source.TOTAL_FALLBACK
             }
         }
 
-        return NavManeuver(valid = false)
+        return NavManeuver(valid = false) to ManeuverStabilizer.Source.NONE
     }
 
     // ---- Per-route geometry precompute (review C1) ----

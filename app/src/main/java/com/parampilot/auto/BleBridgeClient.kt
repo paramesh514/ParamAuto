@@ -42,9 +42,11 @@ import java.util.concurrent.TimeoutException
  */
 @Suppress("DEPRECATION")
 class BleBridgeClient(
-    private val context: Context,
+    context: Context,
     private val onStatus: (String) -> Unit = {}
 ) {
+    // Never retain an Activity context in the shared client.
+    private val context: Context = context.applicationContext
     companion object {
         private const val TAG = "BleBridgeClient"
         private const val PREFS = "galaxy_ble"
@@ -169,9 +171,9 @@ class BleBridgeClient(
          * 3. Saves the key in private SharedPreferences.
          */
         fun fetchAndSaveKeyFromComma(context: Context, candidateIp: String? = null): String? {
-            val ip = candidateIp?.trim().takeIf { !it.isNullOrEmpty() && !it.contains("galaxy.firestar.link") }
+            val ip = candidateIp?.trim().takeIf { !it.isNullOrEmpty() && !GalaxyCloudHost.isCloudEndpoint(it) }
                 ?: context.getSharedPreferences("comma_client", Context.MODE_PRIVATE)
-                    .getString("comma_ip", null)?.takeIf { !it.contains("galaxy.firestar.link") }
+                    .getString("comma_ip", null)?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
                 ?: GalaxyLinks.HOTSPOT_GATEWAY
 
             // I-18: no personal-LAN fallbacks — only the saved/
@@ -235,10 +237,10 @@ class BleBridgeClient(
         }
     }
 
-    private var gatt: BluetoothGatt? = null
-    private var rxChar: BluetoothGattCharacteristic? = null
-    private var txChar: BluetoothGattCharacteristic? = null
-    private var infoChar: BluetoothGattCharacteristic? = null
+    @Volatile private var gatt: BluetoothGatt? = null
+    @Volatile private var rxChar: BluetoothGattCharacteristic? = null
+    @Volatile private var txChar: BluetoothGattCharacteristic? = null
+    @Volatile private var infoChar: BluetoothGattCharacteristic? = null
 
     @Volatile private var session: String = ""
     @Volatile private var challenge: ByteArray = ByteArray(0)
@@ -255,6 +257,16 @@ class BleBridgeClient(
     @Volatile private var readValue: ByteArray? = null
     @Volatile private var writeLatch: CountDownLatch? = null
     @Volatile private var gattError: String? = null
+    @Volatile private var readError: String? = null
+    @Volatile private var writeError: String? = null
+
+    /** Wake every waiter (disconnect/error) instead of letting each
+     * latch run out its full timeout holding clientMutex. */
+    private fun failAllLatches() {
+        connectLatch?.countDown(); discoverLatch?.countDown()
+        mtuLatch?.countDown(); descLatch?.countDown()
+        readLatch?.countDown(); writeLatch?.countDown()
+    }
 
     fun isConnected(): Boolean = connected && session.isNotEmpty()
 
@@ -327,7 +339,7 @@ class BleBridgeClient(
 
         status("Sending claim request…")
         for (p in packets) {
-            writeSync(rxChar!!, p, remainingMs(deadlineMs, "Bluetooth claim"))
+            writeSync(rxChar ?: throw IllegalStateException("Bluetooth disconnected during claim"), p, remainingMs(deadlineMs, "Bluetooth claim"))
         }
 
         status("Waiting for Comma claim response…")
@@ -345,7 +357,7 @@ class BleBridgeClient(
     }
 
     /** Blocking connect + bridge health check. Returns the health JSON. */
-    fun connectAndHealth(timeoutMs: Long = 30000): JSONObject {
+    fun connectAndHealth(timeoutMs: Long = 30000): JSONObject = synchronized(clientMutex) {
         // I-11: one total deadline (connect budget + health-check
         // budget) instead of each phase stacking a fresh timeout.
         val deadlineMs = System.currentTimeMillis() + timeoutMs + 15000L
@@ -379,7 +391,7 @@ class BleBridgeClient(
             if (json.optBoolean("notificationStream")) append(" · notify")
         }
         status("Connected ($streams)")
-        return json
+        return@synchronized json
     }
 
     /** Blocking connect: scan, GATT, MTU, INFO handshake. Auto-claims if no key is saved. */
@@ -391,7 +403,7 @@ class BleBridgeClient(
         // If no pairing key is saved, try to open the claim window via LAN first
         if (!hasPairingKey(context)) {
             val savedIp = context.getSharedPreferences("comma_client", Context.MODE_PRIVATE)
-                .getString("comma_ip", null)?.takeIf { !it.contains("galaxy.firestar.link") }
+                .getString("comma_ip", null)?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
             val candidates = linkedSetOf(savedIp, GalaxyLinks.HOTSPOT_GATEWAY, "192.168.43.1").filterNotNull()
             for (cand in candidates) {
                 // I-11: LAN pairing attempts share connect()'s
@@ -532,7 +544,7 @@ class BleBridgeClient(
         }
 
         // Session handshake: read INFO characteristic [version byte][16-byte session challenge]
-        val info = readSync(infoChar!!, remainingMs(deadlineMs, "Bluetooth connect"))
+        val info = readSync(infoChar ?: throw IllegalStateException("Bluetooth disconnected during handshake"), remainingMs(deadlineMs, "Bluetooth connect"))
         if (info.size < 17 || info[0].toInt() != 1) {
             disconnect()
             throw IllegalStateException("Invalid bridge session handshake (size=${info.size})")
@@ -577,7 +589,7 @@ class BleBridgeClient(
         val packets = GalaxyBle.packets(frame, mtu)
 
         for (p in packets) {
-            writeSync(rxChar!!, p, remainingMs(deadlineMs, "Bluetooth request"))
+            writeSync(rxChar ?: throw IllegalStateException("Bluetooth disconnected during request"), p, remainingMs(deadlineMs, "Bluetooth request"))
         }
         val responseFrame = readResponse(remainingMs(deadlineMs, "Bluetooth request"))
         val responseJson = GalaxyBle.openResponse(responseFrame, key)
@@ -626,12 +638,17 @@ class BleBridgeClient(
         connected = false
         session = ""
         challenge = ByteArray(0)
-        try { gatt?.disconnect() } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
-        try { gatt?.close() } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
+        val g = gatt
         gatt = null
         rxChar = null
         txChar = null
         infoChar = null
+        if (gattError == null) gattError = "Bluetooth disconnected"
+        readError = gattError
+        writeError = gattError
+        failAllLatches()
+        try { g?.disconnect() } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
+        try { g?.close() } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
         status("Off")
     }
 
@@ -718,6 +735,7 @@ class BleBridgeClient(
     ) {
         synchronized(this) {
             val g = gatt ?: throw IllegalStateException("Bluetooth disconnected")
+            writeError = null
             val latch = CountDownLatch(1)
             writeLatch = latch
             val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -734,6 +752,7 @@ class BleBridgeClient(
             if (!latch.await(minOf(timeoutMs, 8000L).coerceAtLeast(1L), TimeUnit.MILLISECONDS)) {
                 throw TimeoutException("Bluetooth write timed out")
             }
+            writeError?.let { throw IllegalStateException(it) }
         }
     }
 
@@ -745,6 +764,7 @@ class BleBridgeClient(
         synchronized(this) {
             val g = gatt ?: throw IllegalStateException("Bluetooth disconnected")
             readValue = null
+            readError = null
             val latch = CountDownLatch(1)
             readLatch = latch
             val ok = g.readCharacteristic(char)
@@ -754,6 +774,7 @@ class BleBridgeClient(
             if (!latch.await(minOf(timeoutMs, 6000L).coerceAtLeast(1L), TimeUnit.MILLISECONDS)) {
                 throw TimeoutException("Bluetooth read timed out on ${char.uuid}")
             }
+            readError?.let { throw IllegalStateException(it) }
             return readValue ?: ByteArray(0)
         }
     }
@@ -761,29 +782,42 @@ class BleBridgeClient(
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             Log.d(TAG, "onConnectionStateChange: status=$status, newState=$newState")
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                gattError = "Bluetooth connection failed (status $status)"
+            if (g !== gatt) {
+                // Late callback from a superseded attempt: never let
+                // it wipe the live session; just release its handle.
+                try { g.close() } catch (_: Exception) {}
+                return
+            }
+            if (status != BluetoothGatt.GATT_SUCCESS ||
+                newState == BluetoothProfile.STATE_DISCONNECTED
+            ) {
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    gattError = "Bluetooth connection failed (status $status)"
+                } else if (gattError == null) {
+                    gattError = "Bluetooth disconnected"
+                }
+                readError = gattError
+                writeError = gattError
                 connected = false
                 session = ""
                 challenge = ByteArray(0)
+                // Release the scarce system GATT handle now; leaking
+                // it on unexpected disconnect ends in status 133.
+                gatt = null
+                rxChar = null; txChar = null; infoChar = null
+                try { g.close() } catch (_: Exception) {}
                 status("Disconnected")
-                connectLatch?.countDown()
-                discoverLatch?.countDown()
+                failAllLatches()
                 return
             }
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 connectLatch?.countDown()
                 try { g.discoverServices() } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                connected = false
-                session = ""
-                challenge = ByteArray(0)
-                status("Disconnected")
-                connectLatch?.countDown()
             }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (g !== gatt) return
             Log.d(TAG, "onServicesDiscovered: status=$status")
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 gattError = "Bluetooth service discovery failed (status $status)"
@@ -792,13 +826,22 @@ class BleBridgeClient(
         }
 
         override fun onMtuChanged(g: BluetoothGatt, newMtu: Int, status: Int) {
+            if (g !== gatt) return
             Log.d(TAG, "onMtuChanged: mtu=$newMtu, status=$status")
-            mtu = newMtu
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                mtu = newMtu
+            } else {
+                Log.w(TAG, "MTU negotiation failed (status $status); keeping mtu=$mtu")
+            }
             mtuLatch?.countDown()
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            if (g !== gatt) return
             Log.d(TAG, "onDescriptorWrite: desc=${descriptor.uuid}, status=$status")
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                Log.w(TAG, "Descriptor write failed (status $status); notifications may be off")
+            }
             descLatch?.countDown()
         }
 
@@ -808,9 +851,11 @@ class BleBridgeClient(
             value: ByteArray,
             status: Int
         ) {
+            if (g !== gatt) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 readValue = value
             } else {
+                readError = "Bluetooth read failed (status $status) on ${characteristic.uuid}"
                 Log.w(TAG, "onCharacteristicRead status=$status for char=${characteristic.uuid}")
             }
             readLatch?.countDown()
@@ -822,16 +867,23 @@ class BleBridgeClient(
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
-            if (readValue == null) {
-                @Suppress("DEPRECATION")
-                if (status == BluetoothGatt.GATT_SUCCESS) {
+            if (g !== gatt) return
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                if (readValue == null) {
+                    @Suppress("DEPRECATION")
                     readValue = characteristic.value
                 }
+            } else {
+                readError = "Bluetooth read failed (status $status) on ${characteristic.uuid}"
             }
             readLatch?.countDown()
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            if (g !== gatt) return
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                writeError = "Bluetooth write failed (status $status) on ${characteristic.uuid}"
+            }
             writeLatch?.countDown()
         }
     }

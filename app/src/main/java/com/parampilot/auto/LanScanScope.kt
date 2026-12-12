@@ -112,7 +112,7 @@ object LanScanScope {
         val out = LinkedHashSet<String>()
         fun add(ip: String?) {
             val t = ip?.trim()
-            if (!t.isNullOrEmpty() && !t.contains("galaxy.firestar.link") && baseOf(t) != null) out.add(t)
+            if (!t.isNullOrEmpty() && !GalaxyCloudHost.isCloudEndpoint(t) && baseOf(t) != null) out.add(t)
         }
         if (plan.wifiBases.isNotEmpty()) add(lastWifiIp)
         if (plan.hotspotBases.isNotEmpty()) add(lastHotspotIp)

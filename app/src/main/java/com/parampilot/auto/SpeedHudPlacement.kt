@@ -11,10 +11,9 @@ package com.parampilot.auto
  * makes it taller still), so the sign was half-buried and the live
  * speed box was completely hidden behind it.
  *
- * Rule: idle (no destination) keeps the cluster bottom-left — no host
- * card is shown then. While navigating it moves to the bottom-right,
- * right of the host card and below the status pills, with the same
- * bottom margin the idle placement has always used.
+ * Rule (I-58, kept in 20c): the cluster sits at the top-right in
+ * both layouts — the only elements on the right, while every
+ * control and status pill lives on the left rail ([CarControlRail]).
  */
 object SpeedHudPlacement {
 
@@ -31,11 +30,10 @@ object SpeedHudPlacement {
     /**
      * I-44/I-45/I-46: the cluster lives inside the host-reported
      * visible area — its right edge at the visible right (not under
-     * the split-screen music panel) and its bottom above the
-     * visible bottom (not behind Google's bottom bar, where the
-     * limit number used to hide). With a reported area the top of
-     * the cluster starts at the visible top; unreported, the legacy
-     * band below the host's buttons applies.
+     * the split-screen music panel), never left of the control rail.
+     * With a reported area the top of the cluster starts at the
+     * visible top; unreported, the legacy band below the host's
+     * buttons applies.
      */
     fun anchor(w: Float, h: Float, isNavRunning: Boolean, area: CarVisibleArea): Anchor {
         // I-58: speed limit + current speed together at the top,
