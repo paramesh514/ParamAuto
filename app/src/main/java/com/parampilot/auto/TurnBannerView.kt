@@ -39,6 +39,8 @@ class TurnBannerView(
     private lateinit var rerouteLabel: TextView
     private lateinit var queuedRow: LinearLayout
     private lateinit var queuedLabel: TextView
+    private lateinit var routeSyncRow: LinearLayout
+    private lateinit var routeSyncLabel: TextView
     private var onQueuedCancel: (() -> Unit)? = null
     private var queuedShownFor: NavDestination? = null
     private var queuedShownSync: Boolean = false
@@ -181,6 +183,33 @@ class TurnBannerView(
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
+        // RouteSync out-of-sync row: magenta border matching the
+        // comma route colour; not tappable (nothing to cancel —
+        // the resync retry runs in the background).
+        routeSyncRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = HudOverlay.makeCardBg(
+                ctx, HudOverlay.COLOR_SURFACE_DARK, 16, RouteSync.COMMA_ROUTE_COLOR, 1
+            )
+            elevation = 8f * den
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                setMargins(0, dp(6), 0, 0)
+            }
+            visibility = View.GONE
+        }
+        routeSyncLabel = TextView(ctx).apply {
+            textSize = 13f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(0xFFE3E3E3.toInt())
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        routeSyncRow.addView(routeSyncLabel)
+        root.addView(routeSyncRow)
         queuedRow.addView(queuedLabel)
         queuedRow.addView(TextView(ctx).apply {
             text = "✕"
@@ -367,6 +396,24 @@ class TurnBannerView(
         queuedShownSync = outOfSync
         queuedLabel.text = label
         queuedRow.visibility = View.VISIBLE
+    }
+
+    /** RouteSync out-of-sync message row; null hides it. */
+    fun setRouteSyncNotice(message: String?) {
+        if (!::routeSyncRow.isInitialized) return
+        if (message == null) {
+            routeSyncRow.visibility = View.GONE
+            return
+        }
+        if (routeSyncLabel.text.toString() != message) {
+            routeSyncLabel.text = message
+        }
+        routeSyncRow.visibility = View.VISIBLE
+        if (!isSuppressed && showingEndState == null &&
+            ::root.isInitialized && root.visibility != View.VISIBLE
+        ) {
+            root.visibility = View.VISIBLE
+        }
     }
 
     fun update(@Suppress("UNUSED_PARAMETER") nav: NavManeuver, dest: NavDestination? = null) {

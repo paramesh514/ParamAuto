@@ -81,6 +81,9 @@ class MainActivity : Activity() {
     private var startupPlaceholder: android.widget.ImageView? = null
     private var mapLibreMap: MapLibreMap? = null
     private var vehicleMarker: Marker? = null
+    /** Shared business-layer smooth location (glitch filter +
+     *  speed/heading prediction), same component as car. */
+    private val smoothLocation = SmoothLocationTracker()
     private var destinationMarker: Marker? = null
     private var destinationIcon: Icon? = null
     // Long-press dropped pin (Addendum 115): marker + card + the
@@ -209,6 +212,7 @@ class MainActivity : Activity() {
             // destination may restore after startup; retry cheaply
             // until a route exists (backoff/in-flight guards inside).
             if (NavStateManager.phoneRoute == null) ensureInitialPhoneRoute()
+            maybeCheckRouteSync()
             freshnessHandler.postDelayed(this, 1000L)
         }
     }
@@ -675,6 +679,13 @@ class MainActivity : Activity() {
                 // the top bar is hidden while navigating, so the banner
                 // row is the one queued popup on screen then.
                 if (::turnBanner.isInitialized) {
+                    turnBanner.setRouteSyncNotice(
+                        if (NavStateManager.routeSyncOutOfSync) {
+                            NavStateManager.routeSyncMessage
+                        } else {
+                            null
+                        }
+                    )
                     turnBanner.setQueued(
                         NavStateManager.queuedDestination,
                         NavStateManager.queuedOutOfSync
@@ -799,15 +810,45 @@ class MainActivity : Activity() {
                 // displayed route (agy round-3 F1: the raw route
                 // set can still hold a previous trip's routes).
                 val commaRoutes = NavStateManager.commaRoutesForActiveTrip()
+                // RouteSync dual draw: out of sync after a failed
+                // resync — phone route (blue, selected) AND comma
+                // route (magenta) together, so the driver sees
+                // both roads instead of one silently winning.
+                val syncPhone = if (NavStateManager.routeSyncOutOfSync) {
+                    NavStateManager.phoneRouteForActiveTrip()
+                } else {
+                    null
+                }
+                val syncComma = if (syncPhone != null) {
+                    NavStateManager.commaSelectedRouteForActiveTrip()
+                } else {
+                    null
+                }
                 val phoneRoute = if (commaRoutes.isEmpty()) NavStateManager.phoneGuidanceRoute() else null
-                val sharedRoutes = if (phoneRoute != null) listOf(phoneRoute) else commaRoutes
-                val sharedSel = if (phoneRoute != null) phoneRoute.id else NavStateManager.selectedRouteId
+                val sharedRoutes = when {
+                    syncPhone != null && syncComma != null -> listOf(
+                        syncPhone.copy(id = RouteSync.PHONE_ROUTE_DISPLAY_ID),
+                        syncComma
+                    )
+                    phoneRoute != null -> listOf(phoneRoute)
+                    else -> commaRoutes
+                }
+                val sharedSel = when {
+                    syncPhone != null && syncComma != null ->
+                        RouteSync.PHONE_ROUTE_DISPLAY_ID
+                    phoneRoute != null -> phoneRoute.id
+                    else -> NavStateManager.selectedRouteId
+                }
                 if (sharedRoutes != activeRoutes || sharedSel != selectedRouteId) {
                     activeRoutes = sharedRoutes
                     selectedRouteId = sharedSel
                     if (sharedRoutes.isNotEmpty()) {
-                        drawRoutesOnMap(sharedRoutes, sharedSel)
-                        val chosen = NavStateManager.commaSelectedRouteForActiveTrip() ?: phoneRoute
+                        drawRoutesOnMap(
+                            sharedRoutes, sharedSel,
+                            commaSyncRouteId = syncComma?.id
+                        )
+                        val chosen = syncPhone
+                            ?: NavStateManager.commaSelectedRouteForActiveTrip() ?: phoneRoute
                         if (chosen != null) {
                             if (chosen.durationMin <= 0 && chosen.distanceMiles <= 0.0) {
                                 // Route carries no provided duration/distance:
@@ -1544,6 +1585,11 @@ class MainActivity : Activity() {
     @Volatile
     private var lastPhoneRouteAttemptAtMs: Long = 0L
 
+    /** RouteSync: when the last resync re-post was attempted and
+     *  for which destination — a mismatch that survives one
+     *  resync + one interval becomes the out-of-sync state. */
+    private val routeSyncInFlight = AtomicBoolean(false)
+
     /** Arrival end-route attempt latch (agy round-4 F3): the
      *  last destination an automatic arrival tried to end on the
      *  comma, and when — a failed confirmation must not re-fire
@@ -1630,6 +1676,158 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * RouteSync (Param, 2026-12-12): every
+     * [RouteSync.CHECK_INTERVAL_MS], while navigation is fed
+     * through the phone and the comma has no Internet, compare
+     * the comma's route with the phone's. First mismatch (or no
+     * comma route) re-posts the phone-trip; a mismatch that
+     * survives that resync becomes the out-of-sync state — both
+     * routes drawn, message shown — until a check matches.
+     * Driven from the 1 s freshness ticker; the interval gate
+     * lives in [RouteSync.shouldCheck].
+     */
+    private fun maybeCheckRouteSync() {
+        if (!NavStateManager.isConnected && NavStateManager.routeSyncOutOfSync) {
+            NavStateManager.setRouteSync(false, null)
+        }
+        val dest = NavStateManager.activeDestination
+            ?: NavStateManager.queuedDestination ?: return
+        val phoneRoute = NavStateManager.phoneRouteForActiveTrip() ?: return
+        val now = System.currentTimeMillis()
+        if (!RouteSync.shouldCheck(
+                nowMs = now,
+                lastCheckAtMs = NavStateManager.lastRouteSyncCheckAtMs,
+                commaConnected = NavStateManager.isConnected,
+                commaNetwork = NavStateManager.commaNetwork,
+                isPhoneOnlyNav = NavStateManager.isPhoneOnlyNav,
+                phoneTripFed = NavStateManager.phoneTripDestination
+                    ?.isSameAs(dest) == true,
+                hasPhoneRoute = true,
+                hasDestination = true
+            )
+        ) return
+        NavStateManager.lastRouteSyncCheckAtMs = now
+        val commaRoute = NavStateManager.commaSelectedRouteForActiveTrip()
+        val result = RouteSync.compare(
+            phoneRoute = phoneRoute,
+            phoneDestination = dest,
+            commaRoute = commaRoute,
+            commaDestination = NavStateManager.latestPacket?.destination
+                ?: NavStateManager.activeRoutesDestination
+        )
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "route-sync check: ${result.status} (${result.reason}) dest=${dest.name}"
+        )
+        when (result.status) {
+            RouteSync.Status.IN_SYNC -> {
+                NavStateManager.routeSyncResyncDestination = null
+                NavStateManager.lastRouteSyncResyncAtMs = 0L
+                if (NavStateManager.routeSyncOutOfSync) {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "route-sync: back in sync for ${dest.name}"
+                    )
+                }
+                NavStateManager.setRouteSync(false, null)
+            }
+            RouteSync.Status.MISMATCH, RouteSync.Status.NO_COMMA_ROUTE -> {
+                val message = if (result.status == RouteSync.Status.NO_COMMA_ROUTE) {
+                    RouteSync.noCommaRouteMessage(dest.name)
+                } else {
+                    RouteSync.outOfSyncMessage(dest.name)
+                }
+                val resyncTried =
+                    NavStateManager.routeSyncResyncDestination?.isSameAs(dest) == true &&
+                    NavStateManager.lastRouteSyncResyncAtMs > 0L &&
+                    now - NavStateManager.lastRouteSyncResyncAtMs >=
+                        RouteSync.CHECK_INTERVAL_MS
+                if (resyncTried) {
+                    // Resync already attempted and a full interval
+                    // passed with the routes still apart: show
+                    // both routes + the message. Keep retrying
+                    // the resync each interval in the background.
+                    if (!NavStateManager.routeSyncOutOfSync) {
+                        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                    }
+                    NavStateManager.setRouteSync(true, message)
+                }
+                resyncRouteToComma(phoneRoute, dest, now)
+            }
+        }
+    }
+
+    /** Re-post the full phone route to the comma (phone-trip).
+     *  SG without a known revision waits (asking an offline
+     *  comma to route itself cannot work); non-SG falls back to
+     *  re-sending the destination. The resync stamp is recorded
+     *  only when a call is actually dispatched, stamped with
+     *  the check's [now] so the next interval is exact. */
+    private fun resyncRouteToComma(
+        phoneRoute: RouteOption,
+        dest: NavDestination,
+        now: Long
+    ) {
+        val ip = NavStateManager.commaIp ?: client?.commaIp
+        val revision = NavStateManager.sgRevision
+        val canPhoneTrip = NavStateManager.isSgGalaxy && ip != null && revision != null
+        val canResend = !NavStateManager.isSgGalaxy && ip != null
+        if (!canPhoneTrip && !canResend) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "route-sync resync skipped: ip=${ip != null} " +
+                    "sg=${NavStateManager.isSgGalaxy} revision=${revision != null}"
+            )
+            return
+        }
+        if (!routeSyncInFlight.compareAndSet(false, true)) return
+        NavStateManager.lastRouteSyncResyncAtMs = now
+        NavStateManager.routeSyncResyncDestination = dest
+        Thread {
+            try {
+                if (canPhoneTrip) {
+                    val (code, resp) = SgGalaxyClient(
+                        SgGalaxyClient.baseUrlFor(ip!!)
+                    ).postPhoneTrip(
+                        PhoneTrip.payload(phoneRoute, dest, revision)
+                    )
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "route-sync resync phone-trip: HTTP $code" +
+                            (resp?.optString("error")?.let { " $it" } ?: "")
+                    )
+                    if (code in 200..299 &&
+                        NavStateManager.activeDestination?.isSameAs(dest) == true
+                    ) {
+                        NavStateManager.phoneTripDestination = dest
+                        NavStateManager.isPhoneOnlyNav = false
+                    }
+                } else {
+                    val ok = navManager.sendToComma(
+                        ip!!, dest, client?.getGalaxyCookie()
+                    )
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "route-sync resync destination re-send: ok=$ok"
+                    )
+                    if (ok &&
+                        NavStateManager.activeDestination?.isSameAs(dest) == true
+                    ) {
+                        NavStateManager.isPhoneOnlyNav = false
+                    }
+                }
+            } catch (e: Exception) {
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "route-sync resync failed: ${e.message}"
+                )
+            } finally {
+                routeSyncInFlight.set(false)
+            }
+        }.start()
+    }
+
     private fun maybeFetchPhoneRoute(
         loc: Location, dest: NavDestination, allowReroute: Boolean = true
     ) {
@@ -1652,7 +1850,9 @@ class MainActivity : Activity() {
         // trip is wasted quota — the phone route only fills the
         // no-comma-route state, and a previous trip's leftover
         // routes must not block it.
-        if (NavStateManager.commaRoutesForActiveTrip().isNotEmpty()) {
+        if (NavStateManager.commaRoutesForActiveTrip().isNotEmpty() &&
+            !NavStateManager.routeSyncOutOfSync
+        ) {
             ConnectionJournal.record(ConnectionJournal.CAT_HTTP,
                 "phone route gate: comma routes present")
             return
@@ -1735,22 +1935,33 @@ class MainActivity : Activity() {
                             "phone route discarded: stillCurrent=$stillCurrent commaGuiding=$commaGuiding"
                         )
                     }
-                    if (stillCurrent && !commaGuiding) {
+                    if (stillCurrent &&
+                        (!commaGuiding || NavStateManager.routeSyncOutOfSync)
+                    ) {
                         ConnectionJournal.record(ConnectionJournal.CAT_HTTP,
                             "phone route installed: ${fetched.distanceMiles}mi ${fetched.durationMin}min")
                         NavStateManager.setPhoneRoute(fetched, dest)
                         // Send full route to comma (phone-trip):
                         // comma guides offline, no keys/internet.
                         val ip = NavStateManager.commaIp
+                        val revision = NavStateManager.sgRevision
                         if (NavStateManager.isSgGalaxy && ip != null &&
-                            NavStateManager.sgRevision != null
+                            revision != null &&
+                            routeSyncInFlight.compareAndSet(false, true)
                         ) {
                             Thread { try {
                                 val (code, resp) = SgGalaxyClient(
                                     SgGalaxyClient.baseUrlFor(ip)
                                 ).postPhoneTrip(
-                                    PhoneTrip.payload(fetched, dest, NavStateManager.sgRevision)
+                                    PhoneTrip.payload(fetched, dest, revision)
                                 )
+                                if (code in 200..299 &&
+                                    NavStateManager.activeDestination
+                                        ?.isSameAs(dest) == true
+                                ) {
+                                    NavStateManager.phoneTripDestination = dest
+                                    NavStateManager.isPhoneOnlyNav = false
+                                }
                                 ConnectionJournal.record(
                                     ConnectionJournal.CAT_NAV,
                                     "phone-trip to comma: HTTP $code" +
@@ -1761,6 +1972,8 @@ class MainActivity : Activity() {
                                     ConnectionJournal.CAT_NAV,
                                     "phone-trip failed: ${e.message}"
                                 )
+                            } finally {
+                                routeSyncInFlight.set(false)
                             } }.start()
                         }
                         if (isReroute) lastPhoneRerouteAtMs = System.currentTimeMillis()
@@ -1999,8 +2212,9 @@ class MainActivity : Activity() {
         // only comma-sourced cached results may be served; a hit containing
         // anything else is treated as a miss and falls to the network branch.
         val cached = SearchCache.lookup(this, query)?.takeIf { results ->
-            NavStateManager.usePhoneSearch ||
-                (results.isNotEmpty() && results.all { it.source == "comma" })
+            !ConnectivityMatrix.useCommaSearch(
+                ConnectivityMatrix.current(), NavStateManager.usePhoneSearch
+            ) || (results.isNotEmpty() && results.all { it.source == "comma" })
         }
         if (cached != null) {
             // Cache hit is final for this query — no search follows,
@@ -2408,21 +2622,34 @@ class MainActivity : Activity() {
         hud.setNavActive(true); updateDestinationMarker(dest)
         updateTripInfo(dest, latestPacket)
         if (!sendToDevice) return
-        if (PhoneOnlyNav.shouldUsePhoneOnly(
-                NavStateManager.commaNetwork, NavStateManager.phoneInternet
+        if (PhoneOnlyNav.shouldNavigateStandalone(
+                commaConnected = NavStateManager.isConnected,
+                commaNetwork = NavStateManager.commaNetwork,
+                phoneInternet = NavStateManager.phoneInternet,
+                simulating = SimulationEngine.isSimulating
             )
         ) {
-            // Comma offline, phone online: navigate on the phone
+            // Standalone / comma offline: navigate on the phone
             // only. Do not send the destination to the comma (it
-            // cannot route) and do not queue/out-of-sync it.
+            // cannot route, or there is no comma at all) and do
+            // not queue/out-of-sync it. If a comma connects
+            // later, the RouteSync check feeds it the phone
+            // route via phone-trip.
             NavStateManager.isPhoneOnlyNav = true
             refreshPhoneLocationRegistration()
             Toast.makeText(
-                this, "Comma has no Internet — navigating on phone", Toast.LENGTH_LONG
+                this,
+                if (NavStateManager.isConnected) {
+                    "Comma has no Internet — navigating on phone"
+                } else {
+                    "No comma connected — navigating on phone"
+                },
+                Toast.LENGTH_LONG
             ).show()
             ConnectionJournal.record(
                 ConnectionJournal.CAT_NAV,
-                "comma offline, phone online — phone-only navigation to '${dest.name}', not sent to comma"
+                "standalone/phone-only navigation to '${dest.name}', not sent to comma " +
+                    "(connected=${NavStateManager.isConnected})"
             )
             val gps = currentGps ?: NavStateManager.currentGps
             if (gps != null && gps.hasFix) {
@@ -2680,6 +2907,18 @@ class MainActivity : Activity() {
     }
 
     private fun selectRoute(chosen: RouteOption, keepOverviewIfActive: Boolean = false, onResult: ((Boolean) -> Unit)? = null) {
+        // The dual-draw phone route is display-only; tapping it
+        // (or the magenta comma route while out of sync) must
+        // not send a bogus route id to the comma.
+        if (chosen.id == RouteSync.PHONE_ROUTE_DISPLAY_ID ||
+            NavStateManager.routeSyncOutOfSync
+        ) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "route tap ignored while route-sync dual draw is showing"
+            )
+            return
+        }
         selectedRouteId = chosen.id
         NavStateManager.selectedRouteId = chosen.id
         NavStateManager.notifyChanged()
@@ -2721,7 +2960,11 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun drawRoutesOnMap(routes: List<RouteOption>, selectedId: Int) {
+    private fun drawRoutesOnMap(
+        routes: List<RouteOption>,
+        selectedId: Int,
+        commaSyncRouteId: Int? = null
+    ) {
         val map = mapLibreMap ?: return
         if (routes.isEmpty()) {
             lastDrawnRoutes = emptyList()
@@ -2747,8 +2990,15 @@ class MainActivity : Activity() {
 
         // 1. Draw alternate routes first (underneath primary)
         routes.filter { it.id != selectedId }.forEach { alt ->
-            routePolylines.add(map.addPolyline(PolylineOptions().addAll(alt.points).color(0xFF3C4043.toInt()).width(7f)))
-            routePolylines.add(map.addPolyline(PolylineOptions().addAll(alt.points).color(0xFF80868B.toInt()).width(5f)))
+            // RouteSync: the comma's route in the dual draw is
+            // magenta, never the grey alternate treatment. Call
+            // sites that redraw without the id (style reload)
+            // still get magenta while out of sync.
+            val isCommaSync = (commaSyncRouteId != null && alt.id == commaSyncRouteId) ||
+                (NavStateManager.routeSyncOutOfSync &&
+                    selectedId == RouteSync.PHONE_ROUTE_DISPLAY_ID)
+            routePolylines.add(map.addPolyline(PolylineOptions().addAll(alt.points).color(if (isCommaSync) RouteSync.COMMA_ROUTE_CASING else 0xFF3C4043.toInt()).width(7f)))
+            routePolylines.add(map.addPolyline(PolylineOptions().addAll(alt.points).color(if (isCommaSync) RouteSync.COMMA_ROUTE_COLOR else 0xFF80868B.toInt()).width(5f)))
 
             // Add ETA bubble at divergence point if selected route exists
             if (sel != null) {
@@ -2756,6 +3006,8 @@ class MainActivity : Activity() {
                 if (divPoint != null) {
                     val diff = alt.durationMin - sel.durationMin
                     val label = when {
+                        commaSyncRouteId != null && alt.id == commaSyncRouteId ->
+                            "Comma ${alt.durationMin} min"
                         diff > 0 -> "+$diff min"
                         diff < 0 -> "$diff min"
                         else -> "${alt.durationMin} min"
@@ -3205,9 +3457,14 @@ class MainActivity : Activity() {
     }
     private fun updateMapPosition(gps: GpsPosition, animate: Boolean) {
         val map = mapLibreMap ?: return
-        val pos = LatLng(gps.latitude, gps.longitude)
+        val display = smoothLocation.onFix(
+            gps.latitude, gps.longitude, gps.bearing,
+            if (gps.speed > 0.0) gps.speed else NavStateManager.speedMs,
+            nowMs = System.currentTimeMillis()
+        )
+        val pos = LatLng(display.latitude, display.longitude)
 
-        val arrowBearing = if (isNorthUp) gps.bearing.toFloat() else 0f
+        val arrowBearing = if (isNorthUp) display.bearingDeg.toFloat() else 0f
         // C5: quantize the chevron rotation to 5° steps and cache the rendered
         // bitmaps per step — a new bitmap is drawn only when the quantized
         // heading actually changes.
@@ -3244,7 +3501,7 @@ class MainActivity : Activity() {
 
         if (!isUserTracking || isRoutesOverviewActive) return
 
-        val bearing = if (isNorthUp) 0.0 else gps.bearing
+        val bearing = if (isNorthUp) 0.0 else display.bearingDeg
         val tilt = MapDisplayOptions.phoneTilt(isNorthUp)
         val cameraPos = CameraPosition.Builder().target(pos).zoom(currentZoom).bearing(bearing).tilt(tilt).build()
         if (animate) {

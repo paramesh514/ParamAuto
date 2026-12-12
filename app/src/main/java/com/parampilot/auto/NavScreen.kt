@@ -775,7 +775,13 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     // Addendum 162: on phone guidance the rendered
                     // route is the phone-fetched one (shared layer-2
                     // state), not a straight line to the destination.
-                    val route = NavStateManager.commaSelectedRouteForActiveTrip() ?: NavStateManager.phoneGuidanceRoute()
+                    val route = if (NavStateManager.routeSyncOutOfSync) {
+                        NavStateManager.phoneRouteForActiveTrip()
+                            ?: NavStateManager.commaSelectedRouteForActiveTrip()
+                    } else {
+                        NavStateManager.commaSelectedRouteForActiveTrip()
+                            ?: NavStateManager.phoneGuidanceRoute()
+                    }
                     val speedMs = if (NavStateManager.speedMs > 0.0) NavStateManager.speedMs else (latest?.speedMs ?: 0.0)
                     val speedLimitMph = if (NavStateManager.speedLimitMph > 0) NavStateManager.speedLimitMph else (latest?.let { (it.speedLimit.limitMs * MS_TO_MPH).roundToInt() } ?: 0)
                     val power = NavStateManager.latestPower ?: latest?.power
@@ -1043,6 +1049,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
      * the phone-GPS feeder session, and queue-on-failure.
      */
     private fun sendExternalDestination(dest: NavDestination) {
+        if (startStandaloneRoute(dest)) return
         val queuedNow = NavStateManager.queuedDestination
             ?: DestinationQueue.loadEntry(carContext)?.displayDestination()
         if (queuedNow != null && !queuedNow.name.equals(dest.name, ignoreCase = true)) {
@@ -1228,12 +1235,51 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         CarToast.makeText(carContext, "Bookmarked: $label", CarToast.LENGTH_SHORT).show()
     }
 
+
+    /** Standalone car navigation: no comma (or comma offline) —
+     *  the phone navigates, nothing is sent or queued. */
+    private fun startStandaloneRoute(dest: NavDestination): Boolean {
+        if (!dest.hasCoordinates || !PhoneOnlyNav.shouldNavigateStandalone(
+                commaConnected = NavStateManager.isConnected,
+                commaNetwork = NavStateManager.commaNetwork,
+                phoneInternet = NavStateManager.phoneInternet,
+                simulating = SimulationEngine.isSimulating
+            )
+        ) return false
+        NavStateManager.markDestinationSelected(dest)
+        NavStateManager.isPhoneOnlyNav = true
+        NavStateManager.activeTurnCue = "Head toward ${dest.name}"
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "standalone car navigation to '${dest.name}', not sent to comma"
+        )
+        NavStateManager.notifyChanged()
+        try {
+            val carNavManager = carContext.getCarService(
+                androidx.car.app.navigation.NavigationManager::class.java
+            )
+            carNavManager.navigationStarted()
+            isCarNavActive = true
+            hostStopped = false
+        } catch (e: Exception) {
+            Log.w("NavScreen", "Failed to start car navigation: ${e.message}")
+        }
+        CarToast.makeText(
+            carContext, "Navigating on phone to ${dest.name}", CarToast.LENGTH_SHORT
+        ).show()
+        drawMapOnSurface()
+        try { invalidate() } catch (_: Exception) { }
+        return true
+    }
+
     private fun startRoute(dest: NavDestination) {
-        // Queue lock (Param, 2026-11-21): while a destination is
-        // queued, no NEW destination is accepted — the queued one
-        // must be sent or cancelled first.
+        // Queue lock first (also for standalone): a queued
+        // destination and a new standalone one must not coexist.
         val queuedNow = NavStateManager.queuedDestination
             ?: DestinationQueue.loadEntry(carContext)?.displayDestination()
+        if (!DestinationQueue.blocksNewDestination(queuedNow, dest) &&
+            startStandaloneRoute(dest)
+        ) return
         if (DestinationQueue.blocksNewDestination(queuedNow, dest)) {
             CarToast.makeText(
                 carContext,

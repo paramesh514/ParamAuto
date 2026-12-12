@@ -80,7 +80,11 @@ object ConnectivityMatrix {
      * phone-search toggle still rules in every other scenario.
      */
     fun useCommaSearch(scenario: Scenario, usePhoneSearch: Boolean): Boolean =
-        !usePhoneSearch || scenario == Scenario.COMMA_ONLY
+        // Standalone: with no comma connected there is no comma
+        // search to prefer — phone search runs even when its
+        // toggle is off, or search would return nothing at all.
+        scenario != Scenario.COMMA_OFFLINE &&
+            (!usePhoneSearch || scenario == Scenario.COMMA_ONLY)
 
     /**
      * Any network search at all (phone or comma): only scenario 4

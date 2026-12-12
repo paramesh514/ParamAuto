@@ -91,6 +91,10 @@ object NavStateManager {
         // Addendum 162: a phone route fetched for a DIFFERENT
         // destination must never guide a new trip.
         if (phoneRouteDestination?.isSameAs(dest) != true) clearPhoneRoute()
+        if (phoneTripDestination?.isSameAs(dest) != true) {
+            phoneTripDestination = null
+        }
+        resetRouteSyncState()
     }
 
     /**
@@ -102,6 +106,10 @@ object NavStateManager {
         synchronized(stateLock) {
             destinationSnapshotConfirmed = true
             consecutiveEmptyDestinationSnapshots = 0
+            // Comma confirmed/adopted the trip: it is no longer
+            // phone-only, so its arrived/cancelled snapshots must
+            // be honoured again (review H3).
+            if (isConnected) isPhoneOnlyNav = false
             // I-14: a confirmed destination breaks any bare-empty
             // run — the dedupe replay must not resurrect it.
             lastEndEvalDestKey = null
@@ -634,6 +642,56 @@ object NavStateManager {
     @Volatile
     var isPhoneOnlyNav: Boolean = false
 
+    /** Destination whose full phone route the comma accepted via
+     *  phone-trip (HTTP 200); null when none. RouteSync checks
+     *  run while this names the active trip. */
+    @Volatile
+    var phoneTripDestination: NavDestination? = null
+
+    /** RouteSync verdict: comma route still differs from the
+     *  phone route after a resync attempt. Both surfaces draw
+     *  both routes and show [routeSyncMessage] while true. */
+    @Volatile
+    var routeSyncOutOfSync: Boolean = false
+
+    @Volatile
+    var routeSyncMessage: String? = null
+
+    @Volatile
+    var lastRouteSyncCheckAtMs: Long = 0L
+
+    /** Last resync actually dispatched + its destination; reset
+     *  with every destination change/clear so a re-selected
+     *  destination cannot inherit a stale 'resync tried'. */
+    @Volatile
+    var lastRouteSyncResyncAtMs: Long = 0L
+
+    @Volatile
+    var routeSyncResyncDestination: NavDestination? = null
+
+    fun resetRouteSyncState() {
+        lastRouteSyncCheckAtMs = 0L
+        lastRouteSyncResyncAtMs = 0L
+        routeSyncResyncDestination = null
+        setRouteSync(false, null)
+    }
+
+    fun setRouteSync(outOfSync: Boolean, message: String?) {
+        if (routeSyncOutOfSync == outOfSync && routeSyncMessage == message) return
+        routeSyncOutOfSync = outOfSync
+        routeSyncMessage = message
+        notifyChanged()
+    }
+
+    /** The phone route for the active/queued trip, regardless of
+     *  comma routes or comma guidance — the RouteSync compare
+     *  and dual-route draw read this, not [phoneGuidanceRoute]
+     *  (which stands down once the comma supplies routes). */
+    fun phoneRouteForActiveTrip(): RouteOption? {
+        val dest = activeDestination ?: queuedDestination ?: return null
+        return phoneRoute?.takeIf { phoneRouteDestination?.isSameAs(dest) == true }
+    }
+
     /** The comma's own recent destinations from the latest snapshot (Feature 8). */
     @Volatile
     var commaRecents: List<NavDestination> = emptyList()
@@ -725,6 +783,8 @@ object NavStateManager {
             phoneRoute = null
             phoneRouteDestination = null
         }
+        // No phone route, nothing to be out of sync with.
+        resetRouteSyncState()
     }
 
     /**
@@ -1370,6 +1430,8 @@ object NavStateManager {
         if (!found) {
             _deviceState = null
             commaNetwork = null
+            // A disconnected comma cannot be out of sync.
+            if (routeSyncOutOfSync) setRouteSync(false, null)
         }
         notifyChanged()
     }
@@ -1390,6 +1452,8 @@ object NavStateManager {
         consecutiveEmptyDestinationSnapshots = 0
         navClearedByUser = true
         isPhoneOnlyNav = false
+        phoneTripDestination = null
+        resetRouteSyncState()
         hostParkedNavigation = false
         activeDestination = null
         activeRoutes = emptyList()
@@ -1794,43 +1858,35 @@ class VehicleMarkerAnimator(private val onFrame: (LatLng, Float) -> Unit) {
         animator.cancel()
     }
 
-    /** Uptime of the previous animateTo call; 0 = none yet. */
-    private var lastFixUptimeMs = 0L
+    private val smoothLocation = SmoothLocationTracker()
 
-    fun animateTo(newPos: LatLng, newBearing: Float, speedMs: Double = 0.0) {
+    fun animateTo(
+        newPos: LatLng, newBearing: Float, speedMs: Double = 0.0,
+        accuracyM: Double = 0.0
+    ) {
         val now = android.os.SystemClock.uptimeMillis()
+        // Business layer decides: glitch filter + speed/heading
+        // prediction / dead-reckoning (shared with phone map).
+        val display = smoothLocation.onFix(
+            newPos.latitude, newPos.longitude, newBearing.toDouble(),
+            speedMs, accuracyM, now
+        )
         if (!initialized) {
             initialized = true
-            startPos = newPos
-            targetPos = newPos
-            currentPos = newPos
-            startBearing = newBearing
-            targetBearing = newBearing
-            currentBearing = newBearing
-            lastFixUptimeMs = now
-            onFrame(newPos, newBearing)
+            startPos = LatLng(display.latitude, display.longitude)
+            targetPos = startPos
+            currentPos = startPos
+            startBearing = display.bearingDeg.toFloat()
+            targetBearing = startBearing
+            currentBearing = startBearing
+            onFrame(currentPos, currentBearing)
             return
         }
-        // Glide for the measured fix interval (clamped by
-        // MarkerGlide) and aim one glide ahead of the fix at the
-        // current speed, so the displayed position tracks where
-        // the car IS instead of where the last fix caught it —
-        // on Bluetooth the gap is seconds, not one second.
-        val intervalMs = if (lastFixUptimeMs > 0L) now - lastFixUptimeMs else 0L
-        lastFixUptimeMs = now
-        val glideMs = MarkerGlide.durationMs(intervalMs)
-        val projM = MarkerGlide.projectionM(speedMs, glideMs)
-        val target = if (projM > 0.0) {
-            val (tLat, tLng) = MarkerGlide.project(
-                newPos.latitude, newPos.longitude, newBearing.toDouble(), projM
-            )
-            LatLng(tLat, tLng)
-        } else newPos
         startPos = currentPos
-        targetPos = target
+        targetPos = LatLng(display.latitude, display.longitude)
         startBearing = currentBearing
-        targetBearing = newBearing
-        animator.duration = glideMs
+        targetBearing = display.bearingDeg.toFloat()
+        animator.duration = display.glideMs
         animator.cancel()
         animator.start()
     }

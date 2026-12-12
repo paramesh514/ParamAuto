@@ -143,7 +143,10 @@ class SearchScreen(
             )
             searchResults.addAll(localMatches)
             val cached = SearchCache.filterCached(carContext, searchText).let { list ->
-                if (NavStateManager.usePhoneSearch) list else list.filter { it.source == "comma" }
+                if (!ConnectivityMatrix.useCommaSearch(
+                        ConnectivityMatrix.current(), NavStateManager.usePhoneSearch
+                    )
+                ) list else list.filter { it.source == "comma" }
             }
             for (c in cached) {
                 if (searchResults.none { it.latitude == c.latitude && it.longitude == c.longitude }) {
@@ -190,7 +193,9 @@ class SearchScreen(
         cancelPendingAutoSearch()
         val generation = ++searchGeneration
         val cached = SearchCache.lookup(carContext, query)?.takeIf { results ->
-            NavStateManager.usePhoneSearch || (results.isNotEmpty() && results.all { it.source == "comma" })
+            !ConnectivityMatrix.useCommaSearch(
+                ConnectivityMatrix.current(), NavStateManager.usePhoneSearch
+            ) || (results.isNotEmpty() && results.all { it.source == "comma" })
         }
         if (cached != null && cached.isNotEmpty()) {
             // Cache hit: render instantly, no spinner, no network.
@@ -476,6 +481,7 @@ class SearchScreen(
                 resolvedCandidate.mapboxId != null && resolvedCandidate.sessionToken != null && !resolvedCandidate.hasCoordinates
             val resolved: NavDestination
             val sendOk: Boolean
+            var standalone = false
             if (isCommaSuggestion) {
                 resolved = resolvedCandidate
                 sendOk = navManager.selectCommaPlaceSg(
@@ -516,6 +522,23 @@ class SearchScreen(
                         ok = false
                     }
                 }
+                if (ok == null && res.hasCoordinates &&
+                    PhoneOnlyNav.shouldNavigateStandalone(
+                        commaConnected = NavStateManager.isConnected,
+                        commaNetwork = NavStateManager.commaNetwork,
+                        phoneInternet = NavStateManager.phoneInternet,
+                        simulating = SimulationEngine.isSimulating
+                    )
+                ) {
+                    // Standalone: phone navigates, nothing sent/queued.
+                    standalone = true
+                    NavStateManager.isPhoneOnlyNav = true
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "standalone car search navigation to '${res.name}'"
+                    )
+                    ok = true
+                }
                 if (ok == null) {
                     // Send to comma first before recording history or changing active state (H17)
                     ok = if (NavStateManager.isSgGalaxy) {
@@ -530,7 +553,7 @@ class SearchScreen(
                 resolved = res
                 sendOk = ok == true
             }
-            if (sendOk && !target.isNullOrBlank()) {
+            if (sendOk && !standalone && !target.isNullOrBlank()) {
                 PhoneGpsFeeder.startNavigationSession(target)
             } else if (!sendOk) {
                 PhoneGpsFeeder.stop()
@@ -550,14 +573,21 @@ class SearchScreen(
                     NavStateManager.activeTurnCue = "Head toward ${resolved.name}"
                     NavStateManager.notifyChanged()
 
-                    NavigationManager.startNavigationRefresh { client.getEffectiveNavigationEndpoint() }
+                    if (!standalone) {
+                        NavigationManager.startNavigationRefresh { client.getEffectiveNavigationEndpoint() }
+                    }
                     try {
                         val carNavManager = carContext.getCarService(androidx.car.app.navigation.NavigationManager::class.java)
                         carNavManager.navigationStarted()
                     } catch (e: Exception) {
                         Log.w("SearchScreen", "Failed to start car navigation: ${e.message}")
                     }
-                    CarToast.makeText(carContext, "Navigating to ${resolved.name}", CarToast.LENGTH_SHORT).show()
+                    CarToast.makeText(
+                        carContext,
+                        if (standalone) "Navigating on phone to ${resolved.name}"
+                        else "Navigating to ${resolved.name}",
+                        CarToast.LENGTH_SHORT
+                    ).show()
                     try { screenManager.pop() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
                 } else {
                     // Addendum 122/123: queue on ANY send failure —
