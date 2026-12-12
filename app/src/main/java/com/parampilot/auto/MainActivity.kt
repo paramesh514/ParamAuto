@@ -369,6 +369,7 @@ class MainActivity : Activity() {
         // change fired. Hydrate BEFORE the launch intents so a
         // shared/view intent still takes precedence (agy review).
         navStateListener()
+        ensureInitialPhoneRoute()
         handleSharedIntent(intent)
         handleViewIntent(intent)
         // First-run onboarding (Param, 2026-11-20): two steps —
@@ -950,6 +951,11 @@ class MainActivity : Activity() {
         // car while the phone was stopped). Cold start is covered
         // in finishStartup, once the views exist.
         if (startupFinished) navStateListener()
+        // Restored queued/phone-only trip (live fail 2026-12-12):
+        // fetch the phone route from last known location now —
+        // waiting for a fresh GPS fix indoors left ETA unavailable
+        // with no route line indefinitely.
+        ensureInitialPhoneRoute()
         updateStatus(); hud.updateVoltage(NavStateManager.latestPower)
         // BLE configure runs AFTER the first frame (2026-11-08
         // startup debug): adapter checks + bonding prefs sat on the
@@ -1552,6 +1558,46 @@ class MainActivity : Activity() {
      * displays. All-fail leaves guidance degraded and journals the
      * failure — never a fake route.
      */
+    /** Initial phone route for an active/restored trip when comma not guiding. */
+    private fun ensureInitialPhoneRoute() {
+        val dest = activeDestination ?: NavStateManager.activeDestination ?: return
+        val commaGuiding = PhoneGuidance.commaIsGuiding(
+            NavStateManager.lastPacketReceivedAtMs,
+            NavStateManager.latestPacket?.nav?.valid == true,
+            System.currentTimeMillis()
+        )
+        if (!commaGuiding) fetchPhoneRouteFromLastKnown(dest)
+    }
+
+    /** Route fetch from the best last-known fix (no fresh fix needed). */
+    private fun fetchPhoneRouteFromLastKnown(dest: NavDestination) {
+        val gps = currentGps ?: NavStateManager.currentGps
+        if (gps != null && gps.hasFix) {
+            maybeFetchPhoneRoute(
+                Location("last-known").apply {
+                    latitude = gps.latitude; longitude = gps.longitude
+                }, dest, allowReroute = false
+            )
+            return
+        }
+        try {
+            val lm = locationManager ?: return
+            val providers = mutableListOf(
+                LocationManager.GPS_PROVIDER,
+                LocationManager.NETWORK_PROVIDER
+            )
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                providers.add(LocationManager.FUSED_PROVIDER)
+            }
+            val best = providers.mapNotNull { provider ->
+                try { lm.getLastKnownLocation(provider) } catch (e: Exception) { null }
+            }.maxByOrNull { it.time }
+            if (best != null) maybeFetchPhoneRoute(best, dest, allowReroute = false)
+        } catch (e: Exception) {
+            Log.w("MainActivity", "last-known route fetch failed: ${e.message}")
+        }
+    }
+
     private fun maybeFetchPhoneRoute(
         loc: Location, dest: NavDestination, allowReroute: Boolean = true
     ) {
