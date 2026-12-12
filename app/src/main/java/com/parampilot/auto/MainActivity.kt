@@ -1734,6 +1734,30 @@ class MainActivity : Activity() {
                         ConnectionJournal.record(ConnectionJournal.CAT_HTTP,
                             "phone route installed: ${fetched.distanceMiles}mi ${fetched.durationMin}min")
                         NavStateManager.setPhoneRoute(fetched, dest)
+                        // Send full route to comma (phone-trip):
+                        // comma guides offline, no keys/internet.
+                        val ip = NavStateManager.commaIp
+                        if (NavStateManager.isSgGalaxy && ip != null &&
+                            NavStateManager.sgRevision != null
+                        ) {
+                            Thread { try {
+                                val (code, resp) = SgGalaxyClient(
+                                    SgGalaxyClient.baseUrlFor(ip)
+                                ).postPhoneTrip(
+                                    PhoneTrip.payload(fetched, dest, NavStateManager.sgRevision)
+                                )
+                                ConnectionJournal.record(
+                                    ConnectionJournal.CAT_NAV,
+                                    "phone-trip to comma: HTTP $code" +
+                                        (resp?.optString("error")?.let { " $it" } ?: "")
+                                )
+                            } catch (e: Exception) {
+                                ConnectionJournal.record(
+                                    ConnectionJournal.CAT_NAV,
+                                    "phone-trip failed: ${e.message}"
+                                )
+                            } }.start()
+                        }
                         if (isReroute) lastPhoneRerouteAtMs = System.currentTimeMillis()
                     }
                 } else {

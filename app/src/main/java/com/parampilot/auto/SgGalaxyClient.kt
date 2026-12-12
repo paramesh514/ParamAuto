@@ -176,6 +176,9 @@ class SgGalaxyClient(baseUrl: String) {
      */
     fun postNavAction(body: JSONObject): Pair<Int, JSONObject?> = postJson(PATH_NAV_ACTION, body)
 
+    fun postPhoneTrip(body: JSONObject): Pair<Int, JSONObject?> =
+        postJson("/api/navigation/phone-trip", body)
+
     /** GET /api/galaxy/hotspot — the hotspot snapshot (see [HotspotState]). */
     fun fetchHotspot(): JSONObject? = getJson(PATH_GALAXY_HOTSPOT)
 
