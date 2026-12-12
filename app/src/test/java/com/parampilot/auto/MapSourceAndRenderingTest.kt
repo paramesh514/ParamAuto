@@ -80,13 +80,14 @@ class MapSourceAndRenderingTest {
 
     @Test
     fun testVectorMapToggleUsedWhenNoMapboxKey() {
-        // When no Mapbox key is saved, but Vector Map toggle is enabled, use OPEN_FREE_MAP
+        // Product order: Mapbox, then the comma's own map on its network,
+        // then the key-free vector fallback.
         val styleOverIp = MapSourceChoice.phoneStyle(
             isLocalIpConnected = true,
             hasUsableToken = false,
             useVectorMap = true
         )
-        assertEquals("Vector Map toggle must override Comma raster when no key is set", MapSourceChoice.PhoneStyle.OPEN_FREE_MAP, styleOverIp)
+        assertEquals("Comma raster wins on the comma network when no key is set", MapSourceChoice.PhoneStyle.COMMA_RASTER, styleOverIp)
 
         val styleOverBle = MapSourceChoice.phoneStyle(
             isLocalIpConnected = false,
@@ -134,11 +135,10 @@ class MapSourceAndRenderingTest {
             "buildMapboxStyleJson",
             Boolean::class.javaPrimitiveType,
             String::class.java,
-            Boolean::class.javaPrimitiveType,
             Boolean::class.javaPrimitiveType
         ).apply { isAccessible = true }
 
-        val styleJsonStr = method.invoke(ThemeManager, false, dummyToken, false, false) as String
+        val styleJsonStr = method.invoke(ThemeManager, false, dummyToken, false) as String
         val json = JSONObject(styleJsonStr)
 
         assertEquals(8, json.getInt("version"))
@@ -191,12 +191,11 @@ class MapSourceAndRenderingTest {
             "buildMapboxStyleJson",
             Boolean::class.javaPrimitiveType,
             String::class.java,
-            Boolean::class.javaPrimitiveType,
             Boolean::class.javaPrimitiveType
         ).apply { isAccessible = true }
 
         // Test with traffic = true
-        val styleJsonStr = method.invoke(ThemeManager, true, dummyToken, true, true) as String
+        val styleJsonStr = method.invoke(ThemeManager, true, dummyToken, true) as String
         val json = JSONObject(styleJsonStr)
         val sources = json.getJSONObject("sources")
 
@@ -297,19 +296,19 @@ class MapSourceAndRenderingTest {
     // =========================================================================
 
     @Test
-    fun testMapDisplayOptionsStyles() {
-        assertEquals("streets-v11", MapDisplayOptions.staticStyleId(isNight = false, traffic = false))
-        assertEquals("dark-v10", MapDisplayOptions.staticStyleId(isNight = true, traffic = false))
-        assertEquals("navigation-day-v1", MapDisplayOptions.staticStyleId(isNight = false, traffic = true))
-        assertEquals("navigation-night-v1", MapDisplayOptions.staticStyleId(isNight = true, traffic = true))
+    fun testGoogleMapsLookStaticStyles() {
+        assertEquals("light-v11", GoogleMapsLook.staticStyleId(isNight = false, traffic = false))
+        assertEquals("dark-v11", GoogleMapsLook.staticStyleId(isNight = true, traffic = false))
+        assertEquals("navigation-day-v1", GoogleMapsLook.staticStyleId(isNight = false, traffic = true))
+        assertEquals("navigation-night-v1", GoogleMapsLook.staticStyleId(isNight = true, traffic = true))
     }
 
     @Test
     fun testMapDisplayOptionsPitch() {
-        // Static 3D pitch only applies when bearing != 0
-        assertEquals(35, MapDisplayOptions.staticPitch(bearingDeg = 45, threeD = true))
-        assertEquals(0, MapDisplayOptions.staticPitch(bearingDeg = 0, threeD = true))
-        assertEquals(0, MapDisplayOptions.staticPitch(bearingDeg = 90, threeD = false))
+        // 3D is always on: static pitch applies whenever there is a heading.
+        assertEquals(35, MapDisplayOptions.staticPitch(bearingDeg = 45))
+        assertEquals(0, MapDisplayOptions.staticPitch(bearingDeg = 0))
+        assertEquals(35, MapDisplayOptions.staticPitch(bearingDeg = 90))
     }
 }
 

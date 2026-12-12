@@ -3,7 +3,6 @@ package com.parampilot.auto
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -43,7 +42,6 @@ class CommaTileDiskCacheTest {
         val y = 6579
         val theme = "dark"
 
-        assertFalse(CommaTileDiskCache.hasTile(z, x, y, theme))
         assertNull(CommaTileDiskCache.getTileBytes(z, x, y, theme))
 
         CommaTileDiskCache.putTileBytes(z, x, y, theme, testBytes)
@@ -59,7 +57,6 @@ class CommaTileDiskCacheTest {
 
         assertNotNull("Tile should be present in cache", loaded)
         assertArrayEquals(testBytes, loaded)
-        assertTrue(CommaTileDiskCache.hasTile(z, x, y, theme))
     }
 
     @Test
@@ -101,11 +98,10 @@ class CommaTileDiskCacheTest {
             Thread.sleep(20)
         }
 
-        assertTrue(CommaTileDiskCache.hasTile(10, 10, 10, "dark"))
+        assertNotNull(CommaTileDiskCache.getTileBytes(10, 10, 10, "dark"))
 
         val cleared = CommaTileDiskCache.clearCache()
         assertTrue(cleared)
-        assertFalse(CommaTileDiskCache.hasTile(10, 10, 10, "dark"))
         assertNull(CommaTileDiskCache.getTileBytes(10, 10, 10, "dark"))
     }
 }

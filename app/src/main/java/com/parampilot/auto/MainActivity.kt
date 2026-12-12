@@ -342,7 +342,6 @@ class MainActivity : Activity() {
         installTileHttpClient()
         vehicleIcon = try { IconFactory.getInstance(this).fromBitmap(VehicleChevron(this).createBitmap()) } catch (_: Exception) { null }
         createMapView(savedInstanceState)
-        checkBleTestIntent(intent)
         handleSharedIntent(intent)
         handleViewIntent(intent)
         // First-run onboarding (Param, 2026-11-20): two steps —
@@ -3991,7 +3990,6 @@ class MainActivity : Activity() {
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
-        checkBleTestIntent(intent)
         handleSharedIntent(intent)
         handleViewIntent(intent)
     }
@@ -4139,61 +4137,4 @@ class MainActivity : Activity() {
         lastDriveCardShown = true
         lastDriveCard.show(drive)
     }
-
-    private fun checkBleTestIntent(intent: Intent?) {
-        if (intent?.getBooleanExtra("test_ble", false) == true) {
-            Thread({
-                Log.i("MainActivity", "Starting BLE connection test...")
-                val client = BleBridgeClient.getSharedClient(this)
-                try {
-                    val health = client.connectAndHealth(25000)
-                    Log.i("MainActivity", "BLE TEST SUCCESS: $health")
-                    runOnUiThread {
-                        Toast.makeText(this, "BLE Test SUCCESS: $health", Toast.LENGTH_LONG).show()
-                    }
-                } catch (e: Exception) {
-                    Log.e("MainActivity", "BLE TEST FAILED: ${e.message}", e)
-                    runOnUiThread {
-                        Toast.makeText(this, "BLE Test FAILED: ${e.message}", Toast.LENGTH_LONG).show()
-                    }
-                }
-            }, "ble-test-runner").start()
-        }
-        if (intent?.getBooleanExtra("fetch_key", false) == true) {
-            Thread({
-                Log.i("MainActivity", "Starting BLE key fetch via fetchAndSaveKeyFromComma...")
-                try {
-                    val key = BleBridgeClient.fetchAndSaveKeyFromComma(this)
-                    Log.i("MainActivity", "BLE KEY FETCH RESULT: $key")
-                    runOnUiThread {
-                        Toast.makeText(this, "BLE Key: $key", Toast.LENGTH_LONG).show()
-                    }
-                } catch (e: Exception) {
-                    Log.e("MainActivity", "BLE KEY FETCH FAILED: ${e.message}", e)
-                    runOnUiThread {
-                        Toast.makeText(this, "BLE Key FAILED: ${e.message}", Toast.LENGTH_LONG).show()
-                    }
-                }
-            }, "ble-fetch-runner").start()
-        }
-        if (intent?.hasExtra("nav_lat") == true && intent.hasExtra("nav_lng") == true) {
-            val lat = try {
-                intent.getDoubleExtra("nav_lat", 0.0)
-            } catch (_: Exception) {
-                intent.getFloatExtra("nav_lat", 0f).toDouble()
-            }
-            val lng = try {
-                intent.getDoubleExtra("nav_lng", 0.0)
-            } catch (_: Exception) {
-                intent.getFloatExtra("nav_lng", 0f).toDouble()
-            }
-            val name = intent.getStringExtra("nav_name") ?: "Test Destination"
-            Log.i("MainActivity", "Test intent triggering destination: $name ($lat, $lng)")
-            val dest = NavDestination(latitude = lat, longitude = lng, name = name, placeName = name)
-            runOnUiThread {
-                applyDestination(dest)
-            }
-        }
-    }
-
 }

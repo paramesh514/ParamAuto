@@ -44,6 +44,7 @@ class SettingsAndParkedTest {
     fun testModelActivationBlockedWhenInMotion() {
         val res = modelRepo.activateModel(
             modelId = "tr14223",
+            small = true,
             currentDeviceState = "driving"
         )
         assertTrue(res.isFailure)

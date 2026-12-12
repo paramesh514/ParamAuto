@@ -21,7 +21,7 @@ class DestinationQueueLabelTest {
     @Test
     fun offlineLabelPromisesSendOnConnect() {
         assertEquals(
-            "Queued: Costco — will send when the comma connects",
+            "Comma not connected: Costco — will send when the comma connects",
             DestinationQueue.label(dest, outOfSync = false)
         )
     }
