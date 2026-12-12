@@ -103,6 +103,12 @@ class GalaxyWebActivity : Activity() {
 
     @Volatile
     private var bleActive: Boolean = false
+
+    // Current page URL, tracked on the UI thread: the BLE bridge
+    // checks origin from the JavaBridge thread, where reading
+    // webView.url directly can throw (agy I-07 review).
+    @Volatile
+    private var currentPageUrl: String? = null
     private var fetchJs: String? = null
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -171,23 +177,41 @@ class GalaxyWebActivity : Activity() {
         }
         bleBridge?.let { bridge ->
             bridge.isOriginAllowed = {
-                val curUrl = webView.url
+                val curUrl = currentPageUrl
                 if (curUrl == null) false
                 else {
-                    val host = android.net.Uri.parse(curUrl).host?.lowercase() ?: ""
-                    host == "galaxy.firestar.link" || host == "127.0.0.1" || host == "localhost" ||
-                    host.startsWith("192.168.") || host.startsWith("10.") || host.startsWith("172.")
+                    // I-07: exact tunnel host / private-LAN scoping
+                    // — the old 172.* prefix also allowed public
+                    // 172.32-255, and arbitrary firestar subdomains
+                    // must not get the bridge.
+                    val uri = android.net.Uri.parse(curUrl)
+                    PrivateHostPolicy.isGalaxyNavigationAllowed(uri.scheme, uri.host) &&
+                        PrivateHostPolicy.isGalaxyBridgeHostAllowed(uri.host)
                 }
             }
             webView.addJavascriptInterface(bridge, "StarPilotBLE")
         }
         webView.webViewClient = object : WebViewClient() {
+            // I-07: the Galaxy shell may only navigate to the
+            // tunnel or the private LAN — a page/link must not be
+            // able to walk the WebView (with its session cookie
+            // and BLE bridge) onto the public internet.
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: android.webkit.WebResourceRequest?
+            ): Boolean {
+                val url = request?.url ?: return true
+                return !PrivateHostPolicy.isGalaxyNavigationAllowed(url.scheme, url.host)
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                currentPageUrl = url
                 // The page's fetch-id sequence restarts on each load.
                 bleBridge?.resetCancellations()
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
+                currentPageUrl = url
                 if (bleActive) injectFetchBridge()
             }
 

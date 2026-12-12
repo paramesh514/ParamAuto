@@ -2,6 +2,7 @@
 <!-- Home-screen widget (Feature 20): last-known comma state, rendered by
      CommaWidgetProvider from the "comma_widget" preferences only. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@drawable/widget_bg"

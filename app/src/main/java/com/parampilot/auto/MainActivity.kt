@@ -453,7 +453,16 @@ class MainActivity : Activity() {
                         return@addInterceptor response
                     }
 
-                    if (isCommaTile || urlStr.contains(":8082")) {
+                    // I-07: attach the Galaxy session cookie only
+                    // to comma tiles or an exact private-LAN :8082
+                    // host — never to any URL containing ":8082".
+                    val isPrivate8082 = req.url.port == 8082 &&
+                        PrivateHostPolicy.isPrivateLanHost(req.url.host)
+                    // A tile path on an untrusted host must not
+                    // receive the session cookie either (agy review).
+                    val cookieHostAllowed =
+                        PrivateHostPolicy.isGalaxyNavigationAllowed(req.url.scheme, req.url.host)
+                    if ((isCommaTile && cookieHostAllowed) || isPrivate8082) {
                         var token = GalaxyCloudSession.currentLocalToken()
                             ?: GalaxyCloudSession.currentToken()
                         val newReq = if (!token.isNullOrEmpty()) {

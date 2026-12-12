@@ -70,16 +70,11 @@ class CarMapRenderer {
     /** Recently shown Mapbox static images, reused when the view returns to a recent state. */
     // Byte-capped (audit finding 49): 6 entries of ~1.5 MB frames
     // was an unbounded-in-practice count cap; now 12 MB by byteCount.
-    // Evicted frames are recycled unless one is on screen right now.
+    // I-06: evicted frames are NOT recycled — an eviction can run
+    // on a fetch thread while the render/drain threads are still
+    // drawing the frame; the GC reclaims it once truly unreferenced.
     private val staticImageCache = object : android.util.LruCache<String, Bitmap>(12 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
-        override fun entryRemoved(
-            evicted: Boolean, key: String, oldValue: Bitmap, newValue: Bitmap?
-        ) {
-            if (evicted && oldValue !== cachedMapBitmap) {
-                try { oldValue.recycle() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
-            }
-        }
     }
 
     /** Last Mapbox static attempt (any outcome), for MapSourceChoice's retry rule. */
@@ -187,23 +182,19 @@ class CarMapRenderer {
     private val paintStaleText by lazy { Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 15f; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD); textAlign = Paint.Align.CENTER } }
 
     /**
-     * Makes [bmp] the displayed map bitmap and records which source produced
-     * it. The previous bitmap is recycled unless it came from Mapbox — those
-     * are still referenced by [staticImageCache] and may be displayed again.
+     * Makes [bmp] the displayed map bitmap and records which source
+     * produced it.
+     *
+     * I-06: the previous bitmap is deliberately NOT recycled. The
+     * stitch drain keeps drawing late tiles into a published frame
+     * from its own executor while renders replace frames on
+     * another, so "the old frame's last draw has finished" was
+     * never guaranteed — recycling could pull a bitmap mid-draw
+     * (crash path). Bitmap.recycle() is only an optimization;
+     * dropping the reference lets the GC reclaim it safely.
      */
     private fun setCachedMapBitmap(bmp: Bitmap, source: BitmapSource) {
-        val old = currentFrame.getAndSet(MapFrame(bmp, source)) ?: return
-        // Recycle the replaced frame (audit finding 23 — the KDoc
-        // above always promised this; the code never did it). Safe
-        // here: every render and every call to this function runs on
-        // the one render executor, so the old frame's last draw has
-        // finished. Exempt: Mapbox frames (the static-image cache
-        // owns them and may display them again) and stitch-pool
-        // buffers (the pool reuses them, finding 24).
-        val pooled = stitchBuffers.any { it === old.bitmap }
-        if (old.bitmap !== bmp && old.source != BitmapSource.MAPBOX && !pooled) {
-            try { old.bitmap.recycle() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
-        }
+        currentFrame.set(MapFrame(bmp, source))
     }
 
     // Double-buffered stitch targets (audit finding 24): a stitch
@@ -220,10 +211,7 @@ class CarMapRenderer {
         }
         val fresh = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565)
         val slot = if (stitchBuffers[0] === current) 1 else 0
-        val evicted = stitchBuffers[slot]
-        if (evicted != null && evicted !== current) {
-            try { evicted.recycle() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
-        }
+        // I-06: evicted pool buffer is dropped, never recycled.
         stitchBuffers[slot] = fresh
         return fresh
     }
@@ -588,7 +576,7 @@ class CarMapRenderer {
         }
         val totalExpected = tileCoords.size
         if (totalExpected == 0) {
-            try { stitched.recycle() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
+            // I-06: never recycle — see setCachedMapBitmap.
             return false
         }
 
@@ -658,7 +646,7 @@ class CarMapRenderer {
         // through to its next source, B1) or a displayed frame
         // stays up because this stitch never reached the bar for
         // replacing it.
-        try { stitched.recycle() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
+        // I-06: never recycle — see setCachedMapBitmap.
         return false
     }
 
