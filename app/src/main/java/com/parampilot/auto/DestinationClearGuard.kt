@@ -78,11 +78,16 @@ object DestinationClearGuard {
         isQueued: Boolean,
         explicitEnded: Boolean,
         consecutiveEmptySnapshots: Int,
-        inPendingGrace: Boolean
+        inPendingGrace: Boolean,
+        isPhoneOnly: Boolean = false
     ): Decision {
         // Nothing displayed: nothing to protect — the caller's
         // end-of-navigation cleanup proceeds as always.
         if (!hasActiveDestination) return Decision.CLEAR
+        // Phone-only trip (comma offline): the comma never got
+        // the destination, so its "nodestination" snapshots are
+        // the expected state, never an end (Gemini review).
+        if (isPhoneOnly) return Decision.KEEP
         // The comma said the trip is over, in so many words.
         if (explicitEnded) return Decision.CLEAR
         // Bare emptiness from here: ambiguous, so protect.
