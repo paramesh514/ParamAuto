@@ -25,11 +25,35 @@ object SpeedHudPlacement {
 
     data class Anchor(val startX: Float, val bottomY: Float)
 
-    fun anchor(w: Float, h: Float, isNavRunning: Boolean): Anchor {
+    fun anchor(w: Float, h: Float, isNavRunning: Boolean): Anchor =
+        anchor(w, h, isNavRunning, CarVisibleArea.effective(null, w, h))
+
+    /**
+     * I-44/I-45/I-46: the cluster lives inside the host-reported
+     * visible area — its right edge at the visible right (not under
+     * the split-screen music panel) and its bottom above the
+     * visible bottom (not behind Google's bottom bar, where the
+     * limit number used to hide). With a reported area the top of
+     * the cluster starts at the visible top; unreported, the legacy
+     * band below the host's buttons applies.
+     */
+    fun anchor(w: Float, h: Float, isNavRunning: Boolean, area: CarVisibleArea): Anchor {
         // I-58: speed limit + current speed together at the top,
         // fully visible below the host bar in both layouts.
-        return Anchor(startX = w - EDGE - CLUSTER_W, bottomY = TOP_BOTTOM_Y)
+        val startX = (area.right - EDGE - CLUSTER_W)
+            .coerceAtLeast(area.left + CarControlRail.RESERVED)
+        val desiredBottom = if (area.reported) area.top + 12f + CLUSTER_H else TOP_BOTTOM_Y
+        // Never below the visible bottom (I-44); on a very short
+        // visible area the bottom clamp wins over the top offset so
+        // the limit number is never the part that disappears.
+        val bottomY = minOf(desiredBottom, area.bottom - BOTTOM_MARGIN)
+            .coerceAtLeast(area.top + CLUSTER_H * 0.6f)
+        return Anchor(startX = startX, bottomY = bottomY)
     }
 
     const val TOP_BOTTOM_Y = 204f // below 120f host top band
+
+    /** Sign 58 + gap 2 + offset box 26 + source label ~13, per
+     *  CarSurfaceHudDrawer. */
+    const val CLUSTER_H = 99f
 }

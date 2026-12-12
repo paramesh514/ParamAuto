@@ -134,7 +134,11 @@ class SearchScreen(
         if (searchText.length >= 2) {
             // Instant local rows are the comma's own places
             // (Addendum 158): favorites + recents, text-matched.
-            val localMatches = CommaPlaces.matches(
+            // I-48: chunk matching, so a voice phrase ("Tejas
+            // school") offers favorites matching either word,
+            // ranked by coverage — whole-phrase matching found
+            // neither.
+            val localMatches = VoiceChunkSearch.matchFavorites(
                 NavStateManager.commaFavorites + NavStateManager.commaRecents, searchText
             )
             searchResults.addAll(localMatches)
@@ -188,8 +192,11 @@ class SearchScreen(
         val cached = SearchCache.lookup(carContext, query)?.takeIf { results ->
             NavStateManager.usePhoneSearch || (results.isNotEmpty() && results.all { it.source == "comma" })
         }
-        if (cached != null) {
+        if (cached != null && cached.isNotEmpty()) {
             // Cache hit: render instantly, no spinner, no network.
+            // An EMPTY cached entry falls through instead (I-48):
+            // the chunk fallback below may resolve a voice phrase
+            // the whole-phrase search once failed on.
             searchResults.clear()
             searchResults.addAll(cached)
             noResultsForQuery = if (cached.isEmpty()) query else null
@@ -236,25 +243,55 @@ class SearchScreen(
             var source = "photon"
             val commaEndpoint = client.commaIp ?: NavStateManager.commaIp
 
-            val results: List<NavDestination> = if (
+            fun searchOnce(q: String): List<NavDestination> = if (
                 ConnectivityMatrix.useCommaSearch(scenario, NavStateManager.usePhoneSearch)
             ) {
                 source = "comma"
                 if (!commaEndpoint.isNullOrBlank()) {
-                    navManager.searchPlacesCommaSg(query, SgGalaxyClient.baseUrlFor(commaEndpoint))
+                    navManager.searchPlacesCommaSg(q, SgGalaxyClient.baseUrlFor(commaEndpoint))
                 } else {
                     emptyList()
                 }
             } else if (!token.isNullOrBlank()) {
-                val r = navManager.searchPlaces(query, lat, lng, token)
+                val r = navManager.searchPlaces(q, lat, lng, token)
                 if (r.isNotEmpty()) {
                     source = "mapbox"
                     r
                 } else {
-                    navManager.searchPlacesPhoton(query, lat, lng)
+                    source = "photon"
+                    navManager.searchPlacesPhoton(q, lat, lng)
                 }
             } else {
-                navManager.searchPlacesPhoton(query, lat, lng)
+                source = "photon"
+                navManager.searchPlacesPhoton(q, lat, lng)
+            }
+
+            var results: List<NavDestination> = searchOnce(query)
+            // I-48: a voice phrase the whole-phrase search cannot
+            // resolve is retried chunk by chunk ("Tejas", then
+            // "school", then pairs) through the same provider;
+            // the first chunk with results wins and the user
+            // picks. Single-word queries have no fallbacks.
+            if (results.isEmpty()) {
+                for (fallback in VoiceChunkSearch.fallbackQueries(query)) {
+                    if (generation != searchGeneration) break
+                    results = searchOnce(fallback)
+                    if (results.isNotEmpty()) break
+                }
+            }
+            // Favorites matching any chunk ride on top of the
+            // network results instead of being cleared by them.
+            val favoriteMatches = VoiceChunkSearch.matchFavorites(
+                NavStateManager.commaFavorites + NavStateManager.commaRecents, query
+            )
+            if (favoriteMatches.isNotEmpty()) {
+                val seen = HashSet<String>()
+                results = (favoriteMatches + results).filter { dest ->
+                    seen.add(
+                        dest.name.lowercase() + "|" +
+                            dest.latitude + "|" + dest.longitude
+                    )
+                }
             }
 
             if (results.isNotEmpty()) {
@@ -786,25 +823,19 @@ class SearchScreen(
             }
             }
 
-            // Quick Filter Category Rows
-            listBuilder.addItem(
-                Row.Builder()
-                    .setTitle("Gas stations")
-                    .setOnClickListener {
-                        searchQuery = "Gas station"
-                        performSearch("Gas station")
-                    }
-                    .build()
-            )
-            listBuilder.addItem(
-                Row.Builder()
-                    .setTitle("Coffee")
-                    .setOnClickListener {
-                        searchQuery = "Coffee"
-                        performSearch("Coffee")
-                    }
-                    .build()
-            )
+            // Quick Filter Category Rows (I-38: shared with the
+            // phone chips; EV/Parking now exist on both surfaces).
+            for (category in PoiCategories.all) {
+                listBuilder.addItem(
+                    Row.Builder()
+                        .setTitle(category.label)
+                        .setOnClickListener {
+                            searchQuery = category.query
+                            performSearch(category.query)
+                        }
+                        .build()
+                )
+            }
 
             // Saved places: the comma's favorites without a Home/Work
             // label (the labeled ones are the shortcut rows above).
