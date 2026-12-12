@@ -643,7 +643,9 @@ object NavStateManager {
         return PhoneGuidance.effectiveRoute(
             phoneRoute = phoneRoute,
             phoneRouteDestination = phoneRouteDestination,
-            activeDestination = activeDestination,
+            // Queued/restored trip may live only in the queue
+            // while shared activeDestination is null (v72 live fail).
+            activeDestination = activeDestination ?: queuedDestination,
             commaGuiding = PhoneGuidance.commaIsGuiding(
                 lastPacketReceivedAtMs,
                 latestPacket?.nav?.valid == true,

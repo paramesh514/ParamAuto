@@ -1564,7 +1564,25 @@ class MainActivity : Activity() {
      */
     /** Initial phone route for an active/restored trip when comma not guiding. */
     private fun ensureInitialPhoneRoute() {
-        val dest = activeDestination ?: NavStateManager.activeDestination ?: return
+        // Cold-restored queued trip: adopt into active so mirror,
+        // route draw and ETA all follow (Gemini+Claude reviews).
+        if (NavStateManager.activeDestination == null) {
+            NavStateManager.queuedDestination?.let { queued ->
+                if (queued.hasCoordinates) {
+                    NavStateManager.activeDestination = queued
+                    activeDestination = queued
+                }
+            }
+        }
+        val dest = activeDestination ?: NavStateManager.activeDestination
+            ?: NavStateManager.queuedDestination ?: return
+        if (!dest.hasCoordinates) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_HTTP,
+                "phone route skipped: destination has no coordinates"
+            )
+            return
+        }
         val commaGuiding = PhoneGuidance.commaIsGuiding(
             NavStateManager.lastPacketReceivedAtMs,
             NavStateManager.latestPacket?.nav?.valid == true,
@@ -1684,9 +1702,21 @@ class MainActivity : Activity() {
                         NavStateManager.latestPacket?.nav?.valid == true,
                         System.currentTimeMillis()
                     )
-                    if (NavStateManager.activeDestination?.isSameAs(dest) == true &&
-                        !commaGuiding
-                    ) {
+                    // Queued/restored trip: shared activeDestination
+                    // may be null while the local mirror + queue hold
+                    // the trip — accept any of the three (v72 live
+                    // fail: fetched route discarded every time).
+                    val stillCurrent =
+                        NavStateManager.activeDestination?.isSameAs(dest) == true ||
+                        activeDestination?.isSameAs(dest) == true ||
+                        NavStateManager.queuedDestination?.isSameAs(dest) == true
+                    if (!stillCurrent || commaGuiding) {
+                        ConnectionJournal.record(
+                            ConnectionJournal.CAT_HTTP,
+                            "phone route discarded: stillCurrent=$stillCurrent commaGuiding=$commaGuiding"
+                        )
+                    }
+                    if (stillCurrent && !commaGuiding) {
                         NavStateManager.setPhoneRoute(fetched, dest)
                         if (isReroute) lastPhoneRerouteAtMs = System.currentTimeMillis()
                     }
