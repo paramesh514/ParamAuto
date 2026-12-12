@@ -172,9 +172,12 @@ class BleBridgeClient(
             val ip = candidateIp?.trim().takeIf { !it.isNullOrEmpty() && !it.contains("galaxy.firestar.link") }
                 ?: context.getSharedPreferences("comma_client", Context.MODE_PRIVATE)
                     .getString("comma_ip", null)?.takeIf { !it.contains("galaxy.firestar.link") }
-                ?: "192.168.68.16"
+                ?: GalaxyLinks.HOTSPOT_GATEWAY
 
-            val candidates = linkedSetOf(ip, "192.168.68.16", "192.168.68.14", "172.31.254.1", "192.168.43.1")
+            // I-18: no personal-LAN fallbacks — only the saved/
+            // candidate address and the two generic gateways
+            // (comma hotspot, Android tethering).
+            val candidates = linkedSetOf(ip, GalaxyLinks.HOTSPOT_GATEWAY, "192.168.43.1")
             for (cand in candidates) {
                 try {
                     if (LanPairing.openPairingWindow(cand)) {
@@ -207,9 +210,13 @@ class BleBridgeClient(
             if (!adapter.isEnabled) return
 
             val bondedDevices = try { adapter.bondedDevices } catch (_: SecurityException) { null } ?: return
+            // I-18: identify by name/service, never a hard-coded
+            // personal device MAC.
             val hasComma = bondedDevices.any { dev ->
-                dev.name?.contains("comma", ignoreCase = true) == true ||
-                    dev.address.equals("39:90:21:64:07:00", ignoreCase = true)
+                CommaDeviceMatcher.isBridge(
+                    dev.name,
+                    try { dev.uuids?.map { it.uuid.toString() } } catch (_: SecurityException) { null }
+                )
             }
             if (hasComma) {
                 Thread({
@@ -273,15 +280,40 @@ class BleBridgeClient(
 
     private fun pairingKey(): ByteArray? {
         val hex = savedKeyHex(context) ?: return null
-        return try { GalaxyBle.hexToBytes(hex) } catch (_: Exception) { null }
+        return try {
+            GalaxyBle.hexToBytes(hex)
+        } catch (e: Exception) {
+            // I-31: a corrupt saved key must be visible, not a
+            // silent "no key" that loops re-pairing.
+            Log.w(TAG, "Saved pairing key is not valid hex: ${e.message}")
+            ConnectionJournal.recordError(ConnectionJournal.CAT_BLE, "pairing key decode", e)
+            null
+        }
+    }
+
+    /**
+     * I-11 total-deadline accounting: every phase of a BLE
+     * operation (scan, GATT connect/discover, MTU/descriptor,
+     * claim, per-packet writes, response read) draws from ONE
+     * deadline, so [timeoutMs] bounds the whole call — and thus
+     * how long the global client mutex is held — instead of each
+     * phase getting a fresh full timeout (a request could
+     * previously hold the mutex for connect+claim+write+read
+     * timeouts stacked, minutes in the worst case).
+     */
+    private fun remainingMs(deadlineMs: Long, what: String): Long {
+        val left = deadlineMs - System.currentTimeMillis()
+        if (left <= 0L) throw TimeoutException("$what exceeded its total deadline")
+        return left
     }
 
     /**
      * Executes the ECDH claim protocol to pair with Comma and obtain a new 32-byte AES key.
      */
     fun claimAndSaveKey(timeoutMs: Long = 30000): String = synchronized(clientMutex) {
+        val deadlineMs = System.currentTimeMillis() + timeoutMs
         status("Connecting for claim…")
-        ensureGattConnection(timeoutMs)
+        ensureGattConnection(remainingMs(deadlineMs, "Bluetooth claim"))
         val chal = challenge.takeIf { it.isNotEmpty() }
             ?: throw IllegalStateException("No challenge received from Comma INFO characteristic")
 
@@ -295,11 +327,13 @@ class BleBridgeClient(
 
         status("Sending claim request…")
         for (p in packets) {
-            writeSync(rxChar!!, p)
+            writeSync(rxChar!!, p, remainingMs(deadlineMs, "Bluetooth claim"))
         }
 
         status("Waiting for Comma claim response…")
-        val replyFrame = readResponse(timeoutMs = 25000)
+        val replyFrame = readResponse(
+            timeoutMs = minOf(25000L, remainingMs(deadlineMs, "Bluetooth claim"))
+        )
 
         val claim = ClaimPairing.open(replyFrame, keyPair.private, chal)
         val keyHex = GalaxyBle.bytesToHex(claim.key)
@@ -312,15 +346,25 @@ class BleBridgeClient(
 
     /** Blocking connect + bridge health check. Returns the health JSON. */
     fun connectAndHealth(timeoutMs: Long = 30000): JSONObject {
-        connect(timeoutMs)
+        // I-11: one total deadline (connect budget + health-check
+        // budget) instead of each phase stacking a fresh timeout.
+        val deadlineMs = System.currentTimeMillis() + timeoutMs + 15000L
+        connect(remainingMs(deadlineMs, "Bluetooth connect+health"))
         val health = try {
-            request("GET", "/_bridge/health", timeoutMs = 15000)
+            request(
+                "GET", "/_bridge/health",
+                timeoutMs = minOf(15000L, remainingMs(deadlineMs, "Bluetooth connect+health"))
+            )
         } catch (e: Exception) {
             if (e is java.security.GeneralSecurityException || e.message?.contains("auth", true) == true || e.message?.contains("decrypt", true) == true) {
                 Log.w(TAG, "Auth failure with current key: ${e.message}. Clearing key and re-claiming from Comma...")
+                ConnectionJournal.recordError(ConnectionJournal.CAT_BLE, "BLE health auth (re-claiming)", e)
                 saveKeyHex(context, null)
-                claimAndSaveKey(timeoutMs)
-                request("GET", "/_bridge/health", timeoutMs = 15000)
+                claimAndSaveKey(remainingMs(deadlineMs, "Bluetooth connect+health"))
+                request(
+                    "GET", "/_bridge/health",
+                    timeoutMs = minOf(15000L, remainingMs(deadlineMs, "Bluetooth connect+health"))
+                )
             } else {
                 throw e
             }
@@ -341,14 +385,18 @@ class BleBridgeClient(
     /** Blocking connect: scan, GATT, MTU, INFO handshake. Auto-claims if no key is saved. */
     @SuppressLint("MissingPermission")
     fun connect(timeoutMs: Long = 30000) = synchronized(clientMutex) {
+        val deadlineMs = System.currentTimeMillis() + timeoutMs
         if (isConnected() && hasPairingKey(context)) return@synchronized
 
         // If no pairing key is saved, try to open the claim window via LAN first
         if (!hasPairingKey(context)) {
             val savedIp = context.getSharedPreferences("comma_client", Context.MODE_PRIVATE)
                 .getString("comma_ip", null)?.takeIf { !it.contains("galaxy.firestar.link") }
-            val candidates = linkedSetOf(savedIp, "192.168.68.16", "192.168.68.14", "172.31.254.1", "192.168.43.1").filterNotNull()
+            val candidates = linkedSetOf(savedIp, GalaxyLinks.HOTSPOT_GATEWAY, "192.168.43.1").filterNotNull()
             for (cand in candidates) {
+                // I-11: LAN pairing attempts share connect()'s
+                // total deadline; reserve time for the GATT phase.
+                if (remainingMs(deadlineMs, "Bluetooth connect") < 8_000L) break
                 if (LanPairing.openPairingWindow(cand)) {
                     Log.i(TAG, "Opened pairing window on $cand")
                     break
@@ -356,15 +404,16 @@ class BleBridgeClient(
             }
         }
 
-        ensureGattConnection(timeoutMs)
+        ensureGattConnection(remainingMs(deadlineMs, "Bluetooth connect"))
 
         if (!hasPairingKey(context)) {
-            claimAndSaveKey(timeoutMs)
+            claimAndSaveKey(remainingMs(deadlineMs, "Bluetooth connect"))
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun ensureGattConnection(timeoutMs: Long) {
+        val deadlineMs = System.currentTimeMillis() + timeoutMs
         if (isConnected()) return
 
         val missing = missingPermissions(context)
@@ -377,7 +426,9 @@ class BleBridgeClient(
         if (!adapter.isEnabled) throw IllegalStateException("Bluetooth is off")
 
         status("Scanning for Galaxy bridge…")
-        val device = scanForBridge(adapter, minOf(timeoutMs, 6000))
+        val device = scanForBridge(
+            adapter, minOf(remainingMs(deadlineMs, "Bluetooth connect"), 6000)
+        )
             ?: throw IllegalStateException(
                 "Galaxy Bluetooth bridge not found. The comma must be running the Galaxy Bluetooth " +
                     "build with pairing enabled, in range, and not already connected to another phone."
@@ -398,11 +449,17 @@ class BleBridgeClient(
                 Log.i(TAG, "Connecting GATT attempt $attempt to ${device.address} with TRANSPORT_LE (bondState=${device.bondState})")
                 g = device.connectGatt(context, false, gattCallback, transport)
                 gatt = g
-                if (!connectLatch!!.await(minOf(timeoutMs, 10000), TimeUnit.MILLISECONDS)) {
+                if (!connectLatch!!.await(
+                        minOf(remainingMs(deadlineMs, "Bluetooth connect"), 10000),
+                        TimeUnit.MILLISECONDS
+                    )) {
                     throw TimeoutException("Timed out connecting to the Galaxy bridge")
                 }
                 gattError?.let { throw IllegalStateException(it) }
-                if (!discoverLatch!!.await(minOf(timeoutMs, 12000), TimeUnit.MILLISECONDS)) {
+                if (!discoverLatch!!.await(
+                        minOf(remainingMs(deadlineMs, "Bluetooth connect"), 12000),
+                        TimeUnit.MILLISECONDS
+                    )) {
                     throw TimeoutException("Timed out discovering Galaxy bridge services")
                 }
                 gattError?.let { throw IllegalStateException(it) }
@@ -415,7 +472,11 @@ class BleBridgeClient(
                 try { g?.close() } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
                 gatt = null
                 gattError = null
-                if (attempt < 2) Thread.sleep(1200)
+                if (attempt < 2) {
+                    // Retry only inside the total deadline.
+                    remainingMs(deadlineMs, "Bluetooth connect")
+                    Thread.sleep(1200)
+                }
             }
         }
         if (lastErr != null) {
@@ -440,7 +501,12 @@ class BleBridgeClient(
         // Request MTU 517 (packet payloads up to 512 bytes)
         try {
             mtuLatch = CountDownLatch(1)
-            if (activeGatt.requestMtu(517)) mtuLatch!!.await(3000, TimeUnit.MILLISECONDS)
+            if (activeGatt.requestMtu(517)) {
+                mtuLatch!!.await(
+                    minOf(remainingMs(deadlineMs, "Bluetooth connect"), 3000),
+                    TimeUnit.MILLISECONDS
+                )
+            }
         } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
 
         // Enable notifications on NOTIFY_UUID if available
@@ -458,12 +524,15 @@ class BleBridgeClient(
                     @Suppress("DEPRECATION")
                     activeGatt.writeDescriptor(cccd)
                 }
-                if (ok) descLatch!!.await(3000, TimeUnit.MILLISECONDS)
+                if (ok) descLatch!!.await(
+                    minOf(remainingMs(deadlineMs, "Bluetooth connect"), 3000),
+                    TimeUnit.MILLISECONDS
+                )
             }
         }
 
         // Session handshake: read INFO characteristic [version byte][16-byte session challenge]
-        val info = readSync(infoChar!!)
+        val info = readSync(infoChar!!, remainingMs(deadlineMs, "Bluetooth connect"))
         if (info.size < 17 || info[0].toInt() != 1) {
             disconnect()
             throw IllegalStateException("Invalid bridge session handshake (size=${info.size})")
@@ -487,12 +556,14 @@ class BleBridgeClient(
         headers: Map<String, String> = emptyMap(),
         timeoutMs: Long = 10000
     ): GalaxyBle.BridgeResponse = synchronized(clientMutex) {
+        // I-11: one deadline for connect + claim + writes + read.
+        val deadlineMs = System.currentTimeMillis() + timeoutMs
         if (!isConnected()) {
-            connect(timeoutMs)
+            connect(remainingMs(deadlineMs, "Bluetooth request"))
         }
         var key = pairingKey()
         if (key == null) {
-            claimAndSaveKey(timeoutMs)
+            claimAndSaveKey(remainingMs(deadlineMs, "Bluetooth request"))
             key = pairingKey() ?: throw IllegalStateException("Pairing key missing after claim")
         }
 
@@ -506,9 +577,9 @@ class BleBridgeClient(
         val packets = GalaxyBle.packets(frame, mtu)
 
         for (p in packets) {
-            writeSync(rxChar!!, p)
+            writeSync(rxChar!!, p, remainingMs(deadlineMs, "Bluetooth request"))
         }
-        val responseFrame = readResponse(timeoutMs)
+        val responseFrame = readResponse(remainingMs(deadlineMs, "Bluetooth request"))
         val responseJson = GalaxyBle.openResponse(responseFrame, key)
         return@synchronized GalaxyBle.parseResponse(responseJson, id, session, myCounter)
     }
@@ -524,7 +595,7 @@ class BleBridgeClient(
 
         while (System.currentTimeMillis() < deadline) {
             val tx = txChar ?: throw IllegalStateException("Bluetooth disconnected during read")
-            val packet = readSync(tx)
+            val packet = readSync(tx, (deadline - System.currentTimeMillis()).coerceAtLeast(1L))
             if (packet.isEmpty() || (packet.size == 1 && packet[0].toInt() == 0)) {
                 // Adaptive poll (audit finding 27): a fixed 30 ms spin
                 // burned CPU in the bridge's mutex for the whole wait;
@@ -538,8 +609,11 @@ class BleBridgeClient(
                 val rx = rxChar
                 if (rx != null && packet.size >= 5) {
                     val ack = byteArrayOf(2) + packet.copyOfRange(1, 5)
-                    try { writeSync(rx, ack) } catch (e: Exception) {
+                    try {
+                        writeSync(rx, ack, (deadline - System.currentTimeMillis()).coerceAtLeast(1L))
+                    } catch (e: Exception) {
                         Log.w(TAG, "ACK write failed: ${e.message}")
+                        ConnectionJournal.recordError(ConnectionJournal.CAT_BLE, "BLE ACK write", e)
                     }
                 }
                 return frame
@@ -575,11 +649,10 @@ class BleBridgeClient(
                     val dev = result.device ?: return
                     val rec = result.scanRecord
                     val devName = dev.name ?: rec?.deviceName ?: ""
-                    val hasUuid = rec?.serviceUuids?.contains(serviceUuid) == true
-                    if (hasUuid || devName.contains("Galaxy", ignoreCase = true) ||
-                        devName.contains("StarPilot", ignoreCase = true) ||
-                        devName.contains("comma", ignoreCase = true) ||
-                        dev.address.equals("39:90:21:64:07:00", ignoreCase = true)) {
+                    if (CommaDeviceMatcher.isBridge(
+                            devName,
+                            rec?.serviceUuids?.map { it.uuid.toString() }
+                        )) {
                         Log.i(TAG, "Discovered Comma LE peripheral: ${dev.address} ($devName)")
                         if (foundRef.compareAndSet(null, dev)) {
                             latch.countDown()
@@ -588,13 +661,18 @@ class BleBridgeClient(
                 }
                 override fun onScanFailed(errorCode: Int) {
                     Log.w(TAG, "BLE scan failed with error code: $errorCode")
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_BLE,
+                        "BLE scan failed (error $errorCode)"
+                    )
                     latch.countDown()
                 }
             }
 
+            // I-18: service-UUID/name filters only — no personal
+            // device-address filter.
             val filters = listOf(
                 ScanFilter.Builder().setServiceUuid(serviceUuid).build(),
-                ScanFilter.Builder().setDeviceAddress("39:90:21:64:07:00").build(),
                 ScanFilter.Builder().setDeviceName("Galaxy").build()
             )
             val settings = ScanSettings.Builder()
@@ -613,8 +691,10 @@ class BleBridgeClient(
         try {
             val bonded = adapter.bondedDevices
             val commaBond = bonded?.firstOrNull { dev ->
-                dev.address.equals("39:90:21:64:07:00", ignoreCase = true) ||
-                    dev.name?.contains("comma", ignoreCase = true) == true
+                CommaDeviceMatcher.isBridge(
+                    dev.name,
+                    try { dev.uuids?.map { it.uuid.toString() } } catch (_: SecurityException) { null }
+                )
             }
             if (commaBond != null) {
                 Log.i(TAG, "Found bonded Comma device fallback: ${commaBond.address} (${commaBond.name})")
@@ -626,8 +706,16 @@ class BleBridgeClient(
         return null
     }
 
-    /** Synchronous characteristic write. */
-    private fun writeSync(char: BluetoothGattCharacteristic, bytes: ByteArray) {
+    /**
+     * Synchronous characteristic write, bounded by [timeoutMs]
+     * (I-11: callers pass their remaining total deadline; the
+     * 8 s default is only a per-write ceiling).
+     */
+    private fun writeSync(
+        char: BluetoothGattCharacteristic,
+        bytes: ByteArray,
+        timeoutMs: Long = 8000
+    ) {
         synchronized(this) {
             val g = gatt ?: throw IllegalStateException("Bluetooth disconnected")
             val latch = CountDownLatch(1)
@@ -643,14 +731,17 @@ class BleBridgeClient(
             if (!ok) {
                 throw IllegalStateException("Bluetooth write failed to start")
             }
-            if (!latch.await(8000, TimeUnit.MILLISECONDS)) {
+            if (!latch.await(minOf(timeoutMs, 8000L).coerceAtLeast(1L), TimeUnit.MILLISECONDS)) {
                 throw TimeoutException("Bluetooth write timed out")
             }
         }
     }
 
-    /** Synchronous characteristic read. */
-    private fun readSync(char: BluetoothGattCharacteristic): ByteArray {
+    /** Synchronous characteristic read, bounded by [timeoutMs] (I-11). */
+    private fun readSync(
+        char: BluetoothGattCharacteristic,
+        timeoutMs: Long = 6000
+    ): ByteArray {
         synchronized(this) {
             val g = gatt ?: throw IllegalStateException("Bluetooth disconnected")
             readValue = null
@@ -660,7 +751,7 @@ class BleBridgeClient(
             if (!ok) {
                 throw IllegalStateException("Bluetooth read failed to start on ${char.uuid}")
             }
-            if (!latch.await(6000, TimeUnit.MILLISECONDS)) {
+            if (!latch.await(minOf(timeoutMs, 6000L).coerceAtLeast(1L), TimeUnit.MILLISECONDS)) {
                 throw TimeoutException("Bluetooth read timed out on ${char.uuid}")
             }
             return readValue ?: ByteArray(0)

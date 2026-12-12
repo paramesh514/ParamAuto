@@ -219,6 +219,38 @@ data class TelemetryPacket(
         private var lastKnownLimitMs: Double = 0.0
 
         /**
+         * I-16: when [lastKnownLimitMs] was last backed by a real
+         * source (comma payload or the phone route-limit mirror).
+         * The fallback expires after [LAST_KNOWN_LIMIT_TTL_MS] —
+         * it used to live forever, so a limit from a road driven
+         * hours ago (or a previous trip) kept rendering as current
+         * whenever the payload carried none. Reuse does NOT
+         * refresh the stamp; only a fresh source does.
+         */
+        @Volatile
+        private var lastKnownLimitAtMs: Long = 0L
+
+        private const val LAST_KNOWN_LIMIT_TTL_MS = 120_000L
+
+        /** The last-known limit if still fresh, else 0 (unknown). */
+        private fun freshLastKnownLimitMs(): Double =
+            if (lastKnownLimitMs > 0.0 &&
+                System.currentTimeMillis() - lastKnownLimitAtMs <= LAST_KNOWN_LIMIT_TTL_MS
+            ) {
+                lastKnownLimitMs
+            } else {
+                0.0
+            }
+
+        /** Records a limit backed by a real source right now. */
+        private fun noteFreshLimitMs(limitMs: Double) {
+            if (limitMs > 0.0) {
+                lastKnownLimitMs = limitMs
+                lastKnownLimitAtMs = System.currentTimeMillis()
+            }
+        }
+
+        /**
          * SLC band lookup shared by both builders. The comparison
          * runs in m/s on the comma's own bounds (offset_document.py
          * IMPERIAL_BOUNDS — the bands Galaxy labels 0–25, 26–34,
@@ -262,16 +294,20 @@ data class TelemetryPacket(
                 else -> emptyNav()
             }
             val limitMs = root.optDouble("PreviousSpeedLimit", 0.0)
+            var limitFromFreshSource = false
             val effectiveLimitMs = if (limitMs > 0.0) {
+                limitFromFreshSource = true
                 limitMs
             } else if (NavStateManager.usePhoneSpeedLimit && NavStateManager.speedLimitMph > 0) {
+                limitFromFreshSource = true
                 NavStateManager.speedLimitMph / Units.MS_TO_MPH
-            } else if (NavStateManager.usePhoneSpeedLimit && lastKnownLimitMs > 0.0) {
-                lastKnownLimitMs
+            } else if (NavStateManager.usePhoneSpeedLimit) {
+                // I-16: expiring fallback only (see freshLastKnownLimitMs).
+                freshLastKnownLimitMs()
             } else {
                 0.0
             }
-            if (effectiveLimitMs > 0.0) lastKnownLimitMs = effectiveLimitMs
+            if (limitFromFreshSource) noteFreshLimitMs(effectiveLimitMs)
             val limitMph = effectiveLimitMs * Units.MS_TO_MPH
             val offsetMph = if (limitMph < 1.0) 0.0 else
                 bandOffsetMs(effectiveLimitMs) { band -> root.optDouble("Offset${band + 1}", 0.0) }
@@ -305,7 +341,12 @@ data class TelemetryPacket(
                 speedLimit = SpeedLimitInfo(
                     limitMs = effectiveLimitMs,
                     offsetMs = offsetMph / Units.MS_TO_MPH,
-                    source = if (limitMs >= 1.0) "Previous" else if (effectiveLimitMs >= 1.0) "mapbox" else "",
+                    // I-16: honest provenance — the comma's own
+                    // PreviousSpeedLimit is "sg"; a phone-derived
+                    // limit is "route" (it may come from Google,
+                    // Mapbox, or OSM — labeling it "mapbox" was a
+                    // fabrication, and "Previous" matched no label).
+                    source = if (limitMs >= 1.0) "sg" else if (effectiveLimitMs >= 1.0) "route" else "",
                 ),
                 leadPresent = false,
                 leadDistanceM = 0.0,
@@ -425,6 +466,7 @@ data class TelemetryPacket(
             }
 
             var limitFromPayload = false
+            var limitFromFreshSource = false
             val parsedLimitMs: Double = run {
                 // The one payload-limit parse (layer 2, SpeedLimitParse);
                 // this block and NavigationManager's snapshot writer used
@@ -432,21 +474,25 @@ data class TelemetryPacket(
                 val payloadMs = SpeedLimitParse.payloadLimitMs(navStatus, plots)
                 if (payloadMs > 0.0) {
                     limitFromPayload = true
+                    limitFromFreshSource = true
                     return@run payloadMs
                 }
 
                 if (NavStateManager.usePhoneSpeedLimit && NavStateManager.speedLimitMph > 0) {
+                    limitFromFreshSource = true
                     return@run NavStateManager.speedLimitMph / Units.MS_TO_MPH
                 }
 
-                if (NavStateManager.usePhoneSpeedLimit && lastKnownLimitMs > 0.0) {
-                    return@run lastKnownLimitMs
+                if (NavStateManager.usePhoneSpeedLimit) {
+                    // I-16: expiring fallback only; reuse must not
+                    // refresh its own freshness stamp.
+                    return@run freshLastKnownLimitMs()
                 }
 
                 0.0
             }
-            if (parsedLimitMs > 0.0) {
-                lastKnownLimitMs = parsedLimitMs
+            if (limitFromFreshSource) {
+                noteFreshLimitMs(parsedLimitMs)
                 // The speedLimitMph mirror write lives in the caller
                 // (CommaClient.fetchSgTelemetry) — a parser must not
                 // mutate global state (audit finding 17).
@@ -474,7 +520,7 @@ data class TelemetryPacket(
                     source = when {
                         parsedLimitMs <= 0.0 -> ""
                         limitFromPayload -> "sg"
-                        else -> "mapbox"
+                        else -> "route" // I-16: phone-derived, provider varies
                     },
                 ),
                 leadPresent = false,

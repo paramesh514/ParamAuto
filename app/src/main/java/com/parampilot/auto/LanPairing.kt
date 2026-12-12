@@ -53,7 +53,7 @@ object LanPairing {
                 }
             }
             if (conn.responseCode == 200) {
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val body = BoundedIo.readText(conn.inputStream)
                 val json = org.json.JSONObject(body)
                 val cloudUrl = json.optString("url", "").ifEmpty { null }
                 if (cloudUrl != null && cloudUrl.contains("galaxy.firestar.link")) {
@@ -66,6 +66,9 @@ object LanPairing {
             }
         } catch (e: Exception) {
             Log.d(TAG, "fetchGalaxyStatusUrl error: ${e.message}")
+            ConnectionJournal.recordError(
+                ConnectionJournal.CAT_HTTP, "fetchGalaxyStatusUrl", e
+            )
             null
         } finally {
             conn?.disconnect()
@@ -182,9 +185,9 @@ object LanPairing {
             conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             val body = if (code in 200..299) {
-                conn.inputStream.bufferedReader().use { it.readText() }
+                BoundedIo.readText(conn.inputStream)
             } else {
-                conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                conn.errorStream?.let { BoundedIo.readText(it, BoundedIo.MAX_ERROR_BYTES) } ?: ""
             }
             code to body
         } finally {

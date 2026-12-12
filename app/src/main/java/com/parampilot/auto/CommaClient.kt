@@ -17,6 +17,7 @@ import org.json.JSONObject
 import org.maplibre.android.geometry.LatLng
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
@@ -535,11 +536,44 @@ class CommaClient(private val context: Context) {
         private set
 
     // ---- SecretGoodStarPilot typed-API mode ----
-    // Mode is probed per endpoint (GET /api/navigation/status â†’ 200 means SG)
-    // and cached; the cache entry is dropped when the connection is lost so
-    // rediscovery re-probes. Galaxy Cloud endpoints count as SG only when a
-    // Galaxy password is saved (session sign-in via GalaxyCloudSession).
-    private val galaxyModeCache = mutableMapOf<String, Boolean>()
+    // Mode is probed per endpoint (GET /api/navigation/status -> 200 means SG)
+    // and cached. I-13: entries carry a timestamp and expire
+    // (positive 10 min, negative 10 s — a legacy endpoint used to
+    // be re-probed every poll, and a positive entry lived forever,
+    // so DHCP reassigning the address to a different device
+    // inherited the old comma's SG classification). Entries are
+    // also evicted on fetch failure/disconnect and on stop(), so
+    // rediscovery always re-probes. Galaxy Cloud endpoints count
+    // as SG only when a Galaxy password is saved (session sign-in
+    // via GalaxyCloudSession).
+    private data class GalaxyModeEntry(val isSg: Boolean, val probedAtMs: Long)
+
+    // ConcurrentHashMap + single volatile holder: stop()/unpair
+    // run on caller threads while the poll loop reads/writes.
+    private val galaxyModeCache = ConcurrentHashMap<String, GalaxyModeEntry>()
+
+    private data class PendingProbe(
+        val endpoint: String,
+        val status: SgGalaxyClient.NavStatusResponse,
+        val probedAtMs: Long
+    )
+
+    @Volatile
+    private var pendingProbe: PendingProbe? = null
+
+    private fun monotonicMs(): Long = System.nanoTime() / 1_000_000L
+
+    /** I-13: drop one endpoint's cached classification + probe snapshot. */
+    private fun evictGalaxyMode(endpoint: String?) {
+        if (endpoint != null) galaxyModeCache.remove(endpoint)
+        if (pendingProbe?.endpoint == endpoint) pendingProbe = null
+    }
+
+    /** I-13: drop every cached classification (disconnect/stop). */
+    private fun evictAllGalaxyModes() {
+        galaxyModeCache.clear()
+        pendingProbe = null
+    }
     private var sgClient: SgGalaxyClient? = null
     private var sgClientBase: String? = null
     private var sgPollCount = 0
@@ -553,8 +587,13 @@ class CommaClient(private val context: Context) {
     private var lastSlowPollMs = 0L
     private var slcNullStreak = 0
     private var lastSgDeviceState: String? = null
-    private var pendingProbeNavStatus: SgGalaxyClient.NavStatusResponse? = null
-    private var pendingProbeEndpoint: String? = null
+
+    // I-12: set by fetchSgTelemetry when this poll was a
+    // software-update quiet poll (heartbeat only, null packet by
+    // design) so runLoop does not count it as a fetch failure /
+    // trigger failover.
+    @Volatile
+    private var sgQuietPoll = false
     private var sgRoutePublished = false
     private var cloudSgNoticeShown = false
     private var cloudAuthNoticeShown = false
@@ -756,10 +795,28 @@ class CommaClient(private val context: Context) {
     fun getGalaxyCloudBase(): String {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val dedicated = prefs.getString(KEY_GALAXY_URL, null)
-        if (!dedicated.isNullOrBlank()) return dedicated.removeSuffix("/")
+        if (!dedicated.isNullOrBlank()) return forceHttpsCloud(dedicated)
         val saved = prefs.getString(KEY_IP, null)
-        if (saved != null && saved.contains("galaxy.firestar.link")) return saved.removeSuffix("/")
+        if (saved != null && saved.contains("galaxy.firestar.link")) {
+            return forceHttpsCloud(saved)
+        }
         return DEFAULT_GALAXY_URL
+    }
+
+    /**
+     * I-30: the Galaxy Cloud tunnel is HTTPS-only (also enforced
+     * by network_security_config's firestar.link domain-config).
+     * A stored http:// spelling is upgraded instead of sending
+     * the session cookie cleartext or failing the platform check.
+     */
+    private fun forceHttpsCloud(url: String): String {
+        val trimmed = url.trim().removeSuffix("/")
+        return when {
+            trimmed.startsWith("https://") -> trimmed
+            trimmed.startsWith("http://") ->
+                "https://" + trimmed.removePrefix("http://")
+            else -> "https://$trimmed"
+        }
     }
 
     fun saveGalaxyCloudBase(fullUrl: String) {
@@ -892,7 +949,7 @@ class CommaClient(private val context: Context) {
                 val fallbackIp = customLocalIp?.trim()?.takeIf { it.isNotEmpty() }
                     ?: getUserLocalIp()
                     ?: getLastScannedIp()
-                    ?: "192.168.68.9"
+                    ?: GalaxyLinks.HOTSPOT_GATEWAY
                 commaIp = fallbackIp
                 saveIp(fallbackIp)
                 NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
@@ -1087,12 +1144,20 @@ class CommaClient(private val context: Context) {
         thread?.interrupt()
     }
 
+    /**
+     * The endpoint navigation sends should target. I-18: with no
+     * known comma address this falls back to the comma hotspot
+     * gateway (the one address every comma serves when its
+     * hotspot is up), never a hard-coded personal LAN address —
+     * a wrong-LAN guess could send destinations to whatever
+     * device DHCP later assigns that address to.
+     */
     fun getEffectiveNavigationEndpoint(): String {
         val current = commaIp
         return if (!current.isNullOrEmpty()) {
             if (current.contains("galaxy.firestar.link")) getGalaxyCloudBase() else current
         } else {
-            if (isGalaxyCloud) getGalaxyCloudBase() else "192.168.68.9"
+            if (isGalaxyCloud) getGalaxyCloudBase() else GalaxyLinks.HOTSPOT_GATEWAY
         }
     }
 
@@ -1369,6 +1434,9 @@ class CommaClient(private val context: Context) {
 
     fun stop() {
         running.set(false)
+        // I-13: a stopped client must not hand the next session a
+        // stale endpoint classification.
+        evictAllGalaxyModes()
         NavigationManager.sendRescueProvider = null
         loopGeneration++
         unregisterNetworkCallback()
@@ -1534,7 +1602,7 @@ class CommaClient(private val context: Context) {
             NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
             val userProvided = getUserLocalIp()
             val lastScanned = getLastScannedIp()
-            val fallbackIp = userProvided ?: lastScanned ?: "192.168.68.9"
+            val fallbackIp = userProvided ?: lastScanned ?: GalaxyLinks.HOTSPOT_GATEWAY
 
             val scannedIp = probeCloudReportedAddresses() ?: scanner.discover(userProvided ?: lastScanned)
             if (scannedIp != null) {
@@ -2876,15 +2944,29 @@ class CommaClient(private val context: Context) {
 
             ensureGpsGate()
 
+            // I-12: reset per cycle (fetchSgTelemetry also resets
+            // it) so a stale quiet flag can never suppress a real
+            // failure on the legacy path.
+            sgQuietPoll = false
             val pkt = try {
                 if (sgMode) {
                     fetchSgTelemetry(endpoint)
+                } else if (NavStateManager.softwareUpdatePending) {
+                    // I-12 quiet mode on the legacy path too:
+                    // connectivity check only, no params fetch.
+                    sgQuietPoll = true
+                    if (!isGalaxyCloud) fetchDirectDeviceState(endpoint)
+                    null
                 } else {
                     if (!isGalaxyCloud) fetchDirectDeviceState(endpoint)
                     fetchParams(endpoint, isGalaxyCloud)
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Fetch error from $endpoint: ${e.message}")
+                // I-31: journal, don't just logcat (repeat-collapsed).
+                ConnectionJournal.recordError(
+                    ConnectionJournal.CAT_HTTP, "telemetry fetch from $endpoint", e
+                )
                 null
             }
 
@@ -3001,9 +3083,26 @@ class CommaClient(private val context: Context) {
                         }, "comma-lan-quick-check").start()
                     }
                 }
+            } else if (sgQuietPoll) {
+                // I-12: software-update quiet poll — null by design
+                // (heartbeat only). Not a failure: no failure count,
+                // no failover/rediscovery, no power fallback. The
+                // comma rebooting mid-update must not look like a
+                // disconnect to the transport layer.
+                Log.d(TAG, "Quiet poll (software update pending) — heartbeat only")
             } else {
                 failures++
                 commaFound = false
+                // I-13: sustained failure = disconnect; drop the
+                // endpoint's cached SG classification so rediscovery
+                // re-probes (DHCP may have moved the address). A
+                // single blip keeps the cache.
+                // H4: never evict a positive SG classification on
+                // fetch failure — reprobing a healthy comma during
+                // a blip demotes it to the legacy path.
+                if (failures >= 2 && galaxyModeCache[endpoint]?.isSg != true) {
+                    evictGalaxyMode(endpoint)
+                }
                 // Transport table: a failed serving fetch is this
                 // path's failed heartbeat (Param, 2026-11-29).
                 servingTransportPath()?.let { recordTransportBeat(it, ok = false) }
@@ -3074,20 +3173,48 @@ class CommaClient(private val context: Context) {
      */
     private fun isSgEndpoint(endpoint: String, isCloud: Boolean): Boolean {
         if (isCloud && !GalaxyCloudSession.hasPassword()) return false
-        galaxyModeCache[endpoint]?.let { return it }
-        val probeStatus = sgClientFor(endpoint).probe()
+        // I-12: quiet mode allows connectivity checks only — the
+        // probe IS a nav-status fetch, so during a pending update
+        // never probe. A pending update was started through the SG
+        // path, so an uncached endpoint is treated as SG and the
+        // quiet branch's heartbeat is the only traffic.
+        if (NavStateManager.softwareUpdatePending) {
+            return galaxyModeCache[endpoint]?.isSg ?: true
+        }
+        // I-13: TTL-checked cache (positive and negative). An
+        // expired entry is dropped and re-probed, so an address
+        // DHCP has since given to another device is reclassified
+        // instead of inheriting the old comma's mode.
+        val previous = galaxyModeCache[endpoint]
+        previous?.let { entry ->
+            val ttlMs = if (entry.isSg) SG_MODE_POSITIVE_TTL_MS else SG_MODE_NEGATIVE_TTL_MS
+            if (monotonicMs() - entry.probedAtMs < ttlMs) {
+                return entry.isSg
+            }
+        }
+        val (probeCode, probeStatus) = sgClientFor(endpoint).probeWithCode()
         val sg = probeStatus != null
         if (sg) {
-            galaxyModeCache[endpoint] = true
+            galaxyModeCache[endpoint] = GalaxyModeEntry(true, monotonicMs())
+        } else if (probeCode == 404 || probeCode == 405) {
+            // Definitive "not SG" only (H4).
+            galaxyModeCache[endpoint] = GalaxyModeEntry(false, monotonicMs())
+        } else {
+            // IO/timeout/5xx: keep any previous positive
+            // classification; cache nothing negative.
+            return previous?.isSg ?: false
         }
         if (sg && probeStatus != null) {
             // Stash the probe's nav-status snapshot so the first SG poll
             // reuses it instead of immediately refetching (review A7).
-            pendingProbeNavStatus = SgGalaxyClient.NavStatusResponse(
-                probeStatus,
-                probeStatus.optString("routeKey", "").ifEmpty { null }
+            pendingProbe = PendingProbe(
+                endpoint,
+                SgGalaxyClient.NavStatusResponse(
+                    probeStatus,
+                    probeStatus.optString("routeKey", "").ifEmpty { null }
+                ),
+                monotonicMs()
             )
-            pendingProbeEndpoint = endpoint
             notifyDiagnostic(
                 if (isCloud) {
                     "Galaxy Cloud signed in — polling the typed Galaxy API (SecretGoodStarPilot)"
@@ -3121,6 +3248,36 @@ class CommaClient(private val context: Context) {
     }
 
     /**
+     * Journals heartbeat transitions (2026-11-19): lost, then
+     * recovered with the outage length and missed beats. Shared
+     * by the normal poll and the I-12 quiet poll so both paths
+     * record the same evidence.
+     */
+    private fun noteHeartbeatTransition(deviceState: JSONObject?, nowState: Long) {
+        if (deviceState == null) {
+            if (heartbeatLostSinceMs == 0L) {
+                heartbeatLostSinceMs = nowState
+                heartbeatMissedBeats = 0
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_HEARTBEAT,
+                    "heartbeat lost (the comma did not answer)"
+                )
+            }
+            heartbeatMissedBeats++
+        } else if (heartbeatLostSinceMs != 0L) {
+            val lostSeconds = (nowState - heartbeatLostSinceMs) / 1000.0
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_HEARTBEAT,
+                "heartbeat recovered after " +
+                    String.format(java.util.Locale.US, "%.1f", lostSeconds) +
+                    "s ($heartbeatMissedBeats missed beats)"
+            )
+            heartbeatLostSinceMs = 0L
+            heartbeatMissedBeats = 0
+        }
+    }
+
+    /**
      * One SG poll cycle (1 Hz / every second): navigation status every poll (with routeKey,
      * so unchanged routes omit geometry), plots every poll, device state
      * every poll, SLC offsets on connect and then per [currentSlcIntervalMs].
@@ -3130,11 +3287,51 @@ class CommaClient(private val context: Context) {
     private fun fetchSgTelemetry(endpoint: String): TelemetryPacket? {
         UsageCounters.count(UsageCounters.GALAXY_POLL)
         val client = sgClientFor(endpoint)
+        sgQuietPoll = false
+        // I-11: one budget for the whole poll cycle (see
+        // SG_POLL_BUDGET_MS); optional fetches check it below.
+        val pollStartedMs = System.currentTimeMillis()
+        fun pollBudgetExceeded(): Boolean =
+            System.currentTimeMillis() - pollStartedMs > SG_POLL_BUDGET_MS
+
+        // I-12: software-update quiet mode is checked BEFORE any
+        // nav/plots fetch. Previously the poll fetched nav status
+        // and plots first and only consulted the pending flag
+        // inside the heartbeat block (and only when a heartbeat
+        // was due), violating Addendum 126's "connectivity checks
+        // only" rule, then returned null into the failure/failover
+        // path. Now: heartbeat only, on its cadence, and
+        // sgQuietPoll tells runLoop this null is by design.
+        if (NavStateManager.softwareUpdatePending) {
+            sgQuietPoll = true
+            val nowQuiet = System.currentTimeMillis()
+            if (nowQuiet - lastSgDeviceStateFetchMs >= HEARTBEAT_MS) {
+                lastSgDeviceStateFetchMs = nowQuiet
+                val deviceState = client.fetchDeviceState()
+                noteHeartbeatTransition(deviceState, nowQuiet)
+                val state = deviceState?.optString("state", "")?.ifEmpty { null }
+                if (state != null) {
+                    lastSgDeviceState = state
+                    NavStateManager.setDeviceState(state)
+                }
+                runPendingSoftwareInstall(client, deviceState)
+            }
+            return null
+        }
+
         // The first poll after a successful probe reuses the probe's
         // nav-status snapshot instead of refetching it (review A7).
-        val probedStatus = if (pendingProbeEndpoint == endpoint) pendingProbeNavStatus else null
-        pendingProbeNavStatus = null
-        pendingProbeEndpoint = null
+        // I-13: only while fresh — an aged probe snapshot is not
+        // this poll's status.
+        val probe = pendingProbe
+        pendingProbe = null
+        val probedStatus = if (probe != null && probe.endpoint == endpoint &&
+            monotonicMs() - probe.probedAtMs <= PENDING_PROBE_MAX_AGE_MS
+        ) {
+            probe.status
+        } else {
+            null
+        }
         val statusResp = probedStatus ?: client.fetchNavStatus(NavStateManager.sgRouteKey) ?: return null
         val status = statusResp.json
 
@@ -3154,10 +3351,21 @@ class CommaClient(private val context: Context) {
         // itself through the same flag (PhoneGoogle's key gate).
         NavigationManager.applySnapshotMetadataOnly(status)
         maybeSwitchCommaProvidersOnBudget(
-            SgGalaxyClient.baseUrlFor(getEffectiveNavigationEndpoint() ?: "192.168.68.9")
+            SgGalaxyClient.baseUrlFor(getEffectiveNavigationEndpoint() ?: GalaxyLinks.HOTSPOT_GATEWAY)
         )
 
-        val plots = client.fetchPlots()
+        // I-11: plots are optional telemetry; past the poll budget
+        // publish without them rather than stacking another
+        // per-request timeout onto an already-slow cycle.
+        val plots = if (pollBudgetExceeded()) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_HTTP,
+                "SG poll exceeded ${SG_POLL_BUDGET_MS}ms budget — skipping optional fetches"
+            )
+            null
+        } else {
+            client.fetchPlots()
+        }
 
         sgPollCount++
         val nowState = System.currentTimeMillis()
@@ -3166,29 +3374,7 @@ class CommaClient(private val context: Context) {
         if (nowState - lastSgDeviceStateFetchMs >= HEARTBEAT_MS) {
             lastSgDeviceStateFetchMs = nowState
             val deviceState = client.fetchDeviceState()
-            // Journal the heartbeat's transitions (2026-11-19): lost,
-            // then recovered with the outage length and missed beats.
-            if (deviceState == null) {
-                if (heartbeatLostSinceMs == 0L) {
-                    heartbeatLostSinceMs = nowState
-                    heartbeatMissedBeats = 0
-                    ConnectionJournal.record(
-                        ConnectionJournal.CAT_HEARTBEAT,
-                        "heartbeat lost (the comma did not answer)"
-                    )
-                }
-                heartbeatMissedBeats++
-            } else if (heartbeatLostSinceMs != 0L) {
-                val lostSeconds = (nowState - heartbeatLostSinceMs) / 1000.0
-                ConnectionJournal.record(
-                    ConnectionJournal.CAT_HEARTBEAT,
-                    "heartbeat recovered after " +
-                        String.format(java.util.Locale.US, "%.1f", lostSeconds) +
-                        "s ($heartbeatMissedBeats missed beats)"
-                )
-                heartbeatLostSinceMs = 0L
-                heartbeatMissedBeats = 0
-            }
+            noteHeartbeatTransition(deviceState, nowState)
             // The heartbeat identifies the transport for the whole app
             // (Param, 2026-11-04): adopt the channel this state fetch
             // was actually served over; every other part of the app
@@ -3221,12 +3407,16 @@ class CommaClient(private val context: Context) {
                 if (state != null) {
                     NavStateManager.setDeviceState(state)
                 }
+                // I-12: pending flipped mid-poll — still a quiet
+                // null, not a failure.
+                sgQuietPoll = true
                 runPendingSoftwareInstall(client, deviceState)
                 return null
             }
 
             // Extract battery voltage from /api/system/monitor (primary) and /api/device/state (fallback)
-            val monitor = client.fetchSystemMonitor()
+            // I-11: monitor is optional past the poll budget.
+            val monitor = if (pollBudgetExceeded()) null else client.fetchSystemMonitor()
             // Keep the raw payload for the health screen (Feature 4): it
             // renders only the fields actually present, never guesses.
             if (monitor != null) {
@@ -3245,7 +3435,11 @@ class CommaClient(private val context: Context) {
         }
 
         val now = System.currentTimeMillis()
-        if (lastSlcFetchMs == 0L || now - lastSlcFetchMs > currentSlcIntervalMs()) {
+        // I-11: SLC offsets are optional past the poll budget;
+        // lastSlcFetchMs is left unstamped so the next poll retries.
+        if (!pollBudgetExceeded() &&
+            (lastSlcFetchMs == 0L || now - lastSlcFetchMs > currentSlcIntervalMs())
+        ) {
             lastSlcFetchMs = now
             val offsets = client.fetchSlcOffsets()
             if (offsets != null) {
@@ -3333,6 +3527,7 @@ class CommaClient(private val context: Context) {
             }
         } catch (e: Exception) {
             Log.w(TAG, "Slow poll software status failed: ${e.message}")
+            ConnectionJournal.recordError(ConnectionJournal.CAT_HTTP, "slow poll software status", e)
         }
         try {
             val tz = java.net.URLEncoder.encode(java.util.TimeZone.getDefault().id, "UTF-8")
@@ -3341,6 +3536,7 @@ class CommaClient(private val context: Context) {
             }
         } catch (e: Exception) {
             Log.w(TAG, "Slow poll drive stats failed: ${e.message}")
+            ConnectionJournal.recordError(ConnectionJournal.CAT_HTTP, "slow poll drive stats", e)
         }
         try {
             val fromManager = ActiveModel.extract(client.getJson(SgGalaxyClient.PATH_MODELS_MANAGER))
@@ -3350,6 +3546,7 @@ class CommaClient(private val context: Context) {
             }
         } catch (e: Exception) {
             Log.w(TAG, "Slow poll active model failed: ${e.message}")
+            ConnectionJournal.recordError(ConnectionJournal.CAT_HTTP, "slow poll active model", e)
         }
     }
 
@@ -3869,26 +4066,19 @@ class CommaClient(private val context: Context) {
         if (status.optString("status", "").lowercase() == "arrived") {
             NavStateManager.noteCommaArrival()
         }
-        var changed = false
         sgRoutePublished = false
-        // The trip is over: drop the route's limit series and
-        // the last street text (it otherwise outlives the trip
-        // on the car screen — "Your destination will be on the
-        // right" still showing after arrival, 2026-11-04).
-        NavStateManager.routeLimitSeries = null
+        // I-14: shared route-end display cleanup (routes, street,
+        // cue, limit series, signals, stops) — the same subset the
+        // snapshot writer clears, so nothing lingers depending on
+        // which writer saw the end first. The last street text
+        // otherwise outlives the trip on the car screen ("Your
+        // destination will be on the right" after arrival,
+        // 2026-11-04).
+        var changed = NavStateManager.clearEndedTripDisplayState()
         lastRouteLimitKey = null
         clearRouteFeatures()
-        if (NavStateManager.currentStreet != null) {
-            NavStateManager.currentStreet = null
-            changed = true
-        }
         if (NavStateManager.activeDestination != null) {
             NavStateManager.activeDestination = null
-            changed = true
-        }
-        if (NavStateManager.activeRoutes.isNotEmpty()) {
-            NavStateManager.activeRoutes = emptyList()
-            NavStateManager.selectedRouteId = 0
             changed = true
         }
         NavigationManager.stopNavigationRefresh()
@@ -4403,6 +4593,20 @@ class CommaClient(private val context: Context) {
         private const val SLOW_POLL_INTERVAL_MS = 300_000L
         private const val TAG = "CommaClient"
         private const val POLL_MS = 1000L
+
+        // I-13 SG endpoint classification TTLs (see galaxyModeCache).
+        private const val SG_MODE_POSITIVE_TTL_MS = 10 * 60 * 1000L
+        private const val SG_MODE_NEGATIVE_TTL_MS = 10 * 1000L
+
+        // I-13: a probe snapshot older than this is not reused as
+        // the first poll's status.
+        private const val PENDING_PROBE_MAX_AGE_MS = 10 * 1000L
+
+        // I-11: total budget for one SG poll cycle's optional
+        // fetches (plots/monitor/SLC). The nav-status fetch itself
+        // is never skipped; past this budget the poll publishes
+        // what it has instead of stacking per-request timeouts.
+        private const val SG_POLL_BUDGET_MS = 6000L
         /** Heartbeat interval: getting state (/api/device/state) every second (Param, 2026-11-04). */
         private const val HEARTBEAT_MS = 1000L
         private const val GALAXY_POLL_MS = 1200L

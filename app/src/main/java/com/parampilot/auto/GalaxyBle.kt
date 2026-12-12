@@ -179,6 +179,14 @@ object GalaxyBle {
             val seq = ByteBuffer.wrap(packet, 1, 4).int
             require(seq == sequence) { "Out of order fragment: got $seq, expected $sequence" }
             sequence++
+            // I-19: hard cap while assembling — the declared length
+            // is only validated once 4 bytes have arrived, so without
+            // this a peer could stream fragments until the caller's
+            // deadline, growing (and re-copying) the buffer without
+            // bound.
+            require(data.size() + packet.size - 5 <= MAX_FRAME + 4) {
+                "Frame exceeds $MAX_FRAME-byte cap"
+            }
             data.write(packet, 5, packet.size - 5)
 
             val bytes = data.toByteArray()

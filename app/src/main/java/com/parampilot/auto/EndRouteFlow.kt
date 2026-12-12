@@ -55,10 +55,14 @@ object EndRouteFlow {
         snapshotConfirmed: Boolean,
         isStuck: Boolean = false
     ): Action =
-        if (isQueued || (!commaConnected && !bleConnected)) {
-            Action.LOCAL
-        } else {
-            Action.CONFIRM
+        when {
+            isQueued -> Action.LOCAL
+            !commaConnected && !bleConnected -> Action.LOCAL
+            // Connected: always send the clear (review H2). A
+            // snapshot may simply not have confirmed the start
+            // yet (or quiet mode suppressed it); the clear is
+            // idempotent, skipping it resurrects the route.
+            else -> Action.CONFIRM
         }
 
     /** True when any attempted clear path was confirmed by the comma. */

@@ -886,7 +886,12 @@ class MainActivity : Activity() {
                 val name = try { device.name } catch (_: SecurityException) { null }
                 val addr = device.address ?: ""
                 val curMode = client?.getConnectionMode() ?: CommaClient.MODE_AUTO
-                if ((name?.contains("comma", ignoreCase = true) == true || addr.equals("39:90:21:64:07:00", ignoreCase = true)) &&
+                // H1: single bridge matcher — a Galaxy Buds/Watch
+                // connecting must not count as the comma.
+                if (CommaDeviceMatcher.isBridge(
+                        name,
+                        try { device.uuids?.map { it.uuid.toString() } } catch (_: SecurityException) { null }
+                    ) &&
                     (curMode == CommaClient.MODE_AUTO || curMode == CommaClient.MODE_BLUETOOTH)) {
                     if (BleBridgeClient.hasPairingKey(context)) {
                         BleBridgeClient.startIfPaired(context)
@@ -1924,7 +1929,9 @@ class MainActivity : Activity() {
         if (isRoutesOverviewActive) {
             turnBanner.setSuppressed(true)
             hud.showRecenter()
-            val start = currentGps ?: GpsPosition(33.4484, -112.0740)
+            // I-18: no invented Phoenix start; bounds from the
+            // destination/routes (and GPS when we have it).
+            val start = currentGps ?: GpsPosition(dest.latitude, dest.longitude)
             val builder = LatLngBounds.Builder()
                 .include(LatLng(start.latitude, start.longitude))
                 .include(LatLng(dest.latitude, dest.longitude))
@@ -2026,7 +2033,13 @@ class MainActivity : Activity() {
         topBar.setSearchLoading(true)
         Thread {
             val token = client?.mapboxToken ?: NavStateManager.mapboxToken
-            val start = currentGps ?: GpsPosition(33.4484, -112.0740)
+            // I-18: proximity anchor is GPS, else the comma's Home,
+            // else the active destination, else none (NaN — the
+            // providers omit the bias instead of searching around
+            // a hard-coded Phoenix point).
+            val anchorDest = NavStateManager.commaHome ?: activeDestination
+            val start = currentGps
+                ?: anchorDest?.let { GpsPosition(it.latitude, it.longitude) }
             var source = "photon"
             val places: List<NavDestination> = if (
                 ConnectivityMatrix.useCommaSearch(scenario, NavStateManager.usePhoneSearch)
@@ -2048,7 +2061,7 @@ class MainActivity : Activity() {
                 val googleKey = PhoneGoogle.effectiveGoogleKey()
                 val googleResults = if (googleKey != null) {
                     navManager.searchPlacesGoogle(
-                        query, start.latitude, start.longitude, googleKey
+                        query, start?.latitude, start?.longitude, googleKey
                     )
                 } else {
                     emptyList()
@@ -2058,18 +2071,18 @@ class MainActivity : Activity() {
                     googleResults
                 } else if (!token.isNullOrBlank()) {
                     val r = navManager.searchPlaces(
-                        query, start.latitude, start.longitude, token
+                        query, start?.latitude, start?.longitude, token
                     )
                     if (r.isNotEmpty()) {
                         source = "mapbox"
                         r
                     } else {
                         navManager.searchPlacesPhoton(
-                            query, start.latitude, start.longitude
+                            query, start?.latitude, start?.longitude
                         )
                     }
                 } else {
-                    navManager.searchPlacesPhoton(query, start.latitude, start.longitude)
+                    navManager.searchPlacesPhoton(query, start?.latitude, start?.longitude)
                 }
             }
 
@@ -2214,7 +2227,7 @@ class MainActivity : Activity() {
         turnBanner.update(NavManeuver(), dest)
         hud.setNavActive(true)
         NavigationManager.startNavigationRefresh { client?.getEffectiveNavigationEndpoint() }
-        val target = client?.getEffectiveNavigationEndpoint() ?: "192.168.68.9"
+        val target = client?.getEffectiveNavigationEndpoint() ?: GalaxyLinks.HOTSPOT_GATEWAY
         Thread {
             val ok = navManager.selectCommaPlaceSg(
                 SgGalaxyClient.baseUrlFor(target), dest
@@ -2421,7 +2434,7 @@ class MainActivity : Activity() {
             return
         }
         NavigationManager.startNavigationRefresh { client?.getEffectiveNavigationEndpoint() }
-        val target = client?.getEffectiveNavigationEndpoint() ?: "192.168.68.9"
+        val target = client?.getEffectiveNavigationEndpoint() ?: GalaxyLinks.HOTSPOT_GATEWAY
         val cookie = client?.getGalaxyCookie()
         Thread {
             val ok = if (NavStateManager.isSgGalaxy) {
@@ -2562,7 +2575,7 @@ class MainActivity : Activity() {
     private fun runCommaEndRoute(onEnded: (() -> Unit)? = null) {
         // The nav header shows "Ending route…" until the comma answers.
         NavStateManager.noteEndRouteStarted(activeDestination?.name ?: NavStateManager.endRouteDestName)
-        val target = client?.getEffectiveNavigationEndpoint() ?: "192.168.68.9"
+        val target = client?.getEffectiveNavigationEndpoint() ?: GalaxyLinks.HOTSPOT_GATEWAY
         val cookie = client?.getGalaxyCookie()
         val sg = NavStateManager.isSgGalaxy
         Thread {
@@ -2649,7 +2662,7 @@ class MainActivity : Activity() {
         turnBanner.hide(); tripInfoBar.hide()
         hud.hideRoutes(); hud.setNavActive(false); hud.setAltRouteOverviewActive(false); hud.hideRecenter()
         if (sendClearToComma) {
-            val target = client?.getEffectiveNavigationEndpoint() ?: "192.168.68.9"
+            val target = client?.getEffectiveNavigationEndpoint() ?: GalaxyLinks.HOTSPOT_GATEWAY
             val cookie = client?.getGalaxyCookie()
             Thread {
                 if (NavStateManager.isSgGalaxy) {
@@ -2685,7 +2698,7 @@ class MainActivity : Activity() {
             recenterToVehicle()
         }
         val dest = activeDestination ?: return
-        val ip = client?.commaIp ?: "192.168.68.9"
+        val ip = client?.commaIp ?: GalaxyLinks.HOTSPOT_GATEWAY
         Thread {
             val ok = if (NavStateManager.isSgGalaxy) {
                 navManager.selectRouteSg(
@@ -3249,9 +3262,19 @@ class MainActivity : Activity() {
     }
 
     private fun openExternalMap() {
-        val g = activeDestination?.let { GpsPosition(it.latitude, it.longitude) } ?: currentGps ?: GpsPosition(33.4484, -112.0740)
+        // I-18/I-16: never open an external map at an invented
+        // place; with no destination and no fix there is nothing
+        // honest to show.
+        val g = activeDestination?.let { GpsPosition(it.latitude, it.longitude) } ?: currentGps
+        if (g == null) {
+            Toast.makeText(this, "No destination or GPS position yet", Toast.LENGTH_SHORT).show()
+            return
+        }
         try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("geo:${g.latitude},${g.longitude}?q=${g.latitude},${g.longitude}(Destination)"))) }
-        catch (_: Exception) { Toast.makeText(this, "No map application available", Toast.LENGTH_SHORT).show() }
+        catch (e: Exception) {
+            Log.w("MainActivity", "No map application available: ${e.message}")
+            Toast.makeText(this, "No map application available", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun applyCurrentTheme() {
@@ -3268,8 +3291,12 @@ class MainActivity : Activity() {
         val styleBuilder = Style.Builder().fromJson(styleJson)
         mapLibreMap?.setStyle(styleBuilder) { loadedStyle ->
             Log.i("ParamAutoMap", "applyCurrentTheme: mapLibreMap.setStyle SUCCESS (isFullyLoaded=${loadedStyle.isFullyLoaded})")
-            val initialGps = currentGps ?: GpsPosition(33.4484, -112.0740, bearing = 0.0, speed = 0.0, hasFix = true)
-            updateMapPosition(initialGps, animate = false)
+            // I-18/I-16: no invented Phoenix fix (hasFix=true!);
+            // center on GPS, else the destination, else leave the
+            // map where it is until a real position arrives.
+            val initialGps = currentGps
+                ?: activeDestination?.let { GpsPosition(it.latitude, it.longitude) }
+            initialGps?.let { updateMapPosition(it, animate = false) }
             activeDestination?.let { dest -> updateDestinationMarker(dest); drawRoutesOnMap(activeRoutes, selectedRouteId) }
         }
         hud.applyTheme(isNight)
@@ -4132,8 +4159,12 @@ class MainActivity : Activity() {
             val initialStyle = Style.Builder().fromJson(styleJson)
             map.setStyle(initialStyle) { loadedStyle ->
                 Log.i("ParamAutoMap", "map.setStyle SUCCESS: loadedStyle isReady=${loadedStyle.isFullyLoaded}")
-                val initialGps = currentGps ?: GpsPosition(33.4484, -112.0740, bearing = 0.0, speed = 0.0, hasFix = true)
-                updateMapPosition(initialGps, animate = false)
+                // I-18/I-16: no invented Phoenix fix (hasFix=true!);
+                // center on GPS, else the destination, else leave the
+                // map where it is until a real position arrives.
+                val initialGps = currentGps
+                    ?: activeDestination?.let { GpsPosition(it.latitude, it.longitude) }
+                initialGps?.let { updateMapPosition(it, animate = false) }
                 activeDestination?.let { dest -> updateDestinationMarker(dest); drawRoutesOnMap(activeRoutes, selectedRouteId) }
             }
             mv.addOnDidFailLoadingMapListener { errorMsg ->
@@ -4147,8 +4178,12 @@ class MainActivity : Activity() {
                 val fallbackStyle = Style.Builder().fromJson(fallbackStyleJson)
                 map.setStyle(fallbackStyle) {
                     Log.i("ParamAutoMap", "map.setStyle FALLBACK loaded")
-                    val initialGps = currentGps ?: GpsPosition(33.4484, -112.0740, bearing = 0.0, speed = 0.0, hasFix = true)
-                    updateMapPosition(initialGps, animate = false)
+                    // I-18/I-16: no invented Phoenix fix (hasFix=true!);
+                    // center on GPS, else the destination, else leave the
+                    // map where it is until a real position arrives.
+                    val initialGps = currentGps
+                        ?: activeDestination?.let { GpsPosition(it.latitude, it.longitude) }
+                    initialGps?.let { updateMapPosition(it, animate = false) }
                     lastDrawnRoutes = null; lastDrawnSelectedRouteId = -1
                     lastDrawnFeatureKey = null
                     activeDestination?.let { dest -> updateDestinationMarker(dest); drawRoutesOnMap(activeRoutes, selectedRouteId) }

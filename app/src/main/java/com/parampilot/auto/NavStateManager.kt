@@ -18,6 +18,13 @@ import kotlin.math.roundToInt
  * - Mapbox token
  */
 object NavStateManager {
+    /** I-15: compound updates (route+dest, clear) under one lock. */
+    private val stateLock = Any()
+    fun <T> withStateLock(block: () -> T): T = synchronized(stateLock, block)
+    /** I-21: shared phone/car map view state. */
+    @Volatile var sharedZoom: Double = 15.0
+    @Volatile var sharedNorthUp: Boolean = false
+
 
     @Volatile
     var appContext: android.content.Context? = null
@@ -92,8 +99,14 @@ object NavStateManager {
      * breaks any run of bare destination-less observations.
      */
     fun noteDestinationConfirmedBySnapshot() {
-        destinationSnapshotConfirmed = true
-        consecutiveEmptyDestinationSnapshots = 0
+        synchronized(stateLock) {
+            destinationSnapshotConfirmed = true
+            consecutiveEmptyDestinationSnapshots = 0
+            // I-14: a confirmed destination breaks any bare-empty
+            // run — the dedupe replay must not resurrect it.
+            lastEndEvalDestKey = null
+            lastEndEvalDecision = null
+        }
     }
 
     /**
@@ -133,7 +146,43 @@ object NavStateManager {
      * verdict resets the confirmation state (the destination is
      * about to be cleared by the caller).
      */
-    fun evaluateDestinationEnd(explicitEnded: Boolean): DestinationClearGuard.Decision {
+    // I-14 dedupe state: the same snapshot reaches this guard
+    // through up to three writers (CommaClient poll publish,
+    // NavigationManager snapshot application, MainActivity packet
+    // handler) within milliseconds of each other. Counting each
+    // writer's call as a separate bare-empty observation cleared
+    // destinations after ~1-2 real snapshots instead of the
+    // guard's intended EMPTY_SNAPSHOTS_TO_CLEAR. Identical bare
+    // evaluations for the same destination inside
+    // [END_EVAL_DEDUPE_MS] (well under the 1 s poll cadence, so
+    // genuinely distinct polls still each count) replay the
+    // previous decision without extending the run.
+    @Volatile
+    private var lastEndEvalAtMs: Long = 0L
+
+    @Volatile
+    private var lastEndEvalDestKey: String? = null
+
+    @Volatile
+    private var lastEndEvalDecision: DestinationClearGuard.Decision? = null
+
+    private const val END_EVAL_DEDUPE_MS = 400L
+
+    fun evaluateDestinationEnd(explicitEnded: Boolean): DestinationClearGuard.Decision =
+        synchronized(stateLock) { evaluateDestinationEndLocked(explicitEnded) }
+
+    private fun evaluateDestinationEndLocked(explicitEnded: Boolean): DestinationClearGuard.Decision {
+        val destKey = activeDestination?.let {
+            "${it.name}|${it.latitude}|${it.longitude}"
+        }
+        // Monotonic: a wall-clock step must not freeze dedupe.
+        val nowMs = System.nanoTime() / 1_000_000L
+        if (!explicitEnded && destKey != null &&
+            destKey == lastEndEvalDestKey &&
+            nowMs - lastEndEvalAtMs < END_EVAL_DEDUPE_MS
+        ) {
+            lastEndEvalDecision?.let { return it }
+        }
         if (!explicitEnded && activeDestination != null) {
             consecutiveEmptyDestinationSnapshots++
         }
@@ -149,8 +198,58 @@ object NavStateManager {
         if (decision == DestinationClearGuard.Decision.CLEAR) {
             destinationSnapshotConfirmed = false
             consecutiveEmptyDestinationSnapshots = 0
+            lastEndEvalDestKey = null
+            lastEndEvalDecision = null
+        } else if (!explicitEnded && destKey != null) {
+            lastEndEvalAtMs = nowMs
+            lastEndEvalDestKey = destKey
+            lastEndEvalDecision = decision
         }
         return decision
+    }
+
+    /**
+     * I-14: THE shared route-end display cleanup. The poll writer
+     * (CommaClient.applyPublishedRouteEnd) and the snapshot writer
+     * (NavigationManager.applySnapshotRouteEnd) each cleared a
+     * divergent subset — route signals/stops survived one path,
+     * the street/limit-series the other — so what lingered on
+     * screen depended on which writer saw the end first. Both now
+     * call this; writer-specific state (user-clear latch,
+     * sgRoutePublished, refresh-loop stop) stays with the writer.
+     * Returns true when anything actually changed.
+     */
+    fun clearEndedTripDisplayState(): Boolean = synchronized(stateLock) {
+        var changed = false
+        if (activeRoutes.isNotEmpty()) {
+            activeRoutes = emptyList()
+            changed = true
+        }
+        if (selectedRouteId != 0) {
+            selectedRouteId = 0
+            changed = true
+        }
+        if (currentStreet != null) {
+            currentStreet = null
+            changed = true
+        }
+        if (activeTurnCue != null) {
+            activeTurnCue = null
+            changed = true
+        }
+        if (routeLimitSeries != null) {
+            routeLimitSeries = null
+            changed = true
+        }
+        if (routeSignals.isNotEmpty()) {
+            routeSignals = emptyList()
+            changed = true
+        }
+        if (routeStops.isNotEmpty()) {
+            routeStops = emptyList()
+            changed = true
+        }
+        changed
     }
 
     // ---- Trip tracking for the arrival card (Feature 2) ----
@@ -614,14 +713,18 @@ object NavStateManager {
     var phoneRouteDestination: NavDestination? = null
 
     fun setPhoneRoute(route: RouteOption, dest: NavDestination) {
-        phoneRoute = route
-        phoneRouteDestination = dest
+        withStateLock {
+            phoneRoute = route
+            phoneRouteDestination = dest
+        }
         notifyChanged()
     }
 
     fun clearPhoneRoute() {
-        phoneRoute = null
-        phoneRouteDestination = null
+        withStateLock {
+            phoneRoute = null
+            phoneRouteDestination = null
+        }
     }
 
     /**
@@ -728,7 +831,7 @@ object NavStateManager {
      *  Addendum 161. Labels the displayed limit's source honestly
      *  (Param, 2026-11-18). */
     @Volatile
-    var routeLimitSource: String = "mapbox"
+    var routeLimitSource: String = "" // I-16: unknown until a series is fetched
 
     /**
      * Route feature markers along the adopted route (Param,
@@ -925,9 +1028,17 @@ object NavStateManager {
     @Volatile
     var sgRouteKey: String? = null
 
-    /** SLC Offset1..7 (mph) parsed from /api/settings/pages/slc, or null when unavailable. */
+    /**
+     * SLC Offset1..7 (mph) parsed from /api/settings/pages/slc, or
+     * null when unavailable. I-16: null until actually fetched —
+     * the old hard-coded default table (0,2,3,3,4,4,5) invented
+     * offsets the comma never reported, and every consumer
+     * already treats null as "no offset known" (getSlcOffsetMph
+     * returns 0, TelemetryPacket.fromSg applies none, the SLC
+     * dialog fetches on demand).
+     */
     @Volatile
-    var sgOffsetsMph: DoubleArray? = doubleArrayOf(0.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0)
+    var sgOffsetsMph: DoubleArray? = null
 
     @Volatile
     var latestPlots: GalaxyPlotsLive? = null
@@ -944,17 +1055,27 @@ object NavStateManager {
     @Volatile
     var lateralPid: Double = 0.0
 
-    /** Computes SLC offset mph for the given road speed limit band (Section 4.3). */
+    /**
+     * Computes SLC offset mph for the given road speed limit band
+     * (Section 4.3). I-16: boundaries are the comma's own bands
+     * (Galaxy's slc page labels: 0–25, 26–34, 35–43, 44–53,
+     * 54–63, 64–74, 75–98 mph), matching TelemetryPacket's
+     * m/s bandOffsetMs — the old <25/<35/<45… thresholds put
+     * e.g. a 44 mph limit in a different band than the device
+     * (and than the packet path) did. Above the top band the
+     * device applies its zero-offset band, so return 0.
+     */
     fun getSlcOffsetMph(limitMph: Int): Int {
         val offsets = sgOffsetsMph ?: return 0
         val idx = when {
-            limitMph < 25 -> 0
-            limitMph < 35 -> 1
-            limitMph < 45 -> 2
-            limitMph < 55 -> 3
-            limitMph < 65 -> 4
-            limitMph < 75 -> 5
-            else -> 6
+            limitMph <= 25 -> 0
+            limitMph <= 34 -> 1
+            limitMph <= 43 -> 2
+            limitMph <= 53 -> 3
+            limitMph <= 63 -> 4
+            limitMph <= 74 -> 5
+            limitMph <= 98 -> 6
+            else -> return 0
         }
         return offsets.getOrElse(idx) { 0.0 }.roundToInt()
     }
@@ -1127,6 +1248,15 @@ object NavStateManager {
             activeTurnCue = if (maneuver.street.isNotEmpty()) {
                 if (maneuver.type.isNotEmpty()) "${maneuver.type} on ${maneuver.street}" else maneuver.street
             } else null
+            // I-16: a valid instruction with no street means the
+            // previous street is stale — clear it instead of
+            // leaving it on screen indefinitely.
+            if (maneuver.street.isEmpty()) currentStreet = null
+        } else if (found && activeDestination == null) {
+            // I-16: no instruction and no trip — cue/street are
+            // leftovers from an ended trip, not current data.
+            activeTurnCue = null
+            currentStreet = null
         }
         if (pkt.power != null) {
             latestPower = pkt.power
@@ -1138,6 +1268,14 @@ object NavStateManager {
         }
         if (pkt.speedLimit.limitMs > 0.0) {
             speedLimitMph = (pkt.speedLimit.limitMs * Units.MS_TO_MPH).roundToInt()
+        } else if (found && routeLimitSeries == null) {
+            // I-16: a found comma reporting no limit (and no
+            // phone route-limit series to derive one from) means
+            // the displayed limit is stale — clear it rather than
+            // showing the last road's limit forever. The series
+            // guard keeps updateSpeedLimitFromRoute's fresher
+            // value from being wiped by this same packet.
+            speedLimitMph = 0
         }
         if (pkt.nav.street.isNotEmpty()) {
             currentStreet = pkt.nav.street

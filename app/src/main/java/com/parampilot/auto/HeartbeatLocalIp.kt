@@ -27,7 +27,7 @@ package com.parampilot.auto
  *    caller writes nothing on the steady-state heartbeat;
  *  - a different on-subnet candidate REPLACES the saved one — that
  *    is the point: when the comma's DHCP address moves (it went
- *    192.168.68.9 -> 192.168.68.18 on 2026-11-26), the saved address
+ *    192.168.1.9 -> 192.168.1.18 on 2026-11-26), the saved address
  *    must die on the next heartbeat, not at the next scan.
  *
  * The candidate is recorded exactly where the existing Local probe

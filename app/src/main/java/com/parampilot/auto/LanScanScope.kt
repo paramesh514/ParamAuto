@@ -43,7 +43,7 @@ object LanScanScope {
             }
     }
 
-    /** "192.168.68.26" -> "192.168.68"; null for malformed, loopback or link-local input. */
+    /** "192.168.1.26" -> "192.168.1"; null for malformed, loopback or link-local input. */
     fun baseOf(ipv4: String): String? {
         val parts = ipv4.trim().split(".")
         if (parts.size != 4) return null

@@ -117,6 +117,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     private fun recenter() {
         currentZoom = DEFAULT_ZOOM
         isNorthUp = false
+        NavStateManager.sharedZoom = currentZoom
+        NavStateManager.sharedNorthUp = false
         drawMapOnSurface()
         CarToast.makeText(carContext, "Re-centered", CarToast.LENGTH_SHORT).show()
     }
@@ -732,6 +734,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             return
         }
 
+        // I-22: rejection must not leave isDrawing stuck.
+        val submitted = runCatching {
         renderExecutor.execute {
             try {
                 var currentSurface: android.view.Surface? = null
@@ -821,6 +825,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 }
             }
         }
+        }
+        if (submitted.isFailure) isDrawing.set(false)
     }
 
     private fun getSavedMapboxToken(): String? {
@@ -1136,7 +1142,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // End Route confidence (backlog #3): the car surface shows
         // "Ending route…" from the tap until the comma answers.
         NavStateManager.noteEndRouteStarted(NavStateManager.activeDestination?.name)
-        val endpoint = client.commaIp ?: "192.168.68.9"
+        val endpoint = client.commaIp ?: GalaxyLinks.HOTSPOT_GATEWAY
         val sg = NavStateManager.isSgGalaxy
         Thread {
             var sgOk = false

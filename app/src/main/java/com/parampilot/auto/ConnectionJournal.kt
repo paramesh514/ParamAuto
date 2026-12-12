@@ -158,6 +158,23 @@ object ConnectionJournal {
         }
     }
 
+    /**
+     * I-31: the one way a caught failure reaches the journal —
+     * key catch sites record through here instead of swallowing
+     * the exception (or logging only to logcat, which rotates
+     * away before anyone can pull it). [where] names the
+     * operation, never payload/credential content. Repeat
+     * collapsing in [record] keeps a per-poll failure to one
+     * line plus a summary, so this is safe on hot paths.
+     */
+    fun recordError(category: String, where: String, e: Throwable) {
+        record(
+            category,
+            "$where failed: ${e.javaClass.simpleName}" +
+                (e.message?.takeIf { it.isNotBlank() }?.let { ": $it" } ?: "")
+        )
+    }
+
     /** The buffered lines, oldest first, with any open repeat streak
      * summarized at the end. */
     fun recentLines(): List<String> = synchronized(lock) {

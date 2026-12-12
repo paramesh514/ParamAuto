@@ -69,8 +69,8 @@ object BleFailover {
      * into the comma's LAN hosts, in payload order:
      *
      *   {"available": true,
-     *    "addresses": [{"interface": "wlan0", "label": "192.168.68.14 (wlan0)",
-     *                   "url": "http://192.168.68.14:8082/"}],
+     *    "addresses": [{"interface": "wlan0", "label": "192.168.1.14 (wlan0)",
+     *                   "url": "http://192.168.1.14:8082/"}],
      *    "reason": ""}
      *
      * Only well-formed http URLs on the Galaxy port count — a host on

@@ -1,14 +1,67 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  I-30 cleartext scoping - why base-config still permits cleartext:
+
+  ParamAuto's comma speaks plain HTTP on port 8082 (the Galaxy API
+  has no TLS on LAN/hotspot/BLE-bridge endpoints). The comma's
+  address is DHCP-assigned and arbitrary within RFC1918 space
+  (home LAN), the comma hotspot gateway (172.31.254.1), Android
+  tethering (192.168.43.1), or a Tailscale/CGNAT address.
+
+  Android's networkSecurityConfig cannot scope cleartext to
+  private/LAN hosts: domain-config matches hostnames (exact or
+  subdomain), and there is no CIDR/range syntax. Enumerating
+  10.0.0.0/8 + 172.16.0.0/12 + 192.168.0.0/16 as individual IP
+  "domains" would need ~17M entries and is not a real option.
+  Setting base-config cleartextTrafficPermitted="false" with only
+  the fixed gateways below would break every LAN comma whose DHCP
+  address is not one of those gateways - i.e. the primary
+  transport. So cleartext remains permitted at the platform level
+  and is scoped in code instead:
+
+  * SgGalaxyClient.baseUrlFor forces the Galaxy Cloud tunnel to
+    HTTPS and journals any cleartext base built for a non-private
+    host (PrivateHostPolicy.isPrivateLanHost).
+  * GalaxyWebActivity navigation + BLE JS bridge are restricted
+    to private-LAN hosts or the firestar tunnel over HTTPS
+    (PrivateHostPolicy.isGalaxyNavigationAllowed /
+    isGalaxyBridgeHostAllowed), and its static-asset cache only
+    intercepts those hosts without forwarding cookies.
+  * Every public API the app calls (Mapbox, Google, Photon, OSRM,
+    tiles) is constructed with https:// URLs; the only http://
+    constructions in the codebase target comma endpoints
+    (LAN/hotspot/127.0.0.1 BLE pseudo-address).
+
+  The fixed gateways are listed explicitly below so that if a
+  future Android version gains range support (or the comma gains
+  TLS), tightening base-config to false becomes a one-line change
+  with the known-good exceptions already declared.
+-->
 <network-security-config>
-    <!--
-      ParamAuto communicates with the local comma device (built-in Galaxy HTTP API
-      on port 8082) over local Wi-Fi, LAN, or comma hotspot (e.g. 172.31.254.1 / 192.168.x.x).
-      Raw IP endpoints require cleartext HTTP traffic.
-    -->
     <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
-</network-security-config>
 
+    <!-- Comma hotspot gateway (GalaxyLinks.HOTSPOT_GATEWAY). -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">172.31.254.1</domain>
+    </domain-config>
+
+    <!-- Android Wi-Fi tethering gateway. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">192.168.43.1</domain>
+    </domain-config>
+
+    <!-- BLE bridge pseudo-address / local loopback. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+
+    <!-- Galaxy Cloud tunnel: HTTPS only, never cleartext. -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">firestar.link</domain>
+    </domain-config>
+</network-security-config>
