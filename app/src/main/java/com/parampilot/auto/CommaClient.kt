@@ -2292,6 +2292,12 @@ class CommaClient(private val context: Context) {
      */
     private fun maybeFlushQueuedDestination() {
         if (!NavStateManager.isSgGalaxy) return
+        // Phone-only rule: comma offline + phone online — do not
+        // send the queued destination to a comma that cannot route.
+        if (PhoneOnlyNav.shouldUsePhoneOnly(
+                NavStateManager.commaNetwork, NavStateManager.phoneInternet
+            )
+        ) return
         // The two background replays never run at once: both drive
         // NavigationManager actions whose outcome is read back
         // through the shared lastSendCode/lastSendError, so an
