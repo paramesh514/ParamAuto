@@ -52,6 +52,17 @@ class SettingsDialogs(private val activity: Activity) {
 
     private val density = activity.resources.displayMetrics.density
     private fun dp(v: Int) = (v * density).roundToInt()
+
+    /**
+     * Async workers reopen sheets via runOnUiThread; if the user
+     * backed out meanwhile, showDialogSafely(dialog) on a finishing/destroyed
+     * activity throws BadTokenException. Every sheet in this class
+     * shows through here.
+     */
+    private fun showDialogSafely(dialog: Dialog) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        dialog.show()
+    }
     private fun TextView.dpText(sizeDp: Float) = setTextSize(TypedValue.COMPLEX_UNIT_DIP, sizeDp)
 
     private data class M3Palette(
@@ -738,7 +749,7 @@ class SettingsDialogs(private val activity: Activity) {
         ).apply { setMargins(dp(8), 0, 0, 0) }
         row.addView(posBtn)
         body.addView(row)
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     /**
@@ -775,7 +786,7 @@ class SettingsDialogs(private val activity: Activity) {
             }
             body.addView(row)
         }
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     private fun createInputBox(initialText: String, hintText: String, pal: M3Palette, isPassword: Boolean = false): EditText {
@@ -1115,7 +1126,7 @@ class SettingsDialogs(private val activity: Activity) {
         }
         body.addView(groupsCard)
 
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     /**
@@ -1173,7 +1184,7 @@ class SettingsDialogs(private val activity: Activity) {
     ) {
         val (dialog, body, pal) = createM3Dialog(title)
         build(body, dialog, pal)
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
 
@@ -1845,7 +1856,7 @@ class SettingsDialogs(private val activity: Activity) {
         body.addView(chipRow)
         body.addView(imageView)
         body.addView(statusTv)
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     fun showConnectionModeDialog(client: CommaClient?, onUpdated: () -> Unit) {
@@ -1871,7 +1882,7 @@ class SettingsDialogs(private val activity: Activity) {
             var galaxySetupTouched = false
             val currentIp = client?.getUserLocalIp()
                 ?: client?.getLastScannedIp()
-                ?: client?.getSavedIp()?.takeIf { !it.contains("galaxy.firestar.link") }
+                ?: client?.getSavedIp()?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
                 ?: GalaxyLinks.HOTSPOT_GATEWAY
 
             val modes = listOf(
@@ -2221,7 +2232,7 @@ class SettingsDialogs(private val activity: Activity) {
                 }
             })
             body.addView(actionsRow)
-            dialog.show()
+            showDialogSafely(dialog)
         }
     }
 
@@ -2231,7 +2242,7 @@ class SettingsDialogs(private val activity: Activity) {
         val statusSub = "${NavStateManager.bleStatus} · ${if (hasKey) "Key saved" else "No key"}"
         val (dialog, body, pal) = createM3Dialog("Bluetooth bridge", statusSub)
         buildBluetoothSection(body, pal, client) { dialog.dismiss() }
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     /**
@@ -2408,7 +2419,7 @@ class SettingsDialogs(private val activity: Activity) {
     fun showGalaxySessionDialog(client: CommaClient?, onUpdated: () -> Unit) {
         val (dialog, body, pal) = createM3Dialog("Galaxy Cloud & Web", "App Key pairing and web console")
         buildGalaxySection(body, pal, client, onUpdated, embedded = false) { dialog.dismiss() }
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     /**
@@ -2543,7 +2554,7 @@ class SettingsDialogs(private val activity: Activity) {
             showMapKeysDialog(client, onUpdated)
         })
         body.addView(actionsRow)
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     fun showUsageCountersDialog() {
@@ -2594,7 +2605,7 @@ class SettingsDialogs(private val activity: Activity) {
         })
         actionsRow.addView(createPrimaryButton("Done", pal) { dialog.dismiss() })
         body.addView(actionsRow)
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     private fun createKeyValueRow(label: String, value: String, pal: M3Palette): LinearLayout {
@@ -3446,7 +3457,7 @@ class SettingsDialogs(private val activity: Activity) {
         if (onDismiss != null) {
             dialog.setOnDismissListener { onDismiss() }
         }
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     /**
@@ -4030,7 +4041,7 @@ class SettingsDialogs(private val activity: Activity) {
         renderMapbox()
         renderGoogle()
         styleTabs()
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     /**
@@ -4245,7 +4256,7 @@ class SettingsDialogs(private val activity: Activity) {
                 ).show()
             }.apply { fullWidth(this, 10) })
         }
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     /**
@@ -4426,7 +4437,7 @@ class SettingsDialogs(private val activity: Activity) {
             }
         }
         renderSections?.invoke()
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     /**
@@ -5126,7 +5137,7 @@ class SettingsDialogs(private val activity: Activity) {
 
         content.addView(noteView("Loading settings…"))
         refresh(clearStatus = true)
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     /**
@@ -6103,7 +6114,7 @@ class SettingsDialogs(private val activity: Activity) {
 
         content.addView(noteView("Loading settings…"))
         loadAll()
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     /**
@@ -6324,7 +6335,7 @@ class SettingsDialogs(private val activity: Activity) {
             }
             body.addView(warn)
         }
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     fun showPhoneDataDialog(
@@ -6596,7 +6607,7 @@ class SettingsDialogs(private val activity: Activity) {
             }
         )
         body.addView(card)
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     /**
@@ -6620,7 +6631,7 @@ class SettingsDialogs(private val activity: Activity) {
             setTextColor(pal.textSecondary)
         }
         body.addView(loading)
-        dialog.show()
+        showDialogSafely(dialog)
         Thread {
             val offsetRows = try {
                 sg.fetchSlcOffsetRows()
@@ -6647,8 +6658,11 @@ class SettingsDialogs(private val activity: Activity) {
         val endpoint = client?.commaIp ?: NavStateManager.commaIp
         val baseUrl = SgGalaxyClient.baseUrlFor(endpoint ?: "127.0.0.1")
         val repo = SettingsRepository(SgGalaxyClient(baseUrl))
-        val devState = NavStateManager.deviceState?.lowercase()?.trim()
-        val isParked = repo.isVehicleParked(devState)
+        // Display state only, from memory: isVehicleParked() would
+        // fetch /api/device/state synchronously on the UI thread
+        // when deviceState is null. Mutations re-check fresh state
+        // on their worker thread (null below).
+        val isParked = NavStateManager.deviceState?.lowercase()?.trim() == "parked"
 
         val sub = if (isParked) "Vehicle parked · Ready to apply" else "Shift into Park to modify"
         val (dialog, body, pal) = createM3Dialog("Driving personality", sub)
@@ -6675,7 +6689,7 @@ class SettingsDialogs(private val activity: Activity) {
                     }
                     dialog.dismiss()
                     Thread {
-                        val result = repo.updatePersonalityProfile("profiles", name, "parked")
+                        val result = repo.updatePersonalityProfile("profiles", name, null)
                         activity.runOnUiThread {
                             result.onSuccess {
                                 // Feature 1: show the read-back receipt
@@ -6721,7 +6735,7 @@ class SettingsDialogs(private val activity: Activity) {
             }
         )
         body.addView(tuneCard)
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     fun showModelLaboratoryDialog(client: CommaClient?) {
@@ -6825,7 +6839,7 @@ class SettingsDialogs(private val activity: Activity) {
                             danger = true,
                             onPositive = {
                                 Thread {
-                                    val res = repo.deleteModel(m.value, "parked")
+                                    val res = repo.deleteModel(m.value, null)
                                     activity.runOnUiThread {
                                         res.onSuccess {
                                             Toast.makeText(activity, "Deleted: ${m.label}", Toast.LENGTH_SHORT).show()
@@ -6870,7 +6884,7 @@ class SettingsDialogs(private val activity: Activity) {
                                 }
                                 dialog.dismiss()
                                 Thread {
-                                    val res = repo.activateModel(m.value, m.small, "parked")
+                                    val res = repo.activateModel(m.value, m.small, null)
                                     activity.runOnUiThread {
                                         res.onSuccess {
                                             Toast.makeText(activity, "Set for next drive: ${m.label}", Toast.LENGTH_SHORT).show()
@@ -6956,7 +6970,7 @@ class SettingsDialogs(private val activity: Activity) {
                                                 // actions disabled on success.
                                                 dialog.dismiss()
                                                 Thread {
-                                                    val res = repo.downloadModel(m.value, if (isParked) "parked" else null)
+                                                    val res = repo.downloadModel(m.value, null)
                                                     activity.runOnUiThread {
                                                         res.onSuccess {
                                                             Toast.makeText(activity, "Download started: ${m.label}", Toast.LENGTH_SHORT).show()
@@ -6977,7 +6991,7 @@ class SettingsDialogs(private val activity: Activity) {
                                         }
                                         dialog.dismiss()
                                         Thread {
-                                            val res = repo.activateModel(m.value, m.small, "parked")
+                                            val res = repo.activateModel(m.value, m.small, null)
                                             activity.runOnUiThread {
                                                 res.onSuccess {
                                                     Toast.makeText(activity, "Set for next drive: ${m.label}", Toast.LENGTH_SHORT).show()
@@ -7029,7 +7043,7 @@ class SettingsDialogs(private val activity: Activity) {
                     }
                     body.addView(soundBtn)
                 }
-                dialog.show()
+                showDialogSafely(dialog)
                 if (downloadState != null) {
                     // Addendum 135: keep the banner current while the
                     // sheet stays open. When the download ends, reopen
@@ -7107,7 +7121,7 @@ class SettingsDialogs(private val activity: Activity) {
                         danger = true,
                         onPositive = {
                             Thread {
-                                val res = repo.deleteModel(m.value, if (isParked) "parked" else null)
+                                val res = repo.deleteModel(m.value, null)
                                 activity.runOnUiThread {
                                     res.onSuccess {
                                         Toast.makeText(activity, "Deleted: ${m.label}", Toast.LENGTH_SHORT).show()
@@ -7124,7 +7138,7 @@ class SettingsDialogs(private val activity: Activity) {
             )
         }
         body.addView(card)
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     private fun showSoundPacksDialog(
@@ -7151,7 +7165,7 @@ class SettingsDialogs(private val activity: Activity) {
                     }
                     dialog.dismiss()
                     Thread {
-                        val res = repo.downloadSoundPack(p.id, "parked")
+                        val res = repo.downloadSoundPack(p.id, null)
                         activity.runOnUiThread {
                             res.onSuccess {
                                 Toast.makeText(activity, "Audio theme: ${p.name}", Toast.LENGTH_SHORT).show()
@@ -7164,7 +7178,7 @@ class SettingsDialogs(private val activity: Activity) {
             )
         }
         body.addView(card)
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     /**
@@ -7197,7 +7211,7 @@ class SettingsDialogs(private val activity: Activity) {
             ).apply { setMargins(0, dp(10), 0, 0) }
         }
         body.addView(cancelBtn)
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     fun showSoftwareUpdateDialog(client: CommaClient?) {
@@ -7616,7 +7630,7 @@ class SettingsDialogs(private val activity: Activity) {
                 }
                 body.addView(rebootBtn)
 
-                dialog.show()
+                showDialogSafely(dialog)
             }
         }.start()
     }
@@ -7890,7 +7904,7 @@ class SettingsDialogs(private val activity: Activity) {
         }
         body.addView(refreshBtn)
 
-        dialog.show()
+        showDialogSafely(dialog)
         load()
     }
 
@@ -7914,8 +7928,11 @@ class SettingsDialogs(private val activity: Activity) {
             }.start()
             return
         }
-        val devState = NavStateManager.deviceState?.lowercase()?.trim()
-        val isParked = repo.isVehicleParked(devState)
+        // Display state only, from memory: isVehicleParked() would
+        // fetch /api/device/state synchronously on the UI thread
+        // when deviceState is null. Mutations re-check fresh state
+        // on their worker thread (null below).
+        val isParked = NavStateManager.deviceState?.lowercase()?.trim() == "parked"
 
         val (dialog, body, pal) = createM3Dialog(
             "Speed limit assist",
@@ -7957,7 +7974,7 @@ class SettingsDialogs(private val activity: Activity) {
         // page (the controller toggle, sign display, confirmation
         // policy, source pickers, reset) loads under the band card.
         attachSlcAssistExtras(client, baseUrl, body, pal, dialog)
-        dialog.show()
+        showDialogSafely(dialog)
     }
 
     /** The comma's own error words for a settings call, as in the generic page dialog. */
@@ -8219,7 +8236,7 @@ class SettingsDialogs(private val activity: Activity) {
                     if (bandIdx in updated.indices) updated[bandIdx] = opt.toDouble()
                     dialog.dismiss()
                     Thread {
-                        val res = repo.updateSlcOffsets(updated, if (isParked) "parked" else "motion")
+                        val res = repo.updateSlcOffsets(updated, null)
                         activity.runOnUiThread {
                             // No success toast (Param, 2026-11-20): after a
                             // change, land back on the offsets summary, which
@@ -8235,7 +8252,7 @@ class SettingsDialogs(private val activity: Activity) {
             )
         }
         body.addView(card)
-        dialog.show()
+        showDialogSafely(dialog)
     }
 }
 

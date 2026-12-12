@@ -118,6 +118,9 @@ class GalaxyWebActivity : Activity() {
     @Volatile
     private var currentPageUrl: String? = null
     private var fetchJs: String? = null
+    private var pendingBleBaseUrl: String? = null
+    @Volatile private var bleConnectThread: Thread? = null
+    private var bleConnectStarted = false
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -156,6 +159,12 @@ class GalaxyWebActivity : Activity() {
         }
 
         val explicitUrl = intent.getStringExtra(EXTRA_URL)?.takeIf { it.isNotBlank() }
+            ?.takeIf { url ->
+                // EXTRA_URL bypasses shouldOverrideUrlLoading: apply
+                // the same navigation policy before any load/cookie.
+                val uri = android.net.Uri.parse(url)
+                PrivateHostPolicy.isGalaxyNavigationAllowed(uri.scheme, uri.host)
+            }
         val baseUrl = explicitUrl ?: galaxyBaseUrl()
         // An explicit address (Local / Cloud button) honors only the
         // caller's Bluetooth choice; the implicit open keeps the
@@ -168,12 +177,17 @@ class GalaxyWebActivity : Activity() {
         }
         setStatus("Galaxy · $baseUrl" + if (bleWanted) " · Bluetooth connecting…" else "")
 
-        // Bluetooth first, so the bridge object exists before any page load.
+        // Bluetooth first, so the bridge object exists before any
+        // page load — created eagerly even while permission is
+        // pending, so granting it can connect without a reopen
+        // (addJavascriptInterface after load is not reliably seen).
         if (bleWanted) {
+            pendingBleBaseUrl = baseUrl
+            prepareBluetooth()
             val missing = BleBridgeClient.missingPermissions(this)
             if (missing.isNotEmpty()) {
                 requestPermissions(missing.toTypedArray(), REQUEST_BLE_PERMISSIONS)
-                setStatus("Galaxy · $baseUrl · Bluetooth permission is needed to reach your comma over Bluetooth when Wi-Fi is not available - grant it, then reopen for Bluetooth mode")
+                setStatus("Galaxy · $baseUrl · Bluetooth permission is needed to reach your comma over Bluetooth when Wi-Fi is not available")
             } else {
                 startBluetooth(baseUrl)
             }
@@ -248,7 +262,15 @@ class GalaxyWebActivity : Activity() {
         // I-61: restore after client/bridge/cookie setup; fall
         // back to a fresh load when there is nothing to restore.
         val restored = savedInstanceState?.let { webView.restoreState(it) }
-        if (restored == null) webView.loadUrl(baseUrl)
+        if (restored == null) {
+            currentPageUrl = baseUrl
+            webView.loadUrl(baseUrl)
+        } else {
+            // Rotation/process restore: without this the bridge
+            // origin check rejects every BLE call until navigation.
+            currentPageUrl = webView.url ?: baseUrl
+            if (bleActive) injectFetchBridge()
+        }
     }
 
     /**
@@ -530,27 +552,55 @@ class GalaxyWebActivity : Activity() {
         return File(File(cacheDir, "galaxy_web"), hex)
     }
 
-    private fun startBluetooth(baseUrl: String) {
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST_BLE_PERMISSIONS) return
+        val baseUrl = pendingBleBaseUrl ?: return
+        if (BleBridgeClient.missingPermissions(this).isEmpty()) {
+            startBluetooth(baseUrl)
+        } else {
+            setStatus("Galaxy · $baseUrl · Bluetooth permission denied — using LAN")
+        }
+    }
+
+    /** Creates client+bridge (no permission needed) so the JS
+     * interface can be attached before the first page load. */
+    private fun prepareBluetooth() {
+        if (bleBridge != null) return
         val client = BleBridgeClient.getSharedClient(this)
         bleClient = client
         bleBridge = StarPilotBleBridge(client) { script ->
-            webView.post {
+            if (!isDestroyed && !isFinishing) webView.post {
+                if (isDestroyed || isFinishing) return@post
                 try {
                     webView.evaluateJavascript(script, null)
                 } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
             }
         }
-        Thread {
+    }
+
+    private fun startBluetooth(baseUrl: String) {
+        if (bleConnectStarted) return
+        bleConnectStarted = true
+        prepareBluetooth()
+        val client = bleClient ?: return
+        bleConnectThread = Thread {
             try {
                 client.connectAndHealth()
                 bleActive = true
                 runOnUiThread {
+                    if (isDestroyed || isFinishing) return@runOnUiThread
                     setStatus("Galaxy · $baseUrl · Bluetooth connected (API traffic over BLE)")
                     injectFetchBridge()
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Bluetooth bridge unavailable: ${e.message}")
                 runOnUiThread {
+                    if (isDestroyed || isFinishing) return@runOnUiThread
                     setStatus("Galaxy · $baseUrl · Bluetooth unavailable (${e.message}) — using LAN")
                     Toast.makeText(
                         this,
@@ -559,7 +609,7 @@ class GalaxyWebActivity : Activity() {
                     ).show()
                 }
             }
-        }.start()
+        }.apply { isDaemon = true; start() }
     }
 
     /**
@@ -617,6 +667,9 @@ class GalaxyWebActivity : Activity() {
     }
 
     override fun onDestroy() {
+        bleActive = false
+        bleConnectThread?.interrupt()
+        bleConnectThread = null
         bleBridge?.shutdown()
         bleBridge = null
         // Shared client is maintained for the app's HUD and Android Auto

@@ -18,8 +18,8 @@ import java.util.TimeZone
  * BLE bridge) are granted a session automatically by Galaxy, so no auth
  * headers are needed there. Galaxy Cloud (galaxy.firestar.link) answers 401
  * until the client signs in: when the base URL is the cloud host, requests
- * carry the session cookie managed by [GalaxyCloudSession], which signs in
- * with the saved Galaxy password.
+ * carry the session cookie managed by [GalaxyCloudSession] (the
+ * App Key paired automatically over a local connection).
  *
  * Endpoint shapes follow ~/workspace/sg_galaxy/TYPED_API_MAP.md exactly.
  */
@@ -49,7 +49,7 @@ class SgGalaxyClient(
     }
 
     /** True when this client talks to Galaxy Cloud (session cookie required). */
-    private val isCloudBase: Boolean = baseUrl.contains(CLOUD_HOST)
+    private val isCloudBase: Boolean = GalaxyCloudHost.isCloudEndpoint(baseUrl)
     private val timeoutMs: Int get() = if (isCloudBase) TIMEOUT_CLOUD_MS else TIMEOUT_LOCAL_MS
 
     /**
@@ -812,7 +812,7 @@ class SgGalaxyClient(
             // another channel (PostRetryPolicy).
             return Pair(PostRetryPolicy.CODE_NEVER_SENT, null)
         }
-        if (ble != null && !isCloudBase && useBleChannel()) {
+        if (ble != null && (channel == Channel.BLE || (!isCloudBase && useBleChannel()))) {
             try {
                 val resp = ble.request(
                     method = "POST",
@@ -1117,7 +1117,7 @@ class SgGalaxyClient(
         // Bluetooth, this client's HTTP base otherwise.
         val ble = BleBridgeClient.getConnectedClient()
         if (channel == Channel.BLE && ble == null) return Pair(-1, null)
-        if (ble != null && !isCloudBase && useBleChannel()) {
+        if (ble != null && (channel == Channel.BLE || (!isCloudBase && useBleChannel()))) {
             try {
                 val resp = ble.request(
                     method = "GET",
@@ -1125,11 +1125,19 @@ class SgGalaxyClient(
                     headers = mapOf("Accept" to "application/json"),
                     timeoutMs = timeoutOverrideMs?.toLong() ?: 10000L
                 )
+                // The comma answered over BLE: its status/body are
+                // definitive (401/403 local_only/409/503 must reach
+                // the caller, not be replaced by an HTTP timeout).
                 if (resp.status in 200..299) {
                     lastServedTransport = NavStateManager.TransportType.BLUETOOTH
-                    return Pair(resp.status, resp.bodyText())
                 }
+                return Pair(resp.status, resp.bodyText())
             } catch (e: Exception) {
+                if (channel == Channel.BLE) {
+                    // I-03: explicit BLE never falls back to HTTP.
+                    Log.w(TAG, "GET $path via BLE failed (explicit channel): ${e.message}")
+                    return Pair(-1, null)
+                }
                 // I-31: fall through to network, but journal why —
                 // a silently failing BLE path looks exactly like a
                 // healthy LAN path until the LAN goes away.
@@ -1181,8 +1189,9 @@ class SgGalaxyClient(
                             lastServedTransport = NavStateManager.TransportType.BLUETOOTH
                             // No identity flip here (audit finding 19):
                             // the heartbeat adopts lastServedTransport.
-                            return Pair(resp.status, resp.bodyText())
                         }
+                        // Answered over BLE: return its real status/body.
+                        return Pair(resp.status, resp.bodyText())
                     } catch (be: Exception) {
                         Log.w(TAG, "Fallback GET $path via BLE failed: ${be.message}")
                         ConnectionJournal.recordError(
@@ -1305,7 +1314,7 @@ class SgGalaxyClient(
          * the local session cookie over plain HTTP).
          */
         fun baseUrlFor(endpoint: String): String {
-            if (endpoint.contains(CLOUD_HOST)) {
+            if (GalaxyCloudHost.isCloudEndpoint(endpoint)) {
                 // Device-specific Galaxy links carry a slug path that routes
                 // to one comma — preserve the full URL, never collapse it to
                 // the bare host (the generic host cannot log in to a device).
@@ -1611,6 +1620,12 @@ object GalaxyCloudSession {
     @Volatile
     private var pairingInFlight = false
 
+    // Cloud re-pair failure cooldown: without it every 401'd request
+    // serialized behind login() for a full connect timeout to an
+    // unreachable home LAN address while driving.
+    @Volatile private var lastLoginFailureMs = 0L
+    @Volatile private var lastLoginFailureBase: String? = null
+
     /**
      * Pairs the App Key in the background when a local comma is reachable but no
      * key is stored yet. Safe to call repeatedly; a no-op once paired.
@@ -1672,7 +1687,12 @@ object GalaxyCloudSession {
      * Local LAN / hotspot connections get a valid session automatically without a password.
      */
     @Synchronized
-    fun refreshLocalSession(baseUrl: String): Boolean {
+    fun refreshLocalSession(baseUrl: String): Boolean =
+        refreshLocalSessionInternal(baseUrl).first
+
+    /** (local session refreshed, App Key paired). Callers hold this
+     * object's monitor (login/refreshLocalSession are @Synchronized). */
+    private fun refreshLocalSessionInternal(baseUrl: String): Pair<Boolean, Boolean> {
         var conn: HttpURLConnection? = null
         return try {
             val url = URL(baseUrl.removeSuffix("/") + PATH_AUTH_SESSION)
@@ -1687,15 +1707,14 @@ object GalaxyCloudSession {
             if (token != null) {
                 saveLocalSessionToken(token)
                 Log.i(TAG, "Local Galaxy session refreshed successfully")
-                pairFromLocal(baseUrl)
-                true
+                true to pairFromLocal(baseUrl)
             } else {
                 Log.w(TAG, "Local Galaxy session refresh returned code $code")
-                false
+                false to false
             }
         } catch (e: Exception) {
             Log.w(TAG, "Local Galaxy session refresh error: ${e.message}")
-            false
+            false to false
         } finally {
             conn?.disconnect()
         }
@@ -1708,8 +1727,28 @@ object GalaxyCloudSession {
     @Synchronized
     fun login(@Suppress("UNUSED_PARAMETER") cloudBaseUrl: String): Boolean {
         val localBase = prefs()?.getString(KEY_LOCAL_BASE, null) ?: return false
-        val ok = refreshLocalSession(localBase) && hasAppKey()
-        if (!ok && hasAppKey()) authFailed = true
+        val now = System.currentTimeMillis()
+        if (localBase == lastLoginFailureBase &&
+            now - lastLoginFailureMs < LOGIN_FAILURE_COOLDOWN_MS
+        ) {
+            // Recent re-pair to this same local base already failed
+            // (comma not on this LAN): fail fast instead of blocking
+            // every caller behind another connect timeout.
+            if (hasAppKey()) authFailed = true
+            return false
+        }
+        // Success means the App Key was actually re-paired now — a
+        // refreshed local session plus a stale stored key is not a
+        // re-login (the retry would reuse the expired token).
+        val ok = refreshLocalSessionInternal(localBase).second && hasAppKey()
+        if (ok) {
+            lastLoginFailureMs = 0L
+            lastLoginFailureBase = null
+        } else {
+            lastLoginFailureMs = now
+            lastLoginFailureBase = localBase
+            if (hasAppKey()) authFailed = true
+        }
         return ok
     }
 

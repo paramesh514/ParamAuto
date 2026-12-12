@@ -29,7 +29,10 @@ object CarRouteSelection {
         onDone: () -> Unit
     ) {
         val previousId = NavStateManager.selectedRouteId
-        if (!transaction.begin(previousId, route.id)) {
+        // Ownership token (full-review ABA fix): a late settle
+        // from an expired pick must not settle its replacement.
+        val pickToken = transaction.beginTicket(previousId, route.id)
+        if (pickToken == null) {
             CarToast.makeText(
                 carContext,
                 "Route change already in progress…",
@@ -40,7 +43,7 @@ object CarRouteSelection {
         val ip = NavStateManager.commaIp ?: client.commaIp
         if (ip.isNullOrBlank()) {
             // No comma to confirm with: the pick never applies.
-            transaction.settle(confirmed = false)
+            transaction.settle(pickToken, confirmed = false)
             CarToast.makeText(
                 carContext,
                 "Route not changed — comma not connected",
@@ -64,7 +67,7 @@ object CarRouteSelection {
                 ok = false
             } finally {
                 // Settle on the worker, never only in a UI post.
-                standing = transaction.settle(confirmed = ok)
+                standing = transaction.settle(pickToken, confirmed = ok)
                 if (ok && standing != null &&
                     NavStateManager.activeDestination == destAtPick) {
                     NavStateManager.selectedRouteId = standing!!

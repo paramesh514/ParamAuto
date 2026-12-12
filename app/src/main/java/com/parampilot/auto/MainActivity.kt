@@ -477,15 +477,18 @@ class MainActivity : Activity() {
                         if (response.isSuccessful && tileZ != null && tileX != null && tileY != null) {
                             val body = response.body
                             if (body != null) {
+                                // bytes() consumes/closes the body:
+                                // always rebuild, even when empty, or
+                                // MapLibre reads a closed stream.
                                 val bytes = body.bytes()
                                 if (bytes.isNotEmpty()) {
                                     CommaTileDiskCache.putTileBytes(tileZ, tileX, tileY, tileTheme, bytes)
-                                    return@addInterceptor response.newBuilder()
-                                        .header("Cache-Control", "public, max-age=31536000, immutable")
-                                        .header("X-ParamAuto-Cache", "MISS-CARTO-SAVED")
-                                        .body(bytes.toResponseBody("image/png".toMediaTypeOrNull()))
-                                        .build()
                                 }
+                                return@addInterceptor response.newBuilder()
+                                    .header("Cache-Control", "public, max-age=31536000, immutable")
+                                    .header("X-ParamAuto-Cache", "MISS-CARTO-SAVED")
+                                    .body(bytes.toResponseBody("image/png".toMediaTypeOrNull()))
+                                    .build()
                             }
                         }
                         return@addInterceptor response
@@ -519,6 +522,9 @@ class MainActivity : Activity() {
 
                         if (response != null && response.code == 401) {
                             response.close()
+                            // Closed: never return it if relogin/retry
+                            // below cannot produce a fresh response.
+                            response = null
                             val commaIp = NavStateManager.commaIp
                             if (!commaIp.isNullOrBlank()) {
                                 val base = SgGalaxyClient.baseUrlFor(commaIp)
@@ -541,19 +547,24 @@ class MainActivity : Activity() {
                                 val bytes = body.bytes()
                                 if (bytes.isNotEmpty()) {
                                     CommaTileDiskCache.putTileBytes(tileZ, tileX, tileY, tileTheme, bytes)
-                                    return@addInterceptor response.newBuilder()
-                                        .header("Cache-Control", "public, max-age=31536000, immutable")
-                                        .header("X-ParamAuto-Cache", "MISS-COMMA-SAVED")
-                                        .body(bytes.toResponseBody(contentType ?: "image/png".toMediaTypeOrNull()))
-                                        .build()
                                 }
+                                // Rebuild even when empty: bytes()
+                                // consumed/closed the original body.
+                                return@addInterceptor response.newBuilder()
+                                    .header("Cache-Control", "public, max-age=31536000, immutable")
+                                    .header("X-ParamAuto-Cache", "MISS-COMMA-SAVED")
+                                    .body(bytes.toResponseBody(contentType ?: "image/png".toMediaTypeOrNull()))
+                                    .build()
                             }
                         }
 
                         if (isCommaTile) {
                             android.util.Log.w("ParamAutoMap", "Comma tile response: code=${response?.code} (msg=${response?.message}) for $urlStr")
                         }
-                        if (isCommaTile && response == null) {
+                        if (response == null) {
+                            // Auth retry failed / tile unreachable:
+                            // never fall back to an unauthenticated
+                            // chain.proceed(req) third attempt.
                             return@addInterceptor okhttp3.Response.Builder()
                                 .request(req)
                                 .protocol(okhttp3.Protocol.HTTP_1_1)
@@ -563,7 +574,7 @@ class MainActivity : Activity() {
                                 .build()
                         }
 
-                        return@addInterceptor response ?: chain.proceed(req)
+                        return@addInterceptor response
                     }
                     chain.proceed(req)
                 }
@@ -2959,7 +2970,11 @@ class MainActivity : Activity() {
             onResult?.invoke(false)
             return
         }
-        if (!routePick.begin(NavStateManager.selectedRouteId, chosen.id)) {
+        // Ownership token (full-review ABA fix): if this pick
+        // expires and a later pick begins, this worker's late
+        // settle must not settle that later pick.
+        val pickToken = routePick.beginTicket(NavStateManager.selectedRouteId, chosen.id)
+        if (pickToken == null) {
             Toast.makeText(
                 this, "Route change already in progress…",
                 Toast.LENGTH_SHORT
@@ -2988,7 +3003,7 @@ class MainActivity : Activity() {
             // Settle + shared state on the worker: even if this
             // Activity is gone, comma-confirmed selection stands
             // process-wide for the car.
-            val standing = routePick.settle(confirmed = ok)
+            val standing = routePick.settle(pickToken, confirmed = ok)
             if (ok && standing != null && NavStateManager.activeDestination == dest) {
                 NavStateManager.selectedRouteId = standing
                 NavStateManager.notifyChanged()
@@ -3023,6 +3038,13 @@ class MainActivity : Activity() {
                         recenterToVehicle()
                     }
                     Toast.makeText(this, "Route sent to car: ${chosen.summary} (${chosen.durationMin}m)", Toast.LENGTH_SHORT).show()
+                } else if (ok) {
+                    // Confirmed by the comma, but this pick had
+                    // expired and been superseded before settling:
+                    // the standing selection is the newer pick's,
+                    // not this one's — don't claim it or call it a
+                    // failure.
+                    Toast.makeText(this, "Route change already settled", Toast.LENGTH_SHORT).show()
                 } else {
                     // Rollback: selection/map/picker never moved.
                     Toast.makeText(this, "Failed to send route to comma — ${NavigationManager.lastSendError ?: "not connected"}", Toast.LENGTH_LONG).show()
@@ -3101,11 +3123,17 @@ class MainActivity : Activity() {
         // 2. Draw selected primary route on top (Google Maps Blue #4285F4 with #174EA6 casing)
         sel?.let {
             val pointsToDraw = ArrayList<LatLng>(sel.points.size + 2)
+            // Connector endpoints shift congestion segment indices:
+            // congestions[i] colors sel.points[i] -> sel.points[i+1],
+            // so compare against sel.points, not pointsToDraw.
+            var congestionOffset = 0
+            var destAppended = false
             val gps = currentGps
             if (gps != null && sel.points.isNotEmpty()) {
                 val d = GuidanceMath.haversineM(gps.latitude, gps.longitude, sel.points.first().latitude, sel.points.first().longitude)
                 if (d in 2.0..1500.0) {
                     pointsToDraw.add(LatLng(gps.latitude, gps.longitude))
+                    congestionOffset = 1
                 }
             }
             pointsToDraw.addAll(sel.points)
@@ -3114,14 +3142,22 @@ class MainActivity : Activity() {
                 val d = GuidanceMath.haversineM(dest.latitude, dest.longitude, pointsToDraw.last().latitude, pointsToDraw.last().longitude)
                 if (d in 2.0..500.0) {
                     pointsToDraw.add(LatLng(dest.latitude, dest.longitude))
+                    destAppended = true
                 }
             }
 
-            if (sel.congestions.isEmpty() || sel.congestions.size != pointsToDraw.size - 1) {
+            if (sel.congestions.isEmpty() || sel.congestions.size != sel.points.size - 1) {
                 routePolylines.add(map.addPolyline(PolylineOptions().addAll(pointsToDraw).color(0xFF174EA6.toInt()).width(9f)))
                 routePolylines.add(map.addPolyline(PolylineOptions().addAll(pointsToDraw).color(0xFF4285F4.toInt()).width(6.5f)))
             } else {
                 routePolylines.add(map.addPolyline(PolylineOptions().addAll(pointsToDraw).color(0xFF174EA6.toInt()).width(9f)))
+                // GPS/destination connectors in default blue.
+                if (congestionOffset == 1) {
+                    routePolylines.add(map.addPolyline(PolylineOptions().addAll(pointsToDraw.subList(0, 2)).color(0xFF4285F4.toInt()).width(6.5f)))
+                }
+                if (destAppended) {
+                    routePolylines.add(map.addPolyline(PolylineOptions().addAll(pointsToDraw.subList(pointsToDraw.size - 2, pointsToDraw.size)).color(0xFF4285F4.toInt()).width(6.5f)))
+                }
                 var segStart = 0
                 while (segStart < sel.congestions.size) {
                     val level = sel.congestions[segStart]
@@ -3129,7 +3165,7 @@ class MainActivity : Activity() {
                     while (segEnd + 1 < sel.congestions.size && sel.congestions[segEnd + 1] == level) {
                         segEnd++
                     }
-                    val subPoints = pointsToDraw.subList(segStart, segEnd + 2)
+                    val subPoints = pointsToDraw.subList(congestionOffset + segStart, congestionOffset + segEnd + 2)
                     val color = when (level) {
                         "heavy" -> 0xFFE8710A.toInt()
                         "severe" -> 0xFFD93025.toInt()
@@ -3609,11 +3645,12 @@ class MainActivity : Activity() {
         val isNight = ThemeManager.isNightMode(this)
         lastAppliedStyleKey = currentStyleKey()
         isRealMapStyleLoaded = true
-        // Style reapplied: chevron bitmaps and the route-draw state belong to
-        // the previous style, so both are invalidated (C5).
+        // Style reapplied: chevron bitmaps belong to the previous
+        // style. Route-draw state is invalidated inside the setStyle
+        // callback below, NOT here: navStateListener may draw on the
+        // outgoing style while the new one loads, and resetting here
+        // would let that draw mark routes as drawn on the new style.
         chevronBitmapCache.clear(); lastRenderedBearingDeg = -1
-        lastDrawnRoutes = null; lastDrawnSelectedRouteId = -1
-        lastDrawnFeatureKey = null
         val styleJson = ThemeManager.getMapStyleJson(this)
         Log.i("ParamAutoMap", "applyCurrentTheme: styleKey=$lastAppliedStyleKey, styleJsonLen=${styleJson.length}")
         val styleBuilder = Style.Builder().fromJson(styleJson)
@@ -3625,7 +3662,12 @@ class MainActivity : Activity() {
             val initialGps = currentGps
                 ?: activeDestination?.let { GpsPosition(it.latitude, it.longitude) }
             initialGps?.let { updateMapPosition(it, animate = false) }
-            activeDestination?.let { dest -> updateDestinationMarker(dest); drawRoutesOnMap(activeRoutes, selectedRouteId) }
+            lastDrawnRoutes = null; lastDrawnSelectedRouteId = -1
+            lastDrawnFeatureKey = null
+            activeDestination?.let { dest -> updateDestinationMarker(dest) }
+            // commaSyncRouteId not passed: drawRoutesOnMap already
+            // infers the magenta comma route from routeSyncOutOfSync.
+            drawRoutesOnMap(activeRoutes, selectedRouteId)
         }
         hud.applyTheme(isNight)
         topBar.applyTheme(isNight)
@@ -4836,7 +4878,7 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         // Settings backup restore-file picker (Galaxy-parity day 7):
         // the dialog owns the request code and the one-shot handler.
-        if (SettingsBackupDialog.handleActivityResult(requestCode, resultCode, data)) return
+        if (SettingsBackupDialog.handleActivityResult(this, requestCode, resultCode, data)) return
         if (requestCode != REQ_VOICE_SEARCH || resultCode != Activity.RESULT_OK) return
         val results = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
         val text = VoiceQuery.pick(results) ?: return

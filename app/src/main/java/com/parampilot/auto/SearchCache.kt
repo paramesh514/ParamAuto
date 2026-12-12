@@ -60,7 +60,7 @@ object SearchCache {
      */
     fun commaScope(galaxyUrl: String?): String {
         val url = galaxyUrl?.trim()?.lowercase().orEmpty()
-        if (!url.contains("galaxy.firestar.link")) return "comma:paired"
+        if (!GalaxyCloudHost.isCloudEndpoint(url)) return "comma:paired"
         val slug = url.substringAfter("galaxy.firestar.link")
             .trim('/').substringBefore('/').substringBefore('?')
         return if (slug.isEmpty()) "comma:paired" else "comma:$slug"
@@ -73,7 +73,7 @@ object SearchCache {
         val dedicated = prefs.getString("galaxy_url", null)
         if (!dedicated.isNullOrBlank()) return commaScope(dedicated)
         val saved = prefs.getString("comma_ip", null)
-        return commaScope(saved?.takeIf { it.contains("galaxy.firestar.link") })
+        return commaScope(saved?.takeIf { GalaxyCloudHost.isCloudEndpoint(it) })
     }
 
     /** Scope identity: "phone" or "comma:<device>" (sanitized). */
@@ -324,12 +324,14 @@ object SearchCache {
     fun findResolved(context: Context, dest: NavDestination): NavDestination? =
         stableId(dest)?.let { findResolved(context, it) }
 
+    @Synchronized
     fun applyResolved(dest: NavDestination): NavDestination {
         if (dest.hasCoordinates) return dest
         val root = memoryRoot ?: return dest
         return applyResolved(root, dest)
     }
 
+    @Synchronized
     fun applyResolved(context: Context, dest: NavDestination): NavDestination {
         if (dest.hasCoordinates) return dest
         return applyResolved(readRoot(context), dest)

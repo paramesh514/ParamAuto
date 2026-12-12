@@ -78,7 +78,9 @@ object RouteFeatures {
             if (coords.length() < 2) continue
             val lng = coords.optDouble(0, Double.NaN)
             val lat = coords.optDouble(1, Double.NaN)
-            if (lat.isNaN() || lng.isNaN()) continue
+            if (!lat.isFinite() || !lng.isFinite() ||
+                lat !in -90.0..90.0 || lng !in -180.0..180.0
+            ) continue
             out.add(LatLng(lat, lng))
         }
         return out
@@ -98,7 +100,9 @@ object RouteFeatures {
             if (el.optString("type") != "node") continue
             val lat = el.optDouble("lat", Double.NaN)
             val lon = el.optDouble("lon", Double.NaN)
-            if (lat.isNaN() || lon.isNaN()) continue
+            if (!lat.isFinite() || !lon.isFinite() ||
+                lat !in -90.0..90.0 || lon !in -180.0..180.0
+            ) continue
             out.add(LatLng(lat, lon))
         }
         return out
@@ -182,6 +186,15 @@ object RouteFeatures {
     const val SIGNAL_EMOJI_URL = "$EMOJI_BASE/1f6a6.png"
     const val STOP_EMOJI_URL = "$EMOJI_BASE/1f6d1.png"
 
+    /** Length budget for the baked overlay segment of the static
+     *  URL, so markers alone can never push the request toward
+     *  Mapbox's URL limit (the caller also guards the total). */
+    const val MAX_STATIC_OVERLAY_CHARS = 2_800
+
+    /** Markers this far behind the vehicle still bake (they can
+     *  be inside the pitched viewport's near edge). */
+    const val STATIC_BEHIND_GRACE_M = 50.0
+
     /**
      * Mapbox Static Images emoji overlays for the route feature
      * markers (Param, 2026-11-18: "Convert pins to traffic 🚦 on
@@ -192,19 +205,43 @@ object RouteFeatures {
      * them in its own projection at any pitch. Mapbox cannot draw an
      * emoji, so each marker is a `url-` overlay: Mapbox fetches the
      * Twemoji PNG (🚦 for signals, 🛑 for stop signs) and composites
-     * it at the coordinate. Both lists are along-route sorted, so
-     * the [MAX_STATIC_MARKERS] budget goes to the markers nearest
-     * the route start. Returns "" when there is nothing to bake.
+     * it at the coordinate. Returns "" when there is nothing to bake.
+     *
+     * Full-review fix (Gemini H8 / Claude M16): signals and stops
+     * are MERGED by along-route distance before the
+     * [MAX_STATIC_MARKERS] budget is spent (signals-first meant
+     * >= 24 lights showed zero stop signs), and markers behind
+     * [aheadFromM] (the vehicle's along-route position) are
+     * dropped so the budget goes to markers the driver has yet to
+     * reach instead of ones miles behind. Callers that know the
+     * vehicle position must pass it — and include a progress
+     * bucket in their frame cache key, or a cached frame keeps
+     * the old marker window.
      */
-    fun staticEmojiOverlay(signals: List<Marker>, stops: List<Marker>): String {
-        val parts = ArrayList<String>()
-        for (m in signals) {
-            if (parts.size >= MAX_STATIC_MARKERS) break
-            parts.add(emojiMarker(SIGNAL_EMOJI_URL, m.position))
+    fun staticEmojiOverlay(
+        signals: List<Marker>,
+        stops: List<Marker>,
+        aheadFromM: Double = Double.NEGATIVE_INFINITY
+    ): String {
+        val floor = if (aheadFromM.isFinite()) {
+            aheadFromM - STATIC_BEHIND_GRACE_M
+        } else {
+            Double.NEGATIVE_INFINITY
         }
-        for (m in stops) {
+        val merged = (signals + stops)
+            .filter { it.alongRouteM.isFinite() && it.alongRouteM >= floor }
+            .sortedBy { it.alongRouteM }
+        val parts = ArrayList<String>()
+        var chars = 0
+        for (m in merged) {
             if (parts.size >= MAX_STATIC_MARKERS) break
-            parts.add(emojiMarker(STOP_EMOJI_URL, m.position))
+            val part = emojiMarker(
+                if (m.kind == Kind.SIGNAL) SIGNAL_EMOJI_URL else STOP_EMOJI_URL,
+                m.position
+            )
+            if (chars + part.length + 1 > MAX_STATIC_OVERLAY_CHARS) break
+            chars += part.length + 1
+            parts.add(part)
         }
         return parts.joinToString(",")
     }

@@ -110,7 +110,7 @@ object BleFailover {
         val ordered = LinkedHashSet<String>()
         for (raw in listOf(learnedIp, savedIp)) {
             val ip = raw?.trim().orEmpty()
-            if (ip.isNotEmpty() && !ip.contains("galaxy.firestar.link")) {
+            if (ip.isNotEmpty() && !GalaxyCloudHost.isCloudEndpoint(ip)) {
                 ordered.add(ip)
             }
         }

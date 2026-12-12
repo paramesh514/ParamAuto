@@ -48,8 +48,6 @@ object ConnectionStatus {
         val bleLinkUp: Boolean
     )
 
-    private const val CLOUD_HOST_MARKER = "galaxy.firestar.link"
-
     // The connected results recur across the explicit-mode and
     // auto branches (builders extracted 2026-11-08).
     private fun bluetoothConnected() = Result("Bluetooth", Dot.BLUE, Kind.BLUETOOTH_CONNECTED)
@@ -60,7 +58,7 @@ object ConnectionStatus {
         if (input.simulating) return Result("Simulating", Dot.GREEN, Kind.SIMULATING)
 
         val cloudError = !input.cloudHasPassword || input.cloudAuthFailed
-        val displayIp = input.commaIp?.takeIf { !it.contains(CLOUD_HOST_MARKER) }
+        val displayIp = input.commaIp?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
 
         fun cloudResult(): Result = when {
             input.commaFound -> cloudConnected()
@@ -99,7 +97,7 @@ object ConnectionStatus {
                     // heuristic rests on the link/session facts.
                     val isBle = input.bleLinkUp
                     val isCloud = input.isGalaxyCloud ||
-                        input.commaIp?.contains(CLOUD_HOST_MARKER) == true
+                        GalaxyCloudHost.isCloudEndpoint(input.commaIp)
                     when {
                         isBle -> bluetoothConnected()
                         isCloud && !input.commaFound && cloudError ->

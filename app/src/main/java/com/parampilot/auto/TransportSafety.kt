@@ -27,6 +27,27 @@ package com.parampilot.auto
  *   next poll cycle re-evaluates, so a real recovery is delayed by
  *   at most the dwell, never lost.
  */
+/** Exact Galaxy Cloud host check: substring matching accepted
+ * lookalikes (evil-galaxy.firestar.link, ?galaxy.firestar.link)
+ * and could send the App Key cookie to a non-Galaxy host. Parses
+ * the authority of a URL or bare host[:port][/slug] value. */
+object GalaxyCloudHost {
+    const val HOST = "galaxy.firestar.link"
+    fun isCloudEndpoint(value: String?): Boolean {
+        var v = value?.trim()?.lowercase() ?: return false
+        if (v.isEmpty()) return false
+        v = v.substringAfter("://", v)
+        var authority = v.substringBefore('/').substringBefore('?').substringBefore('#')
+        authority = authority.substringAfterLast('@')
+        val host = if (authority.startsWith("[")) {
+            authority.substringBefore(']').trim('[', ']')
+        } else {
+            authority.substringBefore(':')
+        }
+        return host == HOST
+    }
+}
+
 object TransportArbiter {
 
     /**
@@ -149,7 +170,7 @@ data class RescueTarget(
         ): TransportHealth.Path = when (channel) {
             SgGalaxyClient.Channel.BLE -> TransportHealth.Path.BLUETOOTH
             SgGalaxyClient.Channel.HTTP ->
-                if (baseUrl.contains("galaxy.firestar.link")) {
+                if (GalaxyCloudHost.isCloudEndpoint(baseUrl)) {
                     TransportHealth.Path.CLOUD
                 } else {
                     TransportHealth.Path.LOCAL

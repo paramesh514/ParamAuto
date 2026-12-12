@@ -9,6 +9,7 @@ import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Handles destination search via Mapbox SearchBox API (suggest & retrieve)
@@ -409,11 +410,19 @@ class NavigationManager {
         val cleanToken = token.trim()
         if (cleanToken.isEmpty() || routePoints.size < 2) return null
         val samples = RouteFeatures.samplePoints(routePoints)
-        val found = ArrayList<LatLng>()
-        var anyOk = false
-        for (p in samples) {
+        // Full-review fix (Gemini perf-H1 / Claude M8): up to
+        // MAX_SAMPLES sequential HTTPS calls stalled signal loading
+        // for tens of seconds, and a bad/rate-limited token burned
+        // the whole sweep. Bounded parallelism (6 workers), an
+        // abort flag on 401/403/429 so queued samples never fire,
+        // and no disconnect() on success so connections return to
+        // the keep-alive pool instead of re-handshaking TLS.
+        val aborted = AtomicBoolean(false)
+        fun fetchSample(p: LatLng): List<LatLng>? {
+            if (aborted.get()) return null
             var conn: HttpURLConnection? = null
-            try {
+            var ok = false
+            return try {
                 val urlStr = String.format(
                     java.util.Locale.US,
                     "https://api.mapbox.com/v4/mapbox.mapbox-streets-v8/tilequery/%.6f,%.6f.json?radius=170&limit=50&layers=road&geometry=point&access_token=%s",
@@ -425,22 +434,49 @@ class NavigationManager {
                     readTimeout = 5000
                     setRequestProperty("User-Agent", "ParamAuto/1.0")
                 }
-                if (conn.responseCode != 200) {
-                    Log.w(TAG, "Tilequery signals fetch failed HTTP ${conn.responseCode} at ${p.latitude},${p.longitude}")
-                    continue
+                val code = conn.responseCode
+                if (code != 200) {
+                    if (code == 401 || code == 403 || code == 429) {
+                        aborted.set(true)
+                    }
+                    Log.w(TAG, "Tilequery signals fetch failed HTTP $code at ${p.latitude},${p.longitude}")
+                    return null
                 }
                 val body = BoundedIo.readText(conn.inputStream)
-                found.addAll(RouteFeatures.parseTilequerySignals(JSONObject(body)))
-                anyOk = true
+                ok = true
+                RouteFeatures.parseTilequerySignals(JSONObject(body))
             } catch (e: Exception) {
                 Log.w(TAG, "Tilequery signals fetch failed: ${e.message}")
+                null
             } finally {
-                conn?.disconnect()
+                if (!ok) conn?.disconnect()
             }
         }
-        if (!anyOk) return null
-        Log.i(TAG, "Route signals loaded: ${found.size} candidates from ${samples.size} samples")
-        return found
+        val pool = Executors.newFixedThreadPool(6)
+        try {
+            val futures = samples.map { p ->
+                pool.submit(java.util.concurrent.Callable { fetchSample(p) })
+            }
+            val found = ArrayList<LatLng>()
+            var anyOk = false
+            for (f in futures) {
+                val part = try {
+                    f.get()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Tilequery signals worker failed: ${e.message}")
+                    null
+                }
+                if (part != null) {
+                    anyOk = true
+                    found.addAll(part)
+                }
+            }
+            if (!anyOk) return null
+            Log.i(TAG, "Route signals loaded: ${found.size} candidates from ${samples.size} samples")
+            return found
+        } finally {
+            pool.shutdownNow()
+        }
     }
 
     /**
@@ -564,12 +600,20 @@ class NavigationManager {
             val props = f.optJSONObject("properties")
             val coordObj = props?.optJSONObject("coordinates")
 
-            val lng = coords?.optDouble(0)
-                ?: coordObj?.optDouble("longitude")
-                ?: 0.0
-            val lat = coords?.optDouble(1)
-                ?: coordObj?.optDouble("latitude")
-                ?: 0.0
+            // optDouble returns NaN (never null) for a missing or
+            // malformed value, so the old ?: chain never reached
+            // the fallback and NaN/0,0 destinations escaped
+            // (Claude H3). Validate explicitly; no coordinates,
+            // no destination.
+            val lng = coords?.optDouble(0, Double.NaN)?.takeIf { it.isFinite() }
+                ?: coordObj?.optDouble("longitude", Double.NaN)?.takeIf { it.isFinite() }
+                ?: return null
+            val lat = coords?.optDouble(1, Double.NaN)?.takeIf { it.isFinite() }
+                ?: coordObj?.optDouble("latitude", Double.NaN)?.takeIf { it.isFinite() }
+                ?: return null
+            if (lat !in -90.0..90.0 || lng !in -180.0..180.0 ||
+                (lat == 0.0 && lng == 0.0)
+            ) return null
 
             val resolvedName = props?.optString("name", dest.name) ?: dest.name
             val fullAddr = props?.optString("full_address", dest.placeName) ?: dest.placeName
@@ -622,10 +666,14 @@ class NavigationManager {
             val results = ArrayList<NavDestination>()
 
             for (i in 0 until features.length()) {
-                val f = features.getJSONObject(i)
-                val center = f.getJSONArray("center")
-                val lng = center.getDouble(0)
-                val lat = center.getDouble(1)
+                val f = features.optJSONObject(i) ?: continue
+                val center = f.optJSONArray("center") ?: continue
+                if (center.length() < 2) continue
+                val lng = center.optDouble(0, Double.NaN)
+                val lat = center.optDouble(1, Double.NaN)
+                if (!lat.isFinite() || !lng.isFinite() ||
+                    lat !in -90.0..90.0 || lng !in -180.0..180.0
+                ) continue
                 val placeName = f.optString("place_name", trimmed)
                 val text = f.optString("text", placeName)
                 results.add(
@@ -683,9 +731,13 @@ class NavigationManager {
                 for (i in 0 until features.length()) {
                     val f = features.getJSONObject(i)
                     val geom = f.optJSONObject("geometry")
-                    val coords = geom?.optJSONArray("coordinates")
-                    val lng = coords?.optDouble(0) ?: continue
-                    val lat = coords.optDouble(1)
+                    val coords = geom?.optJSONArray("coordinates") ?: continue
+                    if (coords.length() < 2) continue
+                    val lng = coords.optDouble(0, Double.NaN)
+                    val lat = coords.optDouble(1, Double.NaN)
+                    if (!lat.isFinite() || !lng.isFinite() ||
+                        lat !in -90.0..90.0 || lng !in -180.0..180.0
+                    ) continue
 
                     val props = f.optJSONObject("properties") ?: JSONObject()
                     val name = props.optString("name", trimmed)
@@ -1126,11 +1178,52 @@ class NavigationManager {
         fetchRoutes(startLat, startLng, destLat, destLng, token).firstOrNull()?.points
 
     /**
+     * True only when [target] is a Galaxy Cloud endpoint reached
+     * over HTTPS (or the bare cloud host, upgraded to HTTPS by
+     * [commaTargetUrl]). Full-review fix (Claude H2): the old
+     * `startsWith("http")` test classified a LAN target like
+     * http://192.168.x.x as cloud and sent the Galaxy session
+     * cookie + spoofed Origin/Referer to it in cleartext. A
+     * custom https Galaxy base still counts as cloud; any http
+     * target is local and gets only the local token.
+     */
+    internal fun isCloudTarget(target: String): Boolean {
+        val t = target.trim()
+        if (t.startsWith("https://", ignoreCase = true)) return true
+        if (t.startsWith("http://", ignoreCase = true)) return false
+        // Bare host: exact Galaxy Cloud host only (shared
+        // GalaxyCloudHost check) — a subdomain/lookalike is not
+        // the tunnel host and must not get the session cookie.
+        return GalaxyCloudHost.isCloudEndpoint(t)
+    }
+
+    /** Base URL for a legacy comma target: explicit scheme kept
+     *  as-is, bare cloud host upgraded to HTTPS, bare LAN host
+     *  gets the comma port. */
+    private fun commaTargetUrl(target: String, path: String): URL {
+        val t = target.trim().removeSuffix("/")
+        return when {
+            t.startsWith("https://", ignoreCase = true) ||
+                t.startsWith("http://", ignoreCase = true) -> URL("$t$path")
+            isCloudTarget(t) -> URL("https://$t$path")
+            else -> URL("http://$t:$PORT$path")
+        }
+    }
+
+    /**
      * Sends navigation destination payload to Comma Galaxy API: POST /api/navigation.
      * Supports both direct local LAN (http://<ip>:8082) and Galaxy Cloud proxy (https://galaxy.firestar.link).
      * Includes automatic deduplication to suppress rapid duplicate calls.
      */
     fun sendToComma(target: String, dest: NavDestination, galaxyCookie: String? = null, force: Boolean = false): Boolean {
+        // Never put non-finite / unset coordinates on the wire:
+        // JSONObject.put(NaN) throws, and 0,0 sends the comma to
+        // the Gulf of Guinea (Claude H3).
+        if (!dest.hasCoordinates) {
+            lastSendError = "destination '${dest.name}' has no valid coordinates"
+            Log.w(TAG, "Refusing to send coordinate-less destination '${dest.name}'")
+            return false
+        }
         val now = System.currentTimeMillis()
         val isSameDest = lastSentDest?.isSameAs(dest) == true
         val isSameTarget = lastSentTarget == target
@@ -1197,13 +1290,8 @@ class NavigationManager {
         var conn: HttpURLConnection? = null
         var requestSent = false
         return try {
-            val isCloud = target.contains("galaxy.firestar.link") || target.startsWith("http")
-            val url = if (isCloud) {
-                val base = if (target.startsWith("http")) target else "https://$target"
-                URL("$base/api/navigation")
-            } else {
-                URL("http://$target:$PORT/api/navigation")
-            }
+            val isCloud = isCloudTarget(target)
+            val url = commaTargetUrl(target, "/api/navigation")
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = if (isCloud) 6000 else 3000
@@ -1296,13 +1384,8 @@ class NavigationManager {
         }
         var conn: HttpURLConnection? = null
         return try {
-            val isCloud = target.contains("galaxy.firestar.link") || target.startsWith("http")
-            val url = if (isCloud) {
-                val base = if (target.startsWith("http")) target else "https://$target"
-                URL("$base/api/navigation")
-            } else {
-                URL("http://$target:$PORT/api/navigation")
-            }
+            val isCloud = isCloudTarget(target)
+            val url = commaTargetUrl(target, "/api/navigation")
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "DELETE"
                 connectTimeout = if (isCloud) 6000 else 3000
@@ -1387,6 +1470,11 @@ class NavigationManager {
         baseUrl: String, dest: NavDestination, revision: String?,
         force: Boolean = false
     ): Boolean {
+        if (!dest.hasCoordinates) {
+            lastSendError = "destination '${dest.name}' has no valid coordinates"
+            Log.w(TAG, "Refusing to send coordinate-less destination '${dest.name}'")
+            return false
+        }
         if (arrivedResendBlocked(dest)) return false
         val now = System.currentTimeMillis()
         val isConfirmedSameDest = lastConfirmedDest?.isSameAs(dest) == true
@@ -1834,7 +1922,10 @@ class NavigationManager {
         val destObj = resp?.optJSONObject("destination")
         val cLat = destObj?.optDouble("latitude", destObj.optDouble("lat", Double.NaN)) ?: Double.NaN
         val cLng = destObj?.optDouble("longitude", destObj.optDouble("lng", Double.NaN)) ?: Double.NaN
-        if (!cLat.isNaN() && !cLng.isNaN()) {
+        if (cLat.isFinite() && cLng.isFinite() &&
+            cLat in -90.0..90.0 && cLng in -180.0..180.0 &&
+            !(cLat == 0.0 && cLng == 0.0)
+        ) {
             val confirmed = NavDestination(
                 name = destObj?.optString("name", "")?.ifEmpty { null } ?: dest.name,
                 placeName = destObj?.optString("address", "")?.ifEmpty { null } ?: dest.placeName,
@@ -1852,6 +1943,12 @@ class NavigationManager {
                     SearchCache.putResolved(ctx, confirmed.copy(mapboxId = id))
                 }
             }
+            // Addendum 155: a successful send refreshes the pending
+            // grace — with the CONFIRMED destination (Gemini H4).
+            // The coordinate-less suggestion never isSameAs the
+            // resolved active destination, so refreshing with it
+            // silently did nothing.
+            NavStateManager.refreshDestinationPending(confirmed)
         } else {
             // Unreachable after the I-05 confirmation gate (a
             // confirming snapshot carries coordinates); never mark
@@ -1859,8 +1956,6 @@ class NavigationManager {
             lastSendError = "comma confirmed no coordinates for '${dest.name}'"
             return false
         }
-        // Addendum 155: a successful send refreshes the pending grace.
-        NavStateManager.refreshDestinationPending(dest)
         // Addendum 168: record the send with the confirmed,
         // coordinate-bearing destination, so the drop heal can
         // re-send it if the comma silently loses the place it just
@@ -2054,49 +2149,55 @@ class NavigationManager {
         // starts showing a destination, and one when it stops — so a
         // sent destination can be followed all the way to what the
         // comma actually holds, and a silent drop is visible.
-        if (destKey != null) {
-            if (lastNavTracedDestKey != destKey) {
-                lastNavTracedDestKey = destKey
+        // Full-review fix (Gemini H3): the trace/heal
+        // check-then-set below races across poll, UI-action
+        // and heal threads; one lock makes the destination
+        // transition (and the one-shot heal decision) atomic.
+        synchronized(snapshotTraceLock) {
+            if (destKey != null) {
+                if (lastNavTracedDestKey != destKey) {
+                    lastNavTracedDestKey = destKey
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "comma status confirms destination '${parsed.destination?.name ?: ""}'"
+                    )
+                }
+            } else if (lastNavTracedDestKey != null) {
+                val droppedKey = lastNavTracedDestKey
+                lastNavTracedDestKey = null
                 ConnectionJournal.record(
                     ConnectionJournal.CAT_NAV,
-                    "comma status confirms destination '${parsed.destination?.name ?: ""}'"
+                    if (navEnded) "comma status: navigation ended"
+                    else "comma status no longer shows the destination — it was dropped"
                 )
-            }
-        } else if (lastNavTracedDestKey != null) {
-            val droppedKey = lastNavTracedDestKey
-            lastNavTracedDestKey = null
-            ConnectionJournal.record(
-                ConnectionJournal.CAT_NAV,
-                if (navEnded) "comma status: navigation ended"
-                else "comma status no longer shows the destination — it was dropped"
-            )
-            // Drop heal (Addendum 168): a destination the comma
-            // confirmed and then silently dropped — the signature of
-            // a nav-settings write deleting the comma's temporary
-            // destination slot — is re-sent once, as a durable
-            // select, so the route comes back on its own.
-            val healDest = lastSentDest
-            val healTarget = lastSentTarget
-            if (DestinationDropHeal.decide(
-                    droppedKey = droppedKey,
-                    sentDest = healDest,
-                    sentTarget = healTarget,
-                    sentAtMs = lastSentTimeMs,
-                    healedForSentAtMs = lastHealForSentTimeMs,
-                    clearedByUser = NavStateManager.navClearedByUser,
-                    status = statusStr,
-                    nowMs = System.currentTimeMillis()
-                )
-            ) {
-                lastHealForSentTimeMs = lastSentTimeMs
-                ConnectionJournal.record(
-                    ConnectionJournal.CAT_NAV,
-                    "destination '${healDest!!.name}' was dropped by the comma " +
-                        "${(System.currentTimeMillis() - lastSentTimeMs) / 1000}s after it was sent — re-sending it once"
-                )
-                Thread({
-                    NavigationManager().sendToCommaSg(healTarget!!, healDest, null, force = true)
-                }, "nav-drop-heal").start()
+                // Drop heal (Addendum 168): a destination the comma
+                // confirmed and then silently dropped — the signature of
+                // a nav-settings write deleting the comma's temporary
+                // destination slot — is re-sent once, as a durable
+                // select, so the route comes back on its own.
+                val healDest = lastSentDest
+                val healTarget = lastSentTarget
+                if (DestinationDropHeal.decide(
+                        droppedKey = droppedKey,
+                        sentDest = healDest,
+                        sentTarget = healTarget,
+                        sentAtMs = lastSentTimeMs,
+                        healedForSentAtMs = lastHealForSentTimeMs,
+                        clearedByUser = NavStateManager.navClearedByUser,
+                        status = statusStr,
+                        nowMs = System.currentTimeMillis()
+                    )
+                ) {
+                    lastHealForSentTimeMs = lastSentTimeMs
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "destination '${healDest!!.name}' was dropped by the comma " +
+                            "${(System.currentTimeMillis() - lastSentTimeMs) / 1000}s after it was sent — re-sending it once"
+                    )
+                    Thread({
+                        NavigationManager().sendToCommaSg(healTarget!!, healDest, null, force = true)
+                    }, "nav-drop-heal").start()
+                }
             }
         }
 
@@ -2418,6 +2519,10 @@ class NavigationManager {
         @Volatile
         private var lastNavTracedDestKey: String? = null
 
+        /** Guards lastNavTracedDestKey transitions + the drop-heal
+         *  decision in applySgSnapshotInternal. */
+        private val snapshotTraceLock = Any()
+
         /**
          * No-op: the separate 1-second navigation refresh loop while navigating
          * has been removed so it does not duplicate CommaClient's poll loop or
@@ -2716,8 +2821,21 @@ class NavigationManager {
 
         private const val ROUTE_CACHE_TTL_MS = 3L * 60 * 1000
 
-        private val routeCache = ConcurrentHashMap<String, Pair<Long, List<RouteOption>>>()
-        private val routeLocks = ConcurrentHashMap<String, Any>()
+        // Full-review fix (Gemini perf/memory-H2 / Claude M7): the
+        // cache only evicted an expired entry when that exact key
+        // was read again, and routeLocks never removed a key —
+        // both grew for the life of the process, holding full
+        // route geometry. Bounded access-ordered LRU (all access
+        // synchronized on the map), expired entries swept on
+        // store, and striped locks instead of a lock per key.
+        private const val MAX_ROUTE_CACHE_ENTRIES = 32
+        private val routeCache: MutableMap<String, Pair<Long, List<RouteOption>>> =
+            object : LinkedHashMap<String, Pair<Long, List<RouteOption>>>(16, 0.75f, true) {
+                override fun removeEldestEntry(
+                    eldest: MutableMap.MutableEntry<String, Pair<Long, List<RouteOption>>>?
+                ): Boolean = size > MAX_ROUTE_CACHE_ENTRIES
+            }
+        private val routeLockStripes = Array(16) { Any() }
 
         fun routeCacheKey(
             startLat: Double,
@@ -2731,24 +2849,39 @@ class NavigationManager {
             startLat, startLng, destLat, destLng, variant
         )
 
-        fun cachedRoute(key: String): List<RouteOption>? {
+        fun cachedRoute(key: String): List<RouteOption>? = synchronized(routeCache) {
             val entry = routeCache[key] ?: return null
-            return if (System.currentTimeMillis() - entry.first < ROUTE_CACHE_TTL_MS) {
+            if (System.currentTimeMillis() - entry.first < ROUTE_CACHE_TTL_MS) {
                 entry.second
             } else {
-                routeCache.remove(key, entry)
+                routeCache.remove(key)
                 null
             }
         }
 
-        fun routeLock(key: String): Any = routeLocks.computeIfAbsent(key) { Any() }
+        fun routeLock(key: String): Any =
+            routeLockStripes[(key.hashCode() and Int.MAX_VALUE) % routeLockStripes.size]
 
         fun storeRoute(key: String, routes: List<RouteOption>) {
-            if (routes.isNotEmpty()) {
-                routeCache[key] = System.currentTimeMillis() to routes
+            if (routes.isEmpty()) return
+            synchronized(routeCache) {
+                val now = System.currentTimeMillis()
+                val it = routeCache.entries.iterator()
+                while (it.hasNext()) {
+                    if (now - it.next().value.first >= ROUTE_CACHE_TTL_MS) it.remove()
+                }
+                routeCache[key] = now to routes
             }
         }
 
+        /**
+         * Decodes a Google encoded polyline. Bounds-checked
+         * (Gemini H7): a truncated or malformed string from any
+         * network/cache source returns the points decoded so far
+         * instead of throwing StringIndexOutOfBoundsException,
+         * and a varint that never terminates (shift runaway) or
+         * lands outside valid coordinates stops the decode.
+         */
         fun decodePolyline(encoded: String): List<LatLng> {
             val poly = ArrayList<LatLng>()
             var index = 0
@@ -2756,29 +2889,31 @@ class NavigationManager {
             var lat = 0
             var lng = 0
 
-            while (index < len) {
-                var b: Int
+            // One zigzag varint, or null when the input ends or
+            // runs away mid-value.
+            fun nextDelta(): Int? {
                 var shift = 0
                 var result = 0
-                do {
-                    b = encoded[index++].code - 63
+                while (true) {
+                    if (index >= len || shift > 30) return null
+                    val b = encoded[index++].code - 63
+                    if (b < 0) return null
                     result = result or ((b and 0x1f) shl shift)
                     shift += 5
-                } while (b >= 0x20)
-                val dlat = if ((result and 1) != 0) (result shr 1).inv() else (result shr 1)
+                    if (b < 0x20) break
+                }
+                return if ((result and 1) != 0) (result shr 1).inv() else (result shr 1)
+            }
+
+            while (index < len) {
+                val dlat = nextDelta() ?: return poly
                 lat += dlat
-
-                shift = 0
-                result = 0
-                do {
-                    b = encoded[index++].code - 63
-                    result = result or ((b and 0x1f) shl shift)
-                    shift += 5
-                } while (b >= 0x20)
-                val dlng = if ((result and 1) != 0) (result shr 1).inv() else (result shr 1)
+                val dlng = nextDelta() ?: return poly
                 lng += dlng
-
-                poly.add(LatLng(lat.toDouble() / 1E5, lng.toDouble() / 1E5))
+                val latDeg = lat.toDouble() / 1E5
+                val lngDeg = lng.toDouble() / 1E5
+                if (latDeg !in -90.0..90.0 || lngDeg !in -180.0..180.0) return poly
+                poly.add(LatLng(latDeg, lngDeg))
             }
             return poly
         }

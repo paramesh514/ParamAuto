@@ -1667,32 +1667,38 @@ object NavStateManager {
             // as issued.
             if (ManeuverLogic.isPassThrough(pNav.type, pNav.modifier)) {
                 deriveNextTurnFromSteps(dest, chosenRoute, car)?.let {
-                    return stabilized(it, ManeuverStabilizer.Source.DERIVED_TURN, dest, pNav)
+                    return stabilized(it, ManeuverStabilizer.Source.DERIVED_TURN, dest, pNav, surfaceKey = "comma")
                 }
-                return stabilized(pNav, ManeuverStabilizer.Source.COMMA_PASS_THROUGH, dest, pNav)
+                return stabilized(pNav, ManeuverStabilizer.Source.COMMA_PASS_THROUGH, dest, pNav, surfaceKey = "comma")
             }
-            return stabilized(pNav, ManeuverStabilizer.Source.COMMA_TURN, dest, pNav)
+            return stabilized(pNav, ManeuverStabilizer.Source.COMMA_TURN, dest, pNav, surfaceKey = "comma")
         }
 
         // 2 + 3. No live instruction: derive from the route itself.
         val (m, src) = deriveFromRoute(dest, chosenRoute, car)
-        return stabilized(m, src, dest, pNav)
+        return stabilized(m, src, dest, pNav, surfaceKey = "comma")
     }
 
     /** Shared phone/car banner stabilization (2026-12-12 flicker):
      *  next-maneuver distance held against total/pass-through swaps;
-     *  source transitions journaled. */
+     *  source transitions journaled. [surfaceKey] isolates the
+     *  comma-telemetry surface ("comma", getEffectiveManeuver) from
+     *  phone-only GPS guidance ("phone", phoneManeuver) so a held
+     *  comma turn cannot leak into — or be released by — the phone
+     *  surface (full-review fix). */
     private fun stabilized(
         m: NavManeuver,
         src: ManeuverStabilizer.Source,
         dest: NavDestination?,
-        pNav: NavManeuver?
+        pNav: NavManeuver?,
+        surfaceKey: String
     ): NavManeuver {
         val out = ManeuverStabilizer.stabilize(
             candidate = m, source = src,
             destKey = dest?.let { "${it.name}|${it.latitude}|${it.longitude}" },
             totalRemainingM = pNav?.remainingDistanceM ?: 0.0,
-            speedMs = speedMs, nowMs = System.currentTimeMillis()
+            speedMs = speedMs, nowMs = System.currentTimeMillis(),
+            surfaceKey = surfaceKey
         )
         out.transition?.let { ConnectionJournal.record(ConnectionJournal.CAT_NAV, it) }
         return out.maneuver
@@ -1717,7 +1723,7 @@ object NavStateManager {
         // none for it.
         val chosenRoute = commaSelectedRouteForActiveTrip() ?: phoneGuidanceRoute()
         val (m, src) = deriveFromRoute(dest, chosenRoute, car)
-        return stabilized(m, src, dest, latestPacket?.nav)
+        return stabilized(m, src, dest, latestPacket?.nav, surfaceKey = "phone")
     }
 
     /** Branches 2–3 of [getEffectiveManeuver], shared with

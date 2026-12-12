@@ -195,7 +195,7 @@ object RecommendedSettings {
                 IllegalStateException("Park before changing SLC offsets")
             )
         }
-        val res = repo.updateSlcOffsets(SLC_TABLE.copyOf(), "parked")
+        val res = repo.updateSlcOffsets(SLC_TABLE.copyOf(), null)
         if (res.isFailure) {
             return Result.failure(
                 res.exceptionOrNull()
