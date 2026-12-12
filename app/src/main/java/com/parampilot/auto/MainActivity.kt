@@ -342,6 +342,13 @@ class MainActivity : Activity() {
         installTileHttpClient()
         vehicleIcon = try { IconFactory.getInstance(this).fromBitmap(VehicleChevron(this).createBitmap()) } catch (_: Exception) { null }
         createMapView(savedInstanceState)
+        // I-59: render-from-state on cold start. addListener does
+        // not replay, so a trip already live in shared state
+        // (started from the car/comma before the phone opened)
+        // never reached the phone mirror until an unrelated state
+        // change fired. Hydrate BEFORE the launch intents so a
+        // shared/view intent still takes precedence (agy review).
+        navStateListener()
         handleSharedIntent(intent)
         handleViewIntent(intent)
         // First-run onboarding (Param, 2026-11-20): two steps —
@@ -713,24 +720,44 @@ class MainActivity : Activity() {
                 isSyncingNavState = true
                 try {
                     if (dest != null) {
-                        if (!isNavClearedByUser) {
+                        // I-59: the SHARED cleared latch is the
+                        // authority, not this activity's local copy.
+                        // A car/search selection resets only the
+                        // shared latch (markDestinationSelected), so
+                        // gating on the local copy left a destination
+                        // cleared on the phone and restarted from the
+                        // car showing on the car forever and never on
+                        // the phone. applyDestination resets the
+                        // local latch; clear the cleared record too.
+                        if (PhoneNavSyncPolicy.shouldApplySharedDestination(
+                                sharedDestinationPresent = true,
+                                sharedCleared = NavStateManager.navClearedByUser
+                            )
+                        ) {
+                            lastClearedDestination = null
                             applyDestination(dest, notifySharedState = false, sendToDevice = false)
                         }
                     } else if (cur != null) {
-                        clearNavigation(notifySharedState = false)
+                        // Mirror-only clear: shared state already
+                        // ended this trip — never send another clear
+                        // to the comma (agy I-59 review).
+                        clearNavigation(notifySharedState = false, sendClearToComma = false)
                     }
                 } finally {
                     isSyncingNavState = false
                 }
-                // agy round-4 F2: the route-sync block below runs
-                // only when the destination did NOT change — clear
-                // the mirror + polylines here so the old trip's
-                // routes never linger into the new one; the next
-                // sync draws the new trip's routes.
+                // Clear the mirror + polylines so the old trip's
+                // routes never linger into the new one; the
+                // route-sync block below then draws the adopted
+                // trip's already-present routes in the same pass
+                // (agy I-59 review: skipping it on adoption left
+                // cold-start/warm-resume with no polyline until an
+                // unrelated notify).
                 activeRoutes = emptyList()
                 selectedRouteId = 0
                 drawRoutesOnMap(emptyList(), -1)
-            } else {
+            }
+            if (activeDestination != null) {
                 // If route changed without destination changing (e.g. from comma status polling)
                 // Addendum 162: while phone guidance navigates on a
                 // phone-fetched route and the comma has supplied no
@@ -889,6 +916,11 @@ class MainActivity : Activity() {
         // same gap reopened after any onStop (e.g. places edited in
         // Galaxy while this activity was stopped).
         topBar.refreshSuggestions()
+        // I-59: same render-from-state catch-up for the destination
+        // mirror after any onStop (trip started/restarted from the
+        // car while the phone was stopped). Cold start is covered
+        // in finishStartup, once the views exist.
+        if (startupFinished) navStateListener()
         updateStatus(); hud.updateVoltage(NavStateManager.latestPower)
         // BLE configure runs AFTER the first frame (2026-11-08
         // startup debug): adapter checks + bonding prefs sat on the
@@ -1295,19 +1327,30 @@ class MainActivity : Activity() {
         // cleared records must disagree with the packet's
         // destination (agy round-9 NEW-2): the packet carrying
         // the trip the user ended is not a new destination.
-        val anyCleared = isNavClearedByUser || NavStateManager.navClearedByUser
-        val hasClearedRecord = lastClearedDestination != null ||
-            NavStateManager.clearedDestination != null
-        if (commaLive && pktDest != null && anyCleared && hasClearedRecord &&
-            lastClearedDestination?.isSameAs(pktDest) != true &&
+        // I-59 (agy review): gate on the SHARED latch + record
+        // only — a stale phone-local cleared record must not veto
+        // unlocking for a different comma-started destination.
+        if (commaLive && pktDest != null && NavStateManager.navClearedByUser &&
+            NavStateManager.clearedDestination != null &&
             NavStateManager.clearedDestination?.isSameAs(pktDest) != true
         ) {
             isNavClearedByUser = false
             NavStateManager.setNavClearedByUser(false)
+            NavStateManager.clearedDestination = null
             lastClearedDestination = null
         }
 
-        if (commaLive && pktDest != null && !isNavClearedByUser && !NavStateManager.navClearedByUser && (activeDestination?.isSameAs(pktDest) != true)) {
+        // I-59: same shared-latch authority as the state listener —
+        // a packet destination the shared state accepts must adopt
+        // even if this activity's local cleared latch is stale
+        // (cleared on phone, restarted from car).
+        if (commaLive && pktDest != null && PhoneNavSyncPolicy.shouldApplySharedDestination(
+                sharedDestinationPresent = true,
+                sharedCleared = NavStateManager.navClearedByUser
+            ) && (activeDestination?.isSameAs(pktDest) != true)
+        ) {
+            isNavClearedByUser = false
+            lastClearedDestination = null
             activeDestination = pktDest
             NavStateManager.activeDestination = pktDest
             // A destination the app accepts supersedes any end state.
@@ -2316,7 +2359,12 @@ class MainActivity : Activity() {
         arrivalEndAttemptDest = null
         arrivalEndAttemptAtMs = 0L
         isNavClearedByUser = true
-        NavStateManager.setNavClearedByUser(true)   // block NSM from re-applying stale Comma dest
+        // Only a real user clear latches shared state (via
+        // NavStateManager.clear() below); a mirror-only sync clear
+        // must not latch it or the next trip is blocked (agy I-59).
+        if (notifySharedState) {
+            NavStateManager.setNavClearedByUser(true)   // block NSM from re-applying stale Comma dest
+        }
         // Mirror NavStateManager.clear()'s guard (agy round-10
         // F1): a STUCK retry clears with no active destination —
         // overwriting the record with null would erase the only
