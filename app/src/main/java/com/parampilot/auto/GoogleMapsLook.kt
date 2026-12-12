@@ -25,7 +25,7 @@ object GoogleMapsLook {
     const val ROUTE_BLUE: Int = 0xFF1A73E8.toInt()
     const val ROUTE_CASING: Int = 0xFFFFFFFF.toInt()
     const val ROUTE_GLOW: Int = 0x331A73E8
-    const val ALT_ROUTE: Int = 0xFF9AA0A6.toInt()
+    const val ALT_ROUTE: Int = 0xFF5F6368.toInt() // I-73 contrast on light map
     const val ALT_ROUTE_CASING: Int = 0xFFFFFFFF.toInt()
 
     // ---- Navigation banner ------------------------------------------------

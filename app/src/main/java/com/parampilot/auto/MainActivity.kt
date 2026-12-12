@@ -245,6 +245,28 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         UsageCounters.init(this)
+        // I-64 predictive back; I-65 StrictMode in debug builds.
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT
+            ) { if (!handleBack()) moveTaskToBack(false) }
+        }
+        if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            android.os.StrictMode.setThreadPolicy(
+                android.os.StrictMode.ThreadPolicy.Builder()
+                    .detectDiskReads().detectDiskWrites().detectNetwork()
+                    .penaltyLog().build()
+            )
+        }
+        AppNotifications.ensureChannel(this)
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 9419
+            )
+        }
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
@@ -1211,6 +1233,7 @@ class MainActivity : Activity() {
         NavStateManager.softwareUpdateCompletionNote?.let { note ->
             NavStateManager.softwareUpdateCompletionNote = null
             Toast.makeText(this, note, Toast.LENGTH_LONG).show()
+            AppNotifications.post(this, AppNotifications.ID_UPDATE, "ParamAuto update", note)
         }
         maybeShowLastDriveCard()
         checkAndApplyMapStyle()
@@ -3755,16 +3778,23 @@ class MainActivity : Activity() {
         return super.dispatchTouchEvent(ev)
     }
 
-    override fun onBackPressed() {
+    // I-64: predictive back (API 33+); onBackPressed is the
+    // pre-33 fallback. Registered in onCreate.
+    private fun handleBack(): Boolean {
         if (::topBar.isInitialized && topBar.isShowingSuggestions()) {
             topBar.collapse(activeDestination)
-            return
+            return true
         }
         if (currentMapPickMode != null) {
             exitMapPickMode()
-            return
+            return true
         }
-        super.onBackPressed()
+        return false
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (!handleBack()) super.onBackPressed()
     }
 
     /**

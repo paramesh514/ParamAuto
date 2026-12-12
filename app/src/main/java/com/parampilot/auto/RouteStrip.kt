@@ -64,7 +64,7 @@ object RouteStrip {
         val splitSeg = progress?.segmentIndex ?: -1
 
         val traveledPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFF64748B.toInt()
+            color = if (night) 0xFF94A3B8.toInt() else 0xFF475569.toInt() // I-73 both themes
             style = Paint.Style.STROKE
             strokeWidth = 3f * density
             strokeCap = Paint.Cap.ROUND

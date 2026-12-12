@@ -128,6 +128,11 @@ class GalaxyWebActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         }
         setContentView(root)
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT
+            ) { if (!handleBack()) finish() }
+        }
 
         fetchJs = try {
             assets.open("bluetooth-fetch.js").bufferedReader().use { it.readText() }
@@ -401,13 +406,19 @@ class GalaxyWebActivity : Activity() {
         title = "Galaxy"
     }
 
-    @Suppress("DEPRECATION")
-    override fun onBackPressed() {
+    // I-64: predictive back (API 33+ OnBackInvokedCallback);
+    // onBackPressed remains the pre-33 fallback.
+    private fun handleBack(): Boolean {
         if (this::webView.isInitialized && webView.canGoBack()) {
             webView.goBack()
-        } else {
-            super.onBackPressed()
+            return true
         }
+        return false
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (!handleBack()) super.onBackPressed()
     }
 
     override fun onDestroy() {

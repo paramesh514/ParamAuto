@@ -61,7 +61,16 @@ object NavStateManager {
     @Volatile
     var consecutiveEmptyDestinationSnapshots: Int = 0
 
+    /**
+     * I-68: host parked our navigation claim (another app owns
+     * turn-by-turn). Lives here, not on NavScreen, so a recreated
+     * screen cannot re-claim navigation it was ordered to release.
+     */
+    @Volatile
+    var hostParkedNavigation: Boolean = false
+
     fun markDestinationSelected(dest: NavDestination) {
+        hostParkedNavigation = false
         activeDestination = dest
         destinationSelectedAtMs = System.currentTimeMillis()
         destinationSnapshotConfirmed = false

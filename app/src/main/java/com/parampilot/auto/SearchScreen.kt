@@ -862,7 +862,7 @@ class SearchScreen(
     companion object {
         /** How long the search text must be stable before the
          * auto-search runs (voice completion + typing pauses). */
-        const val AUTO_SEARCH_DELAY_MS = 800L
+        const val AUTO_SEARCH_DELAY_MS = 400L // I-71 responsiveness
 
         /** Result rows shown at once (Addendum 154, A3): raised
          * from 6 — the SearchTemplate's ItemList carries no
