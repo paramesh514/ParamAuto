@@ -1,32 +1,36 @@
 package com.parampilot.auto
 
 /**
- * Layer-2 placement for the Android Auto status icon stack — the
- * transport chip and the phone-GPS feed chip (Param, 2026-11-06:
- * "Move Bluetooth and gps icons move left end. Instead of middle").
+ * Layer-2 placement for the transient car-surface status pills
+ * ("Rerouting…", "Ending route…").
  *
- * The stack hangs off the LEFT edge of the surface, aligned with the
- * maneuver card. While navigating, the maneuver card owns the top
- * left (top 22, height 96 — or 140 with the lane strip), so the
- * stack starts below it; while idle, nothing owns the top left (the
- * arrival / drive-summary cards are centered), so the stack uses
- * the usual top band. The GPS chip stacks 36 px under the transport
- * chip (26 chip + 10 gap).
+ * The persistent status pills (transport/Bluetooth, phone-GPS feed)
+ * moved into the left control rail column itself (20c, see
+ * [CarControlRail.pillRects]) — every control and status pill is on
+ * the left, only speed limit + current speed stay on the right.
+ * These transient text pills are wider than the rail, so they hang
+ * off its right edge, left-aligned under the maneuver card (which
+ * itself starts right of the rail), instead of floating top-centre.
+ * Slot 0 is the rerouting pill, slot 1 the ending-route pill, so
+ * the two never overlap when both show.
  */
 object StatusPillPlacement {
 
-    const val LEFT: Float = 28f
-    const val TOP_BAND: Float = 120f
-    const val MANEUVER_TOP: Float = 22f
-    const val STACK_GAP: Float = 36f
+    const val PILL_H: Float = 34f
+    const val SLOT_GAP: Float = 4f
 
     /** Maneuver card height for a nav state: taller with lanes. */
     fun maneuverCardHeight(hasLanes: Boolean): Float = if (hasLanes) 140f else 96f
 
-    /** Top of the transport chip for the current display state. */
-    fun stackTop(navigating: Boolean, maneuverCardHeight: Float): Float =
-        if (navigating) MANEUVER_TOP + maneuverCardHeight + 10f else TOP_BAND
+    /** Left edge of a transient pill: right of the control rail,
+     *  aligned with the maneuver card. */
+    fun transientLeft(area: CarVisibleArea): Float =
+        area.left + CarControlRail.RESERVED
 
-    /** Top of the GPS feed chip, stacked under the transport chip. */
-    fun gpsTop(stackTop: Float): Float = stackTop + STACK_GAP
+    /** Top of the transient pill in [slot], below the maneuver card. */
+    fun transientTop(area: CarVisibleArea, maneuverCardHeight: Float, slot: Int): Float {
+        val maneuverTop = if (area.reported) area.top + 12f else 22f
+        return maneuverTop + maneuverCardHeight + 10f +
+            slot * (PILL_H + SLOT_GAP)
+    }
 }

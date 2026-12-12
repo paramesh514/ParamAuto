@@ -457,16 +457,15 @@ class TurnBannerView(
                     streetTv.visibility = View.GONE
                 }
             }
-            buildLanes(effective.lanes, effective.laneCount, effective.activeLaneIndex, effective)
+            if (ManeuverLogic.shouldShowLaneGuidance(effective.distanceM, NavStateManager.speedMs)) {
+                buildLanes(effective.lanes, effective.laneCount, effective.activeLaneIndex, effective)
+            } else laneRow.visibility = View.GONE
         } else if (dest != null) {
             root.visibility = View.VISIBLE
             icon.setManeuver("straight", "")
-            val chosenRoute = NavStateManager.commaSelectedRouteForActiveTrip()
-            val dMeters = if (chosenRoute != null && chosenRoute.distanceMiles > 0.0) {
-                chosenRoute.distanceMiles * Units.METERS_PER_MILE
-            } else {
-                dest.distanceM ?: 0.0
-            }
+            // No next maneuver known: never present the TOTAL route
+            // distance as the banner distance (2026-12-12 flicker).
+            val dMeters = 0.0
             if (dMeters > 0.0) {
                 distTv.textSize = 24f
                 distTv.text = fmtDist(dMeters)

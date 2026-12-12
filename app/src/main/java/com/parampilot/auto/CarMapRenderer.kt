@@ -26,7 +26,8 @@ import kotlin.math.roundToInt
  *   route baked in as an overlay), with a flat OpenStreetMap tile stitch as fallback
  * - Google Maps 3D vehicle chevron (cyan glow, vibrant blue circle, white 3D triangle arrow)
  * - Google Maps current street name pill directly below chevron ([ NW 17th Ave ] / [ W Yorkshire Dr ])
- * - Google Maps left control rail (Settings gear, Audio speaker, rotating Compass, Zoom +/- pill)
+ * - Left control rail (20c): status/Bluetooth + GPS pills, Zoom +/-, re-centre, compass/north;
+ *   only the speed-limit sign + current speed sit on the right
  * - Google Maps floating Search & Destinations card on top-left (Home 5 min · 1.3 mi, Work 10 min · 2.5 mi)
  * - Active turn-by-turn maneuver banner when navigating
  * - Digital speedometer & US MUTCD Speed Limit sign on right edge
@@ -101,6 +102,16 @@ class CarMapRenderer {
 
     /** Vehicle anchor for tap projection in NavScreen: the middle
      *  of the visible navigation area (I-45/I-46 item 17). */
+    @Volatile private var lastSurfaceW = 0f
+    @Volatile private var lastSurfaceH = 0f
+
+    fun isCompact(w: Float, h: Float): Boolean =
+        CarCompactMode.isCompact(layoutArea(w, h), w, h)
+
+    /** Compact state at the last rendered surface size (AA template). */
+    fun isCompactLast(): Boolean =
+        lastSurfaceW > 0f && isCompact(lastSurfaceW, lastSurfaceH)
+
     fun vehicleAnchor(w: Float, h: Float): Pair<Float, Float> {
         val area = layoutArea(w, h)
         return area.vehicleX to area.vehicleY
@@ -177,9 +188,6 @@ class CarMapRenderer {
     // width is chosen per frame (speeding state, status pills) stay local.
     private val paintDropShadow by lazy { Paint().apply { color = 0x66000000; style = Paint.Style.FILL; isAntiAlias = true } }
     private val paintDropShadowSoft by lazy { Paint().apply { color = 0x55000000; style = Paint.Style.FILL; isAntiAlias = true } }
-    private val paintRecenterBg by lazy { Paint().apply { color = GoogleMapsLook.CARD_DAY; style = Paint.Style.FILL; isAntiAlias = true } }
-    private val paintRecenterBorder by lazy { Paint().apply { color = GoogleMapsLook.CARD_OUTLINE_DAY; strokeWidth = 1.6f; style = Paint.Style.STROKE; isAntiAlias = true } }
-    private val paintRecenterText by lazy { Paint().apply { color = 0xFF3C4043.toInt(); textSize = 14f; typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER; isAntiAlias = true } }
     private val paintGrid by lazy { Paint().apply { color = 0x2238BDF8.toInt(); strokeWidth = 2f; style = Paint.Style.STROKE; isAntiAlias = true } }
     private val paintChevronGlow by lazy { Paint().apply { style = Paint.Style.FILL; isAntiAlias = true } }
     private val paintChevronDisc by lazy { Paint().apply { color = 0xFF1A73E8.toInt(); style = Paint.Style.FILL; isAntiAlias = true } }
@@ -205,7 +213,7 @@ class CarMapRenderer {
     private val paintCommaSyncCasing by lazy { Paint().apply { color = RouteSync.COMMA_ROUTE_CASING; strokeWidth = 13f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
     private val paintCommaSyncLine by lazy { Paint().apply { color = RouteSync.COMMA_ROUTE_COLOR; strokeWidth = 9f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
     private val paintRouteSyncBg by lazy { Paint().apply { color = RouteSync.COMMA_ROUTE_CASING; style = Paint.Style.FILL; isAntiAlias = true } }
-    private val paintWatermark by lazy { Paint().apply { color = 0x66FFFFFF; textSize = 12f; typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.RIGHT; isAntiAlias = true } }
+    private val paintWatermark by lazy { Paint().apply { color = 0x66FFFFFF; textSize = 12f; typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.LEFT; isAntiAlias = true } }
     private val paintStaleBg by lazy { Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xD9B3261E.toInt(); style = Paint.Style.FILL } }
     // No-map status + alternate-route labels (Addendum 153).
     private val paintMapStatusBg by lazy { Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xCC1E1F20.toInt(); style = Paint.Style.FILL } }
@@ -841,6 +849,8 @@ class CarMapRenderer {
         // the map layers, the route projection and the chevron, and
         // never covered by a label (item 17).
         val area = layoutArea(w, h)
+        lastSurfaceW = w; lastSurfaceH = h
+        val compact = CarCompactMode.isCompact(area, w, h)
         val carX = area.vehicleX
         val carY = area.vehicleY
 
@@ -959,7 +969,7 @@ class CarMapRenderer {
 
         if (mapRotated) canvas.restore()
 
-        drawMapWatermark(canvas, area, bmpSource, hasBitmap)
+        if (!compact) drawMapWatermark(canvas, area, bmpSource, hasBitmap)
 
         // ------------------------------------------------------------------------
         // LAYER 4 (Z=4): Vehicle Position & Orientation Layer (Section 7.2)
@@ -974,7 +984,7 @@ class CarMapRenderer {
         // vehicle anchor — the turn card is the one guidance
         // rendering while a destination is active.
         val street = NavStateManager.currentStreet
-        if (dest == null && !street.isNullOrBlank()) {
+        if (!compact && dest == null && !street.isNullOrBlank()) {
             drawCurrentStreetPill(canvas, carX, carY + 36f, street)
         }
 
@@ -986,10 +996,9 @@ class CarMapRenderer {
         val isNavRunning = dest != null
 
         val slcOffset = NavStateManager.getSlcOffsetMph(speedLimitMph)
-        // Placement is a layer-2 decision (SpeedHudPlacement): while
-        // navigating, the AA host's destination/ETA card owns the
-        // bottom-left and was burying the sign + hiding the speed box
-        // (Param's photo, 2026-11-05), so the cluster sits bottom-right.
+        // Placement is a layer-2 decision (SpeedHudPlacement): the
+        // speed-limit sign + current speed are the only elements on
+        // the right (20c); every control/status pill is on the left rail.
         val hudAnchor = SpeedHudPlacement.anchor(w, h, isNavRunning, area)
         hudDrawer.draw(
             canvas = canvas,
@@ -1008,20 +1017,23 @@ class CarMapRenderer {
             )
         )
 
-        drawStatusPills(canvas, area, power, commaIp)
-
-        if (kotlin.math.abs(zoom - 16.0) > 0.1 || isNorthUp) {
-            drawRecenterPill(canvas, w, h, isNavRunning)
+        if (!compact) {
+            drawStatusPills(canvas, area, power, commaIp)
+            drawStaleDataRibbon(canvas, area)
+            drawRouteSyncRibbon(canvas, area)
         }
 
-        drawStaleDataRibbon(canvas, area)
-        drawRouteSyncRibbon(canvas, area)
-
-        // I-50: fixed left control rail, always visible (zoom,
-        // re-centre, compass) — surface-drawn so the host cannot
-        // fade it or move it to the right edge. NavScreen hit-tests
-        // taps against CarControlRail.rects for the same area.
-        drawControlRail(canvas, area, isNorthUp)
+        // I-50/20c: fixed left control rail, always visible (status
+        // pills above zoom, re-centre, compass — one column, see
+        // CarControlRail) — surface-drawn so the host cannot fade it
+        // or move it to the right edge. NavScreen hit-tests taps
+        // against CarControlRail.rects for the same area. There is
+        // no second bottom-centre Re-center pill any more; the rail
+        // button tints while the view is off the default instead.
+        if (!compact) drawControlRail(
+            canvas, area, isNorthUp,
+            recenterActive = kotlin.math.abs(zoom - 16.0) > 0.1 || isNorthUp
+        )
 
         // Turn-by-turn banner on the surface itself: the native
         // NavigationTemplate banner never rendered on Param's head unit
@@ -1029,19 +1041,21 @@ class CarMapRenderer {
         // that job - was never wired into render(). Draw it whenever a
         // destination is active.
         if (dest != null) {
-            drawActiveManeuverCard(canvas, area, dest, route)
+            drawActiveManeuverCard(canvas, area, dest, route, compact)
             // I-49/I-35: fallback ETA pill when no destination
             // estimate backs the host's ETA card, so the ETA never
             // simply vanishes while a destination is active.
-            drawFallbackEtaPill(canvas, area, dest, route, gps, speedMs)
+            drawFallbackEtaPill(canvas, area, dest, route, gps, speedMs, compact)
         }
 
         // Same transient states the phone shows (Param, 2026-11-03:
         // everything except Settings also belongs on the car screen).
-        drawReroutingPill(canvas, area, isNavRunning)
-        drawEndRoutePill(canvas, area, isNavRunning)
-        drawGpsFeedPill(canvas)
-        if (dest == null) {
+        if (!compact) {
+            drawReroutingPill(canvas, area, isNavRunning)
+            drawEndRoutePill(canvas, area, isNavRunning)
+            drawGpsFeedPill(canvas, area)
+        }
+        if (!compact && dest == null) {
             // Drive summary on the car screen (Day 5, display parity):
             // with a fresh arrival it rides as a "Driven:" line on the
             // arrival card; with no fresh arrival (e.g. user End Route)
@@ -1076,34 +1090,6 @@ class CarMapRenderer {
                 drawEndRouteCard(canvas, area, endTop)
             }
         }
-    }
-
-    fun getRecenterRect(w: Float, h: Float, isNavRunning: Boolean = false): RectF {
-        // Centred on the visible area, above its bottom edge so it
-        // never sits behind Google's bar (I-44/I-45/I-46).
-        val area = layoutArea(w, h)
-        val cx = area.centerX
-        val cy = area.bottom - if (area.reported) 42f else if (isNavRunning) 110f else 65f
-        val pillW = 140f
-        val pillH = 46f
-        return RectF(cx - pillW * 0.5f, cy - pillH * 0.5f, cx + pillW * 0.5f, cy + pillH * 0.5f)
-    }
-
-    private fun drawRecenterPill(canvas: Canvas, w: Float, h: Float, isNavRunning: Boolean) {
-        val area = layoutArea(w, h)
-        val cx = area.centerX
-        val cy = area.bottom - if (area.reported) 42f else if (isNavRunning) 110f else 65f
-        val pillW = 116f
-        val pillH = 34f
-        val rect = RectF(cx - pillW * 0.5f, cy - pillH * 0.5f, cx + pillW * 0.5f, cy + pillH * 0.5f)
-
-        canvas.drawRoundRect(RectF(rect.left, rect.top + 2f, rect.right, rect.bottom + 2f), 17f, 17f, paintDropShadow)
-        paintRecenterBg.color = 0xFF1E1F20.toInt()
-        paintRecenterBorder.color = 0xFF3C4043.toInt()
-        paintRecenterText.color = 0xFF8AB4F8.toInt()
-        canvas.drawRoundRect(rect, 17f, 17f, paintRecenterBg)
-        canvas.drawRoundRect(rect, 17f, 17f, paintRecenterBorder)
-        canvas.drawText("Re-center", cx, cy + 5f, paintRecenterText)
     }
 
     private fun drawPerspectiveGrid(canvas: Canvas, w: Float, h: Float) {
@@ -1203,19 +1189,19 @@ class CarMapRenderer {
     /**
      * Active Turn Maneuver Card (Google Maps Green Navigation Banner at top-left)
      */
-    private fun drawActiveManeuverCard(canvas: Canvas, area: CarVisibleArea, dest: NavDestination, route: RouteOption?) {
+    private fun drawActiveManeuverCard(canvas: Canvas, area: CarVisibleArea, dest: NavDestination, route: RouteOption?, compact: Boolean = false) {
         // I-45/I-46: inside the visible area, right of the fixed
         // left control rail, width clamped to the navigation half
         // so it never runs under the split-screen music panel.
-        val left = area.left + CarControlRail.RESERVED
+        val left = area.left + if (compact) 10f else CarControlRail.RESERVED
         val top = if (area.reported) area.top + 12f else 22f
-        val cardW = min(380f, area.right - left - SpeedHudPlacement.CLUSTER_W - SpeedHudPlacement.EDGE - 12f).coerceIn(120f, maxOf(120f, area.right - left - 12f))
+        val cardW = min(if (compact) 290f else 380f, area.right - left - SpeedHudPlacement.CLUSTER_W - SpeedHudPlacement.EDGE - 12f).coerceIn(120f, maxOf(120f, area.right - left - 12f))
 
         val effectiveNav = NavStateManager.getEffectiveManeuver()
         // Lane strip (the phone banner has always drawn one; the car
         // card gains it here — same lanes, same source).
-        val laneItems = laneItemsFor(effectiveNav)
-        val cardH = if (laneItems.isNotEmpty()) 140f else 96f
+        val laneItems = if (CarCompactMode.laneStripVisible(compact, effectiveNav.distanceM, NavStateManager.speedMs)) laneItemsFor(effectiveNav) else emptyList()
+        val cardH = if (compact) 68f else if (laneItems.isNotEmpty()) 140f else 96f
         val rect = RectF(left, top, left + cardW, top + cardH)
 
         // Drop shadow
@@ -1236,8 +1222,8 @@ class CarMapRenderer {
         val arrowPaint = paintManeuverArrow
         val arrowFillPaint = paintManeuverArrowFill
 
-        val ax = left + 40f
-        val ay = top + 48f
+        val ax = left + if (compact) 28f else 40f
+        val ay = top + if (compact) 34f else 48f
 
         if (isArrive) {
             val pinPath = Path().apply {
@@ -1338,16 +1324,26 @@ class CarMapRenderer {
             else -> "Continue onto"
         }
 
-        canvas.drawText(distText, left + 76f, top + 42f, paintManeuverDist)
-
+        val textX = left + if (compact) 54f else 76f
+        val distY = top + if (compact) 30f else 42f
+        if (compact) {
+            paintManeuverDist.textSize = 18f
+            paintManeuverAction.textSize = 13f
+            paintManeuverStreet.textSize = 14f
+        }
+        canvas.drawText(distText, textX, distY, paintManeuverDist)
         val shortAction = actionText.substringBefore(" onto")
         val distWidth = paintManeuverDist.measureText(distText)
-        canvas.drawText("· $shortAction", left + 86f + distWidth, top + 42f, paintManeuverAction)
-
+        canvas.drawText("· $shortAction", textX + 10f + distWidth, distY, paintManeuverAction)
         val targetName = effectiveNav.street.ifEmpty {
             route?.summary?.ifEmpty { null } ?: dest.placeName.ifEmpty { dest.name }
         }.take(32)
-        canvas.drawText(targetName, left + 76f, top + 72f, paintManeuverStreet)
+        canvas.drawText(targetName, textX, top + if (compact) 54f else 72f, paintManeuverStreet)
+        if (compact) {
+            paintManeuverDist.textSize = 25f
+            paintManeuverAction.textSize = 15f
+            paintManeuverStreet.textSize = 16f
+        }
 
         if (laneItems.isNotEmpty()) {
             drawLaneStrip(canvas, left + 76f, top + 114f, laneItems)
@@ -1360,6 +1356,7 @@ class CarMapRenderer {
      * synthesized from the lane count with the active index lit.
      */
     private fun laneItemsFor(nav: NavManeuver): List<LaneInfo> {
+        if (!ManeuverLogic.shouldShowLaneGuidance(nav.distanceM, NavStateManager.speedMs)) return emptyList()
         if (nav.lanes.isNotEmpty()) return nav.lanes
         // I-57: no lane data from comma/Google — synthesize from
         // the maneuver modifier so the turn card shows lanes.
@@ -1427,10 +1424,19 @@ class CarMapRenderer {
         }
     }
 
+    /** Maneuver card height for the current frame (lane strip or not). */
+    private fun maneuverCardHeightForFrame(): Float {
+        val pkt = NavStateManager.latestPacket
+        val hasLanes = pkt != null &&
+            laneItemsFor(NavStateManager.getEffectiveManeuver(pkt)).isNotEmpty()
+        return StatusPillPlacement.maneuverCardHeight(hasLanes)
+    }
+
     /**
-     * "Rerouting…" pill, top-center, shown for the same 3 s window the
-     * phone banner uses after the route changes under an unchanged
-     * destination.
+     * "Rerouting…" pill, left-aligned under the maneuver card (20c:
+     * status pills live on the left, not top-centre), shown for the
+     * same 3 s window the phone banner uses after the route changes
+     * under an unchanged destination.
      */
     private fun drawReroutingPill(canvas: Canvas, area: CarVisibleArea, isNavRunning: Boolean) {
         if (!isNavRunning) return
@@ -1443,8 +1449,9 @@ class CarMapRenderer {
         }
         val text = "Rerouting…"
         val pillW = textPaint.measureText(text) + 32f
-        val top = area.cardTop
-        val rect = RectF(area.centerX - pillW / 2f, top, area.centerX + pillW / 2f, top + 34f)
+        val top = StatusPillPlacement.transientTop(area, maneuverCardHeightForFrame(), slot = 0)
+        val left = StatusPillPlacement.transientLeft(area)
+        val rect = RectF(left, top, left + pillW, top + StatusPillPlacement.PILL_H)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xE61E1F20.toInt()
             style = Paint.Style.FILL
@@ -1457,29 +1464,23 @@ class CarMapRenderer {
     /**
      * Phone-GPS feed pill — a pulsing location pin, no text: shown only while
      * the phone is actively feeding its location to the comma
-     * (Param, 2026-11-04 — a status icon with animation). Sits in the
-     * left-end stack under the status pill (Param, 2026-11-06), clear of the head
-     * unit's button band; the pulse phase comes from
-     * [GpsFeedIndicator] and the surface's regular redraws animate it.
+     * (Param, 2026-11-04 — a status icon with animation). Sits in
+     * its reserved slot in the left control rail, under the status
+     * pill (20c); the pulse phase comes from [GpsFeedIndicator]
+     * and the surface's regular redraws animate it.
      */
-    private fun drawGpsFeedPill(canvas: Canvas) {
+    private fun drawGpsFeedPill(canvas: Canvas, area: CarVisibleArea) {
         if (!GpsFeedIndicator.shouldShow(PhoneGpsFeeder.isFeeding)) return
         val now = System.currentTimeMillis()
         // Icon only (Param, 2026-11-05: "Convert texts into icons") — the
         // pulsing location pin alone says the phone is feeding GPS.
-        // Left-end stack under the transport chip (Param, 2026-11-06;
-        // StatusPillPlacement decides, drawStatusPills ran first).
-        val pillW = 38f
-        val top = StatusPillPlacement.gpsTop(statusStackTop)
-        val rect = RectF(
-            statusStackLeft, top,
-            statusStackLeft + pillW, top + 26f
-        )
+        val slot = CarControlRail.pillRect(area, CarRailPill.GPS)
+        val rect = RectF(slot.left, slot.top, slot.right, slot.bottom)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xFF1E1F20.toInt()
             style = Paint.Style.FILL
         }
-        canvas.drawRoundRect(rect, 13f, 13f, bgPaint)
+        canvas.drawRoundRect(rect, rect.height() / 2f, rect.height() / 2f, bgPaint)
         val pinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xFF8AB4F8.toInt()
             style = Paint.Style.FILL
@@ -1500,8 +1501,8 @@ class CarMapRenderer {
     /**
      * "Ending route…" pill while the End Route clear is in flight
      * (backlog #3) — the car-screen counterpart of the phone banner's
-     * ENDING state. Sits below the rerouting pill's slot so the two
-     * never overlap.
+     * ENDING state. Left-aligned under the maneuver card, below the
+     * rerouting pill's slot so the two never overlap (20c).
      */
     private fun drawEndRoutePill(canvas: Canvas, area: CarVisibleArea, isNavRunning: Boolean) {
         if (!isNavRunning) return
@@ -1513,8 +1514,9 @@ class CarMapRenderer {
         }
         val text = "Ending route…"
         val pillW = textPaint.measureText(text) + 32f
-        val top = area.cardTop + 38f
-        val rect = RectF(area.centerX - pillW / 2f, top, area.centerX + pillW / 2f, top + 34f)
+        val top = StatusPillPlacement.transientTop(area, maneuverCardHeightForFrame(), slot = 1)
+        val left = StatusPillPlacement.transientLeft(area)
+        val rect = RectF(left, top, left + pillW, top + StatusPillPlacement.PILL_H)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xE61E1F20.toInt()
             style = Paint.Style.FILL
@@ -1661,40 +1663,17 @@ class CarMapRenderer {
     }
 
     /**
-     * Renders the connection icon chip at top-right: a transport glyph
-     * (house / Bluetooth rune / cloud) plus the status dot. No text,
-     * no voltage (Param, 2026-11-05).
+     * Renders the connection icon chip in its slot at the top of
+     * the left control rail (20c): a transport glyph (house /
+     * Bluetooth rune / cloud) plus the status dot. No text, no
+     * voltage (Param, 2026-11-05). Placement is a layer-2 decision
+     * ([CarControlRail.pillRects]); the GPS pill takes the slot
+     * under it in the same column.
      */
-    // The legacy top band below the host's own buttons now lives
-    // in CarVisibleArea.cardTop, applied only until the host
-    // reports a visible area (I-45/I-46).
-
-    /** Top of the left-end status stack for the current frame, set by
-     *  drawStatusPills and consumed by drawGpsFeedPill (same pass). */
-    private var statusStackTop: Float = StatusPillPlacement.TOP_BAND
-    private var statusStackLeft: Float = StatusPillPlacement.LEFT
-
     private fun drawStatusPills(canvas: Canvas, area: CarVisibleArea, power: PowerState?, commaIp: String?) {
-        // Left-end stack (Param, 2026-11-06: "Move Bluetooth and gps
-        // icons move left end. Instead of middle"). Placement is a
-        // layer-2 decision (StatusPillPlacement): below the maneuver
-        // card while navigating, at the top band while idle.
-        // drawGpsFeedPill stacks under this chip in the same frame.
-        val navigating = NavStateManager.activeDestination != null
-        val pkt = NavStateManager.latestPacket
-        val hasLanes = pkt != null &&
-            laneItemsFor(NavStateManager.getEffectiveManeuver(pkt)).isNotEmpty()
-        // I-45/I-46: stack inside the visible area, right of the
-        // control rail; below the maneuver card while navigating.
-        val maneuverTop = if (area.reported) area.top + 12f else StatusPillPlacement.MANEUVER_TOP
-        val topY = if (navigating) {
-            maneuverTop + StatusPillPlacement.maneuverCardHeight(hasLanes) + 10f
-        } else {
-            area.cardTop
-        }
-        statusStackTop = topY
-        statusStackLeft = area.left + CarControlRail.RESERVED
-        val pillH = 26f
+        val slot = CarControlRail.pillRect(area, CarRailPill.STATUS)
+        val topY = slot.top
+        val pillH = slot.bottom - slot.top
 
         val shadowPaint = paintDropShadowSoft
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1755,23 +1734,23 @@ class CarMapRenderer {
         // glyph keeps its usual spot; the status dot keeps its
         // corner.
         val updateReady = NavStateManager.softwareUpdateReady
-        val pillW = if (updateReady) 70f else 46f
-        val pillBox = RectF(
-            statusStackLeft, topY,
-            statusStackLeft + pillW, topY + pillH
-        )
+        // Rail-width slot (20c): the update glyph shares the slot
+        // with the transport glyph instead of widening the pill
+        // out of the rail column.
+        val pillBox = RectF(slot.left, topY, slot.right, topY + pillH)
+        val radius = pillH / 2f
 
-        canvas.drawRoundRect(RectF(pillBox.left, pillBox.top + 2f, pillBox.right, pillBox.bottom + 2f), 13f, 13f, shadowPaint)
-        canvas.drawRoundRect(pillBox, 13f, 13f, bgPaint)
-        canvas.drawRoundRect(pillBox, 13f, 13f, borderPaint)
+        canvas.drawRoundRect(RectF(pillBox.left, pillBox.top + 2f, pillBox.right, pillBox.bottom + 2f), radius, radius, shadowPaint)
+        canvas.drawRoundRect(pillBox, radius, radius, bgPaint)
+        canvas.drawRoundRect(pillBox, radius, radius, borderPaint)
 
-        val glyphCx = if (updateReady) pillBox.left + 23f else pillBox.centerX()
+        val glyphCx = if (updateReady) pillBox.left + pillBox.width() * 0.32f else pillBox.centerX()
         drawTransportGlyph(canvas, status.kind, glyphCx, pillBox.centerY())
         if (updateReady) {
-            drawUpdateGlyph(canvas, pillBox.left + 52f, pillBox.centerY())
+            drawUpdateGlyph(canvas, pillBox.left + pillBox.width() * 0.62f, pillBox.centerY() + pillH * 0.06f)
         }
         dotPaint.color = dotColor
-        canvas.drawCircle(pillBox.right - 8f, pillBox.top + 7f, 3.2f, dotPaint)
+        canvas.drawCircle(pillBox.right - pillH * 0.18f, pillBox.top + pillH * 0.18f, pillH * 0.075f, dotPaint)
     }
 
     /** The amber download glyph the state pill gains while a comma
@@ -1924,12 +1903,19 @@ class CarMapRenderer {
             BitmapSource.OSM -> "© OpenStreetMap contributors"
             BitmapSource.NONE -> return
         }
-        canvas.drawText(text, area.right - 24f, area.bottom - 22f, paintWatermark)
+        // 20c: attribution on the left too — only speed limit +
+        // current speed sit on the right. Above the fallback ETA
+        // pill's slot (bottom-left, 40 tall) so the two never clash.
+        canvas.drawText(
+            text, area.left + CarControlRail.RESERVED, area.bottom - 64f, paintWatermark
+        )
     }
 
     /**
-     * I-50: the fixed left control rail — zoom in/out, re-centre,
-     * compass — always visible at the left edge of the visible
+     * I-50/20c: the fixed left control rail — status/GPS pills
+     * (drawn by drawStatusPills/drawGpsFeedPill in the slots above
+     * these buttons), zoom in/out, re-centre, compass — always
+     * visible at the left edge of the visible
      * area like Google Maps. Surface-drawn because the host's map
      * action strip fades when the template is not refreshed and
      * sits on the right; NavScreen hit-tests the same rects.
@@ -1937,7 +1923,8 @@ class CarMapRenderer {
     private fun drawControlRail(
         canvas: Canvas,
         area: CarVisibleArea,
-        isNorthUp: Boolean
+        isNorthUp: Boolean,
+        recenterActive: Boolean = false
     ) {
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xE61E1F20.toInt()
@@ -1950,11 +1937,12 @@ class CarMapRenderer {
         }
         val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = 22f
+            textSize = 22f // scaled per-rect below
             typeface = Typeface.DEFAULT_BOLD
             textAlign = Paint.Align.CENTER
         }
         for (rect in CarControlRail.rects(area)) {
+            glyphPaint.textSize = (rect.bottom - rect.top) * 0.46f
             val box = RectF(rect.left, rect.top, rect.right, rect.bottom)
             canvas.drawRoundRect(
                 RectF(box.left, box.top + 2f, box.right, box.bottom + 2f),
@@ -1968,8 +1956,13 @@ class CarMapRenderer {
                 CarRailButton.RECENTER -> "◎"
                 CarRailButton.COMPASS -> if (isNorthUp) "N" else "↑"
             }
-            // Compass needle tint: north-up is the latched state.
-            glyphPaint.color = if (rect.button == CarRailButton.COMPASS && isNorthUp) {
+            // Latched-state tint: north-up compass, and re-centre
+            // while the view is off the default zoom/orientation
+            // (the affordance the old bottom-centre pill carried).
+            glyphPaint.color = if (
+                (rect.button == CarRailButton.COMPASS && isNorthUp) ||
+                (rect.button == CarRailButton.RECENTER && recenterActive)
+            ) {
                 0xFF8AB4F8.toInt()
             } else {
                 Color.WHITE
@@ -1994,7 +1987,8 @@ class CarMapRenderer {
         dest: NavDestination,
         route: RouteOption?,
         gps: GpsPosition?,
-        speedMs: Double
+        speedMs: Double,
+        compact: Boolean = false
     ) {
         val pkt = NavStateManager.latestPacket
         // Same inputs NavScreen's estimate uses, so "estimate is
@@ -2021,8 +2015,11 @@ class CarMapRenderer {
             ?: guidance.totalDistanceM?.let { it * Units.METERS_TO_MILES }
         val etaSeconds = guidance.totalEtaSeconds
         // A real distance AND ETA back the host's own ETA card;
-        // drawing ours too would duplicate it.
-        if (totalMiles != null && etaSeconds != null) return
+        // drawing ours too would duplicate it — except in compact
+        // mode, where the host ETA card is omitted and this
+        // smaller pill IS the ETA (Param, 2026-12-12).
+        if (!CarCompactMode.surfaceEtaAlwaysDrawn(compact) &&
+            totalMiles != null && etaSeconds != null) return
 
         val nowMs = System.currentTimeMillis()
         val parts = mutableListOf<String>()
@@ -2042,13 +2039,14 @@ class CarMapRenderer {
 
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = 16f
+            textSize = if (compact) 13f else 16f
             typeface = Typeface.DEFAULT_BOLD
         }
-        val pillH = 40f
-        val maxW = (area.centerX - area.left - CarControlRail.RESERVED - 70f).coerceAtLeast(120f) // stop left of recenter pill
+        val pillH = if (compact) 30f else 40f
+        val reserved = if (compact) 10f else CarControlRail.RESERVED
+        val maxW = (area.right - area.left - reserved - 24f).coerceAtLeast(120f)
         val pillW = min(textPaint.measureText(text) + 32f, maxW)
-        val left = area.left + CarControlRail.RESERVED
+        val left = area.left + reserved
         val bottom = area.bottom - 16f
         val rect = RectF(left, bottom - pillH, left + pillW, bottom)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

@@ -23,9 +23,30 @@ import java.util.TimeZone
  *
  * Endpoint shapes follow ~/workspace/sg_galaxy/TYPED_API_MAP.md exactly.
  */
-class SgGalaxyClient(baseUrl: String) {
+class SgGalaxyClient(
+    baseUrl: String,
+    /**
+     * I-03: the channel this client must use. [Channel.AUTO_HEARTBEAT]
+     * keeps the heartbeat-identified rule for ordinary requests;
+     * rescue/failover sends pass an explicit channel so a Bluetooth
+     * rescue really rides BLE and an HTTP rescue really rides HTTP —
+     * the base URL alone never decides the channel.
+     */
+    val channel: Channel = Channel.AUTO_HEARTBEAT
+) {
+
+    enum class Channel { AUTO_HEARTBEAT, HTTP, BLE }
 
     val baseUrl: String = baseUrl.removeSuffix("/")
+
+    /** True when this client's requests must ride the BLE bridge. */
+    private fun useBleChannel(): Boolean = when (channel) {
+        Channel.BLE -> true
+        Channel.HTTP -> false
+        Channel.AUTO_HEARTBEAT -> HeartbeatTransport.useBle(
+            NavStateManager.activeTransport, NavStateManager.connectionMode
+        )
+    }
 
     /** True when this client talks to Galaxy Cloud (session cookie required). */
     private val isCloudBase: Boolean = baseUrl.contains(CLOUD_HOST)
@@ -782,13 +803,16 @@ class SgGalaxyClient(baseUrl: String) {
         body: JSONObject,
         timeoutOverrideMs: Int? = null
     ): Pair<Int, JSONObject?> {
-        // Channel follows the heartbeat-identified transport only
-        // (HeartbeatTransport): BLE when the heartbeat identified
-        // Bluetooth, this client's HTTP base otherwise.
+        // I-03: channel is explicit on this client (rescue sends)
+        // or heartbeat-identified (ordinary sends) — never inferred
+        // from the base URL.
         val ble = BleBridgeClient.getConnectedClient()
-        if (ble != null && !isCloudBase &&
-            HeartbeatTransport.useBle(NavStateManager.activeTransport, NavStateManager.connectionMode)
-        ) {
+        if (channel == Channel.BLE && ble == null) {
+            // Provably never sent: the rescue layer may retry it on
+            // another channel (PostRetryPolicy).
+            return Pair(PostRetryPolicy.CODE_NEVER_SENT, null)
+        }
+        if (ble != null && !isCloudBase && useBleChannel()) {
             try {
                 val resp = ble.request(
                     method = "POST",
@@ -811,38 +835,35 @@ class SgGalaxyClient(baseUrl: String) {
                 }
                 return Pair(resp.status, json)
             } catch (e: Exception) {
-                // A BLE timeout does not prove the POST never ran:
-                // the bridge may have executed it and only the
-                // response was lost (bug fix, 2026-11-09). Every
-                // postJson caller is state-changing (nav actions,
-                // settings confirm, hotspot, models, updates,
-                // recordings), so re-sending over HTTP could execute
-                // the action twice. If the comma still answers, the
-                // outcome is ambiguous — report it instead of
-                // re-sending. Only a comma that no longer answers at
-                // all provably never executed the POST.
-                if (bestEffortExecConfirmed(baseUrl)) {
-                    Log.w(TAG, "POST $path via BLE failed: ${e.message}; comma still reachable, NOT re-sending over HTTP")
-                    ConnectionJournal.record(
-                        ConnectionJournal.CAT_HTTP,
-                        "POST $path via BLE -> outcome unknown " +
-                            "(comma still reachable; not re-sent)"
-                    )
-                    return Pair(CODE_AMBIGUOUS, null)
-                }
-                Log.w(TAG, "POST $path via BLE failed: ${e.message}, falling back to network")
+                // I-04: a BLE failure after the request was handed
+                // to the bridge is ambiguous — it may have executed
+                // and only the response was lost. Every postJson
+                // caller is state-changing, so it is NEVER re-sent
+                // over HTTP (the old reachable-probe could not prove
+                // non-execution either: the comma may have executed
+                // and then gone quiet).
+                Log.w(TAG, "POST $path via BLE failed: ${e.message}; outcome unknown, NOT re-sending")
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_HTTP,
+                    "POST $path via BLE -> outcome unknown (not re-sent)"
+                )
+                return Pair(CODE_AMBIGUOUS, null)
             }
         }
         var result = withReloginRetry { doHttpPost(path, body, timeoutOverrideMs) }
         if (result.first in 200..299) {
             lastServedTransport = HeartbeatTransport.httpTransport(isCloudBase)
-        } else if (result.first != -1 && !isCloudBase && NavStateManager.connectionMode == CommaClient.MODE_AUTO) {
-            // result -1 = the HTTP POST never completed, so the
-            // comma's execution state is unknown — retrying the same
-            // state-changing POST over BLE could execute it twice
-            // (bug fix, 2026-11-09, same class as the BLE-first
-            // gate above). A completed HTTP error (4xx/5xx) is a
-            // definitive answer and may still fall back.
+        } else if (channel == Channel.AUTO_HEARTBEAT &&
+            PostRetryPolicy.answeredProvesNotExecuted(result.first) &&
+            !isCloudBase && NavStateManager.connectionMode == CommaClient.MODE_AUTO
+        ) {
+            // I-04: only an answered status that proves
+            // non-execution (401/403/404/405) may fall back to BLE.
+            // -1 now means provably never sent (the rescue layer
+            // owns that retry), CODE_AMBIGUOUS means it may have
+            // executed, and 5xx can follow execution — none of
+            // those are ever re-sent here. An explicit-channel
+            // client never switches channel at all (I-03).
             val fallbackBle = BleBridgeClient.getConnectedClient()
             if (fallbackBle != null) {
                 try {
@@ -894,6 +915,7 @@ class SgGalaxyClient(baseUrl: String) {
         } else if (!isCloudBase) {
             GalaxyCloudSession.ensurePaired(baseUrl)
         }
+        var requestSent = false
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL("$baseUrl$path").openConnection() as HttpURLConnection).apply {
@@ -908,7 +930,12 @@ class SgGalaxyClient(baseUrl: String) {
                 setRequestProperty("Referer", "$baseUrl/")
                 applySessionCookie(this)
             }
-            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            // I-04: once the output stream is open the request may
+            // reach the comma; a failure after that (read timeout
+            // included) is ambiguous, never "never arrived".
+            val out = conn.outputStream
+            requestSent = true
+            out.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.let { BoundedIo.readText(it) }
@@ -916,7 +943,10 @@ class SgGalaxyClient(baseUrl: String) {
             code to json
         } catch (e: Exception) {
             Log.w(TAG, "POST $path error: ${e.message}")
-            -1 to null
+            PostRetryPolicy.codeForFailure(
+                if (requestSent) PostRetryPolicy.Phase.AFTER_SEND
+                else PostRetryPolicy.Phase.BEFORE_SEND
+            ) to null
         } finally {
             conn?.disconnect()
         }
@@ -940,6 +970,7 @@ class SgGalaxyClient(baseUrl: String) {
         } else if (!isCloudBase) {
             GalaxyCloudSession.ensurePaired(baseUrl)
         }
+        var requestSent = false
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL("$baseUrl$path").openConnection() as HttpURLConnection).apply {
@@ -954,7 +985,9 @@ class SgGalaxyClient(baseUrl: String) {
                 setRequestProperty("Referer", "$baseUrl/")
                 applySessionCookie(this)
             }
-            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val out = conn.outputStream
+            requestSent = true
+            out.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val bytes = stream?.let { BoundedIo.readBytes(it) }
@@ -964,7 +997,10 @@ class SgGalaxyClient(baseUrl: String) {
             ConnectionJournal.recordError(
                 ConnectionJournal.CAT_HTTP, "POST $path (bytes)", e
             )
-            -1 to null
+            PostRetryPolicy.codeForFailure(
+                if (requestSent) PostRetryPolicy.Phase.AFTER_SEND
+                else PostRetryPolicy.Phase.BEFORE_SEND
+            ) to null
         } finally {
             conn?.disconnect()
         }
@@ -1080,9 +1116,8 @@ class SgGalaxyClient(baseUrl: String) {
         // (HeartbeatTransport): BLE when the heartbeat identified
         // Bluetooth, this client's HTTP base otherwise.
         val ble = BleBridgeClient.getConnectedClient()
-        if (ble != null && !isCloudBase &&
-            HeartbeatTransport.useBle(NavStateManager.activeTransport, NavStateManager.connectionMode)
-        ) {
+        if (channel == Channel.BLE && ble == null) return Pair(-1, null)
+        if (ble != null && !isCloudBase && useBleChannel()) {
             try {
                 val resp = ble.request(
                     method = "GET",
@@ -1130,7 +1165,9 @@ class SgGalaxyClient(baseUrl: String) {
             code to body
         } catch (e: Exception) {
             Log.w(TAG, "GET $path error: ${e.message}")
-            if (!isCloudBase && NavStateManager.connectionMode == CommaClient.MODE_AUTO) {
+            if (channel == Channel.AUTO_HEARTBEAT &&
+                !isCloudBase && NavStateManager.connectionMode == CommaClient.MODE_AUTO
+            ) {
                 val fallbackBle = BleBridgeClient.getConnectedClient()
                 if (fallbackBle != null) {
                     try {

@@ -1162,6 +1162,7 @@ class SettingsDialogs(private val activity: Activity) {
             "live_charts" -> LiveChartsDialog.show(activity, client)
             "backup" -> SettingsBackupDialog.show(activity, client)
             "speed_limit_maps" -> OfflineMapsDialog.show(activity, client)
+            "recommended_settings" -> RecommendedSettingsDialog.show(activity, client)
         }
     }
 
@@ -1498,6 +1499,21 @@ class SettingsDialogs(private val activity: Activity) {
             ) {
                 host.dismiss()
                 showPersonalityProfileDialog(client)
+            }
+        )
+        driveCard.addView(createDivider(pal))
+
+        driveCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.TUNE,
+                title = "Recommended comma settings",
+                subtitle = "Force Stop · SLC offsets · model stop time — parked only",
+                iconTint = pal.accentAmber,
+                iconTileBg = pal.accentAmberTonalBg,
+                pal = pal
+            ) {
+                host.dismiss()
+                RecommendedSettingsDialog.show(activity, client)
             }
         )
         driveCard.addView(createDivider(pal))

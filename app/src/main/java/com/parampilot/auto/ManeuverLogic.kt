@@ -6,7 +6,44 @@ package com.parampilot.auto
  * make the same decision about what to show (Param, 2026-11-03: "use
  * same logic in both displays").
  */
+enum class ManeuverKind {
+    /** Continue / straight / depart: no turn of its own. */
+    PASS_THROUGH,
+    /** A real maneuver: turn, ramp, merge, fork, roundabout, exit. */
+    TURN,
+    /** Arrival at the destination. */
+    ARRIVE,
+    /** Anything unrecognized — shown exactly as the comma issued it. */
+    OTHER
+}
+
 object ManeuverLogic {
+
+    private val TURN_TYPES = setOf(
+        "turn", "ramp", "on ramp", "off ramp", "fork",
+        "roundabout", "rotary", "merge", "exit", "end of road"
+    )
+    private val PASS_THROUGH_TYPES = setOf("continue", "straight", "depart")
+
+    /**
+     * Classifies one maneuver from its type + modifier words.
+     * Deferred-refactor extraction (2026-12-12 batch): the string
+     * checks that lived inline in [isPassThrough] are now the
+     * [ManeuverKind] enum + this classifier; [isPassThrough] keeps
+     * its exact previous semantics on top of it.
+     */
+    fun classify(type: String, modifier: String): ManeuverKind {
+        val t = type.lowercase().trim()
+        val m = modifier.lowercase().trim()
+        if (t == "arrive" || m == "arrive") return ManeuverKind.ARRIVE
+        if (m.contains("left") || m.contains("right")) return ManeuverKind.TURN
+        if (m.contains("uturn") || m.contains("u-turn")) return ManeuverKind.TURN
+        if (t in TURN_TYPES) return ManeuverKind.TURN
+        if (t in PASS_THROUGH_TYPES || m == "straight") {
+            return ManeuverKind.PASS_THROUGH
+        }
+        return ManeuverKind.OTHER
+    }
 
     /**
      * True when a maneuver is a pass-through step: it merely continues
@@ -21,13 +58,20 @@ object ManeuverLogic {
      * a real maneuver type is NOT pass-through and is shown exactly as
      * the comma issued it.
      */
-    fun isPassThrough(type: String, modifier: String): Boolean {
-        val t = type.lowercase().trim()
-        val m = modifier.lowercase().trim()
-        if (t == "arrive" || m == "arrive") return false
-        if (m.contains("left") || m.contains("right")) return false
-        if (m.contains("uturn") || m.contains("u-turn")) return false
-        if (t in setOf("turn", "ramp", "on ramp", "off ramp", "fork", "roundabout", "rotary", "merge", "exit", "end of road")) return false
-        return t in setOf("continue", "straight", "depart") || m == "straight"
-    }
+    fun isPassThrough(type: String, modifier: String): Boolean =
+        classify(type, modifier) == ManeuverKind.PASS_THROUGH
+
+    /** Lane guidance is speed-based (Param, 2026-12-12): about
+     *  2 miles before the maneuver at highway speed, as near as
+     *  practical (0.5 mi) on local roads — shared phone + car. */
+    const val LANE_GUIDANCE_MAX_M = 2.0 * Units.METERS_PER_MILE
+    const val LANE_GUIDANCE_MIN_M = 0.5 * Units.METERS_PER_MILE
+    const val LANE_GUIDANCE_LEAD_SEC = 112.0
+
+    fun laneGuidanceThresholdM(speedMs: Double): Double =
+        (speedMs.coerceAtLeast(0.0) * LANE_GUIDANCE_LEAD_SEC)
+            .coerceIn(LANE_GUIDANCE_MIN_M, LANE_GUIDANCE_MAX_M)
+
+    fun shouldShowLaneGuidance(maneuverDistanceM: Double, speedMs: Double = 0.0): Boolean =
+        maneuverDistanceM > 0.0 && maneuverDistanceM <= laneGuidanceThresholdM(speedMs)
 }

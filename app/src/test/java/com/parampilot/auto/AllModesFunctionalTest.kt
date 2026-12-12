@@ -202,13 +202,13 @@ class AllModesFunctionalTest {
 
     @Test
     fun testTransportTypeStateTransitions() {
-        NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
+        NavStateManager.setActiveTransport(NavStateManager.TransportType.IP, TransportArbiter.Source.MANUAL)
         assertEquals(NavStateManager.TransportType.IP, NavStateManager.activeTransport)
 
-        NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
+        NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH, TransportArbiter.Source.MANUAL)
         assertEquals(NavStateManager.TransportType.BLUETOOTH, NavStateManager.activeTransport)
 
-        NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
+        NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD, TransportArbiter.Source.MANUAL)
         assertEquals(NavStateManager.TransportType.CLOUD, NavStateManager.activeTransport)
     }
 
@@ -218,18 +218,18 @@ class AllModesFunctionalTest {
         NavStateManager.connectionMode = "auto"
         assertEquals("auto", NavStateManager.connectionMode)
 
-        NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
+        NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH, TransportArbiter.Source.MANUAL)
         assertEquals(NavStateManager.TransportType.BLUETOOTH, NavStateManager.activeTransport)
 
-        NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
+        NavStateManager.setActiveTransport(NavStateManager.TransportType.IP, TransportArbiter.Source.MANUAL)
         assertEquals(NavStateManager.TransportType.IP, NavStateManager.activeTransport)
 
-        NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
+        NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD, TransportArbiter.Source.MANUAL)
         assertEquals(NavStateManager.TransportType.CLOUD, NavStateManager.activeTransport)
 
         // 2. BLUETOOTH mode: locked to bluetooth, not local, not cloud
         NavStateManager.connectionMode = "bluetooth"
-        NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH)
+        NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH, TransportArbiter.Source.MANUAL)
         assertEquals("bluetooth", NavStateManager.connectionMode)
         assertEquals(NavStateManager.TransportType.BLUETOOTH, NavStateManager.activeTransport)
         assertNotEquals(NavStateManager.TransportType.IP, NavStateManager.activeTransport)
@@ -237,7 +237,7 @@ class AllModesFunctionalTest {
 
         // 3. LOCAL mode: locked to local IP, not bluetooth, not cloud
         NavStateManager.connectionMode = "local"
-        NavStateManager.setActiveTransport(NavStateManager.TransportType.IP)
+        NavStateManager.setActiveTransport(NavStateManager.TransportType.IP, TransportArbiter.Source.MANUAL)
         assertEquals("local", NavStateManager.connectionMode)
         assertEquals(NavStateManager.TransportType.IP, NavStateManager.activeTransport)
         assertNotEquals(NavStateManager.TransportType.BLUETOOTH, NavStateManager.activeTransport)
@@ -245,7 +245,7 @@ class AllModesFunctionalTest {
 
         // 4. CLOUD mode: locked to cloud, not bluetooth, not local
         NavStateManager.connectionMode = "cloud"
-        NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD)
+        NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD, TransportArbiter.Source.MANUAL)
         assertEquals("cloud", NavStateManager.connectionMode)
         assertEquals(NavStateManager.TransportType.CLOUD, NavStateManager.activeTransport)
         assertNotEquals(NavStateManager.TransportType.BLUETOOTH, NavStateManager.activeTransport)

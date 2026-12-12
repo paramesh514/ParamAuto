@@ -131,13 +131,10 @@ object GuidanceMath {
         // Step distance — directly to the upcoming maneuver turn.
         var stepM: Double? = null
         var stepMiles: Double? = null
-        when {
-            i.effNavValid && i.effNavDistanceM > 0 -> stepM = i.effNavDistanceM
-            i.routeDistanceMiles != null && i.routeDistanceMiles > 0 -> stepMiles = i.routeDistanceMiles
-            i.destDistanceM != null && i.destDistanceM > 0 -> stepMiles = i.destDistanceM / METERS_PER_MILE
-            i.destHasCoordinates && i.gpsLat != null && i.gpsLng != null ->
-                stepMiles = haversineM(i.gpsLat, i.gpsLng, i.destLat, i.destLng) / METERS_PER_MILE
-        }
+        // Step = distance to NEXT maneuver only (2026-12-12 flicker:
+        // route/destination totals here alternated with the real
+        // step distance). Totals are computed separately below.
+        if (i.effNavValid && i.effNavDistanceM > 0) stepM = i.effNavDistanceM
 
         // Distance the speed-based ETA runs on: the raw maneuver's
         // when it carries one, else the effective maneuver's. A
@@ -183,6 +180,13 @@ object GuidanceMath {
         } else if (i.progressRemainingM != null && i.progressRemainingM > 0.0) {
             totalM = i.progressRemainingM
             totalMiles = null
+        } else if (i.routeDistanceMiles != null && i.routeDistanceMiles > 0) {
+            totalM = null; totalMiles = i.routeDistanceMiles
+        } else if (i.destDistanceM != null && i.destDistanceM > 0) {
+            totalM = null; totalMiles = i.destDistanceM / METERS_PER_MILE
+        } else if (i.destHasCoordinates && i.gpsLat != null && i.gpsLng != null) {
+            totalM = null
+            totalMiles = haversineM(i.gpsLat, i.gpsLng, i.destLat, i.destLng) / METERS_PER_MILE
         } else {
             totalM = stepM
             totalMiles = stepMiles

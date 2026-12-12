@@ -795,18 +795,27 @@ class NavigationManager {
         val trimmed = query.trim()
         if (trimmed.length < 2) return emptyList()
 
-        val cacheKey = trimmed.lowercase()
-        commaSearchCache[cacheKey]?.let { cached ->
-            Log.d(TAG, "searchPlacesCommaSg cache hit (memory) for '$trimmed': ${cached.size} items")
-            return cached.map { SearchCache.applyResolved(it) }
+        // I-08: identity = query + this comma + proximity bucket,
+        // with a short TTL (suggestion ids are session-bound).
+        val gps = NavStateManager.currentGps
+        val scope = SearchCache.commaScopeForContext(NavStateManager.appContext)
+        val cacheKey = SearchCache.cacheKey(trimmed, scope, gps?.latitude, gps?.longitude)
+        commaSearchCache[cacheKey]?.let { (cachedAtMs, cached) ->
+            if (System.currentTimeMillis() - cachedAtMs <= COMMA_SEARCH_CACHE_TTL_MS) {
+                Log.d(TAG, "searchPlacesCommaSg cache hit (memory) for '$trimmed': ${cached.size} items")
+                return cached.map { SearchCache.applyResolved(it) }
+            }
+            commaSearchCache.remove(cacheKey)
         }
 
         NavStateManager.appContext?.let { ctx ->
-            val diskCached = SearchCache.lookup(ctx, trimmed)
+            val diskCached = SearchCache.lookup(
+                ctx, trimmed, gps?.latitude, gps?.longitude, scope
+            )
             if (diskCached != null && diskCached.isNotEmpty()) {
                 Log.d(TAG, "searchPlacesCommaSg cache hit (disk) for '$trimmed': ${diskCached.size} items")
                 val resolvedList = diskCached.map { SearchCache.applyResolved(it) }
-                commaSearchCache[cacheKey] = resolvedList
+                commaSearchCache[cacheKey] = System.currentTimeMillis() to resolvedList
                 return resolvedList
             }
         }
@@ -843,9 +852,16 @@ class NavigationManager {
                 lastCommaSearchError = null
                 val results = parseCommaSearchResults(resp, trimmed, searchId)
                 if (results.isNotEmpty()) {
-                    commaSearchCache[cacheKey] = results
+                    if (commaSearchCache.size >= 50) {
+                        commaSearchCache.entries.minByOrNull { it.value.first }
+                            ?.let { commaSearchCache.remove(it.key) }
+                    }
+                    commaSearchCache[cacheKey] = System.currentTimeMillis() to results
                     NavStateManager.appContext?.let { ctx ->
-                        SearchCache.put(ctx, trimmed, results)
+                        SearchCache.put(
+                            ctx, trimmed, results, "comma",
+                            gps?.latitude, gps?.longitude, scope
+                        )
                         results.filter { it.hasCoordinates }.forEach {
                             SearchCache.putResolved(ctx, it)
                         }
@@ -1158,27 +1174,28 @@ class NavigationManager {
                     lastSentTimeMs = System.currentTimeMillis()
                     Log.i(TAG, "Destination sent successfully over Bluetooth BLE: ${dest.name}")
                     return true
+                } else if (!PostRetryPolicy.answeredProvesNotExecuted(resp.status)) {
+                    // I-04: an answered 5xx can follow execution;
+                    // only auth/endpoint rejections may fall back.
+                    lastSendError = "comma answered HTTP ${resp.status} over Bluetooth"
+                    lastSendCode = resp.status
+                    Log.w(TAG, "Bluetooth BLE destination returned HTTP ${resp.status}; not re-sending")
+                    return false
                 } else {
-                    Log.w(TAG, "Bluetooth BLE destination returned HTTP ${resp.status}")
+                    Log.w(TAG, "Bluetooth BLE destination returned HTTP ${resp.status}; falling back")
                 }
             } catch (e: Exception) {
-                // The frame may have reached the comma before the
-                // wait timed out (bug fix, 2026-11-09): do not
-                // re-send the same destination POST over HTTP when
-                // the comma still answers — its execution state is
-                // unknowable from here, and a blind second send
-                // restarts the route. Only a comma that no longer
-                // answers at all provably never executed it.
-                if (SgGalaxyClient.bestEffortExecConfirmed(target)) {
-                    lastSendError = "Bluetooth send outcome unknown — not re-sent"
-                    Log.w(TAG, "Bluetooth BLE send destination failed: ${e.message}; comma still reachable, NOT falling back to network")
-                    return false
-                }
-                Log.w(TAG, "Bluetooth BLE send destination failed: ${e.message}, falling back to network")
+                // I-04: ambiguous — the frame may have executed.
+                // Never re-send over HTTP.
+                lastSendError = "Bluetooth send outcome unknown — not re-sent"
+                lastSendCode = SgGalaxyClient.CODE_AMBIGUOUS
+                Log.w(TAG, "Bluetooth BLE send destination failed: ${e.message}; NOT falling back to network")
+                return false
             }
         }
 
         var conn: HttpURLConnection? = null
+        var requestSent = false
         return try {
             val isCloud = target.contains("galaxy.firestar.link") || target.startsWith("http")
             val url = if (isCloud) {
@@ -1217,7 +1234,9 @@ class NavigationManager {
                 put("routeId", dest.routeId)
             }
 
-            conn.outputStream.use { os ->
+            val out = conn.outputStream
+            requestSent = true
+            out.use { os ->
                 os.write(payload.toString().toByteArray(Charsets.UTF_8))
             }
 
@@ -1238,7 +1257,11 @@ class NavigationManager {
             ok
         } catch (e: Exception) {
             lastSendError = e.message ?: e.javaClass.simpleName
-            lastSendCode = -1
+            // I-04: -1 only when provably never sent.
+            lastSendCode = PostRetryPolicy.codeForFailure(
+                if (requestSent) PostRetryPolicy.Phase.AFTER_SEND
+                else PostRetryPolicy.Phase.BEFORE_SEND
+            )
             Log.e(TAG, "Error sending destination to $target: ${e.message}")
             false
         } finally {
@@ -1417,9 +1440,23 @@ class NavigationManager {
             return false
         }
 
-        // Fire POST and forget: accept HTTP 200 without polling /api/navigation/status
-        // to check whether the destination was confirmed on the comma.
+        // I-05: HTTP 200 is not device confirmation. The response
+        // snapshot (or one follow-up status fetch) must contain
+        // this destination before confirmed state / trip tracking
+        // is set; otherwise the send is reported unconfirmed and
+        // the normal queue/poll paths decide what happens next.
         if (resp != null) applySgSnapshot(resp)
+        if (!snapshotConfirmsDestination(SgGalaxyClient(baseUrl), resp, dest)) {
+            lastSendError =
+                "comma answered but did not confirm '${dest.name}' — not treating it as accepted"
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "comma answered HTTP 200 without '${dest.name}' in its " +
+                    "snapshot — destination NOT device-confirmed"
+            )
+            Log.w(TAG, "SG destination '${dest.name}' unconfirmed in snapshot")
+            return false
+        }
         lastConfirmedDest = dest
         lastConfirmedTarget = baseUrl
         lastConfirmedAtMs = System.currentTimeMillis()
@@ -1779,10 +1816,21 @@ class NavigationManager {
             return false
         }
 
-        // Fire POST and forget: accept HTTP 200 without polling /api/navigation/status
-        // to check whether the place was confirmed on the comma.
-        lastCommaSearchError = null
+        // I-05: same confirmation rule as sendToCommaSg — the
+        // snapshot must show a live destination for this place.
         if (resp != null) applySgSnapshot(resp)
+        if (!snapshotConfirmsDestination(SgGalaxyClient(baseUrl), resp, dest)) {
+            lastSendError =
+                "comma answered but did not confirm '${dest.name}' — not treating it as accepted"
+            lastCommaSearchError = lastSendError
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "comma answered HTTP 200 without a destination for " +
+                    "'${dest.name}' — selection NOT device-confirmed"
+            )
+            return false
+        }
+        lastCommaSearchError = null
         val destObj = resp?.optJSONObject("destination")
         val cLat = destObj?.optDouble("latitude", destObj.optDouble("lat", Double.NaN)) ?: Double.NaN
         val cLng = destObj?.optDouble("longitude", destObj.optDouble("lng", Double.NaN)) ?: Double.NaN
@@ -1805,10 +1853,11 @@ class NavigationManager {
                 }
             }
         } else {
-            lastConfirmedDest = dest
-            lastConfirmedTarget = baseUrl
-            lastConfirmedAtMs = System.currentTimeMillis()
-            NavStateManager.markTripStarted(dest)
+            // Unreachable after the I-05 confirmation gate (a
+            // confirming snapshot carries coordinates); never mark
+            // a coordinate-less suggestion confirmed.
+            lastSendError = "comma confirmed no coordinates for '${dest.name}'"
+            return false
         }
         // Addendum 155: a successful send refreshes the pending grace.
         NavStateManager.refreshDestinationPending(dest)
@@ -1914,17 +1963,56 @@ class NavigationManager {
         buildBody: (String) -> JSONObject
     ): Pair<Int, JSONObject?> {
         var result = postNavActionAttempt(client, revision, buildBody)
-        if (result.first == -1) {
-            val rescueBase = sendRescueProvider?.invoke(client.baseUrl)
-            if (rescueBase != null && rescueBase != client.baseUrl) {
-                val rescued = postNavActionAttempt(SgGalaxyClient(rescueBase), revision, buildBody)
-                if (rescued.first != -1) {
-                    Log.i(TAG, "Nav action rescued via $rescueBase (first send never arrived)")
+        // I-04: rescue ONLY a provably-never-sent result. An
+        // ambiguous outcome (CODE_AMBIGUOUS: read timeout after the
+        // POST may have executed) is never re-sent — that was the
+        // double-execution path.
+        if (PostRetryPolicy.mayResend(result.first)) {
+            // I-03: the rescue target carries its channel; the
+            // rescued attempt is pinned to it.
+            val target = sendRescueProvider?.invoke(client.baseUrl, client.channel)
+            if (target != null) {
+                val rescued = postNavActionAttempt(
+                    SgGalaxyClient(target.baseUrl, target.channel), revision, buildBody
+                )
+                if (!PostRetryPolicy.mayResend(rescued.first)) {
+                    Log.i(
+                        TAG,
+                        "Nav action rescued via ${target.path}/${target.channel} " +
+                            "(first send never arrived)"
+                    )
                     result = rescued
                 }
             }
         }
         return result
+    }
+
+    /**
+     * I-05: true only when a snapshot (the action response, or one
+     * follow-up status fetch) actually contains [sent]. HTTP 200
+     * alone never confirms a destination.
+     */
+    private fun snapshotConfirmsDestination(
+        client: SgGalaxyClient,
+        resp: JSONObject?,
+        sent: NavDestination
+    ): Boolean {
+        fun confirms(json: JSONObject?): Boolean {
+            if (json == null) return false
+            val parsed = SgSnapshot.parse(json)
+            return DestinationConfirmation.confirms(
+                parsed.destination, parsed.navEnded, sent
+            )
+        }
+        if (confirms(resp)) return true
+        val fresh = try {
+            client.fetchNavStatus(NavStateManager.sgRouteKey)?.json
+        } catch (_: Exception) {
+            null
+        }
+        if (fresh != null) applySgSnapshot(fresh)
+        return confirms(fresh)
     }
 
 
@@ -2520,7 +2608,10 @@ class NavigationManager {
          * only answers "where else is healthy".
          */
         @Volatile
-        var sendRescueProvider: ((failedBase: String) -> String?)? = null
+        var sendRescueProvider: ((
+            failedBase: String,
+            failedChannel: SgGalaxyClient.Channel
+        ) -> RescueTarget?)? = null
 
         /** Records a send-path failure that happened before any send was attempted (e.g. an unresolvable selection), so the UI can surface the real reason. */
         fun noteSendError(message: String) {
@@ -2583,8 +2674,12 @@ class NavigationManager {
         @Volatile
         var commaSearchQuery: String? = null
 
-        /** In-memory cache for comma search results so repeat queries never hit comma again. */
-        private val commaSearchCache = ConcurrentHashMap<String, List<NavDestination>>()
+        /** In-memory comma search cache (I-08): full-identity key,
+         *  timestamped, short TTL, capped on insert. */
+        private val commaSearchCache =
+            ConcurrentHashMap<String, Pair<Long, List<NavDestination>>>()
+
+        private const val COMMA_SEARCH_CACHE_TTL_MS = 10 * 60 * 1000L
 
         /** Starts a fresh comma search session (rotates the searchId). */
         fun beginCommaSearchSession() {

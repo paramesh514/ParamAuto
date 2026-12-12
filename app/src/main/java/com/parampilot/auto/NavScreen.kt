@@ -100,19 +100,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     }
 
     // Pre-cached CarIcon instances to prevent allocation and binding dropouts under IPC load
-    private val zoomInIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_zoom_in)).build() }
-    private val zoomOutIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_zoom_out)).build() }
-    private val compassIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_compass_needle)).build() }
-    private val recenterIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_recenter)).build() }
     private val searchIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_search)).build() }
     private val homeIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_home)).build() }
     private val workIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_work)).build() }
     private val bookmarkIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_bookmark)).build() }
     private val endIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_close)).build() }
-
-    private fun isRecenterActive(): Boolean {
-        return kotlin.math.abs(currentZoom - DEFAULT_ZOOM) > 0.1 || isNorthUp
-    }
 
     private fun recenter() {
         currentZoom = DEFAULT_ZOOM
@@ -614,6 +606,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 stableArea.left, stableArea.top, stableArea.right, stableArea.bottom
             )
             drawMapOnSurface()
+            // Compact state can flip on the stable-area fallback;
+            // rebuild the template so host controls/ETA follow.
+            invalidate()
         } catch (e: Exception) {
             Log.w("NavScreen", "Stable area change failed: ${e.javaClass.simpleName}: ${e.message}")
         }
@@ -631,9 +626,14 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val container = surfaceContainer
         val w = (container?.width ?: 800).toFloat()
         val h = (container?.height ?: 480).toFloat()
-        // I-50: fixed left control rail (surface-drawn by
-        // CarMapRenderer); hit-test the same rects it draws.
-        val railHit = CarControlRail.rects(mapRenderer.layoutArea(w, h))
+        // I-50/20c: fixed left control rail (surface-drawn by
+        // CarMapRenderer); hit-test the same rects it draws. The
+        // status/GPS pill slots above the buttons are not controls,
+        // but a tap on one must not fall through to the map behind.
+        val railArea = mapRenderer.layoutArea(w, h)
+        val compact = mapRenderer.isCompact(w, h)
+        if (!compact && CarControlRail.pillRects(railArea).any { it.contains(x, y) }) return
+        val railHit = if (compact) null else CarControlRail.rects(railArea)
             .firstOrNull { it.contains(x, y) }
         if (railHit != null) {
             when (railHit.button) {
@@ -673,10 +673,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // I-56: tap an alternate route line to make it active.
         val gps = NavStateManager.currentGps
         val routes = NavStateManager.commaRoutesForActiveTrip()
-        val recenterHit = isRecenterActive() &&
-            mapRenderer.getRecenterRect(w, h, NavStateManager.activeDestination != null)
-                .contains(x, y)
-        if (gps != null && routes.size > 1 && !recenterHit) {
+        if (gps != null && routes.size > 1) {
             // Renderer projects on an 800x480 virtual viewport at
             // integer zoom around the visible-area vehicle anchor —
             // mirror that here (agy review).
@@ -706,13 +703,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 return
             }
         }
-        if (isRecenterActive()) {
-            val isNavRunning = NavStateManager.activeDestination != null
-            val hitRect = mapRenderer.getRecenterRect(w, h, isNavRunning)
-            if (hitRect.contains(x, y) || (x in (w * 0.35f)..(w * 0.65f) && y > (h - 130f))) {
-                recenter()
-            }
-        }
+        // No bottom-centre re-centre tap zone any more (20c): the
+        // left rail's re-centre button, hit-tested above, is the
+        // only re-centre control, and taps elsewhere on the map
+        // must not silently reset zoom/orientation.
     }
 
     override fun onScale(focusX: Float, focusY: Float, scaleFactor: Float) {
@@ -1389,11 +1383,12 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                         .build()
                 )
                 .build()
+            // PAN only, like the main template (20c): zoom /
+            // re-centre / compass live on the surface's left rail,
+            // never in the host's right-side map action strip —
+            // not even in this error fallback.
             val fallbackMapStrip = ActionStrip.Builder()
-                .addAction(Action.Builder().setIcon(zoomInIcon).setOnClickListener { currentZoom = (currentZoom + 1.0).coerceAtMost(18.0); drawMapOnSurface() }.build())
-                .addAction(Action.Builder().setIcon(zoomOutIcon).setOnClickListener { currentZoom = (currentZoom - 1.0).coerceAtLeast(10.0); drawMapOnSurface() }.build())
-                .addAction(Action.Builder().setIcon(recenterIcon).setOnClickListener { recenter() }.build())
-                .addAction(Action.Builder().setIcon(compassIcon).setOnClickListener { isNorthUp = !isNorthUp; drawMapOnSurface() }.build())
+                .addAction(Action.PAN)
                 .build()
             NavigationTemplate.Builder()
                 .setActionStrip(fallbackStrip)
@@ -1425,6 +1420,13 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val workAction = buildWorkAction()
 
         val hasNav = dest != null
+        // Compact/off-screen (Param, 2026-12-12): hide ALL
+        // controls — no host action strip either; keep smaller
+        // maneuver bar (surface), smaller ETA (surface pill),
+        // speed limit + current speed. PAN map strip stays: it
+        // renders no visible control and host touch delivery is
+        // tied to it.
+        val compact = mapRenderer.isCompactLast()
         // Minimal host map action strip with PAN only: host touch
         // delivery (SurfaceCallback) is tied to it; visible controls
         // are the fixed left surface rail (I-50).
@@ -1466,8 +1468,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     if (notice != null) {
                         setNavigationInfo(MessageInfo.Builder(CarText.create(notice)).build())
                     }
+                    if (CarCompactMode.hostControlsVisible(compact)) {
+                        setActionStrip(actionStrip)
+                    }
                 }
-                .setActionStrip(actionStrip)
                 .build()
         }
 
@@ -1608,9 +1612,16 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             .apply {
                 // No setNavigationInfo(RoutingInfo): I-35 above.
                 // No destination travel estimate when nothing real backs it.
-                if (estimate != null) setDestinationTravelEstimate(estimate)
+                // Compact: host's large ETA card omitted — surface
+                // draws the smaller ETA pill instead (cluster trip
+                // push above still carries the estimate).
+                if (estimate != null && CarCompactMode.hostEtaCardVisible(compact)) {
+                    setDestinationTravelEstimate(estimate)
+                }
+                if (CarCompactMode.hostControlsVisible(compact)) {
+                    setActionStrip(actionStrip)
+                }
             }
-            .setActionStrip(actionStrip)
             .build()
     }
 
@@ -1672,7 +1683,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             .setCue(targetRoad)
             .apply {
                 if (stepRoad.isNotEmpty()) setRoad(stepRoad)
-                val lanesToDraw = if (nav.valid && nav.lanes.isNotEmpty()) nav.lanes else effectiveNav.lanes
+                val lanesToDraw = if (!CarCompactMode.laneStripVisible(mapRenderer.isCompactLast(), effectiveNav.distanceM, NavStateManager.speedMs)) emptyList()
+                    else if (nav.valid && nav.lanes.isNotEmpty()) nav.lanes else effectiveNav.lanes
                 for (lane in lanesToDraw) {
                     val builder = Lane.Builder()
                     for (dir in lane.directions) {

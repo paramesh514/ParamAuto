@@ -113,6 +113,8 @@ class MainActivity : Activity() {
     private var activeDestination: NavDestination? = null
     private var activeRoutes: List<RouteOption> = emptyList()
     private var selectedRouteId: Int = 0
+    // Shared with the car screens: one pick in flight, period.
+    private val routePick get() = RoutePickCoordinator.transaction
     private var isNorthUp: Boolean = false
     private var isRoutesOverviewActive: Boolean = false
     private var isUserTracking: Boolean = true
@@ -2211,10 +2213,30 @@ class MainActivity : Activity() {
         // 1. Cache-first: zero network on cache hit. With phone search OFF,
         // only comma-sourced cached results may be served; a hit containing
         // anything else is treated as a miss and falls to the network branch.
-        val cached = SearchCache.lookup(this, query)?.takeIf { results ->
-            !ConnectivityMatrix.useCommaSearch(
-                ConnectivityMatrix.current(), NavStateManager.usePhoneSearch
-            ) || (results.isNotEmpty() && results.all { it.source == "comma" })
+        // I-08: cache identity includes scope (this comma vs
+        // phone) and proximity bucket.
+        val scenario = ConnectivityMatrix.current()
+        val useComma = ConnectivityMatrix.useCommaSearch(
+            scenario, NavStateManager.usePhoneSearch
+        )
+        // Stable comma identity, not the transient transport
+        // endpoint (review H4).
+        val cacheScope = if (useComma) {
+            SearchCache.commaScopeForContext(this)
+        } else {
+            "phone"
+        }
+        // ONE proximity anchor for lookup AND put (review H4):
+        // GPS, else comma Home, else active destination.
+        val anchorDest = NavStateManager.commaHome?.takeIf { it.hasCoordinates }
+            ?: activeDestination?.takeIf { it.hasCoordinates }
+        val cacheAnchor = currentGps
+            ?: anchorDest?.let { GpsPosition(it.latitude, it.longitude) }
+        val cached = SearchCache.lookup(
+            this, query, cacheAnchor?.latitude, cacheAnchor?.longitude, cacheScope
+        )?.takeIf { results ->
+            !useComma ||
+                (results.isNotEmpty() && results.all { it.source == "comma" })
         }
         if (cached != null) {
             // Cache hit is final for this query — no search follows,
@@ -2232,7 +2254,6 @@ class MainActivity : Activity() {
         // sides offline) disables network search outright — keep
         // the local rows and say why. Scenario 2 forces the comma
         // branch inside the search thread below.
-        val scenario = ConnectivityMatrix.current()
         if (!ConnectivityMatrix.searchAllowed(scenario)) {
             topBar.setSearchLoading(false)
             topBar.showResults(ordered(localMatches))
@@ -2251,9 +2272,9 @@ class MainActivity : Activity() {
             // else the active destination, else none (NaN — the
             // providers omit the bias instead of searching around
             // a hard-coded Phoenix point).
-            val anchorDest = NavStateManager.commaHome ?: activeDestination
-            val start = currentGps
-                ?: anchorDest?.let { GpsPosition(it.latitude, it.longitude) }
+            // Same anchor the cache lookup used, so put lands in
+            // the bucket lookup will query.
+            val start = cacheAnchor
             var source = "photon"
             val places: List<NavDestination> = if (
                 ConnectivityMatrix.useCommaSearch(scenario, NavStateManager.usePhoneSearch)
@@ -2301,7 +2322,12 @@ class MainActivity : Activity() {
             }
 
             if (places.isNotEmpty()) {
-                SearchCache.put(this, query, places, source)
+                // Scope from the source actually used, not lookup-time guess.
+                val putScope = if (source == "comma") SearchCache.commaScopeForContext(this) else "phone"
+                SearchCache.put(
+                    this, query, places, source,
+                    start?.latitude, start?.longitude, putScope
+                )
                 for (d in places) {
                     if (d.hasCoordinates) {
                         SearchCache.putResolved(this, d)
@@ -2917,49 +2943,94 @@ class MainActivity : Activity() {
                 ConnectionJournal.CAT_NAV,
                 "route tap ignored while route-sync dual draw is showing"
             )
+            onResult?.invoke(false)
             return
         }
-        selectedRouteId = chosen.id
-        NavStateManager.selectedRouteId = chosen.id
-        NavStateManager.notifyChanged()
-        drawRoutesOnMap(activeRoutes, chosen.id)
-        if (chosen.durationMin <= 0 && chosen.distanceMiles <= 0.0) {
-            tripInfoBar.hide()
-        } else {
-            tripInfoBar.update(chosen.durationMin, chosen.distanceMiles)
+        // Fully transactional (2026-12-12 batch, routes-picker
+        // rollback): nothing local changes — selection, map,
+        // trip bar, picker — until the comma confirms the pick.
+        // On rejection the previous route simply stands.
+        val dest = activeDestination
+        if (dest == null) {
+            Toast.makeText(
+                this, "Route not changed — no active destination",
+                Toast.LENGTH_SHORT
+            ).show()
+            onResult?.invoke(false)
+            return
         }
-        if (isRoutesOverviewActive && keepOverviewIfActive) {
-            hud.showRoutes(activeRoutes, chosen.id) { selectRoute(it, keepOverviewIfActive = true) }
-        } else {
-            isRoutesOverviewActive = false
-            hud.setAltRouteOverviewActive(false)
-            hud.hideRoutes()
-            recenterToVehicle()
+        if (!routePick.begin(NavStateManager.selectedRouteId, chosen.id)) {
+            Toast.makeText(
+                this, "Route change already in progress…",
+                Toast.LENGTH_SHORT
+            ).show()
+            onResult?.invoke(false)
+            return
         }
-        val dest = activeDestination ?: return
         val ip = client?.commaIp ?: GalaxyLinks.HOTSPOT_GATEWAY
         Thread {
-            val ok = if (NavStateManager.isSgGalaxy) {
-                navManager.selectRouteSg(
-                    SgGalaxyClient.baseUrlFor(ip), chosen.id
-                )
-            } else {
-                // B3: pass the Galaxy cookie, same as applyDestination does —
-                // the legacy route re-send was silently unauthenticated.
-                val cookie = client?.getGalaxyCookie()
-                navManager.sendToComma(ip, dest.copy(routeId = "route_${chosen.id}"), cookie)
+            // try/catch + settle-always: an exception must never
+            // leave the shared transaction wedged.
+            val ok = try {
+                if (NavStateManager.isSgGalaxy) {
+                    navManager.selectRouteSg(
+                        SgGalaxyClient.baseUrlFor(ip), chosen.id
+                    )
+                } else {
+                    // B3: pass the Galaxy cookie, same as applyDestination does —
+                    // the legacy route re-send was silently unauthenticated.
+                    val cookie = client?.getGalaxyCookie()
+                    navManager.sendToComma(ip, dest.copy(routeId = "route_${chosen.id}"), cookie)
+                }
+            } catch (e: Throwable) {
+                false
+            }
+            // Settle + shared state on the worker: even if this
+            // Activity is gone, comma-confirmed selection stands
+            // process-wide for the car.
+            val standing = routePick.settle(confirmed = ok)
+            if (ok && standing != null && NavStateManager.activeDestination == dest) {
+                NavStateManager.selectedRouteId = standing
+                NavStateManager.notifyChanged()
             }
             runOnUiThread {
-                if (ok) {
+                if (isFinishing || isDestroyed) {
+                    onResult?.invoke(ok)
+                    return@runOnUiThread
+                }
+                if (ok && activeDestination != dest) {
+                    onResult?.invoke(false)
+                    return@runOnUiThread
+                }
+                if (ok && standing != null) {
+                    selectedRouteId = standing
+                    NavStateManager.selectedRouteId = standing
+                    NavStateManager.notifyChanged()
+                    drawRoutesOnMap(activeRoutes, standing)
+                    if (chosen.durationMin <= 0 && chosen.distanceMiles <= 0.0) {
+                        tripInfoBar.hide()
+                    } else {
+                        tripInfoBar.update(chosen.durationMin, chosen.distanceMiles)
+                    }
+                    if (isRoutesOverviewActive && keepOverviewIfActive) {
+                        hud.showRoutes(activeRoutes, standing) {
+                            selectRoute(it, keepOverviewIfActive = true)
+                        }
+                    } else {
+                        isRoutesOverviewActive = false
+                        hud.setAltRouteOverviewActive(false)
+                        hud.hideRoutes()
+                        recenterToVehicle()
+                    }
                     Toast.makeText(this, "Route sent to car: ${chosen.summary} (${chosen.durationMin}m)", Toast.LENGTH_SHORT).show()
                 } else {
+                    // Rollback: selection/map/picker never moved.
                     Toast.makeText(this, "Failed to send route to comma — ${NavigationManager.lastSendError ?: "not connected"}", Toast.LENGTH_LONG).show()
                 }
                 onResult?.invoke(ok)
             }
         }.start()
     }
-
     private fun drawRoutesOnMap(
         routes: List<RouteOption>,
         selectedId: Int,
@@ -4626,11 +4697,63 @@ class MainActivity : Activity() {
         dispatchSharedTarget(target)
     }
 
+    private var externalNavDialog: AlertDialog? = null
+
+    /**
+     * I-02: an external destination (browsable map/geo link, shared
+     * coordinates) never auto-navigates. It is shown for explicit
+     * confirmation first — with a moving warning while the vehicle
+     * is moving or a trip is already running — so a tapped web link
+     * cannot silently reroute the comma. Search queries and link
+     * expansion do not navigate by themselves (the user still picks
+     * a result / confirms the resolved coordinates), so only the
+     * coordinate dispatch is gated.
+     */
+    private fun confirmExternalDestination(dest: NavDestination) {
+        val speedMs = maxOf(
+            NavStateManager.speedMs,
+            currentGps?.speed ?: 0.0,
+            NavStateManager.currentGps?.speed ?: 0.0
+        )
+        val decision = ExternalNavGate.decide(
+            speedMs = speedMs,
+            navigating = NavStateManager.activeDestination != null &&
+                !NavStateManager.navClearedByUser
+        )
+        val movingWarning = decision ==
+            ExternalNavGate.Decision.CONFIRM_MOVING_WARNING
+        externalNavDialog?.dismiss()
+        val message = buildString {
+            if (movingWarning) {
+                append("You are moving. Only confirm if it is safe to do so.\n\n")
+            }
+            append("Navigate to ${dest.name}?")
+            if (dest.placeName.isNotBlank() && dest.placeName != dest.name) {
+                append("\n${dest.placeName}")
+            }
+            append(
+                "\n${"%.5f".format(dest.latitude)}, " +
+                    "%.5f".format(dest.longitude)
+            )
+            if (NavStateManager.activeDestination != null) {
+                append("\n\nThis replaces the current destination.")
+            }
+        }
+        externalNavDialog = AlertDialog.Builder(this)
+            .setTitle("External destination")
+            .setMessage(message)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Navigate") { _, _ ->
+                handleDestinationSelected(dest)
+            }
+            .show()
+    }
+
     /** Routes one parsed share/view target to its action. */
     private fun dispatchSharedTarget(target: SharedTarget) {
         when (target) {
             is SharedTarget.Query -> topBar.submitExternalQuery(target.text)
-            is SharedTarget.Coords -> handleDestinationSelected(
+            is SharedTarget.Coords -> confirmExternalDestination(
                 NavDestination(
                     name = target.label ?: "Shared location",
                     placeName = target.label ?: "",

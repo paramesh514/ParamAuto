@@ -142,7 +142,18 @@ class SearchScreen(
                 NavStateManager.commaFavorites + NavStateManager.commaRecents, searchText
             )
             searchResults.addAll(localMatches)
-            val cached = SearchCache.filterCached(carContext, searchText).let { list ->
+            val cached = SearchCache.filterCached(
+                carContext, searchText,
+                scope = if (
+                    ConnectivityMatrix.useCommaSearch(
+                        ConnectivityMatrix.current(), NavStateManager.usePhoneSearch
+                    )
+                ) {
+                    "comma:${client.commaIp ?: NavStateManager.commaIp ?: "unknown"}"
+                } else {
+                    "phone"
+                }
+            ).let { list ->
                 if (!ConnectivityMatrix.useCommaSearch(
                         ConnectivityMatrix.current(), NavStateManager.usePhoneSearch
                     )
@@ -192,10 +203,27 @@ class SearchScreen(
     private fun performSearch(query: String) {
         cancelPendingAutoSearch()
         val generation = ++searchGeneration
-        val cached = SearchCache.lookup(carContext, query)?.takeIf { results ->
-            !ConnectivityMatrix.useCommaSearch(
-                ConnectivityMatrix.current(), NavStateManager.usePhoneSearch
-            ) || (results.isNotEmpty() && results.all { it.source == "comma" })
+        val scenario = ConnectivityMatrix.current()
+        val useComma = ConnectivityMatrix.useCommaSearch(
+            scenario, NavStateManager.usePhoneSearch
+        )
+        val cacheScope = if (useComma) {
+            SearchCache.commaScopeForContext(carContext)
+        } else {
+            "phone"
+        }
+        // ONE proximity anchor for lookup AND put (review H4).
+        val cacheAnchorDest = NavStateManager.commaHome?.takeIf { it.hasCoordinates }
+            ?: NavStateManager.activeDestination?.takeIf { it.hasCoordinates }
+        val cacheLat = NavStateManager.currentGps?.latitude
+            ?: cacheAnchorDest?.latitude
+        val cacheLng = NavStateManager.currentGps?.longitude
+            ?: cacheAnchorDest?.longitude
+        val cached = SearchCache.lookup(
+            carContext, query, cacheLat, cacheLng, cacheScope
+        )?.takeIf { results ->
+            !useComma ||
+                (results.isNotEmpty() && results.all { it.source == "comma" })
         }
         if (cached != null && cached.isNotEmpty()) {
             // Cache hit: render instantly, no spinner, no network.
@@ -217,7 +245,6 @@ class SearchScreen(
         // sides offline) has no network search to run — land on
         // the empty state at once; the row names the blocker.
         // Scenario 2 forces the comma branch below.
-        val scenario = ConnectivityMatrix.current()
         if (!ConnectivityMatrix.searchAllowed(scenario)) {
             searchResults.clear()
             noResultsForQuery = query
@@ -241,11 +268,9 @@ class SearchScreen(
             // Home coordinates when it has one labeled, else the
             // active destination, else none (NaN — providers omit
             // the bias; I-18 removed the hard-coded Phoenix anchor).
-            val anchor = NavStateManager.commaHome
-                ?: NavStateManager.activeDestination
-            val gps = NavStateManager.currentGps
-            val lat = gps?.latitude ?: anchor?.latitude
-            val lng = gps?.longitude ?: anchor?.longitude
+            // Same anchor the cache lookup used.
+            val lat = cacheLat
+            val lng = cacheLng
 
             var source = "photon"
             val commaEndpoint = client.commaIp ?: NavStateManager.commaIp
@@ -302,7 +327,10 @@ class SearchScreen(
             }
 
             if (results.isNotEmpty()) {
-                SearchCache.put(carContext, query, results, source)
+                val putScope = if (source == "comma") SearchCache.commaScopeForContext(carContext) else "phone"
+                SearchCache.put(
+                    carContext, query, results, source, lat, lng, putScope
+                )
                 for (d in results) {
                     if (d.hasCoordinates) {
                         SearchCache.putResolved(carContext, d)

@@ -40,7 +40,8 @@ object PhoneOnlyNav {
         "wifi_networks", "bluetooth_devices", "speed_limit",
         "comma_settings", "personality", "models_audio", "software",
         "health", "recordings", "cameras", "sentry", "crash_reports",
-        "drive_history", "live_charts", "backup", "speed_limit_maps"
+        "drive_history", "live_charts", "backup", "speed_limit_maps",
+        "recommended_settings"
     )
 
     fun settingVisible(id: String, commaConnected: Boolean): Boolean =

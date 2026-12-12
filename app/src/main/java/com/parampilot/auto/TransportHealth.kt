@@ -30,9 +30,50 @@ object TransportHealth {
     /** The three transports, in send priority order. */
     enum class Path { LOCAL, BLUETOOTH, CLOUD }
 
-    /** How long a successful heartbeat keeps a path healthy. The
-     *  heartbeat cadence is 1 s; three missed beats is stale. */
-    const val FRESH_MS = 3_000L
+    /** How long a successful heartbeat keeps a path healthy (I-10).
+     *  The serving path is proven by the 1 s poll itself; non-serving
+     *  paths are beaten on [beatIntervalMs] cadence, so freshness
+     *  spans two missed non-serving beats instead of forcing a probe
+     *  of every path on every poll cycle. A recorded failure still
+     *  marks a path unhealthy immediately, fresh window or not. */
+    const val FRESH_MS = 12_000L
+
+    /** I-10: minimum spacing between explicit beats of a non-serving
+     *  path. Local probes are cheap LAN checks; Bluetooth/Cloud beats
+     *  cost a bridge request / relay round-trip. */
+    fun beatIntervalMs(path: Path): Long = when (path) {
+        Path.LOCAL -> 3_000L
+        Path.BLUETOOTH, Path.CLOUD -> 5_000L
+    }
+
+    /**
+     * I-10: whether an explicit beat of [path] should run now. The
+     * serving path is never beaten separately (the poll fetch is its
+     * heartbeat — beating it again duplicates the probe), an
+     * unconfigured path is never beaten, and beats are spaced by
+     * [beatIntervalMs] instead of firing every poll cycle.
+     */
+    fun shouldBeat(
+        table: Table,
+        path: Path,
+        serving: Path?,
+        lastBeatMs: Long,
+        nowMs: Long
+    ): Boolean {
+        if (path == serving) return false
+        if (!table.health(path).configured) return false
+        return nowMs - lastBeatMs >= beatIntervalMs(path)
+    }
+
+    /** True when two tables agree on everything a reader can act on
+     *  (configured flags, learned address, healthy set) — used to
+     *  avoid persisting the table on every beat timestamp (I-10). */
+    fun sameSemantics(a: Table, b: Table, nowMs: Long): Boolean =
+        Path.values().all { path ->
+            val ha = a.health(path); val hb = b.health(path)
+            ha.configured == hb.configured && ha.localIp == hb.localIp &&
+                isHealthy(ha, nowMs) == isHealthy(hb, nowMs)
+        }
 
     /** One transport's health record. */
     data class Health(
