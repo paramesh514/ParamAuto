@@ -565,6 +565,16 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
     override fun onCreate(owner: LifecycleOwner) {
         NavStateManager.appContext = carContext.applicationContext
+        // App open/reopen (incl. session restart): restore a
+        // running trip first, so the first template is the
+        // navigation screen, never idle search.
+        NavStateManager.restoreActiveDestination(carContext.applicationContext)
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "AA open: destination=${NavStateManager.activeDestination?.name ?: "none"} " +
+                "compact=${mapRenderer.isCompactLast()}"
+        )
+        VoiceGuidanceController.start(carContext.applicationContext)
         CommaTileDiskCache.init(carContext.applicationContext)
         MapFrameDiskCache.init(carContext.applicationContext)
         // Last-frame seed (Addendum 153, B8): open on the previous
@@ -715,6 +725,16 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
     private val renderExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
 
+    override fun onResume(owner: LifecycleOwner) {
+        // Reopen-to-navigation popping lives in ParamAutoSession
+        // (this screen is stopped under Search/Routes, so its
+        // onResume cannot pop them). Here just redraw.
+        if (NavStateManager.activeDestination != null) {
+            drawMapOnSurface()
+            try { invalidate() } catch (_: Exception) {}
+        }
+    }
+
     override fun onDestroy(owner: LifecycleOwner) {
         // A test-drive simulation belongs to this session's screen;
         // it does not outlive it.
@@ -756,6 +776,15 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // host controls + large ETA card over the compact surface,
         // with no later invalidate to correct it.
         mapRenderer.noteSurfaceSize(container.width, container.height)
+        // New surface (open/reopen/full<->compact resize): force
+        // the next render to re-sync host template with mode.
+        lastCompactState = null
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "AA surface available ${container.width}x${container.height} " +
+                "compact=${mapRenderer.isCompact(container.width.toFloat(), container.height.toFloat())} " +
+                "destination=${NavStateManager.activeDestination?.name ?: "none"}"
+        )
         drawMapOnSurface()
         try { invalidate() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
     }
@@ -767,6 +796,13 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         surfaceContainer?.let { mapRenderer.noteSurfaceSize(it.width, it.height) }
     }
 
+    // Last journaled area rects: split-screen animations fire
+    // area callbacks per frame; journal only actual changes.
+    // Mode (compact/full) is logged authoritatively by render()
+    // once surface size is known, not guessed here.
+    private var lastJournaledVisibleArea: Rect? = null
+    private var lastJournaledStableArea: Rect? = null
+
     override fun onVisibleAreaChanged(visibleArea: Rect) {
         // I-47: full <-> split layout change (music app opening or
         // closing). Record the new visible area, redraw the surface
@@ -777,6 +813,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 visibleArea.left, visibleArea.top, visibleArea.right, visibleArea.bottom
             )
             noteContainerSize()
+            if (visibleArea != lastJournaledVisibleArea) {
+                lastJournaledVisibleArea = Rect(visibleArea)
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "AA visibleArea=$visibleArea")
+            }
             drawMapOnSurface()
             invalidate()
         } catch (e: Exception) {
@@ -790,6 +831,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 stableArea.left, stableArea.top, stableArea.right, stableArea.bottom
             )
             noteContainerSize()
+            if (stableArea != lastJournaledStableArea) {
+                lastJournaledStableArea = Rect(stableArea)
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "AA stableArea=$stableArea")
+            }
             drawMapOnSurface()
             // Compact state can flip on the stable-area fallback;
             // rebuild the template so host controls/ETA follow.
@@ -820,8 +866,20 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // CarMapRenderer); hit-test the same rects it draws. The
         // status/GPS pill slots above the buttons are not controls,
         // but a tap on one must not fall through to the map behind.
-        val railArea = mapRenderer.layoutArea(w, h)
+        val railArea = mapRenderer.hudArea(w, h)
         val compact = mapRenderer.isCompact(w, h)
+        // X on the ETA pill (full mode only, Param 2026-12-12):
+        // hit-test the exact rect CarMapRenderer drew; tap ends
+        // the route through the same stopNavigation flow as the
+        // host strip's End action.
+        if (!compact && NavStateManager.activeDestination != null &&
+            mapRenderer.etaCloseRect()?.contains(x, y) == true
+        ) {
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "ETA X tapped (car full): end route")
+            stopNavigation()
+            return
+        }
         if (!compact && CarControlRail.pillRects(railArea).any {
                 val visible = when (it.pill) {
                     CarRailPill.STATUS -> NavStateManager.isConnected
@@ -1827,9 +1885,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             .apply {
                 // No setNavigationInfo(RoutingInfo): I-35 above.
                 // No destination travel estimate when nothing real backs it.
-                // Compact: host's large ETA card omitted — surface
-                // draws the smaller ETA pill instead (cluster trip
-                // push above still carries the estimate).
+                // Host ETA card omitted in both modes — surface
+                // ETA pill is the ETA and carries the X in full
+                // mode (cluster trip push still carries estimate).
                 if (estimate != null && CarCompactMode.hostEtaCardVisible(compact)) {
                     setDestinationTravelEstimate(estimate)
                 }

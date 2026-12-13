@@ -202,6 +202,33 @@ class MainActivity : Activity() {
     private var latestPacket: TelemetryPacket? = null
     private var isRealMapStyleLoaded: Boolean = false
 
+    // Voice guidance is application-scoped (VoiceGuidanceController,
+    // started in ParamAuto.onCreate) so it speaks in Android Auto
+    // and with the phone backgrounded, not only while this
+    // activity's ticker runs.
+
+    private fun shareEta() {
+        val dest = NavStateManager.activeDestination ?: return
+        // Same GuidanceMath computation as the ETA bar (review HIGH:
+        // reading the maneuver's remaining* directly sent an empty
+        // ETA on phone-only navigation, where those fields are 0).
+        val g = tripGuidance(dest, latestPacket)
+        val nowMs = System.currentTimeMillis()
+        val durationMin = g.totalEtaSeconds?.let {
+            GuidanceMath.remainingMinutes(nowMs + it * 1000L, nowMs).toInt()
+        } ?: 0
+        val distanceMiles = g.totalDistanceMiles
+            ?: (g.totalDistanceM?.let { it * Units.METERS_TO_MILES } ?: 0.0)
+        val etaClock = if (durationMin > 0) NavFormatter.formatEta(durationMin) else ""
+        val text = EtaShare.text(dest.name, durationMin, distanceMiles, etaClock)
+        val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(android.content.Intent.EXTRA_TEXT, text)
+        }
+        startActivity(android.content.Intent.createChooser(intent, "Share ETA"))
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV, "share ETA: $text")
+    }
+
     // 1-second ticker that keeps the status pill's data-freshness segment live.
     private val freshnessHandler = android.os.Handler(Looper.getMainLooper())
     private val freshnessTicker = object : Runnable {
@@ -342,7 +369,7 @@ class MainActivity : Activity() {
             onVoiceSearchRequested = { startVoiceSearch() }
         )
         turnBanner = TurnBannerView(this, onEndRouteClick = { endRouteByUser() })
-        tripInfoBar = TripInfoBar(this, onCloseClick = { endRouteByUser() })
+        tripInfoBar = TripInfoBar(this, onCloseClick = { endRouteByUser() }, onShareClick = { shareEta() })
         arrivalCard = ArrivalCardView(this, onDoneClick = { arrivalCard.hide() })
         driveSummaryCard = DriveSummaryView(this, onDoneClick = { driveSummaryCard.hide() })
         lastDriveCard = LastDriveCardView(this, onDismissClick = { lastDriveCard.hide() })
@@ -415,6 +442,7 @@ class MainActivity : Activity() {
         // never reached the phone mirror until an unrelated state
         // change fired. Hydrate BEFORE the launch intents so a
         // shared/view intent still takes precedence (agy review).
+        NavStateManager.restoreActiveDestination(this)
         navStateListener()
         ensureInitialPhoneRoute()
         handleSharedIntent(intent)
@@ -1132,6 +1160,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        // Voice guidance is application-scoped; it outlives this activity.
         freshnessHandler.removeCallbacks(freshnessTicker)
         placeConflictDialog?.let { old ->
             if (old.isShowing) {
@@ -2105,6 +2134,31 @@ class MainActivity : Activity() {
         runCommaEndRoute()
     }
 
+    /** The one ETA computation shared by the trip bar and Share
+     *  ETA, so both always quote the same numbers. */
+    private fun tripGuidance(
+        dest: NavDestination,
+        pkt: TelemetryPacket?
+    ): GuidanceMath.Result {
+        val chosenRoute = NavStateManager.commaSelectedRouteForActiveTrip()
+            ?: NavStateManager.phoneGuidanceRoute()
+        val gps = currentGps ?: pkt?.gps ?: NavStateManager.currentGps
+        val progress = if (chosenRoute != null && gps != null && chosenRoute.points.isNotEmpty()) {
+            RouteProgress.compute(chosenRoute.points, gps.latitude, gps.longitude)
+        } else null
+        return GuidanceMath.compute(
+            GuidanceMath.Input.fromState(
+                effNav = pkt?.nav,
+                nav = pkt?.nav,
+                route = chosenRoute,
+                dest = dest,
+                gps = gps,
+                rawSpeedMs = pkt?.speedMs ?: NavStateManager.speedMs,
+                progress = progress
+            )
+        )
+    }
+
     private fun updateTripInfo(dest: NavDestination?, pkt: TelemetryPacket?) {
         if (dest == null || isNavClearedByUser) {
             tripInfoBar.hide()
@@ -2120,24 +2174,13 @@ class MainActivity : Activity() {
         // when nothing real backs a number — hide, don't fabricate.
         val chosenRoute = NavStateManager.commaSelectedRouteForActiveTrip()
             ?: NavStateManager.phoneGuidanceRoute()
-        val gps = currentGps ?: pkt?.gps ?: NavStateManager.currentGps
-        val progress = if (chosenRoute != null && gps != null && chosenRoute.points.isNotEmpty()) {
-            RouteProgress.compute(chosenRoute.points, gps.latitude, gps.longitude)
-        } else null
-        val g = GuidanceMath.compute(
-            GuidanceMath.Input.fromState(
-                effNav = pkt?.nav,
-                nav = pkt?.nav,
-                route = chosenRoute,
-                dest = dest,
-                gps = gps,
-                rawSpeedMs = pkt?.speedMs ?: NavStateManager.speedMs,
-                progress = progress
-            )
-        )
+        val g = tripGuidance(dest, pkt)
         val remainingDistMiles = g.totalDistanceMiles
             ?: (g.totalDistanceM?.let { it * Units.METERS_TO_MILES } ?: 0.0)
-        val remainingMin: Int? = g.totalEtaSeconds?.let { maxOf(1, (it / 60).toInt()) }
+        val nowMs = System.currentTimeMillis()
+        val remainingMin: Int? = g.totalEtaSeconds?.let {
+            maxOf(1, GuidanceMath.remainingMinutes(nowMs + it * 1000L, nowMs).toInt())
+        }
         val nothingProvided = (chosenRoute?.durationMin ?: 0) <= 0 && remainingDistMiles <= 0.0
         if (remainingMin != null && remainingDistMiles > 0.0 && !nothingProvided) {
             tripInfoBar.update(remainingMin, remainingDistMiles)

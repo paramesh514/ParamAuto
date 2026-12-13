@@ -4,8 +4,11 @@ import android.content.Context
 import android.util.Log
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 /**
  * The app's connection journal (Param, 2026-11-19: "App to comma
@@ -29,9 +32,14 @@ import java.util.Locale
  * only when it is lost and when it recovers (with the outage length),
  * and a [RepeatCollapser] folds consecutive identical events into one
  * "repeated N more times" line, so a long outage produces a handful
- * of lines, not thousands. record() never throws and never touches
- * the network; file writes are best-effort and capped (the file is
- * trimmed to whole lines when it outgrows [FILE_CAP_BYTES]).
+ * of lines, not thousands. record() never throws, never touches the
+ * network, and never does disk I/O on the caller's thread (it is
+ * called from the AA main thread and the render thread): file writes
+ * are enqueued to a single background writer, preserving order, and
+ * are best-effort and capped (the file is trimmed to whole lines when
+ * it outgrows [FILE_CAP_BYTES]). [flush] waits for queued writes when
+ * a reader needs the file itself current; in-memory readers
+ * ([recentLines]) are always current.
  */
 object ConnectionJournal {
 
@@ -139,21 +147,23 @@ object ConnectionJournal {
 
     fun record(category: String, detail: String) {
         val event = Event(System.currentTimeMillis(), category, detail)
-        val lines: List<String>
         synchronized(lock) {
             eventCount++
             lastEventMs = event.timeMs
-            lines = collapser.feed(event)
+            val lines = collapser.feed(event)
             for (line in lines) {
                 ring.addLast(line)
                 while (ring.size > MAX_RING_LINES) ring.removeFirst()
             }
-        }
-        if (lines.isNotEmpty()) {
-            try {
-                sink?.append(lines)
-            } catch (_: Exception) {
-                // The journal must never take the connection down with it.
+            // Enqueue inside the lock (append only queues to the
+            // background writer, never blocks) so file order
+            // always matches ring order under concurrent record().
+            if (lines.isNotEmpty()) {
+                try {
+                    sink?.append(lines)
+                } catch (_: Exception) {
+                    // The journal must never take the connection down.
+                }
             }
         }
     }
@@ -188,16 +198,30 @@ object ConnectionJournal {
         Stats(eventCount, lastEventMs, ring.size)
     }
 
+    /** Waits (up to [timeoutMs]) for queued file writes to land.
+     *  Only needed before reading the journal FILE; [recentLines]
+     *  never waits. Returns false on timeout / no sink backlog
+     *  drained in time. */
+    fun flush(timeoutMs: Long = 2_000L): Boolean =
+        try {
+            sink?.flush(timeoutMs) ?: true
+        } catch (_: Exception) {
+            false
+        }
+
     fun clear() {
         synchronized(lock) {
             ring.clear()
             collapser.reset()
             eventCount = 0
             lastEventMs = 0
-        }
-        try {
-            sink?.clear()
-        } catch (_: Exception) {
+            // Queued appends are dropped by the sink's clear
+            // (they would only be overwritten); anything recorded
+            // after this lands after the clear.
+            try {
+                sink?.clear()
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -206,6 +230,20 @@ object ConnectionJournal {
      * Events recorded before this run are only in the ring; they are
      * dumped to the file here so nothing from process start is lost.
      */
+    /** Lifecycle/test hook (r4 high): stop the file sink's writer
+     *  (queued writes drain first) and forget it, so a later
+     *  [install] re-creates it instead of leaking a blocked
+     *  daemon thread per re-init. Ring/recording keep working. */
+    fun shutdown() {
+        synchronized(lock) {
+            try {
+                sink?.shutdown()
+            } catch (_: Exception) {
+            }
+            sink = null
+        }
+    }
+
     fun install(context: Context) {
         synchronized(lock) {
             if (sink != null) return
@@ -223,9 +261,24 @@ object ConnectionJournal {
     }
 
     /** Appends journal lines to the external files dir (ADB-pullable)
-     * and the internal mirror, trimming to whole lines over the cap. */
-    private class FileSink(context: Context) {
-        private val files: List<File> = buildList {
+     * and the internal mirror, trimming to whole lines over the cap.
+     * All I/O runs on one background writer thread: [append]/[clear]
+     * only enqueue (FIFO, so ordering — including clear-after-append
+     * and the install backlog before later events — is preserved),
+     * never blocking the UI/render threads that call record(). The
+     * queue is bounded; under a pathological I/O stall the OLDEST
+     * queued lines are dropped (the in-memory ring still has them)
+     * rather than blocking callers, growing memory without bound,
+     * or silently discarding the newest event. */
+    internal class FileSink(
+        private val files: List<File>,
+        queueCapacity: Int = QUEUE_CAPACITY,
+        // Test seam: runs on the writer thread before each write,
+        // so tests can stall the writer deterministically.
+        private val onBeforeWrite: (() -> Unit)? = null
+    ) {
+
+        constructor(context: Context) : this(buildList {
             try {
                 context.getExternalFilesDir(null)?.let { dir ->
                     if (!dir.exists()) dir.mkdirs()
@@ -241,11 +294,134 @@ object ConnectionJournal {
                 }
             } catch (_: Exception) {
             }
+        })
+
+        /** [protectedOp] ops (clear) are never evicted under queue
+         *  pressure — a clear dropped by later appends would let
+         *  pre-clear lines survive on disk (r4 high). */
+        private class Op(
+            val seq: Long,
+            val action: () -> Unit,
+            val protectedOp: Boolean = false
+        )
+
+        private val capacity = queueCapacity.coerceAtLeast(1)
+        private val lock = ReentrantLock()
+        private val changed = lock.newCondition()
+        private val queue = ArrayDeque<Op>()
+        private var enqueuedSeq = 0L
+        private var inFlightSeq = 0L
+        private var stopped = false
+
+        // Writer starts lazily on first enqueue, not in the
+        // constructor (r4 high): a sink that is created and
+        // shut down before any write leaks no thread.
+        private var writer: Thread? = null
+
+        private fun ensureWriterLocked() {
+            if (writer == null && !stopped) {
+                writer = Thread({ writeLoop() }, "connection-journal-writer")
+                    .apply { isDaemon = true; start() }
+            }
         }
 
-        @Synchronized
         fun append(lines: List<String>) {
             if (lines.isEmpty()) return
+            val snapshot = lines.toList()
+            enqueue { appendSync(snapshot) }
+        }
+
+        /** Drops every queued append before enqueuing the clear
+         *  (r4 high): under a disk stall the writer otherwise
+         *  flushes hundreds of doomed appends only to overwrite
+         *  them, and the clear itself could be evicted by later
+         *  appends. An already in-flight write stays ordered
+         *  ahead of the clear; the clear op is eviction-proof. */
+        fun clear() {
+            lock.withLock {
+                if (stopped) return
+                queue.clear()
+                queue.addLast(Op(++enqueuedSeq, { clearSync() }, protectedOp = true))
+                ensureWriterLocked()
+                changed.signalAll()
+            }
+        }
+
+        /** True once every write queued so far has landed (or been
+         *  dropped as stale under queue pressure) AND the write
+         *  that was in flight has finished. Sequence numbers make
+         *  this exact: flush waits until no queued or in-flight op
+         *  has seq <= the last seq enqueued when it was called, so
+         *  later appends evicting queued lines — or a concurrent
+         *  flush — can never release it early. */
+        fun flush(timeoutMs: Long): Boolean = lock.withLock {
+            val target = enqueuedSeq
+            var remainingNs = TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
+            while (!drainedThrough(target)) {
+                if (remainingNs <= 0L) return false
+                remainingNs = try {
+                    changed.awaitNanos(remainingNs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+            true
+        }
+
+        /** Test/lifecycle hook: drain queued writes, then stop. */
+        internal fun shutdown() {
+            lock.withLock {
+                stopped = true
+                changed.signalAll()
+            }
+        }
+
+        private fun drainedThrough(target: Long): Boolean =
+            (inFlightSeq == 0L || inFlightSeq > target) &&
+                (queue.isEmpty() || queue.first().seq > target)
+
+        private fun enqueue(action: () -> Unit) {
+            lock.withLock {
+                if (stopped) return
+                while (queue.size >= capacity) {
+                    val idx = queue.indexOfFirst { !it.protectedOp }
+                    if (idx >= 0) queue.removeAt(idx) else queue.removeFirst()
+                }
+                queue.addLast(Op(++enqueuedSeq, action))
+                ensureWriterLocked()
+                changed.signalAll()
+            }
+        }
+
+        private fun writeLoop() {
+            while (true) {
+                val op = lock.withLock {
+                    while (queue.isEmpty()) {
+                        if (stopped) return
+                        try {
+                            changed.await()
+                        } catch (_: InterruptedException) {
+                            // Nobody interrupts the writer; keep waiting.
+                        }
+                    }
+                    queue.removeFirst().also { inFlightSeq = it.seq }
+                }
+                try {
+                    onBeforeWrite?.invoke()
+                    op.action()
+                } catch (e: Exception) {
+                    Log.w(TAG, "journal write failed: ${e.message}")
+                } finally {
+                    lock.withLock {
+                        inFlightSeq = 0L
+                        changed.signalAll()
+                    }
+                }
+            }
+        }
+
+        private fun appendSync(lines: List<String>) {
             val text = lines.joinToString("\n") + "\n"
             for (file in files) {
                 try {
@@ -263,14 +439,17 @@ object ConnectionJournal {
             }
         }
 
-        @Synchronized
-        fun clear() {
+        private fun clearSync() {
             for (file in files) {
                 try {
                     if (file.exists()) file.writeText("", Charsets.UTF_8)
                 } catch (_: Exception) {
                 }
             }
+        }
+
+        private companion object {
+            const val QUEUE_CAPACITY = 512
         }
     }
 }

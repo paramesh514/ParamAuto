@@ -72,9 +72,58 @@ class ManeuverStabilizerTest {
         // Full surface: not compact. Split (music panel): compact.
         assertFalse(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 1280f, 720f, true), 1280f, 720f))
         assertTrue(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 700f, 720f, true), 1280f, 720f))
-        assertTrue(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 1280f, 400f, true), 1280f, 720f))
+        assertTrue(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 1280f, 340f, true), 1280f, 720f))
+        // Full screenshot 2026-12-12: host cards inset left/top,
+        // AA bar inset bottom -> FULL, not compact.
+        assertFalse(CarCompactMode.isCompact(CarVisibleArea(520f, 200f, 1280f, 620f, true), 1280f, 720f))
+        // Small square / 3:4 portrait full-screen head units are
+        // FULL (area fills surface) — never compact by size alone.
+        assertFalse(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 720f, 620f, true), 720f, 720f))
+        assertFalse(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 600f, 700f, true), 600f, 800f))
         // Unreported fallback never compact.
         assertFalse(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 700f, 720f, false), 1280f, 720f))
+        // Portrait full-screen head unit stays FULL (controls
+        // visible), even though aspect is well under 1.05.
+        assertFalse(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 720f, 1180f, true), 720f, 1280f))
+        // Wide near-square full display stays FULL.
+        assertFalse(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 1024f, 1024f, true), 1024f, 1024f))
+        // RHD left-panel split: media left, nav right, top near 0
+        // -> compact, and HUD area is the panel itself so controls
+        // never draw under the media panel.
+        val leftPanel = CarVisibleArea(580f, 0f, 1280f, 620f, true)
+        assertTrue(CarCompactMode.isCompact(leftPanel, 1280f, 720f))
+        assertEquals(
+            leftPanel,
+            CarCompactMode.hudArea(leftPanel, 1280f, 720f, compact = true)
+        )
+        // Widescreen right split panel (1152 of 1920) -> compact
+        // via right-edge fraction despite wide aspect.
+        assertTrue(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 1152f, 620f, true), 1920f, 720f))
+        // RHD left split under a tall top status bar (top 80 on
+        // 1080p): relative threshold / stable area still compact.
+        assertTrue(CarCompactMode.isCompact(
+            CarVisibleArea(700f, 80f, 1920f, 1000f, true), 1920f, 1080f))
+        assertTrue(CarCompactMode.isCompact(
+            CarVisibleArea(700f, 200f, 1920f, 1000f, true), 1920f, 1080f,
+            stable = CarVisibleArea(700f, 80f, 1920f, 1000f, true)))
+        // Host card left/top inset but stable area full -> FULL.
+        assertFalse(CarCompactMode.isCompact(
+            CarVisibleArea(520f, 200f, 1280f, 620f, true), 1280f, 720f,
+            stable = CarVisibleArea(0f, 0f, 1280f, 620f, true)))
+        // Widescreen 80% map / 20% right panel: FULL controls, but
+        // HUD right stays left of the panel (speeds not under it).
+        val wide = CarVisibleArea(0f, 0f, 1536f, 640f, true)
+        assertFalse(CarCompactMode.isCompact(wide, 1920f, 720f))
+        assertEquals(1536f,
+            CarCompactMode.hudArea(wide, 1920f, 720f, compact = false).right, 0.01f)
+        // Stable dock/status insets anchor full HUD left/top.
+        val docked = CarCompactMode.hudArea(
+            CarVisibleArea(520f, 200f, 1280f, 620f, true), 1280f, 720f,
+            compact = false,
+            stable = CarVisibleArea(96f, 56f, 1280f, 620f, true))
+        assertEquals(96f, docked.left, 0.01f)
+        assertEquals(56f, docked.top, 0.01f)
+        assertEquals(64f, CarCompactMode.maneuverTop(docked), 0.01f)
     }
 
     @Test fun compactContractHidesControlsKeepsEtaAndSpeeds() {
@@ -85,13 +134,47 @@ class ManeuverStabilizerTest {
         assertFalse(CarCompactMode.hostEtaCardVisible(true))
         assertTrue(CarCompactMode.surfaceEtaAlwaysDrawn(true))
         assertFalse(CarCompactMode.laneStripVisible(true, 100.0, 29.0))
-        // Full: controls + host ETA card, ETA pill is fallback
-        // only, lanes follow the speed-based window.
+        // Full: controls, surface ETA pill always drawn with the
+        // X close/end-route button on it (host ETA card omitted
+        // in both modes — it cannot carry our X), lanes follow
+        // the speed-based window.
         assertTrue(CarCompactMode.hostControlsVisible(false))
-        assertTrue(CarCompactMode.hostEtaCardVisible(false))
-        assertFalse(CarCompactMode.surfaceEtaAlwaysDrawn(false))
+        assertFalse(CarCompactMode.hostEtaCardVisible(false))
+        assertTrue(CarCompactMode.surfaceEtaAlwaysDrawn(false))
+        assertTrue(CarCompactMode.etaCloseVisible(false))
+        assertFalse(CarCompactMode.etaCloseVisible(true))
         assertTrue(CarCompactMode.laneStripVisible(false, 100.0, 29.0))
         assertFalse(CarCompactMode.laneStripVisible(false, 3.0 * Units.METERS_PER_MILE, 29.0))
+    }
+
+    @Test fun etaPillCloseButtonFullOnly() {
+        val area = CarVisibleArea(0f, 0f, 1280f, 620f, true)
+        // Full: X segment at pill right end, full pill height,
+        // hit-testable; text width excludes padding + X.
+        val full = CarEtaPill.layout(area, compact = false,
+            textWidth = 300f, clusterW = 132f, clusterEdge = 14f)!!
+        assertTrue(full.close != null)
+        assertEquals(full.pill.right, full.close!!.right, 0.01f)
+        assertEquals(CarEtaPill.CLOSE_W, full.close!!.width, 0.01f)
+        assertEquals(full.pill.top, full.close!!.top, 0.01f)
+        assertEquals(full.pill.bottom, full.close!!.bottom, 0.01f)
+        assertTrue(full.close!!.contains(
+            full.close!!.left + 5f, full.close!!.top + 5f))
+        assertFalse(full.close!!.contains(full.pill.left + 5f, full.pill.top + 5f))
+        assertEquals(300f, CarEtaPill.textMaxWidth(full), 0.01f)
+        // Pill sits bottom-left right of the rail, above AA bar.
+        assertEquals(CarControlRail.RESERVED, full.pill.left, 0.01f)
+        assertEquals(620f - CarEtaPill.BOTTOM_MARGIN, full.pill.bottom, 0.01f)
+        // Compact: smaller pill, no X.
+        val compact = CarEtaPill.layout(area, compact = true,
+            textWidth = 300f, clusterW = 132f, clusterEdge = 14f)!!
+        assertTrue(compact.close == null)
+        assertTrue(compact.pill.bottom - compact.pill.top <
+            full.pill.bottom - full.pill.top)
+        // Narrow panel: no pill rather than under speed cluster.
+        assertTrue(CarEtaPill.layout(
+            CarVisibleArea(0f, 0f, 200f, 620f, true), compact = false,
+            textWidth = 300f, clusterW = 132f, clusterEdge = 14f) == null)
     }
 
     @Test fun laneThresholdSpeedBasedValues() {

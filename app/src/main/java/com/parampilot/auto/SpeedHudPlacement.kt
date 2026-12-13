@@ -11,8 +11,8 @@ package com.parampilot.auto
  * makes it taller still), so the sign was half-buried and the live
  * speed box was completely hidden behind it.
  *
- * Rule (I-58, kept in 20c): the cluster sits at the top-right in
- * both layouts — the only elements on the right, while every
+ * Rule (Param, 2026-12-12): cluster bottom-right, sitting above
+ * the AA bottom bar — the only elements on the right, while every
  * control and status pill lives on the left rail ([CarControlRail]).
  */
 object SpeedHudPlacement {
@@ -20,38 +20,34 @@ object SpeedHudPlacement {
     /** Sign 46 + spacing 8 + speed box 58, per CarSurfaceHudDrawer. */
     const val CLUSTER_W = 112f
     const val EDGE = 20f
-    const val BOTTOM_MARGIN = 24f
+    /** Provenance label ("comma"/"route") drawn below bottomY:
+     *  baseline bottomY+13, descenders to ~bottomY+16. */
+    const val SOURCE_LABEL_H = 16f
+    /** bottomY sits this far above the HUD bottom, so the source
+     *  label below it still clears the AA bottom bar (12 clipped
+     *  it behind the bar). */
+    const val BOTTOM_MARGIN = SOURCE_LABEL_H + 8f
 
     data class Anchor(val startX: Float, val bottomY: Float)
 
-    fun anchor(w: Float, h: Float, isNavRunning: Boolean): Anchor =
-        anchor(w, h, isNavRunning, CarVisibleArea.effective(null, w, h))
-
     /**
      * I-44/I-45/I-46: the cluster lives inside the host-reported
-     * visible area — its right edge at the visible right (not under
-     * the split-screen music panel), never left of the control rail.
-     * With a reported area the top of the cluster starts at the
-     * visible top; unreported, the legacy band below the host's
-     * buttons applies.
+     * HUD area — right edge at the HUD right (not under the
+     * split-screen music panel), bottom above the AA bar.
      */
-    fun anchor(w: Float, h: Float, isNavRunning: Boolean, area: CarVisibleArea): Anchor {
-        // I-58: speed limit + current speed together at the top,
-        // fully visible below the host bar in both layouts.
+    fun anchor(area: CarVisibleArea): Anchor {
         val startX = (area.right - EDGE - CLUSTER_W)
             .coerceAtLeast(area.left + CarControlRail.RESERVED)
-        val desiredBottom = if (area.reported) area.top + 12f + CLUSTER_H else TOP_BOTTOM_Y
-        // Never below the visible bottom (I-44); on a very short
-        // visible area the bottom clamp wins over the top offset so
-        // the limit number is never the part that disappears.
-        val bottomY = minOf(desiredBottom, area.bottom - BOTTOM_MARGIN)
+        // Bottom-right above the AA bar: area.bottom is the HUD
+        // area bottom (visible bottom / bar reserve), so the
+        // cluster never hangs mid-right nor behind the bar.
+        val bottomY = (area.bottom - BOTTOM_MARGIN)
             .coerceAtLeast(area.top + CLUSTER_H * 0.6f)
         return Anchor(startX = startX, bottomY = bottomY)
     }
 
-    const val TOP_BOTTOM_Y = 204f // below 120f host top band
 
-    /** Sign 58 + gap 2 + offset box 26 + source label ~13, per
+    /** Sign 58 + gap 2 + offset box 26 + source label 16, per
      *  CarSurfaceHudDrawer. */
-    const val CLUSTER_H = 99f
+    const val CLUSTER_H = 102f
 }

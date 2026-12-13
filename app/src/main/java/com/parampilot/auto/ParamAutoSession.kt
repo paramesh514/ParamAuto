@@ -21,8 +21,40 @@ class ParamAutoSession : Session() {
 
     private val feederListener = LocationListener { loc -> PhoneGpsFeeder.onLocation(loc) }
 
+    /** True after the host backgrounded this session; the next
+     *  resume is a reopen, not the initial create. */
+    private var wasBackgrounded = false
+
     init {
         lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onStop(owner: LifecycleOwner) {
+                wasBackgrounded = true
+            }
+
+            override fun onResume(owner: LifecycleOwner) {
+                // Reopen while navigation is running must land on
+                // navigation, not a Search/Routes screen left on
+                // the stack (Param, 2026-12-12). Observed here, on
+                // the Session: when Search is top, NavScreen is
+                // stopped and its onResume never runs (review
+                // HIGH). Only on return from background, so an
+                // intentional in-session Search push is untouched.
+                if (!wasBackgrounded) return
+                wasBackgrounded = false
+                if (NavStateManager.activeDestination == null) return
+                try {
+                    val sm = navScreen?.screenManager ?: return
+                    if (sm.top !is NavScreen) {
+                        sm.popToRoot()
+                        ConnectionJournal.record(
+                            ConnectionJournal.CAT_NAV,
+                            "AA reopen: popped to navigation"
+                        )
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
             override fun onDestroy(owner: LifecycleOwner) {
                 stopFeederLocation()
                 client?.detach()

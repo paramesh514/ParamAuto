@@ -31,7 +31,68 @@ object NavStateManager {
 
 
     @Volatile
-    var activeDestination: NavDestination? = null
+    private var activeDestinationBacking: NavDestination? = null
+
+    /**
+     * The live trip destination. Persisted on every change
+     * ([ActiveTripStore]) so reopening the app — phone or Android
+     * Auto, same process or after a restart — restores the
+     * navigation screen instead of idle search while navigation
+     * is running (Param, 2026-12-12). Cleared with the trip.
+     */
+    var activeDestination: NavDestination?
+        get() = activeDestinationBacking
+        set(value) {
+            val previous = activeDestinationBacking
+            activeDestinationBacking = value
+            val ctx = appContext ?: return
+            when {
+                value == null -> ActiveTripStore.clear(ctx)
+                // Simulation assigns a fake destination; persisting
+                // it resurrects "Warehouse Store" as a real trip
+                // after a kill during simulation (review HIGH).
+                SimulationEngine.isSimulating || value.source == "simulation" -> Unit
+                previous?.isSameAs(value) != true ->
+                    ActiveTripStore.save(ctx, value, isPhoneOnlyNav)
+            }
+        }
+
+    /**
+     * Restore a persisted trip after a process restart. Returns
+     * true when a destination was restored. Safe to call from
+     * every entry point (Application, phone, car): a live trip or
+     * a user-ended trip is never overwritten, and a stale record
+     * is dropped.
+     */
+    fun restoreActiveDestination(context: android.content.Context): Boolean {
+        if (appContext == null) appContext = context.applicationContext
+        val record = ActiveTripStore.load(context)
+        if (!ActiveTripStore.shouldRestore(
+                record, System.currentTimeMillis(),
+                hasActiveDestination = activeDestinationBacking != null,
+                clearedByUser = navClearedByUser
+            )
+        ) {
+            if (record != null && activeDestinationBacking == null) {
+                ActiveTripStore.clear(context)
+            }
+            return false
+        }
+        // Backing field directly: restoring must not refresh the
+        // record's age, or a stale trip would live forever.
+        activeDestinationBacking = record!!.destination
+        // Backing directly: the setter would re-save and refresh age.
+        isPhoneOnlyNavBacking = record.isPhoneOnlyNav
+        if (activeTurnCue == null) {
+            activeTurnCue = "Head toward ${record.destination.name}"
+        }
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "AA/app open: restored navigation to ${record.destination.name}"
+        )
+        notifyChanged()
+        return true
+    }
 
     @Volatile
     var destinationSelectedAtMs: Long = 0L
@@ -677,9 +738,22 @@ object NavStateManager {
     @Volatile
     var commaNetwork: String? = null
 
-    /** Active trip is phone-only (comma offline, not sent). */
+    /** Active trip is phone-only (comma offline, not sent).
+     *  Persisted with the trip: the flag is usually set AFTER the
+     *  destination, so every change re-saves the record. */
     @Volatile
-    var isPhoneOnlyNav: Boolean = false
+    private var isPhoneOnlyNavBacking: Boolean = false
+    var isPhoneOnlyNav: Boolean
+        get() = isPhoneOnlyNavBacking
+        set(value) {
+            if (isPhoneOnlyNavBacking == value) return
+            isPhoneOnlyNavBacking = value
+            val dest = activeDestinationBacking ?: return
+            val ctx = appContext ?: return
+            if (!SimulationEngine.isSimulating && dest.source != "simulation") {
+                ActiveTripStore.save(ctx, dest, value)
+            }
+        }
 
     /** Destination whose full phone route the comma accepted via
      *  phone-trip (HTTP 200); null when none. RouteSync checks
@@ -1618,11 +1692,13 @@ object NavStateManager {
         destinationSnapshotConfirmed = false
         consecutiveEmptyDestinationSnapshots = 0
         navClearedByUser = true
-        isPhoneOnlyNav = false
         phoneTripDestination = null
         resetRouteSyncState()
         hostParkedNavigation = false
+        // Destination first: the isPhoneOnlyNav setter re-saves the
+        // persisted trip while a destination is active.
         activeDestination = null
+        isPhoneOnlyNav = false
         activeRoutes = emptyList()
         activeRoutesDestination = null
         clearPhoneRoute()

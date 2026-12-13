@@ -1159,6 +1159,16 @@ class SettingsDialogs(private val activity: Activity) {
             "speed_limit" -> showSlcOffsetDialog(client)
             "offline_maps" -> showMapboxTokenDialog(client, onStatusRefresh)
             "map_notifications" -> showMapNotificationsDialog()
+            "voice_guidance" -> {
+                val nowOn = !VoiceGuidancePrefs.isEnabled(activity)
+                VoiceGuidancePrefs.setEnabled(activity, nowOn)
+                Toast.makeText(
+                    activity,
+                    if (nowOn) "Voice guidance on" else "Voice guidance off",
+                    Toast.LENGTH_SHORT
+                ).show()
+                onStatusRefresh()
+            }
             "usage" -> showUsageCountersDialog()
             "simulation" -> onToggleSimulation()
             "comma_settings" -> showCommaSettingsListDialog(client, onStatusRefresh)
@@ -1462,6 +1472,25 @@ class SettingsDialogs(private val activity: Activity) {
                 pal = pal
             ) {
                 showMapNotificationsDialog()
+            }
+        )
+        navCard.addView(createDivider(pal))
+
+        val voiceOn = VoiceGuidancePrefs.isEnabled(activity)
+        navCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.MAP,
+                title = "Voice guidance",
+                subtitle = "Speak turn-by-turn directions",
+                badgeText = if (voiceOn) "On" else "Off",
+                badgeActive = voiceOn,
+                iconTint = pal.accentGreen,
+                iconTileBg = pal.accentGreenTonalBg,
+                pal = pal
+            ) {
+                VoiceGuidancePrefs.setEnabled(activity, !voiceOn)
+                host.dismiss()
+                onStatusRefresh()
             }
         )
         navCard.addView(createDivider(pal))

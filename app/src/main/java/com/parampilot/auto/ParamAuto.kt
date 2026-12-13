@@ -25,6 +25,15 @@ class ParamAuto : Application() {
         // to an ADB-pullable file so app↔comma glitches leave evidence.
         ConnectionJournal.install(this)
 
+        // Restore a running trip before any surface opens, so
+        // phone/car reopen on navigation, not search.
+        NavStateManager.appContext = applicationContext
+        NavStateManager.restoreActiveDestination(this)
+
+        // Voice guidance (application-scoped: speaks in Android
+        // Auto / backgrounded phone, not only in MainActivity).
+        VoiceGuidanceController.start(this)
+
         val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
 
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
