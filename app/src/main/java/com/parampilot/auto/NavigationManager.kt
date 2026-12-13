@@ -2332,14 +2332,25 @@ class NavigationManager {
         NavStateManager.appContext?.let { ctx ->
             SearchCache.putResolved(ctx, newDest)
         }
-        val wasCleared = NavStateManager.navClearedByUser &&
-            (NavStateManager.clearedDestination?.isSameAs(newDest) == true ||
-             NavStateManager.activeDestination?.isSameAs(newDest) == true)
-        if (!wasCleared) {
+        // Tracker idea #5: the shared latch decision (different
+        // destination / observed end gap / time box) is the
+        // single authority, same as the telemetry and publish
+        // paths — this writer used its own same-destination
+        // check, which blocked a genuinely new
+        // same-destination route until restart (agy review,
+        // 2026-12-13: no separate active-destination veto;
+        // the shared helper already treats a still-displayed
+        // destination while latched as the ended trip).
+        val latchOutcome = NavStateManager.releaseEndRouteLatch(newDest)
+        if (latchOutcome != EndRouteFlow.LatchRelease.BLOCKED) {
             if (NavStateManager.activeDestination?.isSameAs(newDest) != true) {
                 NavStateManager.activeDestination = newDest
-                NavStateManager.setNavClearedByUser(false)
                 // A destination the app accepts supersedes any end state.
+                NavStateManager.noteNewDestination()
+            } else if (latchOutcome != EndRouteFlow.LatchRelease.NOT_LATCHED) {
+                // Latch released for the destination already
+                // displayed: the end state it belonged to is
+                // superseded even though adoption is a no-op.
                 NavStateManager.noteNewDestination()
             }
         } else {
@@ -2349,7 +2360,11 @@ class NavigationManager {
             // this for its packets; snapshots applied here
             // (action responses, 409 refreshes) must not skip
             // it, or the STUCK escalation never arms from them.
-            NavStateManager.noteEndRouteSnapshotStillHasDestination(newDest)
+            // The latch decision above already stamped this
+            // observation for the time box.
+            NavStateManager.noteEndRouteSnapshotStillHasDestination(
+                newDest, stampObservation = false
+            )
         }
         // Addendum 155: the snapshot carried the destination now
         // displayed — the comma has registered it.
@@ -2379,7 +2394,9 @@ class NavigationManager {
         // confirmed by the device, not just by the clear action's
         // response. Also resolves STUCK when the device finally
         // lets go. No-op in any other state.
-        NavStateManager.noteEndRouteSnapshotConfirmed()
+        NavStateManager.noteEndRouteSnapshotConfirmed(
+            destinationAbsent = parsed.destination == null
+        )
         // Arrival (Feature 2): the comma says the trip is done.
         // Build the card content from the tracked trip BEFORE the
         // destination/routes are cleared below; totals the device

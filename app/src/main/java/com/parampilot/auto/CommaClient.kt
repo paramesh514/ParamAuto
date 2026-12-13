@@ -4123,15 +4123,31 @@ class CommaClient(private val context: Context) {
      * disappears after we published a route, the route is cleared.
      */
     private fun publishSgRoute(status: JSONObject) {
-        if (NavStateManager.navClearedByUser) {
-            clearRouteForUserEnd(status)
-            return
-        }
-
         // THE snapshot parse (layer 2, SgSnapshot) — shared with
         // NavigationManager's snapshot writer (audit findings 1/10);
         // this function now applies only its own side-effects.
+        // Parsed once and reused by the latch branch below
+        // (agy review, 2026-12-13).
         val parsed = SgSnapshot.parse(status)
+        if (NavStateManager.navClearedByUser) {
+            // Tracker idea #5: ask the shared latch decision
+            // before treating this as the ended trip. A
+            // different destination, a same-destination route
+            // after an observed destination-less gap, or one
+            // after the time box releases the latch and falls
+            // through to normal adoption below; anything else
+            // (including a destination-less snapshot, which is
+            // the gap observation itself) stays on the user-end
+            // branch. An ended status never adopts, whatever
+            // destination record it still carries.
+            val candidate = parsed.destination
+            if (candidate == null || parsed.navEnded ||
+                !NavStateManager.releaseEndRouteLatchIfAdoptable(candidate)
+            ) {
+                clearRouteForUserEnd(parsed)
+                return
+            }
+        }
         val hasValidDest = parsed.hasValidDest
         val navEnded = parsed.navEnded
         val dName = parsed.destination?.name
@@ -4172,7 +4188,7 @@ class CommaClient(private val context: Context) {
                 PhoneGpsFeeder.startNavigationSession(it)
             }
         } else if (navEnded) {
-            if (applyPublishedRouteEnd(status)) return
+            if (applyPublishedRouteEnd(status, parsed)) return
         }
 
         val serverSelected = status.optInt("selectedRoute", NavStateManager.selectedRouteId)
@@ -4275,7 +4291,7 @@ class CommaClient(private val context: Context) {
      * when the comma finally drops the destination too, resolve
      * the End Route state.
      */
-    private fun clearRouteForUserEnd(status: JSONObject) {
+    private fun clearRouteForUserEnd(parsed: SgSnapshot.Parsed) {
         if (NavStateManager.activeRoutes.isNotEmpty() || NavStateManager.activeDestination != null) {
             sgRoutePublished = false
             NavStateManager.activeRoutes = emptyList()
@@ -4291,8 +4307,20 @@ class CommaClient(private val context: Context) {
         // the teardown and self-stops with no destination — so
         // without this the "Comma still navigating" banner
         // latched forever even after the device let go.
-        if (SgSnapshot.parse(status).navEnded) {
-            NavStateManager.noteEndRouteSnapshotConfirmed()
+        if (parsed.navEnded) {
+            NavStateManager.noteEndRouteSnapshotConfirmed(
+                destinationAbsent = parsed.destination == null
+            )
+        } else {
+            // Still carrying a destination: feed the end-state
+            // machine (STUCK escalation, tracker idea #5).
+            // This poll writer previously skipped it and
+            // relied on the telemetry packet arriving
+            // afterwards. The latch decision in publishSgRoute
+            // already stamped this observation.
+            NavStateManager.noteEndRouteSnapshotStillHasDestination(
+                parsed.destination, stampObservation = false
+            )
         }
     }
 
@@ -4324,7 +4352,10 @@ class CommaClient(private val context: Context) {
      * destination (the caller then continues with the rest of the
      * publish).
      */
-    private fun applyPublishedRouteEnd(status: JSONObject): Boolean {
+    private fun applyPublishedRouteEnd(
+        status: JSONObject,
+        parsed: SgSnapshot.Parsed
+    ): Boolean {
         // Addendum 155: the clear decision is centralized in
         // NavStateManager (DestinationClearGuard) — a bare
         // destination-less snapshot no longer clears a destination
@@ -4339,7 +4370,9 @@ class CommaClient(private val context: Context) {
         // Same device-confirmation note the refresh writer
         // makes (bug fix, 2026-11-08): whichever writer sees
         // the end first resolves the End Route state.
-        NavStateManager.noteEndRouteSnapshotConfirmed()
+        NavStateManager.noteEndRouteSnapshotConfirmed(
+            destinationAbsent = parsed.destination == null
+        )
         // Arrival (bug fix, 2026-11-08): build the card via
         // the shared note BEFORE clearing — this writer
         // used to clear the destination and stop the
