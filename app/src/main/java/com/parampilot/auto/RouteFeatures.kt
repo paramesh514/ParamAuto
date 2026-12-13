@@ -11,24 +11,24 @@ import kotlin.math.sqrt
  * active route (Param's ask, 2026-11-10: "Add signals and stop signs
  * to map. On both phone and auto", "Along the route").
  *
- * Sources (both phone-side; the comma's payloads carry neither —
+ * Source (phone-side; the comma's payloads carry neither —
  * source-checked 2026-11-10: the Galaxy live sample is a fixed
  * allowlist with no sign data, and the comma's vision stop signs
  * exist only as camera-frame pixel boxes with no position):
- * - Signals: Mapbox Streets v8 carries traffic-light POINTS
- *   (road layer, type=traffic_signals), queried per route sample
- *   point via the Mapbox Tilequery API. Static locations only —
- *   Mapbox has no live signal state, so a marker never claims a
- *   color. Gated by the saved Mapbox token, like the speed limit.
- * - Stop signs: OpenStreetMap nodes (highway=stop) via the Overpass
- *   API. Mapbox does NOT carry stop signs in Streets v8 (checked
- *   against the v8 layer reference). OSM's US stop coverage is
- *   community-mapped and patchy: a missing marker never proves
- *   there is no stop sign.
+ * OpenStreetMap nodes via the free Overpass API —
+ * highway=traffic_signals and highway=stop (Paramesh,
+ * 2026-12-13: no Google/Mapbox billing for this). Static
+ * locations only — OSM has no live signal state, so a marker
+ * never claims a color. Coverage is community-mapped and
+ * patchy: a missing marker never proves there is no sign.
  *
- * Each source has its OWN Phone Data toggle ("Don't merge
- * settings"): usePhoneSignals / usePhoneStops. Toggle off = that
- * source is never fetched and nothing of it is drawn.
+ * Each kind has its OWN Phone Data toggle ("Don't merge
+ * settings"): usePhoneSignals / usePhoneStops, both default ON.
+ * Toggle off = that kind is never fetched and nothing of it is
+ * drawn. One Overpass query serves both kinds when both are on.
+ * Markers show ONLY at/near maneuvers (Paramesh, 2026-12-13),
+ * never all along the route: the query itself only searches
+ * around maneuver points.
  *
  * Pure: JSON in, values out; the network calls live in
  * NavigationManager, the state in NavStateManager, the drawing in
@@ -50,51 +50,38 @@ object RouteFeatures {
      *  same junction reported twice (tile overlap / OSM splits). */
     const val MERGE_RADIUS_M = 25.0
 
-    /** Tilequery sample spacing along the route. */
+    /** Sample spacing along the route (maxspeed sweep). */
     const val SAMPLE_SPACING_M = 300.0
 
-    /** Bounds the per-route Tilequery calls on very long routes. */
+    /** Bounds per-route sample calls on very long routes. */
     const val MAX_SAMPLES = 90
 
     const val MAX_MARKERS = 400
 
     private const val METERS_PER_DEG_LAT = 111139.0
 
-    /**
-     * Traffic-signal points from one Tilequery response
-     * (mapbox-streets-v8, layers=road): GeoJSON features whose
-     * properties.type is "traffic_signals". Everything else the
-     * road layer returns (junctions, roundabouts, crossings) is
-     * ignored. Coordinates are [lng, lat].
-     */
-    fun parseTilequerySignals(body: JSONObject): List<LatLng> {
-        val features = body.optJSONArray("features") ?: return emptyList()
-        val out = ArrayList<LatLng>()
-        for (i in 0 until features.length()) {
-            val f = features.optJSONObject(i) ?: continue
-            val props = f.optJSONObject("properties") ?: continue
-            if (props.optString("type") != "traffic_signals") continue
-            val coords = f.optJSONObject("geometry")?.optJSONArray("coordinates") ?: continue
-            if (coords.length() < 2) continue
-            val lng = coords.optDouble(0, Double.NaN)
-            val lat = coords.optDouble(1, Double.NaN)
-            if (!lat.isFinite() || !lng.isFinite() ||
-                lat !in -90.0..90.0 || lng !in -180.0..180.0
-            ) continue
-            out.add(LatLng(lat, lng))
-        }
-        return out
-    }
+    /** Candidates from one Overpass response, split by kind. */
+    data class Candidates(val signals: List<LatLng>, val stops: List<LatLng>)
 
     /**
-     * Stop-sign points from one Overpass response: elements of
-     * type "node" (the query asks only for highway=stop nodes, so
-     * every node element is one stop). Coordinates are lat/lon
-     * fields, not a geometry array.
+     * Stop/signal points from one Overpass response: node elements
+     * whose tags.highway is "stop" or "traffic_signals". Anything
+     * else (ways, untagged nodes, other highway values) is ignored,
+     * so a response can never invent a marker kind it did not ask
+     * for. Coordinates are lat/lon fields.
+     *
+     * Null on a failed/partial answer: Overpass returns HTTP 200
+     * with a "remark" runtime error (timeout / memory limit) and
+     * empty or partial elements when overloaded — that must never
+     * be read (or cached for 30 days) as "no markers on this
+     * route". A missing elements array is likewise not an answer.
      */
-    fun parseOverpassStops(body: JSONObject): List<LatLng> {
-        val elements = body.optJSONArray("elements") ?: return emptyList()
-        val out = ArrayList<LatLng>()
+    fun parseOverpass(body: JSONObject): Candidates? {
+        val remark = body.optString("remark")
+        if (remark.contains("error", ignoreCase = true)) return null
+        val elements = body.optJSONArray("elements") ?: return null
+        val signals = ArrayList<LatLng>()
+        val stops = ArrayList<LatLng>()
         for (i in 0 until elements.length()) {
             val el = elements.optJSONObject(i) ?: continue
             if (el.optString("type") != "node") continue
@@ -103,14 +90,228 @@ object RouteFeatures {
             if (!lat.isFinite() || !lon.isFinite() ||
                 lat !in -90.0..90.0 || lon !in -180.0..180.0
             ) continue
-            out.add(LatLng(lat, lon))
+            when (el.optJSONObject("tags")?.optString("highway")) {
+                "traffic_signals" -> signals.add(LatLng(lat, lon))
+                "stop" -> stops.add(LatLng(lat, lon))
+            }
+        }
+        return Candidates(signals, stops)
+    }
+
+    /** A marker shows only within this along-route distance of a
+     *  maneuver (at the turn, or just before/after it). */
+    const val MANEUVER_NEAR_M = 150.0
+
+    /** Maneuver sample cap: bounds one Overpass query's size/cost
+     *  (usage policy — one query per route, then cached). */
+    const val MAX_MANEUVER_SAMPLES = 250
+
+    /** Heading change at a route vertex that counts as a maneuver
+     *  when the route carries no step locations (comma routes). */
+    const val MANEUVER_TURN_DEG = 35.0
+
+    /**
+     * Maneuver points for a route: the steps' own locations when
+     * the provider gave them (phone routes), else significant
+     * heading-change vertices of the route geometry (comma
+     * routes carry no step locations). The destination is always
+     * a maneuver (arrival). Points farther than 100 m from the
+     * route line are dropped (bad step data must not pull markers
+     * off-route), and near-duplicates merge.
+     */
+    fun maneuverPoints(
+        routePoints: List<LatLng>,
+        stepLocations: List<LatLng> = emptyList()
+    ): List<LatLng> {
+        if (routePoints.size < 2) return emptyList()
+        val fromSteps = stepLocations.filter {
+            it.latitude.isFinite() && it.longitude.isFinite() &&
+                distanceToRouteM(routePoints, it) <= 100.0
+        }
+        // Only depart/arrive step locations is not a maneuver set:
+        // fall back to geometry-derived turns as well. Interior
+        // step locations (away from both ends) are a real set.
+        val first = routePoints.first()
+        val last = routePoints.last()
+        val hasInteriorStep = fromSteps.any { pt ->
+            GuidanceMath.haversineM(
+                pt.latitude, pt.longitude, first.latitude, first.longitude
+            ) > MERGE_RADIUS_M &&
+                GuidanceMath.haversineM(
+                    pt.latitude, pt.longitude, last.latitude, last.longitude
+                ) > MERGE_RADIUS_M
+        }
+        val raw = if (hasInteriorStep) fromSteps
+            else fromSteps + derivedTurnPoints(routePoints)
+        val dest = routePoints.last().takeIf {
+            it.latitude.isFinite() && it.longitude.isFinite()
+        }
+        val out = ArrayList<LatLng>()
+        for (pt in raw + listOfNotNull(dest)) {
+            if (out.none {
+                    GuidanceMath.haversineM(
+                        it.latitude, it.longitude, pt.latitude, pt.longitude
+                    ) <= MERGE_RADIUS_M
+                }
+            ) out.add(pt)
         }
         return out
     }
 
+    private fun derivedTurnPoints(routePoints: List<LatLng>): List<LatLng> {
+        // ~25 m lookback/lookahead window: duplicate vertices
+        // (segment joins) have no bearing and must not invent a
+        // turn, and a curve spread over several vertices still
+        // registers its total heading change.
+        val cum = DoubleArray(routePoints.size)
+        for (i in 1 until routePoints.size) {
+            cum[i] = cum[i - 1] + GuidanceMath.haversineM(
+                routePoints[i - 1].latitude, routePoints[i - 1].longitude,
+                routePoints[i].latitude, routePoints[i].longitude
+            )
+        }
+        val out = ArrayList<LatLng>()
+        var lastAlong = -80.0
+        for (i in 1 until routePoints.size - 1) {
+            var back = i - 1
+            while (back > 0 && cum[i] - cum[back] < 25.0) back--
+            var fwd = i + 1
+            while (fwd < routePoints.size - 1 && cum[fwd] - cum[i] < 25.0) fwd++
+            if (cum[i] - cum[back] < 5.0 || cum[fwd] - cum[i] < 5.0) continue
+            val inBearing = bearingDeg(routePoints[back], routePoints[i])
+            val outBearing = bearingDeg(routePoints[i], routePoints[fwd])
+            var turn = kotlin.math.abs(outBearing - inBearing) % 360.0
+            if (turn > 180.0) turn = 360.0 - turn
+            if (turn >= MANEUVER_TURN_DEG && cum[i] - lastAlong >= 80.0) {
+                out.add(routePoints[i])
+                lastAlong = cum[i]
+            }
+        }
+        return out
+    }
+
+    private fun bearingDeg(a: LatLng, b: LatLng): Double {
+        val kx = cos(Math.toRadians(a.latitude))
+        val dx = (b.longitude - a.longitude) * kx
+        val dy = b.latitude - a.latitude
+        return Math.toDegrees(kotlin.math.atan2(dx, dy))
+    }
+
+    /** Shortest distance from [p] to the route polyline, meters. */
+    fun distanceToRouteM(routePoints: List<LatLng>, p: LatLng): Double {
+        var best = Double.MAX_VALUE
+        for (i in 1 until routePoints.size) {
+            val a = routePoints[i - 1]
+            val b = routePoints[i]
+            val kx = METERS_PER_DEG_LAT * cos(Math.toRadians(a.latitude))
+            val bx = (b.longitude - a.longitude) * kx
+            val by = (b.latitude - a.latitude) * METERS_PER_DEG_LAT
+            val cx = (p.longitude - a.longitude) * kx
+            val cy = (p.latitude - a.latitude) * METERS_PER_DEG_LAT
+            val len2 = bx * bx + by * by
+            val t = if (len2 <= 0.0) 0.0 else ((cx * bx + cy * by) / len2).coerceIn(0.0, 1.0)
+            val dx = cx - t * bx
+            val dy = cy - t * by
+            best = minOf(best, sqrt(dx * dx + dy * dy))
+        }
+        return best
+    }
+
+    /** Along-route distance of each maneuver point (nearest segment). */
+    fun maneuverAlongRouteM(
+        routePoints: List<LatLng>,
+        maneuverPoints: List<LatLng>
+    ): List<Double> {
+        if (routePoints.size < 2) return emptyList()
+        val cum = DoubleArray(routePoints.size)
+        for (i in 1 until routePoints.size) {
+            cum[i] = cum[i - 1] + GuidanceMath.haversineM(
+                routePoints[i - 1].latitude, routePoints[i - 1].longitude,
+                routePoints[i].latitude, routePoints[i].longitude
+            )
+        }
+        return maneuverPoints.map { p ->
+            var bestDist = Double.MAX_VALUE
+            var bestAlong = 0.0
+            for (i in 1 until routePoints.size) {
+                val a = routePoints[i - 1]
+                val b = routePoints[i]
+                val kx = METERS_PER_DEG_LAT * cos(Math.toRadians(a.latitude))
+                val bx = (b.longitude - a.longitude) * kx
+                val by = (b.latitude - a.latitude) * METERS_PER_DEG_LAT
+                val cx = (p.longitude - a.longitude) * kx
+                val cy = (p.latitude - a.latitude) * METERS_PER_DEG_LAT
+                val len2 = bx * bx + by * by
+                val t = if (len2 <= 0.0) 0.0 else ((cx * bx + cy * by) / len2).coerceIn(0.0, 1.0)
+                val dx = cx - t * bx
+                val dy = cy - t * by
+                val d = dx * dx + dy * dy
+                if (d < bestDist) {
+                    bestDist = d
+                    bestAlong = cum[i - 1] + t * (cum[i] - cum[i - 1])
+                }
+            }
+            bestAlong
+        }
+    }
+
     /**
-     * Evenly spaced sample points along the route for the Tilequery
-     * sweep: the first point, one every [spacingM] (widened on long
+     * Only markers at/near a maneuver survive (Paramesh,
+     * 2026-12-13: "Show only at maneuver and near maneuver, not
+     * all along route").
+     */
+    fun nearManeuvers(
+        markers: List<Marker>,
+        maneuverAlongM: List<Double>,
+        nearM: Double = MANEUVER_NEAR_M
+    ): List<Marker> {
+        if (markers.isEmpty() || maneuverAlongM.isEmpty()) return emptyList()
+        return markers.filter { m ->
+            maneuverAlongM.any { kotlin.math.abs(m.alongRouteM - it) <= nearM }
+        }
+    }
+
+    /**
+     * One Overpass QL query for the wanted kinds around the
+     * route's MANEUVER points only, or null when nothing is
+     * wanted / no maneuvers. Radius covers [MANEUVER_NEAR_M] plus
+     * the route corridor, so every marker [nearManeuvers] could
+     * keep is in the candidate net, while [alongRoute] still
+     * drops candidates farther than [CORRIDOR_M] from the route
+     * line. A single small query (not a whole-route sweep)
+     * respects Overpass usage; results are cached per route.
+     */
+    fun overpassQuery(
+        maneuverPoints: List<LatLng>,
+        wantSignals: Boolean,
+        wantStops: Boolean
+    ): String? {
+        if (maneuverPoints.isEmpty() || (!wantSignals && !wantStops)) return null
+        val samples = if (maneuverPoints.size <= MAX_MANEUVER_SAMPLES) {
+            maneuverPoints
+        } else {
+            // Evenly thin an extreme maneuver count, keeping ends.
+            val step = (maneuverPoints.size - 1).toDouble() / (MAX_MANEUVER_SAMPLES - 1)
+            (0 until MAX_MANEUVER_SAMPLES).map {
+                maneuverPoints[(it * step).roundToInt()]
+            }
+        }
+        val radius = (MANEUVER_NEAR_M + CORRIDOR_M).roundToInt()
+        val coords = samples.joinToString(",") {
+            String.format(java.util.Locale.US, "%.6f,%.6f", it.latitude, it.longitude)
+        }
+        // Exact tag equality uses the Overpass tag index (regex
+        // matching scans); union when both kinds are wanted.
+        val clauses = buildList {
+            if (wantSignals) add("node[\"highway\"=\"traffic_signals\"](around:$radius,$coords);")
+            if (wantStops) add("node[\"highway\"=\"stop\"](around:$radius,$coords);")
+        }.joinToString("")
+        return "[out:json][timeout:25];($clauses);out body;"
+    }
+
+    /**
+     * Evenly spaced sample points along the route for the
+     * maxspeed sweep: the first point, one every [spacingM] (widened on long
      * routes so the count stays under [MAX_SAMPLES]), and the last
      * point.
      */

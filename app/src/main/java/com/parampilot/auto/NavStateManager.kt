@@ -1007,9 +1007,9 @@ object NavStateManager {
     var routeLimitSource: String = "" // I-16: unknown until a series is fetched
 
     /**
-     * Route feature markers along the adopted route (Param,
-     * 2026-11-10): traffic signals from Mapbox Tilequery and stop
-     * signs from OSM, each behind its own Phone Data toggle
+     * Route feature markers along the adopted route: traffic
+     * signals + stop signs from OSM Overpass (free), each behind
+     * its own Phone Data toggle, both default ON
      * (usePhoneSignals / usePhoneStops). Empty when the toggle is
      * off, the fetch failed, or no route is active — absence is
      * shown as absence, never filled in.
@@ -1054,10 +1054,10 @@ object NavStateManager {
     var usePhoneTraffic: Boolean = false
 
     @Volatile
-    var usePhoneSignals: Boolean = false
+    var usePhoneSignals: Boolean = true
 
     @Volatile
-    var usePhoneStops: Boolean = false
+    var usePhoneStops: Boolean = true
 
     @Volatile
     var usePhoneVectorMap: Boolean = false

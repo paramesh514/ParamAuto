@@ -12,6 +12,7 @@ import android.net.NetworkCapabilities
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import org.json.JSONObject
 import org.maplibre.android.geometry.LatLng
@@ -866,8 +867,8 @@ class CommaClient(private val context: Context) {
         NavStateManager.usePhoneSearch = prefs.getBoolean(KEY_USE_PHONE_SEARCH, false)
         NavStateManager.usePhone3d = prefs.getBoolean(KEY_USE_PHONE_3D, false)
         NavStateManager.usePhoneTraffic = prefs.getBoolean(KEY_USE_PHONE_TRAFFIC, false)
-        NavStateManager.usePhoneSignals = prefs.getBoolean(KEY_USE_PHONE_SIGNALS, false)
-        NavStateManager.usePhoneStops = prefs.getBoolean(KEY_USE_PHONE_STOPS, false)
+        NavStateManager.usePhoneSignals = prefs.getBoolean(KEY_USE_PHONE_SIGNALS, true)
+        NavStateManager.usePhoneStops = prefs.getBoolean(KEY_USE_PHONE_STOPS, true)
         NavStateManager.usePhoneVectorMap = prefs.getBoolean(KEY_USE_PHONE_VECTOR_MAP, false)
         NavStateManager.connectionMode = getConnectionMode()
         // Warm start (Param, 2026-11-29): reload the last transport
@@ -4570,18 +4571,55 @@ class CommaClient(private val context: Context) {
     @Volatile
     private var lastStopKey: String? = null
 
-    /** One feature fetch at a time + a retry pause after a failed
-     *  attempt (field report, 2026-11-10: the fetch runs off 1 s
-     *  poll/refresh paths, and an unguarded slow sweep — up to 90
-     *  Tilequery calls, or a 30 s Overpass query — let every cycle
-     *  spawn another full sweep thread until the app ANR'd). */
-    private val routeFeaturesInFlight = AtomicBoolean(false)
+    /**
+     * Route-feature work runs on two background lanes — never the
+     * UI thread (settings toggles) and never the 1 s poll thread:
+     * a fast STATE lane (geometry, cache JSON, clearing stale
+     * markers) and a NETWORK lane for the blocking Overpass query
+     * (up to ~40 s). One lane for both meant a route switch or
+     * toggle during a query was dropped and the previous route's
+     * markers stayed on screen until it timed out (review
+     * 2026-12-13). Triggers are last-writer-wins: the newest route
+     * is kept in [pendingRouteFeatures] / [pendingRouteFeaturesNetwork]
+     * and always gets its pass.
+     */
+    private val routeFeaturesStateExecutor =
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "route-features-state").apply { isDaemon = true }
+        }
+    private val routeFeaturesNetworkExecutor =
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "route-features-network").apply { isDaemon = true }
+        }
+
+    /** Guards the pending/scheduled/in-flight/generation fields. */
+    private val routeFeaturesLock = Any()
+    private var pendingRouteFeatures: Pair<RouteOption, String>? = null
+    private var routeFeaturesStateScheduled = false
+    private var routeFeaturesNetworkInFlight = false
+    private var pendingRouteFeaturesNetwork: Pair<RouteOption, String>? = null
+
+    /** Bumped whenever the feature route/maneuver set changes (or
+     *  markers are cleared): a network result captured under an
+     *  older generation must not publish. */
+    private var routeFeaturesGeneration = 0L
+    private var currentFeatureCacheKey: String? = null
+
+    /** Memoized maneuver plan: geometry is O(maneuvers x points)
+     *  and must not recompute on every poll tick for the same
+     *  route+steps. */
+    @Volatile private var planMemoKey: String? = null
+    @Volatile private var planMemoPts: List<org.maplibre.android.geometry.LatLng> = emptyList()
+    @Volatile private var planMemoAlong: List<Double> = emptyList()
+    @Volatile private var planMemoCacheKey: String = ""
+
+    /** Monotonic (elapsedRealtime) earliest next attempt per kind;
+     *  wall-clock jumps must not stretch or erase a backoff. */
+    @Volatile
+    private var nextSignalAttemptElapsedMs = 0L
 
     @Volatile
-    private var lastSignalAttemptMs = 0L
-
-    @Volatile
-    private var lastStopAttemptMs = 0L
+    private var nextStopAttemptElapsedMs = 0L
 
     private val routeLimitsInFlight = AtomicBoolean(false)
     private val localProbeInFlight = AtomicBoolean(false)
@@ -4590,20 +4628,34 @@ class CommaClient(private val context: Context) {
     /** Pause before re-attempting a failed feature fetch. */
     private val FEATURE_RETRY_MS = 30_000L
 
-    /** Drops both route-feature marker sets (route ended/cleared). */
+    /** Longer pause after Overpass throttling (HTTP 429/503). */
+    private val FEATURE_THROTTLE_MS = 300_000L
+
+    /** Drops both route-feature marker sets (route ended/cleared).
+     *  Pending triggers are dropped and the generation bumped, so
+     *  an in-flight network pass cannot repopulate cleared state. */
     internal fun clearRouteFeatures() {
+        synchronized(routeFeaturesLock) {
+            pendingRouteFeatures = null
+            pendingRouteFeaturesNetwork = null
+            currentFeatureCacheKey = null
+            routeFeaturesGeneration++
+        }
         if (NavStateManager.routeSignals.isNotEmpty()) NavStateManager.routeSignals = emptyList()
         if (NavStateManager.routeStops.isNotEmpty()) NavStateManager.routeStops = emptyList()
         lastSignalKey = null
         lastStopKey = null
+        planMemoKey = null
+        planMemoPts = emptyList()
+        planMemoAlong = emptyList()
+        planMemoCacheKey = ""
     }
 
     /**
-     * Route feature markers fetch (Param, 2026-11-10): traffic
-     * signals from Mapbox Tilequery (toggle + saved token) and stop
-     * signs from OSM Overpass (toggle), once per route per kind.
-     * Failures leave that kind's markers unset — nothing is drawn
-     * rather than anything invented.
+     * Route feature markers fetch: traffic signals + stop signs
+     * from OSM Overpass (free, no key; toggles default on), once
+     * per route per kind, cached 30 d. Failures leave that kind's
+     * markers unset — nothing is drawn rather than invented.
      */
     /**
      * Whether [routeKey] (a RouteFeatures fingerprint) still names
@@ -4620,6 +4672,61 @@ class CommaClient(private val context: Context) {
 
     internal fun maybeFetchRouteFeatures(route: RouteOption) {
         if (route.points.size < 2) return
+        if (!NavStateManager.usePhoneSignals && !NavStateManager.usePhoneStops) return
+        // Markers fetched for a different route geometry come off
+        // NOW, synchronously — wrong markers are never better than
+        // none, and they must not wait out an in-flight Overpass
+        // query for the old route. (Same geometry, changed steps:
+        // the fast state lane clears by cache key below.)
+        val routeKey = RouteFeatures.fingerprint(route.points)
+        var clearedStale = false
+        if (NavStateManager.usePhoneSignals &&
+            NavStateManager.routeSignals.isNotEmpty() &&
+            lastSignalKey?.startsWith("$routeKey@m") != true
+        ) {
+            NavStateManager.routeSignals = emptyList()
+            lastSignalKey = null
+            clearedStale = true
+        }
+        if (NavStateManager.usePhoneStops &&
+            NavStateManager.routeStops.isNotEmpty() &&
+            lastStopKey?.startsWith("$routeKey@m") != true
+        ) {
+            NavStateManager.routeStops = emptyList()
+            lastStopKey = null
+            clearedStale = true
+        }
+        if (clearedStale) NavStateManager.notifyChanged()
+        // Coalesce 1 s poll triggers, last-writer-wins: the newest
+        // route is always kept, never dropped behind a running
+        // pass (route switch / toggle during a query).
+        synchronized(routeFeaturesLock) {
+            pendingRouteFeatures = route to routeKey
+            if (routeFeaturesStateScheduled) return
+            routeFeaturesStateScheduled = true
+        }
+        routeFeaturesStateExecutor.execute { drainRouteFeatureState() }
+    }
+
+    /** Fast-lane loop: one state pass per newest pending route. */
+    private fun drainRouteFeatureState() {
+        while (true) {
+            val (route, routeKey) = synchronized(routeFeaturesLock) {
+                val next = pendingRouteFeatures
+                pendingRouteFeatures = null
+                if (next == null) routeFeaturesStateScheduled = false
+                next
+            } ?: return
+            try {
+                maybeFetchRouteFeaturesBg(route, routeKey)
+            } catch (e: Exception) {
+                Log.w(TAG, "route features state pass failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun maybeFetchRouteFeaturesBg(route: RouteOption, routeKey: String) {
+        if (route.points.size < 2) return
         val wantSignals = NavStateManager.usePhoneSignals
         val wantStops = NavStateManager.usePhoneStops
         if (!wantSignals && !wantStops) return
@@ -4628,72 +4735,222 @@ class CommaClient(private val context: Context) {
         // they are not attempted (already-shown markers for this
         // route stay; they are fetched facts, not a live feed).
         if (!NavStateManager.phoneInternet) return
-        // Identity is the route GEOMETRY (fingerprint), not just
-        // endpoints + point count: alternative routes share the
-        // endpoints and often the count, and the old key then
-        // skipped the refetch (field report, 2026-11-10: lights
-        // not refetched when an alternative route was selected).
-        val routeKey = RouteFeatures.fingerprint(route.points)
-        // The route changed under the displayed markers: they belong
-        // to another route's geometry and come off NOW (wrong markers
-        // are never better than none). The stored key goes with them
-        // so the fetch decision below starts clean.
-        if (wantSignals && RouteFeatures.markersStale(lastSignalKey, routeKey, NavStateManager.routeSignals.isNotEmpty())) {
+        // Identity is the route GEOMETRY (fingerprint, computed by
+        // the trigger), not just endpoints + point count:
+        // alternative routes share the endpoints and often the
+        // count, and the old key then skipped the refetch (field
+        // report, 2026-11-10: lights not refetched when an
+        // alternative route was selected).
+        // Maneuver plan, memoized per route+steps: the poll tick
+        // must not redo O(maneuvers x points) geometry or cache
+        // JSON once markers are loaded.
+        val stepsKey = routeKey + "#" + route.steps.size + "#" +
+            route.steps.mapNotNull { it.location }
+                .joinToString(",") {
+                    "${(it.latitude * 1e5).toInt()}:${(it.longitude * 1e5).toInt()}"
+                }.hashCode()
+        val maneuverPts: List<org.maplibre.android.geometry.LatLng>
+        val maneuverAlong: List<Double>
+        val cacheRouteKey: String
+        if (stepsKey == planMemoKey) {
+            maneuverPts = planMemoPts
+            maneuverAlong = planMemoAlong
+            cacheRouteKey = planMemoCacheKey
+        } else {
+            maneuverPts = RouteFeatures.maneuverPoints(
+                route.points, route.steps.mapNotNull { it.location }
+            )
+            maneuverAlong = RouteFeatures.maneuverAlongRouteM(route.points, maneuverPts)
+            // Cache identity includes the maneuver set (SHA-256
+            // prefix, not 32-bit hashCode): same geometry with
+            // different steps must not serve stale markers.
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(
+                    maneuverAlong.joinToString(",") { (it / 10.0).toInt().toString() }
+                        .toByteArray(Charsets.UTF_8)
+                )
+            cacheRouteKey = routeKey + "@m" + digest.take(8)
+                .joinToString("") { "%02x".format(it) }
+            planMemoKey = stepsKey
+            planMemoPts = maneuverPts
+            planMemoAlong = maneuverAlong
+            planMemoCacheKey = cacheRouteKey
+        }
+        // A new route/maneuver set invalidates any network result
+        // still in flight for the old one.
+        val generation = synchronized(routeFeaturesLock) {
+            if (currentFeatureCacheKey != cacheRouteKey) {
+                currentFeatureCacheKey = cacheRouteKey
+                routeFeaturesGeneration++
+            }
+            routeFeaturesGeneration
+        }
+        // Markers for a different route/maneuver set come off NOW.
+        if (wantSignals && RouteFeatures.markersStale(lastSignalKey, cacheRouteKey, NavStateManager.routeSignals.isNotEmpty())) {
             NavStateManager.routeSignals = emptyList()
             lastSignalKey = null
             NavStateManager.notifyChanged()
         }
-        if (wantStops && RouteFeatures.markersStale(lastStopKey, routeKey, NavStateManager.routeStops.isNotEmpty())) {
+        if (wantStops && RouteFeatures.markersStale(lastStopKey, cacheRouteKey, NavStateManager.routeStops.isNotEmpty())) {
             NavStateManager.routeStops = emptyList()
             lastStopKey = null
             NavStateManager.notifyChanged()
         }
-        val token = (mapboxToken ?: NavStateManager.mapboxToken)?.trim()?.takeIf { it.isNotBlank() }
-        val now = System.currentTimeMillis()
-        val doSignals = wantSignals && token != null && routeKey != lastSignalKey &&
-            now - lastSignalAttemptMs >= FEATURE_RETRY_MS
-        val doStops = wantStops && routeKey != lastStopKey &&
-            now - lastStopAttemptMs >= FEATURE_RETRY_MS
-        if (!doSignals && !doStops) return
-        if (!routeFeaturesInFlight.compareAndSet(false, true)) return
-        if (doSignals) lastSignalAttemptMs = now
-        if (doStops) lastStopAttemptMs = now
-        val points = route.points
-        Thread({
-            try {
-                if (doSignals) {
-                    val candidates = NavigationManager().fetchRouteSignals(points, token!!)
-                    if (candidates != null) {
-                        if (isStillSelectedRoute(routeKey)) {
-                            lastSignalKey = routeKey
-                            NavStateManager.routeSignals =
-                                RouteFeatures.alongRoute(points, candidates, RouteFeatures.Kind.SIGNAL)
-                            NavStateManager.notifyChanged()
-                        } else {
-                            // The route changed mid-sweep: drop these
-                            // markers and let the next trigger refetch
-                            // for the route actually being navigated.
-                            lastSignalAttemptMs = 0L
-                        }
-                    }
-                }
-                if (doStops) {
-                    val candidates = NavigationManager().fetchRouteStops(points)
-                    if (candidates != null) {
-                        if (isStillSelectedRoute(routeKey)) {
-                            lastStopKey = routeKey
-                            NavStateManager.routeStops =
-                                RouteFeatures.alongRoute(points, candidates, RouteFeatures.Kind.STOP)
-                            NavStateManager.notifyChanged()
-                        } else {
-                            lastStopAttemptMs = 0L
-                        }
-                    }
-                }
-            } finally {
-                routeFeaturesInFlight.set(false)
+        var needSignals = wantSignals && cacheRouteKey != lastSignalKey
+        var needStops = wantStops && cacheRouteKey != lastStopKey
+        if (!needSignals && !needStops) return
+        val ctx = NavStateManager.appContext
+        var updatedFromCache = false
+        if (ctx != null) {
+            val cached = RouteFeatureCache.lookupBoth(ctx, cacheRouteKey)
+            if (needSignals) cached[RouteFeatures.Kind.SIGNAL]?.let {
+                lastSignalKey = cacheRouteKey
+                NavStateManager.routeSignals = it
+                needSignals = false
+                updatedFromCache = true
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "osm signals cache hit: ${it.size} markers"
+                )
             }
-        }, "route-features").start()
+            if (needStops) cached[RouteFeatures.Kind.STOP]?.let {
+                lastStopKey = cacheRouteKey
+                NavStateManager.routeStops = it
+                needStops = false
+                updatedFromCache = true
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "osm stops cache hit: ${it.size} markers"
+                )
+            }
+            if (!needSignals && !needStops) {
+                NavStateManager.notifyChanged()
+                return
+            }
+        }
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val doSignals = needSignals && nowElapsed >= nextSignalAttemptElapsedMs
+        val doStops = needStops && nowElapsed >= nextStopAttemptElapsedMs
+        if (!doSignals && !doStops) {
+            // Partial cache hit: the cached kind must still reach
+            // the map even while the other kind backs off.
+            if (updatedFromCache) NavStateManager.notifyChanged()
+            return
+        }
+        // Blocking network I/O goes to its own lane. If a query is
+        // already in flight, keep this route as the pending one
+        // (last-writer-wins) instead of dropping the trigger.
+        val dispatch = synchronized(routeFeaturesLock) {
+            if (routeFeaturesNetworkInFlight) {
+                pendingRouteFeaturesNetwork = route to routeKey
+                false
+            } else {
+                routeFeaturesNetworkInFlight = true
+                true
+            }
+        }
+        if (updatedFromCache) NavStateManager.notifyChanged()
+        if (!dispatch) return
+        if (doSignals) nextSignalAttemptElapsedMs = nowElapsed + FEATURE_RETRY_MS
+        if (doStops) nextStopAttemptElapsedMs = nowElapsed + FEATURE_RETRY_MS
+        routeFeaturesNetworkExecutor.execute {
+            fetchRouteFeaturesNetwork(
+                route, routeKey, cacheRouteKey, maneuverPts, maneuverAlong,
+                doSignals, doStops, generation, ctx
+            )
+        }
+    }
+
+    /** Network lane: one Overpass query for both wanted kinds. */
+    private fun fetchRouteFeaturesNetwork(
+        route: RouteOption,
+        routeKey: String,
+        cacheRouteKey: String,
+        maneuverPts: List<org.maplibre.android.geometry.LatLng>,
+        maneuverAlong: List<Double>,
+        doSignals: Boolean,
+        doStops: Boolean,
+        generation: Long,
+        ctx: Context?
+    ) {
+        try {
+            when (val result = NavigationManager()
+                .fetchOsmRouteFeatures(maneuverPts, doSignals, doStops)) {
+                is NavigationManager.OsmFetchResult.Error -> {
+                    if (result.httpCode == 429 || result.httpCode == 503) {
+                        // Overpass throttling: back off 5 min, not 30 s.
+                        val until = SystemClock.elapsedRealtime() + FEATURE_THROTTLE_MS
+                        if (doSignals) nextSignalAttemptElapsedMs = until
+                        if (doStops) nextStopAttemptElapsedMs = until
+                        ConnectionJournal.record(
+                            ConnectionJournal.CAT_NAV,
+                            "osm route features throttled HTTP ${result.httpCode}, backoff 5m"
+                        )
+                    }
+                }
+                is NavigationManager.OsmFetchResult.Ok -> {
+                    val candidates = result.candidates
+                    val stillCurrent = synchronized(routeFeaturesLock) {
+                        generation == routeFeaturesGeneration
+                    }
+                    if (stillCurrent && isStillSelectedRoute(routeKey)) {
+                        val points = route.points
+                        val toStore = mutableMapOf<RouteFeatures.Kind, List<RouteFeatures.Marker>>()
+                        if (doSignals && NavStateManager.usePhoneSignals) {
+                            val markers = RouteFeatures.nearManeuvers(
+                                RouteFeatures.alongRoute(
+                                    points, candidates.signals, RouteFeatures.Kind.SIGNAL
+                                ), maneuverAlong
+                            )
+                            lastSignalKey = cacheRouteKey
+                            NavStateManager.routeSignals = markers
+                            toStore[RouteFeatures.Kind.SIGNAL] = markers
+                            ConnectionJournal.record(
+                                ConnectionJournal.CAT_NAV,
+                                "osm signals near maneuvers: ${markers.size} " +
+                                    "(${candidates.signals.size} candidates)"
+                            )
+                        }
+                        if (doStops && NavStateManager.usePhoneStops) {
+                            val markers = RouteFeatures.nearManeuvers(
+                                RouteFeatures.alongRoute(
+                                    points, candidates.stops, RouteFeatures.Kind.STOP
+                                ), maneuverAlong
+                            )
+                            lastStopKey = cacheRouteKey
+                            NavStateManager.routeStops = markers
+                            toStore[RouteFeatures.Kind.STOP] = markers
+                            ConnectionJournal.record(
+                                ConnectionJournal.CAT_NAV,
+                                "osm stops near maneuvers: ${markers.size} " +
+                                    "(${candidates.stops.size} candidates)"
+                            )
+                        }
+                        if (toStore.isNotEmpty()) {
+                            ctx?.let { RouteFeatureCache.storeBoth(it, cacheRouteKey, toStore) }
+                        }
+                        NavStateManager.notifyChanged()
+                    } else {
+                        // The route/maneuver set changed mid-query:
+                        // drop these markers and let the pending /
+                        // next trigger fetch for the route actually
+                        // being navigated, without a retry penalty.
+                        if (doSignals) nextSignalAttemptElapsedMs = 0L
+                        if (doStops) nextStopAttemptElapsedMs = 0L
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "route features network pass failed: ${e.message}")
+        } finally {
+            val pending = synchronized(routeFeaturesLock) {
+                routeFeaturesNetworkInFlight = false
+                val next = pendingRouteFeaturesNetwork
+                pendingRouteFeaturesNetwork = null
+                next
+            }
+            if (pending != null) maybeFetchRouteFeatures(pending.first)
+        }
     }
 
     private var lastDirectStateFetchMs = 0L

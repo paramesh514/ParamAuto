@@ -6470,10 +6470,6 @@ class SettingsDialogs(private val activity: Activity) {
             client?.setUsePhoneTraffic(false)
             revertedAny = true
         }
-        if (MapboxKeyGate.mustSwitchBack(NavStateManager.usePhoneSignals, hasMapboxToken)) {
-            client?.setUsePhoneSignals(false)
-            revertedAny = true
-        }
         if (revertedAny) {
             Toast.makeText(activity, MapboxKeyGate.ERROR_MESSAGE, Toast.LENGTH_LONG).show()
         }
@@ -6647,23 +6643,16 @@ class SettingsDialogs(private val activity: Activity) {
         }
         card.addView(speedLimitRow)
         card.addView(createDivider(pal))
-        var signalsRow: LinearLayout? = null
-        signalsRow = createSwitchRow(
+        val signalsRow = createSwitchRow(
             iconKind = SettingsIconView.Kind.MAP,
             title = "Traffic signals on map",
-            subtitle = "Why: draws traffic-light markers along the route from Mapbox map data (locations only - no live red/green state). Needs your Mapbox key - no system permission needed.",
+            subtitle = "Why: draws traffic-light markers at maneuvers from OpenStreetMap (free, locations only - no live red/green state). Coverage is community-mapped and patchy. No key or system permission needed.",
             initialChecked = NavStateManager.usePhoneSignals,
             pal = pal,
             subtitleMaxLines = 6
         ) { enabled ->
-            val hasToken = !(client?.mapboxToken ?: NavStateManager.mapboxToken).isNullOrBlank()
-            if (enabled && !hasToken) {
-                // The signals ARE Mapbox data — same gate as the key toggle.
-                rowSwitch(signalsRow)?.isChecked = false
-                Toast.makeText(activity, MapboxKeyGate.ERROR_MESSAGE, Toast.LENGTH_LONG).show()
-            } else {
-                client?.setUsePhoneSignals(enabled)
-            }
+            // Signals are OSM data now — free, no Mapbox key gate.
+            client?.setUsePhoneSignals(enabled)
         }
         card.addView(signalsRow)
         card.addView(createDivider(pal))
@@ -6671,7 +6660,7 @@ class SettingsDialogs(private val activity: Activity) {
             createSwitchRow(
                 iconKind = SettingsIconView.Kind.MAP,
                 title = "Stop signs on map",
-                subtitle = "Why: draws stop-sign markers along the route from OpenStreetMap. Coverage is community-mapped and patchy - a missing marker does not mean no stop sign. No system permission needed.",
+                subtitle = "Why: draws stop-sign markers at maneuvers from OpenStreetMap. Coverage is community-mapped and patchy - a missing marker does not mean no stop sign. No system permission needed.",
                 initialChecked = NavStateManager.usePhoneStops,
                 pal = pal,
                 subtitleMaxLines = 4

@@ -3361,7 +3361,7 @@ class MainActivity : Activity() {
 
     /**
      * Route feature markers on the phone map (Param, 2026-11-10):
-     * traffic signals (Mapbox data) and stop signs (OSM) along the
+     * traffic signals and stop signs (OSM) along the
      * active route, from NavStateManager state. Rebuilt only when
      * the marker set or its toggles change (identity key), mirroring
      * the route-draw caching above. Toggle off for a kind draws none
