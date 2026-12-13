@@ -19,6 +19,17 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class NavigationManager {
 
+    /**
+     * Typed outcome of one Overpass route-features fetch, so the
+     * caller can tell throttling (HTTP 429/503 → long backoff)
+     * from an offline/timeout failure (→ short retry) without
+     * reading stale global state.
+     */
+    sealed class OsmFetchResult {
+        data class Ok(val candidates: RouteFeatures.Candidates) : OsmFetchResult()
+        data class Error(val httpCode: Int?) : OsmFetchResult()
+    }
+
     private var activeSessionToken: String = UUID.randomUUID().toString()
 
     /** Resets the SearchBox session token for a new query lifecycle. */
@@ -451,101 +462,24 @@ class NavigationManager {
     }
 
     /**
-     * Fetches traffic-signal points along the route from the Mapbox
-     * Tilequery API (Streets v8, road layer): one query per sample
-     * point from [RouteFeatures.samplePoints]. Returns every signal
-     * candidate found (corridor filtering and dedupe are layer-2, in
-     * RouteFeatures.alongRoute), or null when every query failed —
-     * no markers then, never invented ones. Individual sample
-     * failures are logged and skipped.
+     * Fetches stop signs + traffic signals along the route from
+     * OpenStreetMap via ONE Overpass query (free, no key/billing —
+     * Paramesh, 2026-12-13), around maneuver points only
+     * ([RouteFeatures.overpassQuery]). Returns candidates split by
+     * kind (corridor filtering/dedupe in RouteFeatures.alongRoute),
+     * or [OsmFetchResult.Error] on any failure — OSM coverage is
+     * patchy and a failure must not invent markers, and a failed
+     * answer must never be cached as an empty one. Callers cache
+     * per route fingerprint (RouteFeatureCache) so Overpass sees
+     * one query per route.
      */
-    fun fetchRouteSignals(routePoints: List<LatLng>, token: String): List<LatLng>? {
-        val cleanToken = token.trim()
-        if (cleanToken.isEmpty() || routePoints.size < 2) return null
-        val samples = RouteFeatures.samplePoints(routePoints)
-        // Full-review fix (Gemini perf-H1 / Claude M8): up to
-        // MAX_SAMPLES sequential HTTPS calls stalled signal loading
-        // for tens of seconds, and a bad/rate-limited token burned
-        // the whole sweep. Bounded parallelism (6 workers), an
-        // abort flag on 401/403/429 so queued samples never fire,
-        // and no disconnect() on success so connections return to
-        // the keep-alive pool instead of re-handshaking TLS.
-        val aborted = AtomicBoolean(false)
-        fun fetchSample(p: LatLng): List<LatLng>? {
-            if (aborted.get()) return null
-            var conn: HttpURLConnection? = null
-            var ok = false
-            return try {
-                val urlStr = String.format(
-                    java.util.Locale.US,
-                    "https://api.mapbox.com/v4/mapbox.mapbox-streets-v8/tilequery/%.6f,%.6f.json?radius=170&limit=50&layers=road&geometry=point&access_token=%s",
-                    p.longitude, p.latitude, cleanToken
-                )
-                UsageCounters.count(UsageCounters.MAPBOX_TILEQUERY)
-                conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 5000
-                    readTimeout = 5000
-                    setRequestProperty("User-Agent", "ParamAuto/1.0")
-                }
-                val code = conn.responseCode
-                if (code != 200) {
-                    if (code == 401 || code == 403 || code == 429) {
-                        aborted.set(true)
-                    }
-                    Log.w(TAG, "Tilequery signals fetch failed HTTP $code at ${p.latitude},${p.longitude}")
-                    return null
-                }
-                val body = BoundedIo.readText(conn.inputStream)
-                ok = true
-                RouteFeatures.parseTilequerySignals(JSONObject(body))
-            } catch (e: Exception) {
-                Log.w(TAG, "Tilequery signals fetch failed: ${e.message}")
-                null
-            } finally {
-                if (!ok) conn?.disconnect()
-            }
-        }
-        val pool = Executors.newFixedThreadPool(6)
-        try {
-            val futures = samples.map { p ->
-                pool.submit(java.util.concurrent.Callable { fetchSample(p) })
-            }
-            val found = ArrayList<LatLng>()
-            var anyOk = false
-            for (f in futures) {
-                val part = try {
-                    f.get()
-                } catch (e: Exception) {
-                    Log.w(TAG, "Tilequery signals worker failed: ${e.message}")
-                    null
-                }
-                if (part != null) {
-                    anyOk = true
-                    found.addAll(part)
-                }
-            }
-            if (!anyOk) return null
-            Log.i(TAG, "Route signals loaded: ${found.size} candidates from ${samples.size} samples")
-            return found
-        } finally {
-            pool.shutdownNow()
-        }
-    }
-
-    /**
-     * Fetches stop signs along the route from OpenStreetMap via the
-     * Overpass API: highway=stop nodes within 40 m of the route line
-     * (an around query over sample points spaced ~200 m). Returns
-     * the node positions, or null on any failure — OSM coverage is
-     * patchy and a failure must not invent stops.
-     */
-    fun fetchRouteStops(routePoints: List<LatLng>): List<LatLng>? {
-        if (routePoints.size < 2) return null
-        val samples = RouteFeatures.samplePoints(routePoints, spacingM = 200.0)
-        val coords = samples.joinToString(",") {
-            String.format(java.util.Locale.US, "%.6f,%.6f", it.latitude, it.longitude)
-        }
-        val ql = "[out:json][timeout:25];node[\"highway\"=\"stop\"](around:40,$coords);out;"
+    fun fetchOsmRouteFeatures(
+        maneuverPoints: List<LatLng>,
+        wantSignals: Boolean,
+        wantStops: Boolean
+    ): OsmFetchResult {
+        val ql = RouteFeatures.overpassQuery(maneuverPoints, wantSignals, wantStops)
+            ?: return OsmFetchResult.Error(null)
         var conn: HttpURLConnection? = null
         return try {
             UsageCounters.count(UsageCounters.OSM_OVERPASS)
@@ -554,23 +488,44 @@ class NavigationManager {
                 connectTimeout = 10000
                 readTimeout = 30000
                 doOutput = true
-                setRequestProperty("User-Agent", "ParamAuto/1.0")
+                setRequestProperty("User-Agent", "ParamAuto/1.0 (Android; OSM route features)")
                 setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
             }
             val payload = "data=" + URLEncoder.encode(ql, "UTF-8")
             conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
-            if (conn.responseCode != 200) {
-                val err = conn.errorStream?.let { BoundedIo.readText(it, BoundedIo.MAX_ERROR_BYTES) }
-                Log.w(TAG, "Overpass stops fetch failed HTTP ${conn.responseCode}: $err")
-                return null
+            val code = conn.responseCode
+            if (code != 200) {
+                val err = conn.errorStream?.let { BoundedIo.readTextPrefix(it) }
+                Log.w(TAG, "Overpass route features fetch failed HTTP $code: $err")
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "osm route features failed HTTP $code"
+                )
+                return OsmFetchResult.Error(code)
             }
             val body = BoundedIo.readText(conn.inputStream)
-            val stops = RouteFeatures.parseOverpassStops(JSONObject(body))
-            Log.i(TAG, "Route stops loaded: ${stops.size} from ${samples.size} samples")
-            stops
+            // HTTP 200 can still carry a "remark" runtime error
+            // with empty/partial elements (Overpass overload):
+            // parseOverpass returns null then, and nothing is
+            // cached — the caller retries instead.
+            val found = RouteFeatures.parseOverpass(JSONObject(body))
+                ?: run {
+                    Log.w(TAG, "Overpass route features remark error")
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "osm route features failed: overpass remark error"
+                    )
+                    return OsmFetchResult.Error(code)
+                }
+            Log.i(TAG, "OSM route features loaded: ${found.signals.size} signals, ${found.stops.size} stops")
+            OsmFetchResult.Ok(found)
         } catch (e: Exception) {
-            Log.w(TAG, "Overpass stops fetch failed: ${e.message}")
-            null
+            Log.w(TAG, "Overpass route features fetch failed: ${e.message}")
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "osm route features failed: ${e.javaClass.simpleName}"
+            )
+            OsmFetchResult.Error(null)
         } finally {
             conn?.disconnect()
         }
