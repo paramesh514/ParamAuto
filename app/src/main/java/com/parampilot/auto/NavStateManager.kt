@@ -149,8 +149,7 @@ object NavStateManager {
         destinationSelectedAtMs = System.currentTimeMillis()
         destinationSnapshotConfirmed = false
         consecutiveEmptyDestinationSnapshots = 0
-        navClearedByUser = false
-        clearedDestination = null
+        synchronized(stateLock) { clearEndRouteLatch() }
         // A fresh selection supersedes any prior end state
         // (agy round-8 F1) — Android Auto starts trips here,
         // and they previously bypassed the reset entirely.
@@ -499,10 +498,37 @@ object NavStateManager {
      * A snapshot with no destination confirms the end (also resolves
      * STUCK when the device finally lets go). No-op in any other state.
      */
-    fun noteEndRouteSnapshotConfirmed() {
-        // A destination-less snapshot resolves an armed local
-        // end too: the device let the destination go.
-        localEndAwaitingReconnect = false
+    fun noteEndRouteSnapshotConfirmed(destinationAbsent: Boolean) {
+        // Tracker idea #5: the observed gap is what proves a
+        // later same-destination route is genuinely new, so
+        // the adoption latch may release for it immediately
+        // (see EndRouteFlow.latchRelease). The latch itself
+        // stays set until such a candidate actually appears:
+        // releasing here would also drop the STUCK bookkeeping
+        // this same snapshot is resolving. An ended STATUS
+        // still carrying a destination record is not a gap:
+        // the comma may simply not have dropped it yet, and
+        // treating it as one would resurrect the ended route
+        // when the status clears (agy review, 2026-12-13).
+        // Only an armed latch may learn from the gap (agy
+        // review round 2, 2026-12-13): a normal trip end or
+        // idle empty snapshot while unlatched must not prime
+        // a future latch, or ending the NEXT trip would
+        // release instantly and resurrect it. The poll keeps
+        // running while latched, so a real gap is observed
+        // again under the latch.
+        // Read/clear of the local-end flag and the gap
+        // record are one atomic step (agy review round 2,
+        // GeminiMax): a concurrent adoption between them
+        // must not let this snapshot prime the new trip.
+        // A destination-less snapshot also resolves an armed
+        // local end: the device let the destination go.
+        synchronized(stateLock) {
+            localEndAwaitingReconnect = false
+            if (destinationAbsent && navClearedByUser) {
+                endConfirmedByComma = true
+            }
+        }
         val next = EndRouteConfidence.onSnapshotNoDestination(endRouteState)
         if (next != endRouteState) {
             endRouteState = next
@@ -517,9 +543,28 @@ object NavStateManager {
      * didn't stick — any other destination is a new trip (the adoption
      * paths reset the state via [noteNewDestination] instead).
      */
-    fun noteEndRouteSnapshotStillHasDestination(candidate: NavDestination?) {
-        val matches = candidate != null &&
-            (clearedDestination?.isSameAs(candidate) == true || candidate.name == endRouteDestName)
+    fun noteEndRouteSnapshotStillHasDestination(
+        candidate: NavDestination?,
+        stampObservation: Boolean = true
+    ) {
+        if (candidate == null) return
+        // Tracker idea #5: continuous observation of the ended
+        // destination is the stuck-route signature — it keeps
+        // the adoption latch's time box from expiring under a
+        // route the user cancelled (EndRouteFlow.latchRelease).
+        // Match and stamp are atomic under the latch lock
+        // (agy review round 2, 2026-12-13): a concurrent
+        // release must not leave a stamp on an unlatched
+        // state. Callers that just ran the latch decision
+        // already stamped this observation; they pass false.
+        val matches = synchronized(stateLock) {
+            val matched = navClearedByUser &&
+                isSameAsEndedDestination(candidate)
+            if (matched && stampObservation) {
+                lastEndedDestSeenAtMs = latchClockMs()
+            }
+            matched
+        }
         if (!matches) return
         // Armed by a LOCAL (disconnected) end (agy round-7 F1):
         // there is no ENDED state to escalate from — the comma
@@ -549,11 +594,19 @@ object NavStateManager {
 
     /** A destination the app accepts supersedes any end state. */
     fun noteNewDestination() {
+        // Tracker idea #5 (agy review round 2, 2026-12-13): a
+        // comma-started trip reaches here without
+        // markDestinationSelected, so this is the reset that
+        // stops a previous trip's observed gap from priming
+        // this trip's end latch.
+        synchronized(stateLock) {
+            endConfirmedByComma = false
+            localEndAwaitingReconnect = false
+        }
         // Unconditional (agy round-8 F1): any residue from a
         // previous trip's end — state, name, timestamp, an armed
         // local-end check — dies with the new destination,
         // whatever state the machine happened to be left in.
-        localEndAwaitingReconnect = false
         endRouteState = EndRouteConfidence.onNewDestination()
         endRouteDestName = null
         endRouteAtMs = 0L
@@ -672,7 +725,18 @@ object NavStateManager {
     /**
      * Set to true when the user explicitly ends navigation (taps ✕ End).
      * Prevents stale Comma telemetry packets from re-activating the route.
-     * Cleared automatically when the Comma confirms destination == null.
+     *
+     * Tracker idea #5 (2026-12-13): the latch is time-boxed and
+     * gap-aware instead of lasting until app restart. It
+     * releases for a different destination (existing rule), for
+     * a same-destination route appearing after the comma was
+     * observed destination-less ([endConfirmedByComma]), or
+     * after [EndRouteFlow.LATCH_TIME_BOX_MS] with no observation
+     * of the ended destination inside the box. Every adoption
+     * path (telemetry packet, SG snapshot publish, snapshot
+     * writer, phone packet sync) asks
+     * [releaseEndRouteLatchIfAdoptable] so phone and car share
+     * one decision.
      */
     @Volatile
     var navClearedByUser: Boolean = false
@@ -681,8 +745,173 @@ object NavStateManager {
     @Volatile
     var clearedDestination: NavDestination? = null
 
+    /** When the current latch was set; 0 when no latch is armed. */
+    @Volatile
+    var navClearedAtMs: Long = 0L
+        private set
+
+    /**
+     * Last time the comma was observed still carrying the ended
+     * destination. Continuous observation keeps the latch's
+     * time box from expiring under a stuck route.
+     */
+    @Volatile
+    var lastEndedDestSeenAtMs: Long = 0L
+        private set
+
+    /**
+     * The comma was observed destination-less after the end
+     * (see [noteEndRouteSnapshotConfirmed]): a same-destination
+     * route appearing now started after the end.
+     */
+    @Volatile
+    var endConfirmedByComma: Boolean = false
+        private set
+
+    /**
+     * Monotonic clock for latch stamps (agy review,
+     * 2026-12-13): elapsed-realtime advances across sleep, so
+     * a parked car's latch still expires, and wall-clock/NTP
+     * jumps can neither expire it early nor extend it.
+     * Injectable so unit tests advance time deterministically.
+     */
+    internal var latchClockMs: () -> Long =
+        { android.os.SystemClock.elapsedRealtime() }
+
+    private fun resetEndRouteLatchMetadata() {
+        navClearedAtMs = 0L
+        lastEndedDestSeenAtMs = 0L
+        endConfirmedByComma = false
+    }
+
+    /** Drops the latch and its record. Caller holds [stateLock]. */
+    private fun clearEndRouteLatch() {
+        navClearedByUser = false
+        clearedDestination = null
+        resetEndRouteLatchMetadata()
+    }
+
+    /**
+     * Is [candidate] the destination the user ended? With a
+     * cleared record, coordinates decide (two places sharing
+     * a name are different trips). Without one (STUCK retry
+     * cleared with no active destination) the retained
+     * end-state name is the only identity left. One rule for
+     * every latch consumer (agy review, 2026-12-13).
+     */
+    private fun isSameAsEndedDestination(candidate: NavDestination): Boolean {
+        val cleared = clearedDestination
+        return cleared?.isSameAs(candidate) == true ||
+            // Still-displayed destination while latched is the
+            // ended trip coming back (mirror clear had not
+            // torn it down yet), even if the cleared record
+            // is already gone. Only consulted while latched.
+            activeDestination?.isSameAs(candidate) == true ||
+            (cleared == null && candidate.name.isNotBlank() &&
+                candidate.name == endRouteDestName)
+    }
+
+    /**
+     * Arms the latch. Caller holds [stateLock]. With
+     * [restamp] false only the transition stamps:
+     * MainActivity sets the latch and then calls clear(),
+     * which re-stamps — a repeated set must not extend the
+     * box by itself. A fresh clear (STUCK retry) re-stamps:
+     * the user just ended the route again.
+     */
+    private fun armEndRouteLatch(restamp: Boolean) {
+        if (restamp || !navClearedByUser) {
+            val now = latchClockMs()
+            navClearedAtMs = now
+            lastEndedDestSeenAtMs = now
+        }
+        navClearedByUser = true
+    }
+
     fun setNavClearedByUser(cleared: Boolean) {
-        navClearedByUser = cleared
+        synchronized(stateLock) {
+            if (cleared) armEndRouteLatch(restamp = false)
+            else clearEndRouteLatch()
+        }
+    }
+
+    /**
+     * May [candidate] (a destination the comma is now
+     * reporting) be adopted despite the end-route latch?
+     * Releases the latch — with a journal line naming the
+     * reason, for field verification — when
+     * [EndRouteFlow.latchRelease] allows it. When blocked,
+     * stamps the observation so continuous stuck-route
+     * presence keeps the time box from expiring. True when no
+     * latch is set or the latch was just released.
+     *
+     * The decision and the state transition are atomic under
+     * [stateLock] (agy review, 2026-12-13): a poll thread
+     * releasing an old latch must not wipe a brand-new End
+     * Route the user just tapped on another thread. The
+     * journal write happens after the lock is released.
+     */
+    fun releaseEndRouteLatchIfAdoptable(
+        candidate: NavDestination?,
+        nowMs: Long? = null
+    ): Boolean =
+        releaseEndRouteLatch(candidate, nowMs) !=
+            EndRouteFlow.LatchRelease.BLOCKED
+
+    /**
+     * [releaseEndRouteLatchIfAdoptable] with the outcome, for
+     * callers that must know whether a latch was actually
+     * released (vs never armed) without reading the flag
+     * outside the lock (agy review round 2, 2026-12-13).
+     */
+    internal fun releaseEndRouteLatch(
+        candidate: NavDestination?,
+        nowMs: Long? = null
+    ): EndRouteFlow.LatchRelease {
+        var journalLine: String? = null
+        val outcome = synchronized(stateLock) {
+            // Clock read inside the lock (agy review round 2,
+            // GeminiMax): a pre-lock stamp could predate a
+            // latch armed while waiting for the lock.
+            val effectiveNowMs = nowMs ?: latchClockMs()
+            when {
+                !navClearedByUser -> EndRouteFlow.LatchRelease.NOT_LATCHED
+                candidate == null -> EndRouteFlow.LatchRelease.BLOCKED
+                else -> {
+                    val release = EndRouteFlow.latchRelease(
+                        state = EndRouteFlow.LatchState(
+                            endConfirmedByComma = endConfirmedByComma,
+                            clearedAtMs = navClearedAtMs,
+                            lastEndedDestSeenAtMs = lastEndedDestSeenAtMs
+                        ),
+                        sameAsCleared = isSameAsEndedDestination(candidate),
+                        nowMs = effectiveNowMs
+                    )
+                    if (release == EndRouteFlow.LatchRelease.BLOCKED) {
+                        lastEndedDestSeenAtMs = effectiveNowMs
+                        release
+                    } else {
+                        journalLine = EndRouteFlow.latchReleaseJournalLine(
+                            release, candidate.name, navClearedAtMs,
+                            effectiveNowMs
+                        )
+                        clearEndRouteLatch()
+                        // The candidate supersedes any armed
+                        // local-end check; noteNewDestination()
+                        // on the adoption path also does this,
+                        // but a release whose adoption is
+                        // deferred must not leave the STUCK
+                        // check armed against the new trip.
+                        localEndAwaitingReconnect = false
+                        release
+                    }
+                }
+            }
+        }
+        journalLine?.let {
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV, it)
+        }
+        return outcome
     }
 
     @Volatile
@@ -1502,17 +1731,37 @@ object NavStateManager {
         // path republishes the last packet while disconnected —
         // its destination is pre-disconnect data and must not
         // re-adopt a stale trip over a newer local one.
-        if (pkt.destination != null && found && !navClearedByUser &&
-            (activeDestination?.isSameAs(pkt.destination) != true)) {
-            activeDestination = pkt.destination
-            // A destination the app accepts supersedes any end state.
-            noteNewDestination()
+        // Tracker idea #5: the shared latch decision — a
+        // different destination, a same-destination route after
+        // an observed destination-less gap, or one after the
+        // time box all adopt here instead of waiting for an app
+        // restart. A blocked candidate stamps the observation
+        // inside the helper, keeping a stuck route latched.
+        val latchOutcome = if (pkt.destination == null || !found) {
+            EndRouteFlow.LatchRelease.NOT_LATCHED
+        } else {
+            releaseEndRouteLatch(pkt.destination)
+        }
+        val latchAdoptable =
+            latchOutcome != EndRouteFlow.LatchRelease.BLOCKED
+        if (pkt.destination != null && found && latchAdoptable) {
+            if (activeDestination?.isSameAs(pkt.destination) != true) {
+                activeDestination = pkt.destination
+                // A destination the app accepts supersedes any end state.
+                noteNewDestination()
+            } else if (latchOutcome != EndRouteFlow.LatchRelease.NOT_LATCHED) {
+                // Latch released for the destination already
+                // displayed: supersede its end state too
+                // (mirrors NavigationManager; agy review
+                // round 2, GeminiMax).
+                noteNewDestination()
+            }
         }
         // Addendum 155: a packet carrying the displayed destination
         // is a snapshot confirmation (the SG packet is built from
         // the same status payload) — it marks the destination
         // confirmed and breaks any bare-empty run.
-        if (pkt.destination != null && found && !navClearedByUser &&
+        if (pkt.destination != null && found && latchAdoptable &&
             activeDestination?.isSameAs(pkt.destination) == true) {
             noteDestinationConfirmedBySnapshot()
         }
@@ -1691,7 +1940,17 @@ object NavStateManager {
         destinationSelectedAtMs = 0L
         destinationSnapshotConfirmed = false
         consecutiveEmptyDestinationSnapshots = 0
-        navClearedByUser = true
+        // Tracker idea #5: stamp the latch for its time box,
+        // atomically with the flag (agy review, 2026-12-13).
+        // A repeated clear (STUCK retry) re-stamps: the user
+        // just ended the route again, so the box runs from
+        // now. endConfirmedByComma is deliberately preserved:
+        // it is reset by every destination selection/
+        // acceptance, so a true value here can only mean this
+        // trip's end was already observed destination-less —
+        // exactly the gap that makes a later same-destination
+        // route new.
+        synchronized(stateLock) { armEndRouteLatch(restamp = true) }
         phoneTripDestination = null
         resetRouteSyncState()
         hostParkedNavigation = false

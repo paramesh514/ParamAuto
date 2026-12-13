@@ -1602,13 +1602,21 @@ class MainActivity : Activity() {
         // I-59 (agy review): gate on the SHARED latch + record
         // only — a stale phone-local cleared record must not veto
         // unlocking for a different comma-started destination.
-        if (commaLive && pktDest != null && NavStateManager.navClearedByUser &&
-            NavStateManager.clearedDestination != null &&
-            NavStateManager.clearedDestination?.isSameAs(pktDest) != true
+        // Tracker idea #5: the shared latch decision also
+        // releases for a same-destination route after an
+        // observed destination-less gap or the time box, so a
+        // genuinely new route to the place just ended adopts
+        // without an app restart. The helper journals the
+        // release reason and stamps blocked observations.
+        // If another path (publish/snapshot/telemetry) already
+        // released the shared latch, sync the phone-local
+        // copies too instead of leaving them stale (agy
+        // review, 2026-12-13).
+        if (!NavStateManager.navClearedByUser ||
+            (commaLive && pktDest != null &&
+                NavStateManager.releaseEndRouteLatchIfAdoptable(pktDest))
         ) {
             isNavClearedByUser = false
-            NavStateManager.setNavClearedByUser(false)
-            NavStateManager.clearedDestination = null
             lastClearedDestination = null
         }
 
