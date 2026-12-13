@@ -208,15 +208,52 @@ class MainActivity : Activity() {
         override fun run() {
             if (::hud.isInitialized) {
                 hud.updateFreshness(NavStateManager.lastPacketReceivedAtMs)
+                hud.setCommaPresent(NavStateManager.refreshCommaPresence())
             }
             updateKeepScreenOn()
             // Event-driven initial phone route (GeminiClaude F1):
             // destination may restore after startup; retry cheaply
             // until a route exists (backoff/in-flight guards inside).
             if (NavStateManager.phoneRoute == null) ensureInitialPhoneRoute()
+            // Destination picked up from another map app's
+            // notification: offer it once, never auto-navigate.
+            maybeOfferExternalMapNav()
             maybeCheckRouteSync()
             freshnessHandler.postDelayed(this, 1000L)
         }
+    }
+
+    /**
+     * Destination picked up from another map app's notification:
+     * offer it once, never auto-navigate. The offer is NOT consumed
+     * until the user chooses (r4 HIGH), so rotation/pause/destroy
+     * cannot lose it; it is deferred while another dialog is up so
+     * it can never clobber a multi-stop/shared confirmation.
+     */
+    private fun maybeOfferExternalMapNav() {
+        val offer = ExternalMapNav.peekOffer() ?: return
+        if (!activityResumed || isFinishing || isDestroyed) return
+        if (externalNavDialog?.isShowing == true ||
+            multiStopDialog?.isShowing == true ||
+            sharedDestinationDialog?.isShowing == true
+        ) return
+        val dest = offer.destination
+        if (NavStateManager.activeDestination?.name
+                ?.equals(dest, ignoreCase = true) == true
+        ) {
+            ExternalMapNav.consumeOffer()
+            return
+        }
+        externalNavDialog = AlertDialog.Builder(this)
+            .setTitle("From ${ExternalMapNav.appName(offer.packageName)}")
+            .setMessage("Navigate to $dest in ParamAuto?")
+            .setNegativeButton("No") { _, _ -> ExternalMapNav.dismiss(dest) }
+            .setOnCancelListener { ExternalMapNav.dismiss(dest) }
+            .setPositiveButton("Navigate") { _, _ ->
+                ExternalMapNav.consumeOffer()
+                topBar.submitExternalQuery(dest)
+            }
+            .show()
     }
 
     /**
@@ -585,6 +622,7 @@ class MainActivity : Activity() {
         }
     }
 
+    @Volatile private var activityResumed: Boolean = false
     private var locationManager: LocationManager? = null
     private var lastLocationTimeMs: Long = 0L
     private var lastLocationAccuracy: Float = Float.MAX_VALUE
@@ -743,6 +781,7 @@ class MainActivity : Activity() {
                 // Navigation has ended: the phone-location feed stops.
                 PhoneGpsFeeder.stop()
                 if (::arrivalCard.isInitialized) arrivalCard.show(summary)
+                if (NavStateManager.claimWaypointAdvance()) advanceWaypointQueue()
             }
             // The feed also stops when navigation ends any other way
             // (comma-side clear, end route): no active destination
@@ -1036,6 +1075,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume(); mapView?.onResume()
+        activityResumed = true
         // The freshness ticker pauses with the activity (audit
         // finding 51: it used to run 1 Hz for the activity's whole
         // lifetime, visible or not).
@@ -1065,6 +1105,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        activityResumed = false
         // Cache the map's last frame for the next cold open
         // (Param, 2026-11-07): the snapshot callback is async and
         // the write itself runs on a background thread.
@@ -1099,6 +1140,11 @@ class MainActivity : Activity() {
             }
         }
         placeConflictDialog = null
+        // Dialogs die with the activity; an unconsumed external
+        // offer stays pending for the next activity (r4 HIGH).
+        externalNavDialog?.dismiss(); externalNavDialog = null
+        multiStopDialog?.dismiss(); multiStopDialog = null
+        sharedDestinationDialog?.dismiss(); sharedDestinationDialog = null
         mapView?.onDestroy()
         super.onDestroy()
     }
@@ -1377,6 +1423,7 @@ class MainActivity : Activity() {
             isGalaxyCloud = client?.isGalaxyCloud ?: NavStateManager.isGalaxyCloud,
             isScanning = client?.isScanningNow() ?: false
         )
+        hud.setCommaPresent(NavStateManager.isConnected)
         hud.updateDeviceState(NavStateManager.deviceState)
         hud.updateVoltage(NavStateManager.latestPower)
         hud.updateGpu(GpuStatus.parse(NavStateManager.lastSystemMonitor))
@@ -2020,9 +2067,11 @@ class MainActivity : Activity() {
             clearQueueIfMatchesActive()
         }
         val localOnly = EndRouteFlow.decide(
-            commaConnected = client?.commaFound == true,
+            // Simulation reads isConnected=true but has no comma
+            // to confirm an end with (r4 medium).
+            commaConnected = !SimulationEngine.isSimulating &&
+                NavStateManager.isConnected,
             isQueued = wasQueued,
-            bleConnected = NavStateManager.isBleConnected,
             snapshotConfirmed = NavStateManager.destinationSnapshotConfirmed,
             isStuck = false
         ) == EndRouteFlow.Action.LOCAL
@@ -2177,6 +2226,19 @@ class MainActivity : Activity() {
     private fun searchDestinations(query: String) {
         val prevQuery = latestSearchQuery
         latestSearchQuery = query
+        // Searching for something else abandons a coordinate-less
+        // multi-stop stop awaiting its picker pick (r4 HIGH): drop
+        // the armed remainder so it cannot attach to this search.
+        val armedStop = WaypointQueue.armedStopName()
+        if (armedStop != null && query.isNotBlank() &&
+            !query.equals(armedStop, ignoreCase = true)
+        ) {
+            WaypointQueue.disarm()
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "multi-stop remainder dropped: search changed from '$armedStop'"
+            )
+        }
         // Destination entry: while the user is typing a destination, feed
         // phone GPS to the comma so its route engine has a fresh starting
         // position (start() is a no-op if a session is already running).
@@ -2467,6 +2529,7 @@ class MainActivity : Activity() {
      */
     private fun applyDestinationViaCommaPlace(dest: NavDestination) {
         if (queuedDestinationBlocks(dest)) return
+        WaypointQueue.onDestinationStart(this, dest.name)
         isNavClearedByUser = false
         NavStateManager.setNavClearedByUser(false)  // re-enable dest syncing from Comma telemetry
         activeDestination = dest; topBar.setDestination(dest); topBar.setVisible(false)
@@ -2642,6 +2705,12 @@ class MainActivity : Activity() {
         // sendToDevice = false) mirrors the comma's own state and is
         // not a new destination acceptance.
         if (sendToDevice && notifySharedState && queuedDestinationBlocks(dest)) return
+        // Destination-start gate (r4 HIGH): a user start clears a
+        // leftover multi-stop queue unless it is the armed stop.
+        // Telemetry-sync mirrors (sendToDevice=false) never gate.
+        if (sendToDevice && notifySharedState) {
+            WaypointQueue.onDestinationStart(this, dest.name)
+        }
         isNavClearedByUser = false
         NavStateManager.setNavClearedByUser(false)  // re-enable dest syncing from Comma telemetry
         if (::arrivalCard.isInitialized) arrivalCard.hide()
@@ -2782,6 +2851,7 @@ class MainActivity : Activity() {
      * [clearNavigation] directly and are unchanged.
      */
     private fun endRouteByUser(onEnded: (() -> Unit)? = null) {
+        WaypointQueue.clear(this)
         // A stuck route has no local destination left to check: the retry
         // still has to reach the comma, so it bypasses the nothing-to-end
         // shortcut below.
@@ -2798,9 +2868,8 @@ class MainActivity : Activity() {
         // queue flush and could disagree with the decision.
         val wasQueuedEnd = NavStateManager.isActiveDestinationQueued()
         if (EndRouteFlow.decide(
-                commaConnected = client?.commaFound == true,
+                commaConnected = NavStateManager.isConnected,
                 isQueued = wasQueuedEnd,
-                bleConnected = NavStateManager.isBleConnected,
                 snapshotConfirmed = NavStateManager.destinationSnapshotConfirmed,
                 isStuck = retryingStuck
             ) == EndRouteFlow.Action.LOCAL
@@ -4739,7 +4808,11 @@ class MainActivity : Activity() {
         dispatchSharedTarget(target)
     }
 
+    // Separate fields (r4 HIGH): an external-map offer must never
+    // dismiss a multi-stop or shared-destination confirmation.
     private var externalNavDialog: AlertDialog? = null
+    private var multiStopDialog: AlertDialog? = null
+    private var sharedDestinationDialog: AlertDialog? = null
 
     /**
      * I-02: an external destination (browsable map/geo link, shared
@@ -4764,7 +4837,7 @@ class MainActivity : Activity() {
         )
         val movingWarning = decision ==
             ExternalNavGate.Decision.CONFIRM_MOVING_WARNING
-        externalNavDialog?.dismiss()
+        sharedDestinationDialog?.dismiss()
         val message = buildString {
             if (movingWarning) {
                 append("You are moving. Only confirm if it is safe to do so.\n\n")
@@ -4781,7 +4854,7 @@ class MainActivity : Activity() {
                 append("\n\nThis replaces the current destination.")
             }
         }
-        externalNavDialog = AlertDialog.Builder(this)
+        sharedDestinationDialog = AlertDialog.Builder(this)
             .setTitle("External destination")
             .setMessage(message)
             .setNegativeButton("Cancel", null)
@@ -4793,6 +4866,9 @@ class MainActivity : Activity() {
 
     /** Routes one parsed share/view target to its action. */
     private fun dispatchSharedTarget(target: SharedTarget) {
+        // A new shared target supersedes an armed multi-stop stop
+        // still awaiting its picker (r4 HIGH).
+        if (target !is SharedTarget.MultiStop) WaypointQueue.disarm()
         when (target) {
             is SharedTarget.Query -> topBar.submitExternalQuery(target.text)
             is SharedTarget.Coords -> confirmExternalDestination(
@@ -4804,10 +4880,74 @@ class MainActivity : Activity() {
                     source = "shared"
                 )
             )
+            is SharedTarget.MultiStop -> confirmMultiStop(target.stops)
             is SharedTarget.Link -> resolveLinkOnPhone(target.url)
             SharedTarget.Unreadable ->
                 Toast.makeText(this, "Couldn't read a place from what was shared", Toast.LENGTH_LONG).show()
         }
+    }
+
+    /** Multi-stop Google trip: confirm, queue rest, go to first. */
+    private fun confirmMultiStop(stops: List<WaypointQueue.Stop>) {
+        if (stops.isEmpty()) return
+        multiStopDialog?.dismiss()
+        multiStopDialog = AlertDialog.Builder(this)
+            .setTitle("Multi-stop trip (${stops.size} stops)")
+            .setMessage(stops.mapIndexed { i, s -> "${i + 1}. ${s.name}" }
+                .joinToString("\n") +
+                "\n\nStops queue in order; the next starts on arrival.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Navigate") { _, _ ->
+                // Arm, don't save (r4 HIGH): the remainder persists
+                // only when the first stop actually starts, so
+                // cancelling its search picker orphans nothing.
+                WaypointQueue.armRemainder(stops.drop(1), stops.first().name)
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "multi-stop trip started: " +
+                        stops.joinToString(" -> ") { it.name }
+                )
+                goToStop(stops.first())
+            }
+            .show()
+    }
+
+    private fun goToStop(stop: WaypointQueue.Stop) {
+        if (stop.hasCoords) {
+            handleDestinationSelected(
+                NavDestination(
+                    name = stop.name, placeName = stop.name,
+                    latitude = stop.latitude!!, longitude = stop.longitude!!,
+                    source = "shared"
+                )
+            )
+        } else {
+            topBar.submitExternalQuery(stop.name)
+        }
+    }
+
+    /** Arrival: advance the multi-stop queue, if any. Peek + arm
+     *  (r4 HIGH): the stop stays queued until it actually starts,
+     *  so cancelling its search picker loses nothing. */
+    private fun advanceWaypointQueue() {
+        val stops = WaypointQueue.peek(this)
+        val next = stops.firstOrNull() ?: return
+        val queuedNow = NavStateManager.queuedDestination
+            ?: DestinationQueue.loadEntry(this)?.displayDestination()
+        if (queuedNow != null &&
+            !queuedNow.name.equals(next.name, ignoreCase = true)
+        ) {
+            // Queued-destination lock: hand the claim back so the
+            // advance can retry once the queue clears.
+            NavStateManager.releaseWaypointAdvanceClaim()
+            return
+        }
+        WaypointQueue.armRemainder(stops.drop(1), next.name)
+        Toast.makeText(this, "Next stop: ${next.name}", Toast.LENGTH_LONG).show()
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV, "waypoint advance: ${next.name}"
+        )
+        goToStop(next)
     }
 
     /**

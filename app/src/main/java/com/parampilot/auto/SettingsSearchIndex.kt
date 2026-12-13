@@ -59,6 +59,10 @@ object SettingsSearchIndex {
             listOf("offline", "download", "map pack", "tiles", "no internet")
         ),
         Entry(
+            "map_notifications", "Other map apps", "Maps & navigation",
+            listOf("google maps", "waze", "notification", "notifications", "other maps", "import destination")
+        ),
+        Entry(
             "usage", "Data & cache usage", "Maps & navigation",
             listOf("cache", "tiles", "storage", "counters", "api usage", "space")
         ),

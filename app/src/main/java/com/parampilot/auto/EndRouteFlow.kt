@@ -51,13 +51,15 @@ object EndRouteFlow {
     fun decide(
         commaConnected: Boolean,
         isQueued: Boolean,
-        bleConnected: Boolean,
         snapshotConfirmed: Boolean,
         isStuck: Boolean = false
     ): Action =
         when {
             isQueued -> Action.LOCAL
-            !commaConnected && !bleConnected -> Action.LOCAL
+            // commaConnected is fresh presence (isConnected),
+            // which already counts proven ACTIVE Bluetooth;
+            // background GATT must not override standalone.
+            !commaConnected -> Action.LOCAL
             // Connected: always send the clear (review H2). A
             // snapshot may simply not have confirmed the start
             // yet (or quiet mode suppressed it); the clear is

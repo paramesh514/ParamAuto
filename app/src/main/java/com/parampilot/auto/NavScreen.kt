@@ -313,7 +313,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             updateDrawingPosition()
             PhoneGpsFeeder.onLocation(loc)
             val pktNow = NavStateManager.latestPacket
-            val commaFresh = client.commaFound && pktNow?.gps?.hasFix == true &&
+            val commaFresh = NavStateManager.isConnected && pktNow?.gps?.hasFix == true &&
                 NavStateManager.lastPacketReceivedAtMs > 0 &&
                 (System.currentTimeMillis() - NavStateManager.lastPacketReceivedAtMs) < STALE_MS
             if (commaFresh) {
@@ -398,8 +398,145 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         )
     }
 
+    private var lastWaypointResolveFailMs: Long = 0L
+    @Volatile private var waypointResolveInFlight: Boolean = false
+
+    /**
+     * Multi-stop advance on AA even when phone UI is stopped.
+     * Peek + arm (r4 HIGH): the stop stays queued until it
+     * actually starts. A coordinate-less stop is resolved through
+     * the same search providers the car search uses; if it cannot
+     * be resolved it is LEFT QUEUED (never silently dropped), the
+     * claim is handed back for the phone, and AA retries after a
+     * cooldown instead of toasting every second.
+     */
+    private fun advanceWaypointQueueCar() {
+        // Cheap gate first (r4 medium): no prefs decode at 1Hz
+        // when no arrival is waiting to advance.
+        if (!NavStateManager.hasUnclaimedArrival()) return
+        if (waypointResolveInFlight) return
+        val now = System.currentTimeMillis()
+        if (now - lastWaypointResolveFailMs < WAYPOINT_RESOLVE_RETRY_MS) return
+        val ctx = carContext.applicationContext
+        val stops = WaypointQueue.peek(ctx)
+        val next = stops.firstOrNull() ?: return
+        // A queued destination locks new starts: don't burn the
+        // arrival claim on a start that cannot happen; retry on a
+        // later tick once the queue clears.
+        val queuedNow = NavStateManager.queuedDestination
+            ?: DestinationQueue.loadEntry(ctx)?.displayDestination()
+        if (queuedNow != null &&
+            !queuedNow.name.equals(next.name, ignoreCase = true)
+        ) return
+        if (!NavStateManager.claimWaypointAdvance()) return
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV, "waypoint advance (car): ${next.name}"
+        )
+        if (next.hasCoords) {
+            WaypointQueue.armRemainder(stops.drop(1), next.name)
+            CarToast.makeText(carContext, "Next stop: ${next.name}", CarToast.LENGTH_LONG).show()
+            startRoute(
+                NavDestination(
+                    name = next.name, placeName = next.name,
+                    latitude = next.latitude!!, longitude = next.longitude!!,
+                    source = "shared"
+                )
+            )
+            return
+        }
+        waypointResolveInFlight = true
+        Thread {
+            val resolved = try {
+                resolveStopForCar(next.name)
+            } catch (e: Exception) {
+                Log.w("NavScreen", "Waypoint resolve failed: ${e.message}")
+                null
+            }
+            mainHandler.post {
+                waypointResolveInFlight = false
+                if (resolved != null && resolved.hasCoordinates) {
+                    WaypointQueue.armRemainder(stops.drop(1), next.name)
+                    CarToast.makeText(
+                        carContext, "Next stop: ${next.name}", CarToast.LENGTH_LONG
+                    ).show()
+                    startRoute(resolved)
+                } else {
+                    // Leave the stop queued; phone can advance it
+                    // via its picker, AA retries after cooldown.
+                    lastWaypointResolveFailMs = System.currentTimeMillis()
+                    NavStateManager.releaseWaypointAdvanceClaim()
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "waypoint advance (car): could not resolve " +
+                            "'${next.name}', left queued for phone/retry"
+                    )
+                    CarToast.makeText(
+                        carContext,
+                        "Next stop: ${next.name} — open ParamAuto on phone to pick it",
+                        CarToast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }.start()
+    }
+
+    /**
+     * Resolves a coordinate-less stop name with the car search's
+     * provider discipline (comma search when phone search is off,
+     * else Google/Mapbox/Photon). Only a result WITH coordinates
+     * counts — a comma suggestion startRoute cannot select is
+     * treated as unresolved so the stop stays queued.
+     */
+    private fun resolveStopForCar(name: String): NavDestination? {
+        val navManager = NavigationManager()
+        val gps = NavStateManager.currentGps
+        val scenario = ConnectivityMatrix.current()
+        val results: List<NavDestination> = if (
+            ConnectivityMatrix.useCommaSearch(scenario, NavStateManager.usePhoneSearch)
+        ) {
+            val endpoint = client.commaIp ?: NavStateManager.commaIp
+            if (!endpoint.isNullOrBlank() && NavStateManager.isSgGalaxy) {
+                navManager.searchPlacesCommaSg(
+                    name, SgGalaxyClient.baseUrlFor(endpoint)
+                )
+            } else {
+                emptyList()
+            }
+        } else {
+            val googleKey = PhoneGoogle.effectiveGoogleKey()
+            val google = if (googleKey != null) {
+                navManager.searchPlacesGoogle(name, gps?.latitude, gps?.longitude, googleKey)
+            } else {
+                emptyList()
+            }
+            val token = client.mapboxToken ?: NavStateManager.mapboxToken
+            when {
+                google.isNotEmpty() -> google
+                !token.isNullOrBlank() -> {
+                    val r = navManager.searchPlaces(
+                        name, gps?.latitude, gps?.longitude, token
+                    )
+                    if (r.isNotEmpty()) r else navManager.searchPlacesPhoton(
+                        name, gps?.latitude, gps?.longitude
+                    )
+                }
+                else -> navManager.searchPlacesPhoton(
+                    name, gps?.latitude, gps?.longitude
+                )
+            }
+        }
+        val candidates = listOfNotNull(CommaPlaces.bestMatch(results, name)) + results
+        return candidates.asSequence()
+            .map { SearchCache.applyResolved(it) }
+            .firstOrNull { it.hasCoordinates }
+    }
+
     private val freshnessTicker = object : Runnable {
         override fun run() {
+            // Presence expiry must tick on AA even when MainActivity
+            // is stopped; flip notifies listeners -> redraw.
+            NavStateManager.refreshCommaPresence()
+            advanceWaypointQueueCar()
             drawMapOnSurface()
             saveLastCarFrame()
             // Idle keep-alive (Param, 2026-11-06: "keep search zoom in
@@ -685,7 +822,13 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // but a tap on one must not fall through to the map behind.
         val railArea = mapRenderer.layoutArea(w, h)
         val compact = mapRenderer.isCompact(w, h)
-        if (!compact && CarControlRail.pillRects(railArea).any { it.contains(x, y) }) return
+        if (!compact && CarControlRail.pillRects(railArea).any {
+                val visible = when (it.pill) {
+                    CarRailPill.STATUS -> NavStateManager.isConnected
+                    CarRailPill.GPS -> PhoneGpsFeeder.isFeeding
+                }
+                visible && it.contains(x, y)
+            }) return
         val railHit = if (compact) null else CarControlRail.rects(railArea)
             .firstOrNull { it.contains(x, y) }
         if (railHit != null) {
@@ -1182,6 +1325,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     }
 
     private fun stopNavigation() {
+        WaypointQueue.clear(carContext.applicationContext)
         // Simulated trips have no comma-side navigation to confirm against:
         // keep the immediate local teardown for them.
         if (SimulationEngine.isSimulating) {
@@ -1190,9 +1334,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         }
         val queuedStop = NavStateManager.isActiveDestinationQueued()
         if (EndRouteFlow.decide(
-                commaConnected = client.commaFound,
+                commaConnected = !SimulationEngine.isSimulating &&
+                    NavStateManager.isConnected,
                 isQueued = queuedStop,
-                bleConnected = NavStateManager.isBleConnected,
                 snapshotConfirmed = NavStateManager.destinationSnapshotConfirmed,
                 isStuck = NavStateManager.endRouteState ==
                     EndRouteConfidence.State.STUCK
@@ -1897,6 +2041,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         private const val DEFAULT_ZOOM = 16.0
         private const val MS_TO_MPH = Units.MS_TO_MPH
         private const val STALE_MS = 6000L
+        private const val WAYPOINT_RESOLVE_RETRY_MS = 60_000L
         private val geocodeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
             Thread(r, "car-geocoder").apply { isDaemon = true }
         }

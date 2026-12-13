@@ -9,18 +9,19 @@ class IssueBatch20bTest {
     // I-20/I-29 EndRouteFlow decision matrix
     @Test fun endRouteDecisions() {
         assertEquals(EndRouteFlow.Action.LOCAL,
-            EndRouteFlow.decide(true, true, false, true))
+            EndRouteFlow.decide(true, true, true))
         assertEquals(EndRouteFlow.Action.LOCAL,
-            EndRouteFlow.decide(false, false, false, true))
+            EndRouteFlow.decide(false, false, true))
         // H2: connected but unconfirmed still sends the clear.
         assertEquals(EndRouteFlow.Action.CONFIRM,
-            EndRouteFlow.decide(true, false, false, false))
+            EndRouteFlow.decide(true, false, false))
         assertEquals(EndRouteFlow.Action.CONFIRM,
-            EndRouteFlow.decide(true, false, false, true))
+            EndRouteFlow.decide(true, false, true))
         assertEquals(EndRouteFlow.Action.CONFIRM,
-            EndRouteFlow.decide(true, false, false, false, isStuck = true))
-        assertEquals(EndRouteFlow.Action.CONFIRM,
-            EndRouteFlow.decide(false, false, true, false))
+            EndRouteFlow.decide(true, false, false, isStuck = true))
+        // Background BLE does not override standalone presence.
+        assertEquals(EndRouteFlow.Action.LOCAL,
+            EndRouteFlow.decide(false, false, false))
     }
     // I-24 car geometry anchor
     @Test fun carGeometryAnchor() {

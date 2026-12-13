@@ -77,6 +77,12 @@ object NavStateManager {
     var hostParkedNavigation: Boolean = false
 
     fun markDestinationSelected(dest: NavDestination) {
+        // Multi-stop queue lifetime (r4 HIGH): every destination
+        // start clears a leftover waypoint queue unless it is the
+        // multi-stop trip's own armed stop (WaypointQueue gate).
+        // This is the funnel for phone/car search picks, Home/Work
+        // and external intents; MainActivity's apply paths gate too.
+        appContext?.let { WaypointQueue.onDestinationStart(it, dest.name) }
         hostParkedNavigation = false
         activeDestination = dest
         destinationSelectedAtMs = System.currentTimeMillis()
@@ -282,6 +288,35 @@ object NavStateManager {
     @Volatile
     var pendingArrival: ArrivalSummary? = null
 
+    // Arrival sequence for the multi-stop advance claim (r4 HIGH):
+    // pendingArrival is consume-once by the phone UI, which nulls
+    // it BEFORE claiming — gating the claim on pendingArrival made
+    // phone advance always fail. The claim keys on this sequence
+    // instead, independent of who consumed the card.
+    @Volatile private var arrivalSeq: Long = 0L
+    @Volatile private var claimedArrivalSeq: Long = 0L
+
+    /** Exactly one surface advances the multi-stop queue per arrival. */
+    @Synchronized fun claimWaypointAdvance(): Boolean {
+        if (arrivalSeq == 0L || arrivalSeq == claimedArrivalSeq) return false
+        claimedArrivalSeq = arrivalSeq
+        return true
+    }
+
+    /** Cheap O(1) gate for the AA 1s ticker: no prefs decode when
+     *  no arrival is waiting to advance (r4 medium). */
+    fun hasUnclaimedArrival(): Boolean =
+        arrivalSeq != 0L && arrivalSeq != claimedArrivalSeq
+
+    /** The claiming surface could not start the next stop (e.g. AA
+     *  could not resolve a coordinate-less stop): hand the claim
+     *  back so the other surface / a later retry can advance. */
+    @Synchronized fun releaseWaypointAdvanceClaim() {
+        if (arrivalSeq > 0L && claimedArrivalSeq == arrivalSeq) {
+            claimedArrivalSeq = arrivalSeq - 1
+        }
+    }
+
     /**
      * The most recent arrival, retained after [pendingArrival] is
      * consumed so a display that was not focused at the moment of
@@ -470,6 +505,9 @@ object NavStateManager {
         tripDurationMin = 0
         tripDistanceMiles = 0.0
         pendingArrival = null
+        // A new trip invalidates any unclaimed arrival advance:
+        // the old trip's leftover stops must not fire later.
+        claimedArrivalSeq = arrivalSeq
         // A new trip supersedes the last arrival record — the
         // arrived-resend guard only guards the gap between an
         // arrival and the next accepted send.
@@ -503,6 +541,7 @@ object NavStateManager {
                 distanceMiles = tripDistanceMiles
             )
             pendingArrival = summary
+            arrivalSeq++
             // Retained copy for displays that were not focused at
             // the moment of arrival (the AA surface).
             lastArrival = summary
@@ -989,8 +1028,77 @@ object NavStateManager {
     var isGalaxyCloud: Boolean = false
 
 
+    /** Last successful heartbeat contact per transport, epoch ms.
+     *  Per-transport so a background Local/Cloud beat cannot lend
+     *  freshness to a wedged Bluetooth link (and vice versa). */
+    private val lastCommaContactAtMs = mutableMapOf<TransportType, Long>()
+
+    @Volatile
+    private var lastCommaPresent: Boolean = false
+
+    private val presenceLock = Any()
+
+    fun noteCommaContact(transport: TransportType) {
+        stampCommaContact(transport)
+        refreshCommaPresence()
+    }
+
+    /** Stamp contact only; caller folds presence into its notify. */
+    fun stampCommaContact(transport: TransportType) {
+        val wasStale = synchronized(presenceLock) {
+            val now = System.currentTimeMillis()
+            val prev = lastCommaContactAtMs[transport] ?: 0L
+            val window = if (transport == TransportType.BLUETOOTH)
+                CommaPresence.BLUETOOTH_FRESH_MS else CommaPresence.FRESH_MS
+            val stale = prev == 0L || now - prev > window
+            lastCommaContactAtMs[transport] = now
+            stale
+        }
+        if (wasStale) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_TRANSPORT,
+                "comma present: fresh heartbeat via $transport"
+            )
+        }
+    }
+
+    /** Endpoint changed / explicit disconnect: prior contact proves
+     *  nothing about the new endpoint. */
+    fun clearCommaContact() {
+        synchronized(presenceLock) { lastCommaContactAtMs.clear() }
+    }
+
+    /** Journals presence flips (called on contact + 1s ticker). */
+    fun refreshCommaPresence(notify: Boolean = true): Boolean {
+        val (present, flipped) = synchronized(presenceLock) {
+            val p = isConnected
+            val f = p != lastCommaPresent
+            if (f) lastCommaPresent = p
+            p to f
+        }
+        if (flipped) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_TRANSPORT,
+                if (present) "comma UI shown: comma connected (fresh contact)"
+                else "comma UI hidden: standalone (no fresh comma contact)"
+            )
+            if (notify) notifyChanged()
+        }
+        return present
+    }
+
+    /** Fresh presence, not a saved endpoint / stale found flag. */
     val isConnected: Boolean
-        get() = (commaFound && commaIp != null) || isBleConnected || SimulationEngine.isSimulating
+        get() = CommaPresence.isPresent(
+            simulating = SimulationEngine.isSimulating,
+            bleConnected = isBleConnected,
+            hasEndpoint = !commaIp.isNullOrBlank(),
+            lastContactAtMs = synchronized(presenceLock) {
+                lastCommaContactAtMs[activeTransport] ?: 0L
+            }, // heartbeat only, active transport only
+            nowMs = System.currentTimeMillis(),
+            isBluetooth = activeTransport == TransportType.BLUETOOTH
+        )
 
     @Volatile
     var connectionMode: String = "auto"
@@ -1057,6 +1165,12 @@ object NavStateManager {
             ConnectionJournal.CAT_TRANSPORT,
             "transport: $previous -> $transport ($source)"
         )
+        // Presence reads contact for the ACTIVE transport (r4
+        // HIGH): a heartbeat may have stamped the new transport
+        // before this switch, so re-evaluate now instead of
+        // waiting for the 1s ticker. notify=false: the
+        // notifyChanged below is the single redraw.
+        refreshCommaPresence(notify = false)
         notifyChanged()
         return true
     }
@@ -1284,6 +1398,7 @@ object NavStateManager {
         val prevPktDest = latestPacket?.destination
         val prevPktGps = latestPacket?.gps
         val prevPktLimit = latestPacket?.speedLimit
+        val prevPresent = lastCommaPresent
         val prevControls = controlsActive
         val prevLateral = lateralControlActive
         latestPacket = pkt
@@ -1294,6 +1409,8 @@ object NavStateManager {
         // every freshness gate downstream.
         if (found) {
             lastPacketReceivedAtMs = System.currentTimeMillis()
+            // Presence is heartbeat-only (Paramesh): telemetry
+            // alone never stamps contact.
         }
         pkt.plotsLive?.let { latestPlots = it }
         controlsActive = pkt.cruiseActive || pkt.plotsLive?.controlsActive == true
@@ -1391,13 +1508,15 @@ object NavStateManager {
         }
         commaFound = found
         isGalaxyCloud = isCloud
+        val presenceFlipped = refreshCommaPresence(notify = false) != prevPresent
         if (currentGps != prevGps || activeDestination != prevDest || activeTurnCue != prevCue ||
             latestPower != prevPower || speedMs != prevSpeedMs || speedLimitMph != prevLimitMph ||
             currentStreet != prevStreet || mapboxToken != prevToken || commaIp != prevIp ||
             commaFound != prevFound || isGalaxyCloud != prevCloud ||
             latestPacket?.nav != prevNav || latestPacket?.destination != prevPktDest ||
             latestPacket?.gps != prevPktGps || latestPacket?.speedLimit != prevPktLimit ||
-            prevControls != controlsActive || prevLateral != lateralControlActive
+            prevControls != controlsActive || prevLateral != lateralControlActive ||
+            presenceFlipped
         ) {
             notifyChanged()
         }
@@ -1466,16 +1585,20 @@ object NavStateManager {
         if (changed) notifyChanged()
     }
 
-    fun updateConnection(ip: String?, found: Boolean, isCloud: Boolean) {
+    fun updateConnection(ip: String?, found: Boolean, isCloud: Boolean, clearContactOnNotFound: Boolean = true) {
         if (ip != null) commaIp = ip
         commaFound = found
+        // Discovery/link assignment is not live contact: presence
+        // stamps only on heartbeat success.
         isGalaxyCloud = isCloud
-        if (!found) {
+        if (!found && clearContactOnNotFound) {
+            clearCommaContact()
             _deviceState = null
             commaNetwork = null
             // A disconnected comma cannot be out of sync.
             if (routeSyncOutOfSync) setRouteSync(false, null)
         }
+        refreshCommaPresence(notify = false)
         notifyChanged()
     }
 

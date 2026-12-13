@@ -1158,6 +1158,7 @@ class SettingsDialogs(private val activity: Activity) {
             "phone_data" -> showPhoneDataDialog(client, onThemeChanged, onToggleSimulation)
             "speed_limit" -> showSlcOffsetDialog(client)
             "offline_maps" -> showMapboxTokenDialog(client, onStatusRefresh)
+            "map_notifications" -> showMapNotificationsDialog()
             "usage" -> showUsageCountersDialog()
             "simulation" -> onToggleSimulation()
             "comma_settings" -> showCommaSettingsListDialog(client, onStatusRefresh)
@@ -1207,7 +1208,7 @@ class SettingsDialogs(private val activity: Activity) {
             CommaClient.MODE_LOCAL -> client.commaIp ?: "Local IP"
             else -> "Auto"
         }
-        val isConnected = NavStateManager.isBleConnected || (client?.commaFound == true)
+        val isConnected = NavStateManager.isConnected
         val voltStr = NavStateManager.latestPower?.voltageV
             ?.takeIf { it > 1.0 }?.let { "${"%.1f".format(it)}V" }
         // The comma's IP rides the row subtitle too (Param,
@@ -1444,6 +1445,23 @@ class SettingsDialogs(private val activity: Activity) {
             ) {
                 host.dismiss()
                 showUsageCountersDialog()
+            }
+        )
+        navCard.addView(createDivider(pal))
+
+        val mapNotifOn = MapNotificationListenerService.isEnabled(activity)
+        navCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.MAP,
+                title = "Other map apps",
+                subtitle = "Pick up navigation from Google Maps / Waze notifications",
+                badgeText = if (mapNotifOn) "On" else "Off",
+                badgeActive = mapNotifOn,
+                iconTint = pal.accentGreen,
+                iconTileBg = pal.accentGreenTonalBg,
+                pal = pal
+            ) {
+                showMapNotificationsDialog()
             }
         )
         navCard.addView(createDivider(pal))
@@ -6125,6 +6143,40 @@ class SettingsDialogs(private val activity: Activity) {
      * configure action; success reopens this dialog on the fresh
      * state, failure shows the comma's own error and changes nothing.
      */
+    /** Permission flow for reading other map apps' navigation
+     *  notifications. Only map packages are read (privacy). */
+    fun showMapNotificationsDialog() {
+        val enabled = MapNotificationListenerService.isEnabled(activity)
+        android.app.AlertDialog.Builder(activity)
+            .setTitle("Other map apps")
+            .setMessage(
+                if (enabled) {
+                    "On. ParamAuto reads navigation notifications from " +
+                        "Google Maps/Waze only, and offers their destination here. " +
+                        "No other app's notifications are read."
+                } else {
+                    "Let ParamAuto pick up the destination/instruction from " +
+                        "Google Maps or Waze notifications. Only map apps are " +
+                        "read; nothing else. Android will ask you to allow " +
+                        "notification access for ParamAuto."
+                }
+            )
+            .setNegativeButton("Close", null)
+            .setPositiveButton(if (enabled) "Manage" else "Allow") { _, _ ->
+                try {
+                    activity.startActivity(
+                        Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")
+                    )
+                } catch (e: Exception) {
+                    Toast.makeText(
+                        activity, "Open Settings > Notifications > Device & app notifications",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+            .show()
+    }
+
     fun showProvidersDialog(client: CommaClient?) {
         val (dialog, body, pal) = createM3Dialog(
             "Providers",

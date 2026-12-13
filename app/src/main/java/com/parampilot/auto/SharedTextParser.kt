@@ -14,6 +14,8 @@ sealed class SharedTarget {
     data class Query(val text: String) : SharedTarget()
     data class Coords(val latitude: Double, val longitude: Double, val label: String?) : SharedTarget()
     data class Link(val url: String) : SharedTarget()
+    /** Multi-stop trip (Google /dir/ with waypoints), in order. */
+    data class MultiStop(val stops: List<WaypointQueue.Stop>) : SharedTarget()
     object Unreadable : SharedTarget()
 }
 
@@ -47,7 +49,7 @@ object SharedTextParser {
                     raw = rest
                 }
                 isMapsUrl(url) -> {
-                    mapsQueryFromUrl(url)?.let { return SharedTarget.Query(it) }
+                    mapsTargetFromUrl(url)?.let { return it }
                     val rest = raw.replace(url, "").trim()
                     if (rest.isEmpty()) return SharedTarget.Link(url)
                     raw = rest
@@ -244,6 +246,124 @@ object SharedTextParser {
         return lower.contains("google.com/maps") || lower.contains("maps.google.com") ||
             lower.contains("google.co") && lower.contains("/maps")
     }
+
+    private val DATA_COORD_REGEX = Regex("""!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)""")
+
+    /**
+     * Google Maps URL -> target: /dir/<origin>/<stop1>/<stop2>/...
+     * (waypoints in order; !3d/!4d data pairs carry stop coords),
+     * /place/<name>/...!3d..!4d.. (coords + name), else q= query.
+     */
+    fun mapsTargetFromUrl(url: String): SharedTarget? {
+        val params = queryParams(url)
+        params["destination"]?.takeIf { it.isNotBlank() }?.let { dest ->
+            val waypoints = params["waypoints"]
+                ?.split('|')?.map { cleanWaypoint(it) }
+                ?.filter { it.isNotEmpty() }
+                .orEmpty()
+            val stops = (waypoints + dest).map { stopFromSegment(it, null) }
+            return if (stops.size > 1) SharedTarget.MultiStop(stops)
+                else singleStopTarget(stops.first())
+        }
+        val lower = url.lowercase()
+        val dirIdx = lower.indexOf("/maps/dir/")
+        if (dirIdx >= 0) {
+            val path = url.substring(dirIdx + "/maps/dir/".length)
+                .substringBefore('?')
+            // dir//Stop1/... = empty origin ("Your location"): the
+            // first segment is a STOP, not the origin.
+            val emptyOrigin = path.startsWith("/")
+            val segments = path.split('/')
+                .map { decode(it) }
+                .filter {
+                    it.isNotBlank() && !it.startsWith("data=") &&
+                        !it.startsWith("@")
+                }
+            if (segments.isNotEmpty()) {
+                val stopSegments = if (!emptyOrigin && segments.size > 1) {
+                    segments.drop(1)
+                } else segments
+                val stopPairs = dirStopPairs(url, segments.size, stopSegments.size, emptyOrigin)
+                val stops = stopSegments.mapIndexed { i, seg ->
+                    stopFromSegment(seg, stopPairs.getOrNull(i))
+                }
+                return if (stops.size > 1) SharedTarget.MultiStop(stops)
+                    else singleStopTarget(stops.first())
+            }
+        }
+        val placeIdx = lower.indexOf("/place/")
+        if (placeIdx >= 0) {
+            val name = decode(
+                url.substring(placeIdx + "/place/".length)
+                    .substringBefore('/').substringBefore('?')
+            )
+            val pair = validPair(DATA_COORD_REGEX.find(url))
+            if (name.isNotBlank()) {
+                return if (pair != null) {
+                    SharedTarget.Coords(pair.first, pair.second, name)
+                } else {
+                    SharedTarget.Query(name)
+                }
+            }
+        }
+        return mapsQueryFromUrl(url)?.let { SharedTarget.Query(it) }
+    }
+
+    private fun cleanWaypoint(raw: String): String =
+        raw.trim()
+            .removePrefix("optimize:true|").removePrefix("optimize:true")
+            .removePrefix("via:").trim()
+
+    private fun validPair(m: MatchResult?): Pair<Double, Double>? {
+        val lat = m?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: return null
+        val lng = m.groupValues.getOrNull(2)?.toDoubleOrNull() ?: return null
+        return if (lat in -90.0..90.0 && lng in -180.0..180.0) lat to lng else null
+    }
+
+    /**
+     * !3d/!4d coords per stop. Prefer per-!1m-block parsing (each
+     * waypoint block carries its own pair, or none); flat matching
+     * only when counts align exactly, else no coords (never shift
+     * a previous stop's coordinates onto the next stop).
+     */
+    private fun dirStopPairs(
+        url: String, segmentCount: Int, stopCount: Int, emptyOrigin: Boolean
+    ): List<Pair<Double, Double>?> {
+        val data = url.substringAfter("data=", "")
+        if (data.contains("!1m")) {
+            val blocks = data.split("!1m").drop(1)
+            val blockPairs = blocks.map { validPair(DATA_COORD_REGEX.find(it)) }
+            val aligned = when {
+                blockPairs.size == stopCount -> blockPairs
+                !emptyOrigin && blockPairs.size == segmentCount -> blockPairs.drop(1)
+                else -> null
+            }
+            if (aligned != null && aligned.any { it != null }) return aligned
+        }
+        val pairs = DATA_COORD_REGEX.findAll(url).mapNotNull { validPair(it) }.toList()
+        return when {
+            pairs.size == stopCount -> pairs
+            !emptyOrigin && pairs.size == segmentCount -> pairs.drop(1)
+            else -> emptyList()
+        }
+    }
+
+    private fun stopFromSegment(
+        segment: String,
+        pair: Pair<Double, Double>?
+    ): WaypointQueue.Stop {
+        coordsFromText(segment)?.let {
+            return WaypointQueue.Stop(segment, it.latitude, it.longitude)
+        }
+        return WaypointQueue.Stop(segment, pair?.first, pair?.second)
+    }
+
+    private fun singleStopTarget(stop: WaypointQueue.Stop): SharedTarget =
+        if (stop.hasCoords) {
+            SharedTarget.Coords(stop.latitude!!, stop.longitude!!, stop.name)
+        } else {
+            SharedTarget.Query(stop.name)
+        }
 
     /**
      * q=/query= parameter first (a trip link's destination= counts —

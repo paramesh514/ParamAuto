@@ -1234,6 +1234,16 @@ class HudOverlay(
 
 
 
+    /** Standalone: GPU/voltage/device/status pills are comma UI —
+     *  hidden entirely until fresh comma contact. */
+    fun setCommaPresent(present: Boolean) {
+        if (!::bottomLeftContainer.isInitialized) return
+        val target = if (present) View.VISIBLE else View.GONE
+        if (bottomLeftContainer.visibility != target) {
+            bottomLeftContainer.visibility = target
+        }
+    }
+
     fun updateVoltage(power: PowerState?) {
 
         val vNum = if (power != null && power.voltageV > 1.0) {
