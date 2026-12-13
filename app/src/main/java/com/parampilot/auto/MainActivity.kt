@@ -477,8 +477,57 @@ class MainActivity : Activity() {
                     val url = req.url
                     val urlStr = url.toString()
                     if (android.util.Log.isLoggable("ParamAutoMap", android.util.Log.DEBUG)) {
-                        val redacted = urlStr.replace(Regex("access_token=[^&]+"), "access_token=REDACTED")
+                        // key= (Google tiles), access token
+                        // (Mapbox) and session= never reach logcat.
+                        val redacted = GoogleApiIdentity.sanitize(urlStr)
                         android.util.Log.d("ParamAutoMap", "OkHttp tile/web request: $redacted")
+                    }
+                    // Google Map Tiles: MapLibre fetches
+                    // tile.googleapis.com/v1/2dtiles/... through
+                    // this client, and an Android-restricted key
+                    // 403s every tile without the identity headers
+                    // (the createSession call alone having them
+                    // only switched the map onto blank tiles).
+                    if (GoogleApiIdentity.isTileHost(url.host)) {
+                        val googleReq = GoogleApiIdentity.apply(
+                            req.newBuilder()
+                        ).build()
+                        val response = try {
+                            chain.proceed(googleReq)
+                        } catch (e: Exception) {
+                            PhoneGoogle.journalGoogleError(
+                                "tiles",
+                                "google tiles fetch failed: " +
+                                    GoogleApiIdentity.sanitize(e.message)
+                            )
+                            throw e
+                        }
+                        if (!response.isSuccessful) {
+                            val body = try {
+                                response.peekBody(
+                                    BoundedIo.MAX_ERROR_PREFIX_BYTES
+                                        .toLong()
+                                ).string()
+                            } catch (e: Exception) {
+                                ""
+                            }
+                            PhoneGoogle.journalGoogleError(
+                                "tiles",
+                                "google tiles HTTP ${response.code}: " +
+                                    GoogleApiIdentity.errorReason(body)
+                            )
+                            if (response.code == 400 ||
+                                response.code == 403
+                            ) {
+                                // Session rejected: drop it so the
+                                // next style refresh mints a new one
+                                // instead of blank tiles until expiry.
+                                NavStateManager.googleTilesSession = null
+                                NavStateManager
+                                    .googleTilesSessionExpirySec = 0
+                            }
+                        }
+                        return@addInterceptor response
                     }
                     val isCommaTile = urlStr.contains("/api/navigation/map/tiles/")
                     val isCartoTile = urlStr.contains("basemaps.cartocdn.com")
@@ -624,7 +673,7 @@ class MainActivity : Activity() {
                         }
 
                         if (isCommaTile) {
-                            android.util.Log.w("ParamAutoMap", "Comma tile response: code=${response?.code} (msg=${response?.message}) for $urlStr")
+                            android.util.Log.w("ParamAutoMap", "Comma tile response: code=${response?.code} (msg=${response?.message}) for ${GoogleApiIdentity.sanitize(urlStr)}")
                         }
                         if (response == null) {
                             // Auth retry failed / tile unreachable:
@@ -1400,7 +1449,11 @@ class MainActivity : Activity() {
         ) {
             return
         }
-        val key = PhoneGoogle.effectiveGoogleKey() ?: return
+        val (key, gateReason) = PhoneGoogle.keyAndGateReason()
+        if (key == null) {
+            PhoneGoogle.journalGateReason("tiles", gateReason)
+            return
+        }
         val session = NavStateManager.googleTilesSession?.let {
             GoogleTiles.Session(it, NavStateManager.googleTilesSessionExpirySec)
         }
@@ -1973,7 +2026,8 @@ class MainActivity : Activity() {
             ) return
             isReroute = true
         }
-        val googleKey = PhoneGoogle.effectiveGoogleKey()
+        val (googleKey, googleGateReason) =
+            PhoneGoogle.keyAndGateReason()
         val mapboxToken = MapSourceChoice.effectiveMapboxToken()
         val plan = PhoneSourceOrder.routingPlan(
             commaGuiding = false,
@@ -1984,10 +2038,16 @@ class MainActivity : Activity() {
             // gates only data sent TO the comma.
             phoneDataAllowed = true
         )
-        ConnectionJournal.record(ConnectionJournal.CAT_HTTP,
-            "phone route fetch start: plan=$plan dest=${dest.name}")
-        if (plan.isEmpty()) return
+        if (plan.isEmpty()) {
+            PhoneGoogle.journalGateReason("route", googleGateReason)
+            return
+        }
+        // No "fetch start" line for a fetch that never starts
+        // (already in flight) — it read as repeated restarts.
         if (!phoneRouteFetchInFlight.compareAndSet(false, true)) return
+        ConnectionJournal.record(ConnectionJournal.CAT_HTTP,
+            "phone route fetch start: plan=$plan dest=${dest.name}" +
+                (googleGateReason?.let { " google gated: $it" } ?: ""))
         lastPhoneRouteAttemptAtMs = now
         val startLat = loc.latitude
         val startLng = loc.longitude
@@ -2409,7 +2469,13 @@ class MainActivity : Activity() {
                 // Google first when the phone Google key may be used
                 // (Param, 2026-11-18: "use Google api for search in
                 // app"); Mapbox, then Photon, exactly as before.
-                val googleKey = PhoneGoogle.effectiveGoogleKey()
+                val (googleKey, googleGateReason) =
+                    PhoneGoogle.keyAndGateReason()
+                if (googleKey == null) {
+                    PhoneGoogle.journalGateReason(
+                        "search", googleGateReason
+                    )
+                }
                 val googleResults = if (googleKey != null) {
                     navManager.searchPlacesGoogle(
                         query, start?.latitude, start?.longitude, googleKey

@@ -36,6 +36,55 @@ class NavigationManager {
         else "&proximity=$lng,$lat"
 
     /**
+     * Journals + logs one Google HTTP failure and returns the
+     * sanitized reason. Reads only a bounded prefix of the error
+     * body (the journal keeps ~300 chars; a proxy/HTML error page
+     * must not allocate 256 KiB or throw a cap exception that
+     * masks the HTTP failure), and the reason is key-redacted /
+     * single-line via [GoogleApiIdentity.errorReason] — Roads and
+     * Tiles carry ?key= in the URL an error page may echo.
+     */
+    private fun recordGoogleHttpError(
+        op: String,
+        conn: HttpURLConnection
+    ): String {
+        val code = conn.responseCode
+        val err = try {
+            conn.errorStream?.let {
+                BoundedIo.readTextPrefix(it)
+            }
+        } catch (e: Exception) {
+            null
+        }
+        val reason = GoogleApiIdentity.errorReason(err)
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_HTTP,
+            "google $op HTTP $code: $reason"
+        )
+        Log.w(TAG, "Google $op failed HTTP $code: $reason")
+        return reason
+    }
+
+    /**
+     * Journals + logs one Google network/parse failure (offline,
+     * DNS, timeout, TLS) — previously logcat-only, so a Google
+     * call dying before any HTTP response left no journal trace.
+     * The exception message is sanitized: it can carry the
+     * request URL with its ?key=.
+     */
+    private fun recordGoogleFailure(op: String, e: Exception) {
+        val detail = GoogleApiIdentity.sanitize(
+            e.message?.takeIf { it.isNotBlank() }
+                ?: e.javaClass.simpleName
+        ).take(300)
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_HTTP,
+            "google $op error: $detail"
+        )
+        Log.w(TAG, "Google $op error: $detail")
+    }
+
+    /**
      * Mapbox SearchBox suggest. I-18: a NaN proximity means "no
      * anchor known" — the proximity bias is omitted entirely
      * instead of searching around an invented point. The same
@@ -216,6 +265,7 @@ class NavigationManager {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("X-Goog-Api-Key", key)
+                GoogleApiIdentity.apply(this)
                 setRequestProperty(
                     "X-Goog-FieldMask", GooglePlaces.AUTOCOMPLETE_FIELD_MASK
                 )
@@ -225,7 +275,7 @@ class NavigationManager {
                 .toString()
             conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             if (conn.responseCode != 200) {
-                Log.w(TAG, "Google autocomplete failed HTTP ${conn.responseCode}")
+                recordGoogleHttpError("places autocomplete", conn)
                 return emptyList()
             }
             val text = BoundedIo.readText(conn.inputStream)
@@ -241,7 +291,7 @@ class NavigationManager {
                 )
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Google autocomplete error: ${e.message}")
+            recordGoogleFailure("places autocomplete", e)
             emptyList()
         } finally {
             conn?.disconnect()
@@ -261,10 +311,11 @@ class NavigationManager {
                 connectTimeout = 4000
                 readTimeout = 4000
                 setRequestProperty("X-Goog-Api-Key", key)
+                GoogleApiIdentity.apply(this)
                 setRequestProperty("X-Goog-FieldMask", GooglePlaces.DETAILS_FIELD_MASK)
             }
             if (conn.responseCode != 200) {
-                Log.w(TAG, "Google place details failed HTTP ${conn.responseCode}")
+                recordGoogleHttpError("place details", conn)
                 return null
             }
             val text = BoundedIo.readText(conn.inputStream)
@@ -285,7 +336,7 @@ class NavigationManager {
             }
             resolved
         } catch (e: Exception) {
-            Log.e(TAG, "Google place details error: ${e.message}")
+            recordGoogleFailure("place details", e)
             null
         } finally {
             conn?.disconnect()
@@ -341,14 +392,15 @@ class NavigationManager {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 5000
                 readTimeout = 5000
+                GoogleApiIdentity.apply(this)
             }
             if (conn.responseCode != 200) {
-                Log.w(TAG, "Google Roads failed HTTP ${conn.responseCode}")
+                recordGoogleHttpError("roads", conn)
                 return null
             }
             JSONObject(BoundedIo.readText(conn.inputStream))
         } catch (e: Exception) {
-            Log.w(TAG, "Google Roads error: ${e.message}")
+            recordGoogleFailure("roads", e)
             null
         } finally {
             conn?.disconnect()
@@ -372,6 +424,7 @@ class NavigationManager {
                 readTimeout = 5000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
+                GoogleApiIdentity.apply(this)
             }
             val payload = JSONObject()
                 .put("mapType", "roadmap")
@@ -380,7 +433,7 @@ class NavigationManager {
                 .toString()
             conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
             if (conn.responseCode != 200) {
-                Log.w(TAG, "Google tiles session failed HTTP ${conn.responseCode}")
+                recordGoogleHttpError("tiles session", conn)
                 return false
             }
             val text = BoundedIo.readText(conn.inputStream)
@@ -390,7 +443,7 @@ class NavigationManager {
             NavStateManager.notifyChanged()
             true
         } catch (e: Exception) {
-            Log.w(TAG, "Google tiles session error: ${e.message}")
+            recordGoogleFailure("tiles session", e)
             false
         } finally {
             conn?.disconnect()
@@ -1097,9 +1150,12 @@ class NavigationManager {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("X-Goog-Api-Key", cleanKey)
+                GoogleApiIdentity.apply(this)
                 setRequestProperty(
                     "X-Goog-FieldMask",
-                    "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline"
+                    "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline," +
+                    "routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration," +
+                    "routes.legs.steps.startLocation,routes.legs.steps.navigationInstruction"
                 )
             }
             val payload = JSONObject()
@@ -1111,21 +1167,24 @@ class NavigationManager {
                 .toString()
             conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
             if (conn.responseCode != 200) {
-                val err = conn.errorStream?.let { BoundedIo.readText(it, BoundedIo.MAX_ERROR_BYTES) }
-                Log.w(TAG, "Google routing failed HTTP ${conn.responseCode}: $err")
+                recordGoogleHttpError("routes", conn)
                 return emptyList()
             }
             val body = BoundedIo.readText(conn.inputStream)
             val json = JSONObject(body)
             val routes = PhoneRoutes.parseGoogleRoutesApi(json)
             if (routes.isEmpty()) {
-                ConnectionJournal.record(ConnectionJournal.CAT_HTTP, "google routes: no route ${json.optJSONObject("error")?.optString("message")}")
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_HTTP,
+                    "google routes: no route " +
+                        GoogleApiIdentity.errorReason(body)
+                )
             } else {
                 Log.i(TAG, "Google routing loaded: ${routes.size} route(s), ${routes.firstOrNull()?.steps?.size ?: 0} steps")
             }
             routes
         } catch (e: Exception) {
-            Log.w(TAG, "Google routing failed: ${e.message}")
+            recordGoogleFailure("routes", e)
             emptyList()
         } finally {
             conn?.disconnect()

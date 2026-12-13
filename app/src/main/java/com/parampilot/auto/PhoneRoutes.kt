@@ -25,6 +25,11 @@ import org.maplibre.android.geometry.LatLng
  */
 object PhoneRoutes {
 
+    // Android org.json optString returns literal "null" for an
+    // explicit JSON null; treat that as absent.
+    private fun JSONObject.optNonNullString(key: String): String =
+        if (isNull(key)) "" else optString(key, "")
+
     // ---- Google Directions ----
 
     /**
@@ -46,18 +51,125 @@ object PhoneRoutes {
             val points = NavigationManager.decodePolyline(polyline)
             if (points.size < 2) continue
             val distanceM = route.optDouble("distanceMeters", 0.0)
-            val durationSec = route.optString("duration")
-                .removeSuffix("s").toDoubleOrNull() ?: 0.0
+                .takeIf { it.isFinite() } ?: 0.0
+            val durationSec = (route.optString("duration")
+                .removeSuffix("s").toDoubleOrNull() ?: 0.0)
+                .takeIf { it.isFinite() } ?: 0.0
+            // Steps (legs[].steps[]) so Google guidance can speak
+            // maneuvers like Mapbox/OSRM; without them the banner
+            // had no turn data from the first-choice provider.
+            val steps = parseGoogleRoutesSteps(route, points.last())
             out.add(
-                RouteOption(
-                    id = r, points = points,
-                    durationMin = (durationSec / 60.0).toInt().coerceAtLeast(1),
-                    distanceMiles = distanceM / 1609.344,
-                    summary = "Google", steps = emptyList()
-                )
+                routeOptionFromApi(
+                    out.size, points, durationSec, distanceM, "Google"
+                ).copy(steps = steps)
             )
         }
         return out
+    }
+
+    /**
+     * Routes API steps for one route. Total like the other
+     * parsers: a step with missing/non-finite coordinates keeps a
+     * null location (guidance skips it) instead of a NaN LatLng
+     * that poisons every distance derived from it; an arrive step
+     * without a usable location falls back to the route end so
+     * arrival can still trigger, and one is synthesized when the
+     * API sent none.
+     */
+    private fun parseGoogleRoutesSteps(
+        route: JSONObject,
+        routeEnd: LatLng
+    ): List<RouteStep> {
+        val legs = route.optJSONArray("legs")
+        var capacity = 1
+        if (legs != null) {
+            for (l in 0 until legs.length()) {
+                capacity += legs.optJSONObject(l)
+                    ?.optJSONArray("steps")?.length() ?: 0
+            }
+        }
+        val steps = ArrayList<RouteStep>(capacity)
+        if (legs != null) {
+            for (l in 0 until legs.length()) {
+                val legSteps = legs.optJSONObject(l)
+                    ?.optJSONArray("steps") ?: continue
+                for (i in 0 until legSteps.length()) {
+                    val step = legSteps.optJSONObject(i) ?: continue
+                    val nav = step.optJSONObject("navigationInstruction")
+                    val instruction = nav?.optNonNullString("instructions")
+                        .orEmpty()
+                    val (type, modifier) = googleRoutesManeuver(
+                        nav?.optNonNullString("maneuver")
+                    )
+                    val loc = step.optJSONObject("startLocation")
+                        ?.optJSONObject("latLng")
+                    val lat = loc?.optDouble("latitude", Double.NaN)
+                        ?: Double.NaN
+                    val lng = loc?.optDouble("longitude", Double.NaN)
+                        ?: Double.NaN
+                    val location = if (
+                        lat.isFinite() && lng.isFinite() &&
+                        lat in -90.0..90.0 && lng in -180.0..180.0
+                    ) {
+                        LatLng(lat, lng)
+                    } else if (type == "arrive") {
+                        routeEnd
+                    } else {
+                        null
+                    }
+                    steps.add(
+                        RouteStep(
+                            maneuverType = type,
+                            maneuverModifier = modifier,
+                            street = if (type == "arrive") "" else googleRoutesStreet(instruction),
+                            instruction = instruction,
+                            distanceM = step.optDouble(
+                                "distanceMeters", 0.0
+                            ).takeIf { it.isFinite() } ?: 0.0,
+                            durationSec = (step.optString("staticDuration")
+                                .removeSuffix("s").toDoubleOrNull() ?: 0.0)
+                                .takeIf { it.isFinite() } ?: 0.0,
+                            location = location
+                        )
+                    )
+                }
+            }
+        }
+        if (steps.none { it.maneuverType == "arrive" }) {
+            steps.add(
+                RouteStep(
+                    maneuverType = "arrive",
+                    maneuverModifier = "arrive",
+                    instruction = "Arrive at your destination",
+                    location = routeEnd
+                )
+            )
+        }
+        return steps
+    }
+
+    /**
+     * Street name from a Routes API instruction: first line only
+     * ("Turn left onto Main St\nPass by..." keeps the landmark
+     * clause out of the banner/TTS) and no trailing
+     * " toward ..." clause ("Head north on Oak St toward Pine
+     * Ave" -> "Oak St").
+     */
+    fun googleRoutesStreet(instruction: String): String {
+        val firstLine = instruction
+            .substringBefore('\n').substringBefore('\r')
+        val street = firstLine.substringAfter(" onto ", "")
+            .ifEmpty { firstLine.substringAfter(" on ", "") }
+        val candidate = street
+            .substringBefore(" toward ")
+            .substringBefore(" towards ")
+            .trim()
+        // "Destination will be on the right" / "Take the exit on
+        // the right": side-of-road, not a street name.
+        return if (candidate.equals("the left", true) ||
+            candidate.equals("the right", true)
+        ) "" else candidate
     }
 
     fun parseGoogleDirections(json: JSONObject): List<RouteOption> {
@@ -114,6 +226,47 @@ object PhoneRoutes {
             )
         }
         return out
+    }
+
+    /** Routes API maneuver enums (TURN_LEFT, RAMP_RIGHT, ...) to
+     *  the app's type/modifier pair. An absent or
+     *  MANEUVER_UNSPECIFIED maneuver is a non-turn step: it maps
+     *  to continue/straight (guidance skips it), never a fake
+     *  "turn" banner. */
+    fun googleRoutesManeuver(raw: String?): Pair<String, String> {
+        val m = raw?.trim()?.uppercase().orEmpty()
+        if (m.isEmpty() || m == "MANEUVER_UNSPECIFIED") {
+            return "continue" to "straight"
+        }
+        val modifier = when {
+            m.contains("UTURN") -> "uturn"
+            m.endsWith("SHARP_LEFT") -> "sharp left"
+            m.endsWith("SLIGHT_LEFT") -> "slight left"
+            m.endsWith("LEFT") -> "left"
+            m.endsWith("SHARP_RIGHT") -> "sharp right"
+            m.endsWith("SLIGHT_RIGHT") -> "slight right"
+            m.endsWith("RIGHT") -> "right"
+            else -> ""
+        }
+        val type = when {
+            m.startsWith("RAMP") -> "ramp"
+            m.startsWith("ROUNDABOUT") -> "roundabout"
+            m.startsWith("MERGE") -> "merge"
+            m.startsWith("FORK") -> "fork"
+            m == "DEPART" -> "depart"
+            m == "ARRIVE" -> "arrive"
+            m.startsWith("TURN") || m.contains("UTURN") -> "turn"
+            // STRAIGHT/NAME_CHANGE/FERRY and any unknown future
+            // enum: pass-through, never a directionless turn.
+            else -> "continue"
+        }
+        return type to modifier.ifEmpty {
+            when (type) {
+                "continue" -> "straight"
+                "arrive" -> "arrive"
+                else -> ""
+            }
+        }
     }
 
     /**
@@ -383,3 +536,4 @@ object PhoneReroute {
         return true
     }
 }
+

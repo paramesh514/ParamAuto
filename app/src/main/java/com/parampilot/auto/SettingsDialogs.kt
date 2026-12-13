@@ -3953,6 +3953,13 @@ class SettingsDialogs(private val activity: Activity) {
                     renderGoogle()
                     return@createTonalButton
                 }
+                if (!GoogleNav.isValidGoogleKey(saved)) {
+                    googlePhoneStatus =
+                        "The saved key is malformed — enter a valid " +
+                            "key below and save it first."
+                    renderGoogle()
+                    return@createTonalButton
+                }
                 googlePhoneStatus = "Syncing the key to the comma…"
                 renderGoogle()
                 commaPatch(GoogleNav.keyPatch(saved)) { code, error ->
@@ -3968,6 +3975,18 @@ class SettingsDialogs(private val activity: Activity) {
             phoneActions.addView(createPrimaryButton("Save key", pal) {
                 val entered = phoneInput.text.toString().trim()
                 googlePhoneDraft = entered
+                if (entered.isNotEmpty() &&
+                    !GoogleNav.isValidGoogleKey(entered)
+                ) {
+                    // Never save (or report success for) a key
+                    // every Google call would silently skip.
+                    googlePhoneStatus =
+                        "That doesn't look like a Google API key — " +
+                            "20–128 characters: letters, digits, - " +
+                            "and _. Nothing was saved."
+                    renderGoogle()
+                    return@createPrimaryButton
+                }
                 client?.setGoogleApiKey(entered.ifEmpty { null })
                 onUpdated()
                 if (entered.isEmpty()) {
@@ -3996,10 +4015,12 @@ class SettingsDialogs(private val activity: Activity) {
             googleContent.addView(phoneActions)
             googleContent.addView(
                 noteView(
-                    "Used for this phone's Google maps, search and speed " +
-                        "limits when \"Use phone Google key\" is on in " +
-                        "Phone Data. Saving here also saves the key on " +
-                        "the comma; 🔄 re-sends the saved key on demand."
+                    "Used for this phone's Google maps, search, routes " +
+                        "and speed limits. Saving a valid key turns " +
+                        "\"Use phone Google key\" on automatically " +
+                        "(turn it off any time in Phone Data). Saving " +
+                        "here also saves the key on the comma; 🔄 " +
+                        "re-sends the saved key on demand."
                 )
             )
         }
@@ -6550,14 +6571,25 @@ class SettingsDialogs(private val activity: Activity) {
         googleKeyRow = createSwitchRow(
             iconKind = SettingsIconView.Kind.MAP,
             title = "Use phone Google key",
-            subtitle = "Why: uses the Google API key saved in this app for Google phone maps, Google search and Google speed limits. No system permission needed.",
+            subtitle = "Why: uses the Google API key saved in this app for Google phone maps, Google search, routes and speed limits. Saving a valid key turns this on automatically. No system permission needed.",
             initialChecked = NavStateManager.usePhoneGoogleKey,
             pal = pal,
             subtitleMaxLines = 6
         ) { enabled ->
-            val hasKey = !(client?.googleApiKey ?: NavStateManager.googleApiKey)
-                .isNullOrBlank()
-            if (enabled && !hasKey) {
+            val savedKey = (client?.googleApiKey
+                ?: NavStateManager.googleApiKey)?.trim()
+            val hasKey = !savedKey.isNullOrBlank()
+            if (enabled && hasKey &&
+                !GoogleNav.isValidGoogleKey(savedKey.orEmpty())
+            ) {
+                rowSwitch(googleKeyRow)?.isChecked = false
+                Toast.makeText(
+                    activity,
+                    "Saved Google API key is malformed — re-enter it " +
+                        "in Settings → Map keys & usage first.",
+                    Toast.LENGTH_LONG
+                ).show()
+            } else if (enabled && !hasKey) {
                 // Same gate as the Mapbox key: no key saved is an
                 // error, and the switch goes back off.
                 rowSwitch(googleKeyRow)?.isChecked = false
