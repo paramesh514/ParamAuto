@@ -98,6 +98,7 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="maps.app.goo.gl" />
+                <data android:scheme="https" android:host="goo.gl" android:pathPrefix="/maps" />
                 <data android:scheme="https" android:host="maps.apple.com" />
                 <data android:scheme="https" android:host="www.waze.com" android:pathPrefix="/ul" />
                 <data android:scheme="https" android:host="waze.com" android:pathPrefix="/ul" />
@@ -122,6 +123,18 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/comma_widget_info" />
         </receiver>
+
+        <!-- Map-app navigation notifications (user-granted in
+             system settings; only map packages are read). -->
+        <service
+            android:name=".MapNotificationListenerService"
+            android:exported="true"
+            android:label="ParamAuto map notifications"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
 
         <service
             android:name=".ParamAutoCarAppService"

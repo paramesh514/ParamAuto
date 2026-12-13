@@ -205,6 +205,13 @@ class CommaClient(private val context: Context) {
     private fun recordTransportBeat(path: TransportHealth.Path, ok: Boolean, reachedIp: String? = null) {
         val now = System.currentTimeMillis()
         updateTransportTable { TransportHealth.onBeat(it, path, ok, now, reachedIp) }
+        if (ok) NavStateManager.noteCommaContact(
+            when (path) {
+                TransportHealth.Path.LOCAL -> NavStateManager.TransportType.IP
+                TransportHealth.Path.BLUETOOTH -> NavStateManager.TransportType.BLUETOOTH
+                TransportHealth.Path.CLOUD -> NavStateManager.TransportType.CLOUD
+            }
+        )
     }
 
     /** The health-table path the heartbeat-identified transport
@@ -216,6 +223,48 @@ class CommaClient(private val context: Context) {
             NavStateManager.TransportType.CLOUD -> TransportHealth.Path.CLOUD
             else -> null
         }
+
+    /** Serving path for a quiet heartbeat, inferring from the
+     *  endpoint when no transport is identified yet. */
+    private fun quietBeatPath(endpoint: String): TransportHealth.Path =
+        servingTransportPath() ?: if (GalaxyCloudHost.isCloudEndpoint(endpoint)) {
+            TransportHealth.Path.CLOUD
+        } else {
+            TransportHealth.Path.LOCAL
+        }
+
+    /**
+     * Records a heartbeat served by [endpoint] (quiet poll / serving
+     * fetch). Presence reads contact for the ACTIVE transport, so
+     * when none is identified yet the inferred transport is adopted
+     * BEFORE stamping (r4 HIGH) — otherwise the beat lands on a key
+     * activeTransport does not point to and comma UI stays hidden
+     * in standalone despite fresh contact.
+     */
+    private fun recordServingBeat(endpoint: String, ok: Boolean) {
+        val path = quietBeatPath(endpoint)
+        if (ok && NavStateManager.activeTransport ==
+            NavStateManager.TransportType.NONE
+        ) {
+            NavStateManager.setActiveTransport(
+                when (path) {
+                    TransportHealth.Path.LOCAL -> NavStateManager.TransportType.IP
+                    TransportHealth.Path.BLUETOOTH ->
+                        NavStateManager.TransportType.BLUETOOTH
+                    TransportHealth.Path.CLOUD -> NavStateManager.TransportType.CLOUD
+                },
+                TransportArbiter.Source.HEARTBEAT
+            )
+        }
+        recordTransportBeat(
+            path, ok,
+            reachedIp = if (path == TransportHealth.Path.LOCAL) {
+                endpoint.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
+            } else {
+                null
+            }
+        )
+    }
 
     /**
      * Keeps the table's configured flags in step with setup state:
@@ -896,7 +945,8 @@ class CommaClient(private val context: Context) {
         if (clean.isNotEmpty()) {
             saveIp(clean)
             if (GalaxyCloudHost.isCloudEndpoint(clean)) {
-                commaFound = true
+                // Saving an endpoint is not contact: presence waits
+                // for a fresh heartbeat/packet (standalone hiding).
                 NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD, TransportArbiter.Source.MANUAL)
             } else {
                 NavStateManager.setActiveTransport(NavStateManager.TransportType.IP, TransportArbiter.Source.MANUAL)
@@ -913,11 +963,22 @@ class CommaClient(private val context: Context) {
     }
 
     fun saveIp(ip: String) {
+        if (ip != commaIp && ip != NavStateManager.commaIp) {
+            // New endpoint inherits no proof: clear contact + found
+            // so a dead manual/cloud endpoint cannot read connected
+            // on the previous endpoint's heartbeat.
+            NavStateManager.clearCommaContact()
+            commaFound = false
+            NavStateManager.commaFound = false
+        }
         commaIp = ip
         isGalaxyCloud = GalaxyCloudHost.isCloudEndpoint(ip)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putString(KEY_IP, ip).apply()
-        NavStateManager.updateConnection(ip, true, isGalaxyCloud)
+        // Persisting an endpoint is NOT contact either: preserve the
+        // current found state instead of claiming a connected comma
+        // (that claim kept comma settings/pills visible standalone).
+        NavStateManager.updateConnection(ip, NavStateManager.commaFound, isGalaxyCloud, clearContactOnNotFound = false)
         // I-09: persisting an endpoint is NOT a transport decision.
         // saveIp used to flip activeTransport as a side effect (an
         // unowned writer racing the AUTO systems); every caller that
@@ -1124,7 +1185,6 @@ class CommaClient(private val context: Context) {
                     ?: getUserLocalIp()
                     ?: getLastScannedIp()
                     ?: GalaxyLinks.HOTSPOT_GATEWAY
-                commaIp = fallbackIp
                 saveIp(fallbackIp)
                 NavStateManager.setActiveTransport(NavStateManager.TransportType.IP, TransportArbiter.Source.MANUAL)
                 triggerStartupConnectionSequence()
@@ -1133,8 +1193,6 @@ class CommaClient(private val context: Context) {
             MODE_CLOUD -> {
                 BleBridgeClient.stopMaintainer()
                 val cloudUrl = getGalaxyCloudBase()
-                commaIp = cloudUrl
-                isGalaxyCloud = true
                 saveIp(cloudUrl)
                 setCloudPinnedByUser(true)
                 NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD, TransportArbiter.Source.MANUAL)
@@ -1715,7 +1773,8 @@ class CommaClient(private val context: Context) {
             isGalaxyCloud = true
             saveIp(cloudUrl)
             NavStateManager.setActiveTransport(NavStateManager.TransportType.CLOUD, TransportArbiter.Source.STARTUP)
-            commaFound = true
+            // Not found until a heartbeat answers (standalone hiding).
+            commaFound = false
             return
         }
 
@@ -3141,16 +3200,7 @@ class CommaClient(private val context: Context) {
                 commaFound = true
                 // Transport table: the serving fetch IS this path's
                 // heartbeat — record its outcome (Param, 2026-11-29).
-                servingTransportPath()?.let { path ->
-                    recordTransportBeat(
-                        path, ok = true,
-                        reachedIp = if (path == TransportHealth.Path.LOCAL) {
-                            endpoint.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
-                        } else {
-                            null
-                        }
-                    )
-                }
+                recordServingBeat(endpoint, ok = true)
                 // Addendum 143: keep the comma's network snapshot
                 // fresh for the connectivity matrix (its link is the
                 // comma half of the scenario) — one small GET every
@@ -3472,6 +3522,9 @@ class CommaClient(private val context: Context) {
             if (nowQuiet - lastSgDeviceStateFetchMs >= HEARTBEAT_MS) {
                 lastSgDeviceStateFetchMs = nowQuiet
                 val deviceState = client.fetchDeviceState()
+                // Quiet heartbeat IS contact: stamp presence or it
+                // expires mid-update and hides update UI.
+                recordServingBeat(endpoint, ok = deviceState != null)
                 noteHeartbeatTransition(deviceState, nowQuiet)
                 val state = deviceState?.optString("state", "")?.ifEmpty { null }
                 if (state != null) {
@@ -3573,6 +3626,7 @@ class CommaClient(private val context: Context) {
                 // I-12: pending flipped mid-poll — still a quiet
                 // null, not a failure.
                 sgQuietPoll = true
+                recordServingBeat(endpoint, ok = deviceState != null)
                 runPendingSoftwareInstall(client, deviceState)
                 return null
             }
@@ -4590,8 +4644,11 @@ class CommaClient(private val context: Context) {
                 )
                 if (resp.status == 200) {
                     // Direct heartbeat served over BLE: this identifies
-                    // the app transport (Param, 2026-11-04).
+                    // the app transport (Param, 2026-11-04). Adopt it
+                    // BEFORE stamping presence (r4 HIGH): presence
+                    // reads the active transport's contact.
                     NavStateManager.setActiveTransport(NavStateManager.TransportType.BLUETOOTH, TransportArbiter.Source.HEARTBEAT)
+                    recordTransportBeat(TransportHealth.Path.BLUETOOTH, ok = true)
                     val body = resp.bodyText()
                     val json = JSONObject(body)
                     val state = json.optString("state", "").ifEmpty { null }
@@ -4619,8 +4676,10 @@ class CommaClient(private val context: Context) {
             }
             if (conn.responseCode == 200) {
                 // Direct heartbeat served over LAN: this identifies
-                // the app transport (Param, 2026-11-04).
+                // the app transport (Param, 2026-11-04). Adopt it
+                // BEFORE stamping presence (r4 HIGH).
                 NavStateManager.setActiveTransport(NavStateManager.TransportType.IP, TransportArbiter.Source.HEARTBEAT)
+                recordTransportBeat(TransportHealth.Path.LOCAL, ok = true, reachedIp = endpoint)
                 val body = BoundedIo.readText(conn.inputStream)
                 val json = JSONObject(body)
                 val state = json.optString("state", "").ifEmpty { null }

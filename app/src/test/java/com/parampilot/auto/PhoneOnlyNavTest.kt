@@ -9,6 +9,59 @@ class PhoneOnlyNavTest {
         assertTrue(PhoneOnlyNav.shouldUsePhoneOnly("offline", true))
         assertTrue(PhoneOnlyNav.shouldUsePhoneOnly("OFFLINE", true))
     }
+    @Test fun presenceNeedsFreshContact() {
+        val now = 1_000_000L
+        // Saved endpoint + stale found flag, no contact: standalone.
+        assertFalse(CommaPresence.isPresent(false, false, true, 0L, now, false))
+        // Contact 60s ago on cloud: stale, hide comma UI.
+        assertFalse(CommaPresence.isPresent(false, false, true, now - 60_000, now, false))
+        // Fresh heartbeat, endpoint known: present even if a
+        // single poll just flipped commaFound false (blip).
+        assertTrue(CommaPresence.isPresent(false, false, true, now - 2_000, now, false))
+        // BLE window is longer.
+        assertTrue(CommaPresence.isPresent(false, true, false, now - 40_000, now, true))
+        assertFalse(CommaPresence.isPresent(false, true, false, now - 60_000, now, true))
+        // No endpoint, however fresh: absent. Simulation: present.
+        assertFalse(CommaPresence.isPresent(false, false, false, now, now, false))
+        assertTrue(CommaPresence.isPresent(true, false, false, 0L, now, false))
+        // Background BLE in AUTO is not presence (review HIGH):
+        // dropped Local/Cloud + GATT-connected maintainer + 30s-old
+        // non-BT contact must read standalone, not 45s-alive.
+        assertFalse(CommaPresence.isPresent(false, true, true, now - 30_000, now, false))
+        assertFalse(CommaPresence.isPresent(false, true, true, now - 30_000, now, false))
+        // Exact freshness boundaries are inclusive.
+        assertTrue(CommaPresence.isPresent(false, false, true, now - 20_000, now, false))
+        assertFalse(CommaPresence.isPresent(false, false, true, now - 20_001, now, false))
+        assertTrue(CommaPresence.isPresent(false, true, false, now - 45_000, now, true))
+        assertFalse(CommaPresence.isPresent(false, true, false, now - 45_001, now, true))
+        // Backward clock step: future-stamped contact is fresh.
+        assertTrue(CommaPresence.isPresent(false, false, true, now + 5_000, now, false))
+        // r4 HIGH: Bluetooth transport + BLE disconnected + saved
+        // LAN endpoint + fresh contact is NOT present.
+        assertFalse(CommaPresence.isPresent(false, false, true, now - 1_000, now, true))
+    }
+
+    @Test fun heartbeatBeforeTransportSwitchStillPresents() {
+        // r4 HIGH: contact stamped for IP while activeTransport is
+        // still NONE; adopting IP must immediately read present
+        // (setActiveTransport refreshes presence), no ticker wait.
+        NavStateManager.clearCommaContact()
+        NavStateManager.commaIp = "192.168.1.50"
+        NavStateManager.setActiveTransport(
+            NavStateManager.TransportType.NONE, TransportArbiter.Source.MANUAL)
+        try {
+            NavStateManager.noteCommaContact(NavStateManager.TransportType.IP)
+            assertFalse(NavStateManager.isConnected)
+            NavStateManager.setActiveTransport(
+                NavStateManager.TransportType.IP, TransportArbiter.Source.HEARTBEAT)
+            assertTrue(NavStateManager.isConnected)
+        } finally {
+            NavStateManager.clearCommaContact()
+            NavStateManager.commaIp = null
+            NavStateManager.setActiveTransport(
+                NavStateManager.TransportType.NONE, TransportArbiter.Source.MANUAL)
+        }
+    }
     @Test fun otherwiseNormalSend() {
         assertFalse(PhoneOnlyNav.shouldUsePhoneOnly("online", true))
         assertFalse(PhoneOnlyNav.shouldUsePhoneOnly("unknown", true))

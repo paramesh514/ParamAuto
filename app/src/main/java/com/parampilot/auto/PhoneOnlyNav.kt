@@ -47,3 +47,46 @@ object PhoneOnlyNav {
     fun settingVisible(id: String, commaConnected: Boolean): Boolean =
         commaConnected || id !in COMMA_SETTING_IDS
 }
+
+/**
+ * Fresh comma presence (Param, 2026-12-12): a saved endpoint or a
+ * stale found-flag is NOT a connected comma. Presence requires a
+ * live link claim (found+endpoint, or BLE session) AND fresh
+ * contact — a successful heartbeat inside the
+ * transport's window. Cloud-offline/waiting therefore reads as
+ * standalone and every comma surface hides.
+ */
+object CommaPresence {
+    const val FRESH_MS: Long = 20_000L
+    const val BLUETOOTH_FRESH_MS: Long = 45_000L
+
+    fun isPresent(
+        simulating: Boolean,
+        bleConnected: Boolean,
+        hasEndpoint: Boolean,
+        lastContactAtMs: Long,
+        nowMs: Long,
+        isBluetooth: Boolean
+    ): Boolean {
+        if (simulating) return true
+        // Background BLE (AUTO maintainer) is not presence: only
+        // the ACTIVE Bluetooth transport may claim via BLE or use
+        // its wider window, else a dropped Local/Cloud link stays
+        // "connected" 45s on a stale non-BT contact.
+        // Deliberately NOT gated on commaFound: a single failed
+        // poll flips it false (dispatchPowerFallback), which would
+        // bypass the freshness window and flicker comma UI off on
+        // a 1s blip. Fresh per-transport heartbeat contact (below)
+        // is the hysteresis; explicit disconnect clears contact.
+        // Bluetooth transport: only a live BLE session counts. A
+        // saved LAN/Cloud endpoint must not keep a disconnected
+        // Bluetooth comma "present" for the 45s window (r4 HIGH).
+        val link = if (isBluetooth) bleConnected else hasEndpoint
+        if (!link) return false
+        if (lastContactAtMs <= 0L) return false
+        val window = if (isBluetooth) BLUETOOTH_FRESH_MS else FRESH_MS
+        // Backward clock step: contact timestamped in the future
+        // is fresh, not stale.
+        return nowMs < lastContactAtMs || nowMs - lastContactAtMs <= window
+    }
+}

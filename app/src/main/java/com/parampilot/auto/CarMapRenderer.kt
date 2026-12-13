@@ -1234,7 +1234,7 @@ class CarMapRenderer {
             )
         )
 
-        if (!compact) {
+        if (!compact && NavStateManager.isConnected) {
             drawStatusPills(canvas, area, power, commaIp)
             drawStaleDataRibbon(canvas, area)
             drawRouteSyncRibbon(canvas, area)
