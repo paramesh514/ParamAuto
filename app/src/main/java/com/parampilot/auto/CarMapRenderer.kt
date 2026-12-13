@@ -120,12 +120,30 @@ class CarMapRenderer {
         }
     }
 
+    /** Stable area (system bars/panels excluded, host cards not),
+     *  or null until the host reports a usable one. */
+    fun stableArea(w: Float, h: Float): CarVisibleArea? =
+        CarVisibleArea.effective(reportedStableArea, w, h).takeIf { it.reported }
+
     fun isCompact(w: Float, h: Float): Boolean =
-        CarCompactMode.isCompact(layoutArea(w, h), w, h)
+        CarCompactMode.isCompact(layoutArea(w, h), w, h, stableArea(w, h))
 
     /** Compact state at the last rendered surface size (AA template). */
     fun isCompactLast(): Boolean =
         lastSurfaceW > 0f && isCompact(lastSurfaceW, lastSurfaceH)
+
+    /** HUD area (controls/banner/speeds/ETA): full anchored to
+     *  surface left/top, bottom above AA bar; compact = panel.
+     *  NavScreen hit-tests the rail against this same area. */
+    fun hudArea(w: Float, h: Float): CarVisibleArea {
+        val area = layoutArea(w, h)
+        val stable = stableArea(w, h)
+        return CarCompactMode.hudArea(
+            area, w, h, CarCompactMode.isCompact(area, w, h, stable), stable
+        )
+    }
+
+    @Volatile private var lastJournaledCompact: Boolean? = null
 
     fun vehicleAnchor(w: Float, h: Float): Pair<Float, Float> {
         val area = layoutArea(w, h)
@@ -1067,7 +1085,15 @@ class CarMapRenderer {
         // never covered by a label (item 17).
         val area = layoutArea(w, h)
         lastSurfaceW = w; lastSurfaceH = h
-        val compact = CarCompactMode.isCompact(area, w, h)
+        val stable = stableArea(w, h)
+        val compact = CarCompactMode.isCompact(area, w, h, stable)
+        val hudArea = CarCompactMode.hudArea(area, w, h, compact, stable)
+        if (area.reported && compact != lastJournaledCompact) {
+            lastJournaledCompact = compact
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "AA mode=${if (compact) "compact" else "full"} surface=${w.toInt()}x${h.toInt()} " +
+                "visible=[${area.left.toInt()},${area.top.toInt()},${area.right.toInt()},${area.bottom.toInt()}] reported=${area.reported}")
+        }
         val carX = area.vehicleX
         val carY = area.vehicleY
 
@@ -1186,7 +1212,7 @@ class CarMapRenderer {
 
         if (mapRotated) canvas.restore()
 
-        drawMapWatermark(canvas, area, bmpSource, hasBitmap, compact)
+        drawMapWatermark(canvas, hudArea, bmpSource, hasBitmap, compact)
 
         // ------------------------------------------------------------------------
         // LAYER 4 (Z=4): Vehicle Position & Orientation Layer (Section 7.2)
@@ -1216,7 +1242,7 @@ class CarMapRenderer {
         // Placement is a layer-2 decision (SpeedHudPlacement): the
         // speed-limit sign + current speed are the only elements on
         // the right (20c); every control/status pill is on the left rail.
-        val hudAnchor = SpeedHudPlacement.anchor(w, h, isNavRunning, area)
+        val hudAnchor = SpeedHudPlacement.anchor(hudArea)
         hudDrawer.draw(
             canvas = canvas,
             startX = hudAnchor.startX,
@@ -1235,9 +1261,7 @@ class CarMapRenderer {
         )
 
         if (!compact && NavStateManager.isConnected) {
-            drawStatusPills(canvas, area, power, commaIp)
-            drawStaleDataRibbon(canvas, area)
-            drawRouteSyncRibbon(canvas, area)
+            drawStatusPills(canvas, hudArea, power, commaIp)
         }
 
         // I-50/20c: fixed left control rail, always visible (status
@@ -1248,7 +1272,7 @@ class CarMapRenderer {
         // no second bottom-centre Re-center pill any more; the rail
         // button tints while the view is off the default instead.
         if (!compact) drawControlRail(
-            canvas, area, isNorthUp,
+            canvas, hudArea, isNorthUp,
             recenterActive = kotlin.math.abs(zoom - 16.0) > 0.1 || isNorthUp
         )
 
@@ -1258,19 +1282,29 @@ class CarMapRenderer {
         // that job - was never wired into render(). Draw it whenever a
         // destination is active.
         if (dest != null) {
-            drawActiveManeuverCard(canvas, area, dest, route, compact)
+            drawActiveManeuverCard(canvas, hudArea, dest, route, compact)
             // I-49/I-35: fallback ETA pill when no destination
             // estimate backs the host's ETA card, so the ETA never
             // simply vanishes while a destination is active.
-            drawFallbackEtaPill(canvas, area, dest, route, gps, speedMs, compact)
+            drawFallbackEtaPill(canvas, hudArea, dest, route, gps, speedMs, compact)
         }
 
         // Same transient states the phone shows (Param, 2026-11-03:
         // everything except Settings also belongs on the car screen).
         if (!compact) {
-            drawReroutingPill(canvas, area, isNavRunning)
-            drawEndRoutePill(canvas, area, isNavRunning)
-            drawGpsFeedPill(canvas, area)
+            drawReroutingPill(canvas, hudArea, isNavRunning)
+            drawEndRoutePill(canvas, hudArea, isNavRunning)
+            drawGpsFeedPill(canvas, hudArea)
+        }
+        // Warning ribbons last, in their own band below the
+        // maneuver card + transient pills and right of the rail
+        // (StatusPillPlacement.ribbonTop), so nothing paints over
+        // them and they paint over nothing.
+        // Warning ribbons draw in compact too: stale telemetry /
+        // route-sync are safety/state alerts, not controls (r4).
+        if (NavStateManager.isConnected) {
+            drawStaleDataRibbon(canvas, hudArea, compact)
+            drawRouteSyncRibbon(canvas, hudArea, compact)
         }
         if (!compact && dest == null) {
             // Drive summary on the car screen (Day 5, display parity):
@@ -1283,9 +1317,9 @@ class CarMapRenderer {
             val arrivalFresh = arrivalAgeMs != null && AaDriveSummary.isFresh(arrivalAgeMs)
             val driveFresh = driveAgeMs != null && AaDriveSummary.isFresh(driveAgeMs)
             if (arrivalFresh) {
-                drawArrivalCard(canvas, area)
+                drawArrivalCard(canvas, hudArea)
             } else if (AaDriveSummary.showStandalone(arrivalAgeMs, driveAgeMs)) {
-                drawDriveSummaryCard(canvas, area)
+                drawDriveSummaryCard(canvas, hudArea)
             }
             // End Route confidence (backlog #3): the surface shows the
             // comma-confirmed end — "Route ended ✓" for 20 s, or the
@@ -1300,11 +1334,11 @@ class CarMapRenderer {
             ) {
                 val arrivalDriven = driveFresh
                 val endTop = when {
-                    arrivalFresh -> area.cardTop + (if (arrivalDriven) 118f else 96f) + 8f
-                    driveFresh -> area.cardTop + 96f + 8f
-                    else -> area.cardTop
+                    arrivalFresh -> hudArea.cardTop + (if (arrivalDriven) 118f else 96f) + 8f
+                    driveFresh -> hudArea.cardTop + 96f + 8f
+                    else -> hudArea.cardTop
                 }
-                drawEndRouteCard(canvas, area, endTop)
+                drawEndRouteCard(canvas, hudArea, endTop)
             }
         }
     }
@@ -1410,8 +1444,8 @@ class CarMapRenderer {
         // I-45/I-46: inside the visible area, right of the fixed
         // left control rail, width clamped to the navigation half
         // so it never runs under the split-screen music panel.
-        val left = area.left + if (compact) 10f else CarControlRail.RESERVED
-        val top = if (area.reported) area.top + 12f else 22f
+        val left = CarCompactMode.maneuverLeft(area, compact)
+        val top = CarCompactMode.maneuverTop(area) // extreme top of HUD/panel
         // Width stops short of the speed HUD cluster (HIGH,
         // 2026-12-12): the old coerceIn(120f, ...) floor forced the
         // card under the speed-limit sign on narrow split-screen
@@ -1419,7 +1453,7 @@ class CarMapRenderer {
         // and the card never extends past the visible right edge.
         val availableW = area.right - left - SpeedHudPlacement.CLUSTER_W -
             SpeedHudPlacement.EDGE - 12f
-        val cardW = min(if (compact) 290f else 380f, availableW)
+        val cardW = min(CarCompactMode.maneuverWidth(compact), availableW)
             .coerceAtLeast(80f)
             .coerceAtMost(maxOf(80f, area.right - left - 12f))
 
@@ -1427,7 +1461,7 @@ class CarMapRenderer {
         // Lane strip (the phone banner has always drawn one; the car
         // card gains it here — same lanes, same source).
         val laneItems = if (CarCompactMode.laneStripVisible(compact, effectiveNav.distanceM, NavStateManager.speedMs)) laneItemsFor(effectiveNav) else emptyList()
-        val cardH = if (compact) 68f else if (laneItems.isNotEmpty()) 140f else 96f
+        val cardH = CarCompactMode.maneuverHeight(compact, laneItems.isNotEmpty())
         val rect = RectF(left, top, left + cardW, top + cardH)
 
         // Drop shadow
@@ -2128,25 +2162,44 @@ class CarMapRenderer {
         }
     }
 
-    /** RouteSync out-of-sync ribbon (magenta, matching the
-     *  comma route); sits under the stale ribbon's slot. */
-    private fun drawRouteSyncRibbon(canvas: Canvas, area: CarVisibleArea) {
-        if (!NavStateManager.routeSyncOutOfSync) return
-        val text = NavStateManager.routeSyncMessage ?: return
-        // Below the maneuver card (top+12, ~110 tall) so it is
-        // never hidden under it; ellipsized to the visible width.
-        val top = area.top + 130f
-        if (top + 34f > area.bottom) return
-        canvas.drawRect(area.left, top, area.right, top + 34f, paintRouteSyncBg)
-        val fitted = android.text.TextUtils.ellipsize(
-            text, android.text.TextPaint(paintStaleText),
-            (area.width - 24f).coerceAtLeast(0f),
-            android.text.TextUtils.TruncateAt.END
-        ).toString()
-        canvas.drawText(fitted, area.centerX, top + 22f, paintStaleText)
+    /** One warning ribbon pill in the band below the maneuver
+     *  card + transient pills, right of the control rail
+     *  ([StatusPillPlacement.ribbonTop]); width capped clear of
+     *  the speed cluster, text ellipsized to fit. Skipped when
+     *  the band would fall below the HUD bottom (very short
+     *  full area) rather than overlapping what is above it. */
+    private fun drawWarningRibbon(
+        canvas: Canvas, area: CarVisibleArea, index: Int, text: String,
+        bgPaint: Paint, compact: Boolean = false
+    ) {
+        val top = StatusPillPlacement.ribbonTop(area, index, compact)
+        if (top + StatusPillPlacement.RIBBON_H > area.bottom) return
+        val maxW = StatusPillPlacement.ribbonMaxWidth(area, compact)
+        if (maxW < 80f) return
+        val fitted = ellipsizeTo(text, paintStaleText, maxW - 32f)
+        val pillW = min(paintStaleText.measureText(fitted) + 32f, maxW)
+        val left = StatusPillPlacement.ribbonLeft(area, compact)
+        val rect = RectF(left, top, left + pillW, top + StatusPillPlacement.RIBBON_H)
+        canvas.drawRoundRect(rect, 17f, 17f, bgPaint)
+        canvas.drawText(fitted, rect.centerX(), top + 22f, paintStaleText)
     }
 
-    private fun drawStaleDataRibbon(canvas: Canvas, area: CarVisibleArea) {
+    /** RouteSync out-of-sync ribbon (magenta, matching the
+     *  comma route), below the stale ribbon's slot. */
+    private fun drawRouteSyncRibbon(
+        canvas: Canvas, area: CarVisibleArea, compact: Boolean = false
+    ) {
+        if (!NavStateManager.routeSyncOutOfSync) return
+        val text = NavStateManager.routeSyncMessage ?: return
+        drawWarningRibbon(
+            canvas, area, index = 1, text = text,
+            bgPaint = paintRouteSyncBg, compact = compact
+        )
+    }
+
+    private fun drawStaleDataRibbon(
+        canvas: Canvas, area: CarVisibleArea, compact: Boolean = false
+    ) {
         val ageMs = NavStateManager.dataAgeMs() ?: return
         // Staleness is graded per transport (StaleDataPolicy, layer 2):
         // a healthy Bluetooth bridge cycle takes seconds, so the flat
@@ -2156,8 +2209,11 @@ class CarMapRenderer {
             NavStateManager.TransportType.BLUETOOTH
         if (!StaleDataPolicy.isStale(ageMs, isBluetooth)) return
         val ageText = StaleDataPolicy.ageText(ageMs)
-        canvas.drawRect(area.left, area.top, area.right, area.top + 34f, paintStaleBg)
-        canvas.drawText("⚠ STALE DATA — last update $ageText ago", area.centerX, area.top + 22f, paintStaleText)
+        drawWarningRibbon(
+            canvas, area, index = 0,
+            text = "⚠ STALE DATA — last update $ageText ago",
+            bgPaint = paintStaleBg, compact = compact
+        )
     }
 
     private fun drawMapWatermark(
@@ -2179,19 +2235,26 @@ class CarMapRenderer {
             BitmapSource.OSM -> if (compact) "© OSM" else "© OpenStreetMap contributors"
             BitmapSource.NONE -> return
         }
+        // Width clamped clear of the bottom-right speed cluster
+        // in both modes (attribution must not run under it).
+        val clusterLeft = area.right - SpeedHudPlacement.EDGE -
+            SpeedHudPlacement.CLUSTER_W
         if (compact) {
             // Bottom-left, above the compact ETA pill's slot
             // (bottom-16, 30 tall) so the two never clash.
-            val fitted = ellipsizeTo(text, paintWatermarkCompact, area.width - 20f)
+            val maxW = (clusterLeft - 10f - (area.left + 10f)).coerceAtLeast(0f)
+            val fitted = ellipsizeTo(text, paintWatermarkCompact, maxW)
             canvas.drawText(fitted, area.left + 10f, area.bottom - 54f, paintWatermarkCompact)
             return
         }
         // 20c: attribution on the left too — only speed limit +
         // current speed sit on the right. Above the fallback ETA
         // pill's slot (bottom-left, 40 tall) so the two never clash.
-        canvas.drawText(
-            text, area.left + CarControlRail.RESERVED, area.bottom - 64f, paintWatermark
+        val left = area.left + CarControlRail.RESERVED
+        val fitted = ellipsizeTo(
+            text, paintWatermark, (clusterLeft - 10f - left).coerceAtLeast(0f)
         )
+        canvas.drawText(fitted, left, area.bottom - 64f, paintWatermark)
     }
 
     /**
@@ -2327,7 +2390,13 @@ class CarMapRenderer {
         }
         val pillH = if (compact) 30f else 40f
         val reserved = if (compact) 10f else CarControlRail.RESERVED
-        val maxW = (area.right - area.left - reserved - 24f).coerceAtLeast(120f)
+        // No width floor forcing the pill under the speed cluster
+        // on narrow panels (the old 120f floor did): cap at the
+        // space left of the cluster, and skip entirely when even
+        // a minimal pill cannot fit there.
+        val maxW = area.right - area.left - reserved -
+            SpeedHudPlacement.CLUSTER_W - SpeedHudPlacement.EDGE - 24f
+        if (maxW < 60f) return
         val pillW = min(textPaint.measureText(text) + 32f, maxW)
         val left = area.left + reserved
         val bottom = area.bottom - 16f
@@ -2343,7 +2412,12 @@ class CarMapRenderer {
         canvas.drawRoundRect(rect, 20f, 20f, bgPaint)
         canvas.save()
         canvas.clipRect(rect)
-        canvas.drawText(text, rect.left + 16f, rect.centerY() + 6f, textPaint)
+        val fitted = ellipsizeTo(text, textPaint, (pillW - 32f).coerceAtLeast(0f))
+        val fm = textPaint.fontMetrics
+        canvas.drawText(
+            fitted, rect.left + 16f,
+            rect.centerY() - (fm.ascent + fm.descent) / 2f, textPaint
+        )
         canvas.restore()
     }
 

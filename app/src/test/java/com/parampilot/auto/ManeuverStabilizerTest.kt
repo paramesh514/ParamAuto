@@ -72,9 +72,58 @@ class ManeuverStabilizerTest {
         // Full surface: not compact. Split (music panel): compact.
         assertFalse(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 1280f, 720f, true), 1280f, 720f))
         assertTrue(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 700f, 720f, true), 1280f, 720f))
-        assertTrue(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 1280f, 400f, true), 1280f, 720f))
+        assertTrue(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 1280f, 340f, true), 1280f, 720f))
+        // Full screenshot 2026-12-12: host cards inset left/top,
+        // AA bar inset bottom -> FULL, not compact.
+        assertFalse(CarCompactMode.isCompact(CarVisibleArea(520f, 200f, 1280f, 620f, true), 1280f, 720f))
+        // Small square / 3:4 portrait full-screen head units are
+        // FULL (area fills surface) — never compact by size alone.
+        assertFalse(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 720f, 620f, true), 720f, 720f))
+        assertFalse(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 600f, 700f, true), 600f, 800f))
         // Unreported fallback never compact.
         assertFalse(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 700f, 720f, false), 1280f, 720f))
+        // Portrait full-screen head unit stays FULL (controls
+        // visible), even though aspect is well under 1.05.
+        assertFalse(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 720f, 1180f, true), 720f, 1280f))
+        // Wide near-square full display stays FULL.
+        assertFalse(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 1024f, 1024f, true), 1024f, 1024f))
+        // RHD left-panel split: media left, nav right, top near 0
+        // -> compact, and HUD area is the panel itself so controls
+        // never draw under the media panel.
+        val leftPanel = CarVisibleArea(580f, 0f, 1280f, 620f, true)
+        assertTrue(CarCompactMode.isCompact(leftPanel, 1280f, 720f))
+        assertEquals(
+            leftPanel,
+            CarCompactMode.hudArea(leftPanel, 1280f, 720f, compact = true)
+        )
+        // Widescreen right split panel (1152 of 1920) -> compact
+        // via right-edge fraction despite wide aspect.
+        assertTrue(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 1152f, 620f, true), 1920f, 720f))
+        // RHD left split under a tall top status bar (top 80 on
+        // 1080p): relative threshold / stable area still compact.
+        assertTrue(CarCompactMode.isCompact(
+            CarVisibleArea(700f, 80f, 1920f, 1000f, true), 1920f, 1080f))
+        assertTrue(CarCompactMode.isCompact(
+            CarVisibleArea(700f, 200f, 1920f, 1000f, true), 1920f, 1080f,
+            stable = CarVisibleArea(700f, 80f, 1920f, 1000f, true)))
+        // Host card left/top inset but stable area full -> FULL.
+        assertFalse(CarCompactMode.isCompact(
+            CarVisibleArea(520f, 200f, 1280f, 620f, true), 1280f, 720f,
+            stable = CarVisibleArea(0f, 0f, 1280f, 620f, true)))
+        // Widescreen 80% map / 20% right panel: FULL controls, but
+        // HUD right stays left of the panel (speeds not under it).
+        val wide = CarVisibleArea(0f, 0f, 1536f, 640f, true)
+        assertFalse(CarCompactMode.isCompact(wide, 1920f, 720f))
+        assertEquals(1536f,
+            CarCompactMode.hudArea(wide, 1920f, 720f, compact = false).right, 0.01f)
+        // Stable dock/status insets anchor full HUD left/top.
+        val docked = CarCompactMode.hudArea(
+            CarVisibleArea(520f, 200f, 1280f, 620f, true), 1280f, 720f,
+            compact = false,
+            stable = CarVisibleArea(96f, 56f, 1280f, 620f, true))
+        assertEquals(96f, docked.left, 0.01f)
+        assertEquals(56f, docked.top, 0.01f)
+        assertEquals(64f, CarCompactMode.maneuverTop(docked), 0.01f)
     }
 
     @Test fun compactContractHidesControlsKeepsEtaAndSpeeds() {

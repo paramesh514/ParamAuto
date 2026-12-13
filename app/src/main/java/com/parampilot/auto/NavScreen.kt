@@ -767,6 +767,13 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         surfaceContainer?.let { mapRenderer.noteSurfaceSize(it.width, it.height) }
     }
 
+    // Last journaled area rects: split-screen animations fire
+    // area callbacks per frame; journal only actual changes.
+    // Mode (compact/full) is logged authoritatively by render()
+    // once surface size is known, not guessed here.
+    private var lastJournaledVisibleArea: Rect? = null
+    private var lastJournaledStableArea: Rect? = null
+
     override fun onVisibleAreaChanged(visibleArea: Rect) {
         // I-47: full <-> split layout change (music app opening or
         // closing). Record the new visible area, redraw the surface
@@ -777,6 +784,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 visibleArea.left, visibleArea.top, visibleArea.right, visibleArea.bottom
             )
             noteContainerSize()
+            if (visibleArea != lastJournaledVisibleArea) {
+                lastJournaledVisibleArea = Rect(visibleArea)
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "AA visibleArea=$visibleArea")
+            }
             drawMapOnSurface()
             invalidate()
         } catch (e: Exception) {
@@ -790,6 +802,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 stableArea.left, stableArea.top, stableArea.right, stableArea.bottom
             )
             noteContainerSize()
+            if (stableArea != lastJournaledStableArea) {
+                lastJournaledStableArea = Rect(stableArea)
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "AA stableArea=$stableArea")
+            }
             drawMapOnSurface()
             // Compact state can flip on the stable-area fallback;
             // rebuild the template so host controls/ETA follow.
@@ -820,7 +837,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // CarMapRenderer); hit-test the same rects it draws. The
         // status/GPS pill slots above the buttons are not controls,
         // but a tap on one must not fall through to the map behind.
-        val railArea = mapRenderer.layoutArea(w, h)
+        val railArea = mapRenderer.hudArea(w, h)
         val compact = mapRenderer.isCompact(w, h)
         if (!compact && CarControlRail.pillRects(railArea).any {
                 val visible = when (it.pill) {
