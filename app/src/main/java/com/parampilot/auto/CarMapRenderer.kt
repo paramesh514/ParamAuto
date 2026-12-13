@@ -143,6 +143,13 @@ class CarMapRenderer {
         )
     }
 
+    /** X close/end-route rect on the surface ETA pill as last
+     *  drawn (full mode only; null in compact / no destination /
+     *  pill did not fit). NavScreen hit-tests taps against this
+     *  exact rect. Written on the render thread, read on click. */
+    @Volatile private var etaCloseRect: CarEtaRect? = null
+    fun etaCloseRect(): CarEtaRect? = etaCloseRect
+
     @Volatile private var lastJournaledCompact: Boolean? = null
 
     fun vehicleAnchor(w: Float, h: Float): Pair<Float, Float> {
@@ -1281,11 +1288,11 @@ class CarMapRenderer {
         // (field reports, 2026-11-03) and this card - built for exactly
         // that job - was never wired into render(). Draw it whenever a
         // destination is active.
+        if (dest == null) etaCloseRect = null
         if (dest != null) {
             drawActiveManeuverCard(canvas, hudArea, dest, route, compact)
-            // I-49/I-35: fallback ETA pill when no destination
-            // estimate backs the host's ETA card, so the ETA never
-            // simply vanishes while a destination is active.
+            // Surface ETA pill in both modes (full carries the X
+            // close/end-route button; host card omitted).
             drawFallbackEtaPill(canvas, hudArea, dest, route, gps, speedMs, compact)
         }
 
@@ -2360,10 +2367,9 @@ class CarMapRenderer {
         val totalMiles = guidance.totalDistanceMiles
             ?: guidance.totalDistanceM?.let { it * Units.METERS_TO_MILES }
         val etaSeconds = guidance.totalEtaSeconds
-        // A real distance AND ETA back the host's own ETA card;
-        // drawing ours too would duplicate it — except in compact
-        // mode, where the host ETA card is omitted and this
-        // smaller pill IS the ETA (Param, 2026-12-12).
+        // Surface pill IS the ETA in both modes (host card
+        // omitted, CarCompactMode.hostEtaCardVisible): full mode
+        // needs the X on the ETA itself (Param, 2026-12-12).
         if (!CarCompactMode.surfaceEtaAlwaysDrawn(compact) &&
             totalMiles != null && etaSeconds != null) return
 
@@ -2388,19 +2394,20 @@ class CarMapRenderer {
             textSize = if (compact) 13f else 16f
             typeface = Typeface.DEFAULT_BOLD
         }
-        val pillH = if (compact) 30f else 40f
-        val reserved = if (compact) 10f else CarControlRail.RESERVED
-        // No width floor forcing the pill under the speed cluster
-        // on narrow panels (the old 120f floor did): cap at the
-        // space left of the cluster, and skip entirely when even
-        // a minimal pill cannot fit there.
-        val maxW = area.right - area.left - reserved -
-            SpeedHudPlacement.CLUSTER_W - SpeedHudPlacement.EDGE - 24f
-        if (maxW < 60f) return
-        val pillW = min(textPaint.measureText(text) + 32f, maxW)
-        val left = area.left + reserved
-        val bottom = area.bottom - 16f
-        val rect = RectF(left, bottom - pillH, left + pillW, bottom)
+        // Shared geometry (CarEtaPill): full mode reserves the X
+        // segment at the pill's right end; NavScreen hit-tests
+        // etaCloseRect, the exact rect drawn here.
+        val layout = CarEtaPill.layout(
+            area, compact, textPaint.measureText(text),
+            SpeedHudPlacement.CLUSTER_W, SpeedHudPlacement.EDGE
+        )
+        if (layout == null) {
+            etaCloseRect = null
+            return
+        }
+        etaCloseRect = layout.close
+        val pill = layout.pill
+        val rect = RectF(pill.left, pill.top, pill.right, pill.bottom)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xE61E1F20.toInt()
             style = Paint.Style.FILL
@@ -2412,15 +2419,35 @@ class CarMapRenderer {
         canvas.drawRoundRect(rect, 20f, 20f, bgPaint)
         canvas.save()
         canvas.clipRect(rect)
-        val fitted = ellipsizeTo(text, textPaint, (pillW - 32f).coerceAtLeast(0f))
+        val fitted = ellipsizeTo(text, textPaint, CarEtaPill.textMaxWidth(layout))
         val fm = textPaint.fontMetrics
         canvas.drawText(
             fitted, rect.left + 16f,
             rect.centerY() - (fm.ascent + fm.descent) / 2f, textPaint
         )
         canvas.restore()
+        // X close/end-route on the ETA pill (full mode only;
+        // compact hides all controls). Drawn as strokes so no
+        // glyph/font dependency, with a divider from the text.
+        layout.close?.let { close ->
+            val xPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                style = Paint.Style.STROKE
+                strokeWidth = 3f
+                strokeCap = Paint.Cap.ROUND
+            }
+            canvas.drawLine(close.left, rect.top + 8f, close.left, rect.bottom - 8f,
+                Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = 0x66FFFFFF
+                    strokeWidth = 1.5f
+                })
+            val cx = (close.left + close.right) / 2f
+            val cy = (close.top + close.bottom) / 2f
+            val r = 7f
+            canvas.drawLine(cx - r, cy - r, cx + r, cy + r, xPaint)
+            canvas.drawLine(cx - r, cy + r, cx + r, cy - r, xPaint)
+        }
     }
-
     private fun drawRouteGeometry(
         canvas: Canvas,
         w: Float,

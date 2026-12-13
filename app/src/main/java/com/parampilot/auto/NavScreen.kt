@@ -839,6 +839,18 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // but a tap on one must not fall through to the map behind.
         val railArea = mapRenderer.hudArea(w, h)
         val compact = mapRenderer.isCompact(w, h)
+        // X on the ETA pill (full mode only, Param 2026-12-12):
+        // hit-test the exact rect CarMapRenderer drew; tap ends
+        // the route through the same stopNavigation flow as the
+        // host strip's End action.
+        if (!compact && NavStateManager.activeDestination != null &&
+            mapRenderer.etaCloseRect()?.contains(x, y) == true
+        ) {
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "ETA X tapped (car full): end route")
+            stopNavigation()
+            return
+        }
         if (!compact && CarControlRail.pillRects(railArea).any {
                 val visible = when (it.pill) {
                     CarRailPill.STATUS -> NavStateManager.isConnected
@@ -1844,9 +1856,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             .apply {
                 // No setNavigationInfo(RoutingInfo): I-35 above.
                 // No destination travel estimate when nothing real backs it.
-                // Compact: host's large ETA card omitted — surface
-                // draws the smaller ETA pill instead (cluster trip
-                // push above still carries the estimate).
+                // Host ETA card omitted in both modes — surface
+                // ETA pill is the ETA and carries the X in full
+                // mode (cluster trip push still carries estimate).
                 if (estimate != null && CarCompactMode.hostEtaCardVisible(compact)) {
                     setDestinationTravelEstimate(estimate)
                 }

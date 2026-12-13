@@ -134,13 +134,47 @@ class ManeuverStabilizerTest {
         assertFalse(CarCompactMode.hostEtaCardVisible(true))
         assertTrue(CarCompactMode.surfaceEtaAlwaysDrawn(true))
         assertFalse(CarCompactMode.laneStripVisible(true, 100.0, 29.0))
-        // Full: controls + host ETA card, ETA pill is fallback
-        // only, lanes follow the speed-based window.
+        // Full: controls, surface ETA pill always drawn with the
+        // X close/end-route button on it (host ETA card omitted
+        // in both modes — it cannot carry our X), lanes follow
+        // the speed-based window.
         assertTrue(CarCompactMode.hostControlsVisible(false))
-        assertTrue(CarCompactMode.hostEtaCardVisible(false))
-        assertFalse(CarCompactMode.surfaceEtaAlwaysDrawn(false))
+        assertFalse(CarCompactMode.hostEtaCardVisible(false))
+        assertTrue(CarCompactMode.surfaceEtaAlwaysDrawn(false))
+        assertTrue(CarCompactMode.etaCloseVisible(false))
+        assertFalse(CarCompactMode.etaCloseVisible(true))
         assertTrue(CarCompactMode.laneStripVisible(false, 100.0, 29.0))
         assertFalse(CarCompactMode.laneStripVisible(false, 3.0 * Units.METERS_PER_MILE, 29.0))
+    }
+
+    @Test fun etaPillCloseButtonFullOnly() {
+        val area = CarVisibleArea(0f, 0f, 1280f, 620f, true)
+        // Full: X segment at pill right end, full pill height,
+        // hit-testable; text width excludes padding + X.
+        val full = CarEtaPill.layout(area, compact = false,
+            textWidth = 300f, clusterW = 132f, clusterEdge = 14f)!!
+        assertTrue(full.close != null)
+        assertEquals(full.pill.right, full.close!!.right, 0.01f)
+        assertEquals(CarEtaPill.CLOSE_W, full.close!!.width, 0.01f)
+        assertEquals(full.pill.top, full.close!!.top, 0.01f)
+        assertEquals(full.pill.bottom, full.close!!.bottom, 0.01f)
+        assertTrue(full.close!!.contains(
+            full.close!!.left + 5f, full.close!!.top + 5f))
+        assertFalse(full.close!!.contains(full.pill.left + 5f, full.pill.top + 5f))
+        assertEquals(300f, CarEtaPill.textMaxWidth(full), 0.01f)
+        // Pill sits bottom-left right of the rail, above AA bar.
+        assertEquals(CarControlRail.RESERVED, full.pill.left, 0.01f)
+        assertEquals(620f - CarEtaPill.BOTTOM_MARGIN, full.pill.bottom, 0.01f)
+        // Compact: smaller pill, no X.
+        val compact = CarEtaPill.layout(area, compact = true,
+            textWidth = 300f, clusterW = 132f, clusterEdge = 14f)!!
+        assertTrue(compact.close == null)
+        assertTrue(compact.pill.bottom - compact.pill.top <
+            full.pill.bottom - full.pill.top)
+        // Narrow panel: no pill rather than under speed cluster.
+        assertTrue(CarEtaPill.layout(
+            CarVisibleArea(0f, 0f, 200f, 620f, true), compact = false,
+            textWidth = 300f, clusterW = 132f, clusterEdge = 14f) == null)
     }
 
     @Test fun laneThresholdSpeedBasedValues() {

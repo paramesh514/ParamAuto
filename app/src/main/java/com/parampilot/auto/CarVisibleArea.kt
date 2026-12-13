@@ -311,13 +311,65 @@ object CarCompactMode {
         if (compact) 68f else if (hasLanes) 148f else 104f
 
     /** Compact contract (Param, 2026-12-12): NO controls at all —
-     *  no surface rail/pills and no host action strip; the host's
-     *  large ETA card is replaced by the surface's smaller ETA
-     *  pill (always drawn in compact); maneuver bar is smaller
-     *  with no lane strip; speed limit + current speed stay. */
+     *  no surface rail/pills and no host action strip; maneuver
+     *  bar is smaller with no lane strip; speed limit + current
+     *  speed stay. The surface ETA pill is the ETA in BOTH modes
+     *  (the host card cannot carry our X, and on Param's head
+     *  unit it may not render at all): full mode draws the X
+     *  close/end-route button on the ETA pill, compact hides it
+     *  with every other control. */
     fun hostControlsVisible(compact: Boolean): Boolean = !compact
-    fun hostEtaCardVisible(compact: Boolean): Boolean = !compact
-    fun surfaceEtaAlwaysDrawn(compact: Boolean): Boolean = compact
+    fun hostEtaCardVisible(compact: Boolean): Boolean = false
+    fun surfaceEtaAlwaysDrawn(compact: Boolean): Boolean = true
+    fun etaCloseVisible(compact: Boolean): Boolean = !compact
     fun laneStripVisible(compact: Boolean, maneuverDistanceM: Double, speedMs: Double): Boolean =
         !compact && ManeuverLogic.shouldShowLaneGuidance(maneuverDistanceM, speedMs)
+}
+
+/** Surface ETA pill geometry (layer 2, pure): one layout shared
+ *  by CarMapRenderer (draws it) and NavScreen (hit-tests the X),
+ *  so the close button tapped is exactly the one drawn. Full
+ *  mode reserves a [CLOSE_W] segment at the pill's right end for
+ *  the X (full pill height = touch target); compact has none. */
+data class CarEtaRect(
+    val left: Float, val top: Float, val right: Float, val bottom: Float
+) {
+    val width: Float get() = right - left
+    fun contains(x: Float, y: Float): Boolean =
+        x >= left && x <= right && y >= top && y <= bottom
+}
+
+object CarEtaPill {
+    const val CLOSE_W = 44f
+    const val TEXT_PAD = 32f
+    const val BOTTOM_MARGIN = 16f
+
+    data class Layout(val pill: CarEtaRect, val close: CarEtaRect?)
+
+    /** Null when even a minimal pill cannot fit left of the
+     *  speed cluster (narrow panel) — draw nothing rather than
+     *  slide under the cluster. */
+    fun layout(
+        area: CarVisibleArea, compact: Boolean, textWidth: Float,
+        clusterW: Float, clusterEdge: Float
+    ): Layout? {
+        val reserved = if (compact) 10f else CarControlRail.RESERVED
+        val maxW = area.width - reserved - clusterW - clusterEdge - 24f
+        if (maxW < 60f) return null
+        val closeW = if (CarCompactMode.etaCloseVisible(compact)) CLOSE_W else 0f
+        val pillW = minOf(textWidth + TEXT_PAD + closeW, maxW)
+        val pillH = if (compact) 30f else 40f
+        val left = area.left + reserved
+        val bottom = area.bottom - BOTTOM_MARGIN
+        val pill = CarEtaRect(left, bottom - pillH, left + pillW, bottom)
+        val close = if (closeW > 0f) {
+            CarEtaRect(pill.right - closeW, pill.top, pill.right, pill.bottom)
+        } else null
+        return Layout(pill, close)
+    }
+
+    /** Width left for the ETA text once padding + X are reserved. */
+    fun textMaxWidth(layout: Layout): Float =
+        (layout.pill.width - TEXT_PAD - (layout.close?.width ?: 0f))
+            .coerceAtLeast(0f)
 }
