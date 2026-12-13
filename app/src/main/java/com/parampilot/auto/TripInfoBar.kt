@@ -31,7 +31,8 @@ import kotlin.math.roundToInt
  */
 class TripInfoBar(
     private val ctx: Context,
-    private val onCloseClick: () -> Unit
+    private val onCloseClick: () -> Unit,
+    private val onShareClick: (() -> Unit)? = null
 ) {
 
     private val den = ctx.resources.displayMetrics.density
@@ -41,6 +42,7 @@ class TripInfoBar(
     private lateinit var primaryTimeText: TextView
     private lateinit var secondaryMetaText: TextView
     private lateinit var closeBtn: CloseCircleButtonView
+    private var shareBtn: TextView? = null
     private var isNight: Boolean = true
     private var lastAnnouncedEtaMin: Int = Int.MIN_VALUE / 2
 
@@ -90,6 +92,20 @@ class TripInfoBar(
         infoCol.addView(secondaryMetaText)
         container.addView(infoCol)
 
+        // Share ETA (Google-Maps standard), left of the X.
+        if (onShareClick != null) {
+            shareBtn = TextView(ctx).apply {
+                text = "↗"
+                textSize = 20f
+                gravity = Gravity.CENTER
+                contentDescription = "Share ETA"
+                layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+                    setMargins(dp(8), 0, 0, 0)
+                }
+                setOnClickListener { onShareClick.invoke() }
+            }
+            container.addView(shareBtn)
+        }
         closeBtn = CloseCircleButtonView(ctx).apply {
             layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
                 setMargins(dp(12), 0, 0, 0)
@@ -112,11 +128,13 @@ class TripInfoBar(
         primaryTimeText.setTextColor(timeColor)
         secondaryMetaText.setTextColor(mutedColor)
         closeBtn.applyTheme(night)
+        shareBtn?.setTextColor(if (night) HudOverlay.COLOR_TEXT_MUTED else HudOverlay.COLOR_TEXT_MUTED_LIGHT)
     }
 
     /** Updates the trip info display with route duration and distance. */
     fun update(durationMin: Int, distanceMiles: Double) {
         container.visibility = View.VISIBLE
+        shareBtn?.visibility = View.VISIBLE
 
         val cal = Calendar.getInstance().apply { add(Calendar.MINUTE, durationMin) }
         val etaStr = SimpleDateFormat("h:mm a", Locale.US).format(cal.time)
@@ -145,6 +163,8 @@ class TripInfoBar(
      */
     fun showNoEta() {
         container.visibility = View.VISIBLE
+        // Nothing to share yet: an ETA-less "I'm on my way" helps no one.
+        shareBtn?.visibility = View.GONE
         primaryTimeText.text = "ETA —"
         secondaryMetaText.text = "Arrival time unavailable"
     }

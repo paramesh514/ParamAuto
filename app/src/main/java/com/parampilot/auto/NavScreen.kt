@@ -565,6 +565,16 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
     override fun onCreate(owner: LifecycleOwner) {
         NavStateManager.appContext = carContext.applicationContext
+        // App open/reopen (incl. session restart): restore a
+        // running trip first, so the first template is the
+        // navigation screen, never idle search.
+        NavStateManager.restoreActiveDestination(carContext.applicationContext)
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "AA open: destination=${NavStateManager.activeDestination?.name ?: "none"} " +
+                "compact=${mapRenderer.isCompactLast()}"
+        )
+        VoiceGuidanceController.start(carContext.applicationContext)
         CommaTileDiskCache.init(carContext.applicationContext)
         MapFrameDiskCache.init(carContext.applicationContext)
         // Last-frame seed (Addendum 153, B8): open on the previous
@@ -715,6 +725,16 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
     private val renderExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
 
+    override fun onResume(owner: LifecycleOwner) {
+        // Reopen-to-navigation popping lives in ParamAutoSession
+        // (this screen is stopped under Search/Routes, so its
+        // onResume cannot pop them). Here just redraw.
+        if (NavStateManager.activeDestination != null) {
+            drawMapOnSurface()
+            try { invalidate() } catch (_: Exception) {}
+        }
+    }
+
     override fun onDestroy(owner: LifecycleOwner) {
         // A test-drive simulation belongs to this session's screen;
         // it does not outlive it.
@@ -756,6 +776,15 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // host controls + large ETA card over the compact surface,
         // with no later invalidate to correct it.
         mapRenderer.noteSurfaceSize(container.width, container.height)
+        // New surface (open/reopen/full<->compact resize): force
+        // the next render to re-sync host template with mode.
+        lastCompactState = null
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "AA surface available ${container.width}x${container.height} " +
+                "compact=${mapRenderer.isCompact(container.width.toFloat(), container.height.toFloat())} " +
+                "destination=${NavStateManager.activeDestination?.name ?: "none"}"
+        )
         drawMapOnSurface()
         try { invalidate() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
     }

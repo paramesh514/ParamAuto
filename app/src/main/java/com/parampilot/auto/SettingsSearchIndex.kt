@@ -63,6 +63,10 @@ object SettingsSearchIndex {
             listOf("google maps", "waze", "notification", "notifications", "other maps", "import destination")
         ),
         Entry(
+            "voice_guidance", "Voice guidance", "Maps & navigation",
+            listOf("voice", "speak", "spoken", "announce", "tts", "audio directions", "mute")
+        ),
+        Entry(
             "usage", "Data & cache usage", "Maps & navigation",
             listOf("cache", "tiles", "storage", "counters", "api usage", "space")
         ),
