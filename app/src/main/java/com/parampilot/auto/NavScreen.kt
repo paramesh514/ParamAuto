@@ -503,7 +503,13 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 emptyList()
             }
         } else {
-            val googleKey = PhoneGoogle.effectiveGoogleKey()
+            val (googleKey, googleGateReason) =
+                PhoneGoogle.keyAndGateReason()
+            if (googleKey == null) {
+                PhoneGoogle.journalGateReason(
+                    "car search", googleGateReason
+                )
+            }
             val google = if (googleKey != null) {
                 navManager.searchPlacesGoogle(name, gps?.latitude, gps?.longitude, googleKey)
             } else {

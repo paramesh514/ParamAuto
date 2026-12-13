@@ -752,6 +752,7 @@ class CommaClient(private val context: Context) {
         private set
 
     /** The phone's own Google API key (Param, 2026-11-18), mirroring [mapboxToken]. */
+    @Volatile
     var googleApiKey: String? = null
         private set
 
@@ -824,7 +825,35 @@ class CommaClient(private val context: Context) {
         mapboxToken = prefs.getString(KEY_MAPBOX_TOKEN, null)
         googleApiKey = prefs.getString(KEY_GOOGLE_API_KEY, null)
         NavStateManager.googleApiKey = googleApiKey
-        NavStateManager.usePhoneGoogleKey = prefs.getBoolean(KEY_USE_PHONE_GOOGLE_KEY, false)
+        // Upgrade migration: a valid key saved before saving
+        // auto-enabled the gate left the toggle at its default off
+        // and Google silently never fired. Turn it on once —
+        // unless the user has since made an explicit choice
+        // (KEY_USE_PHONE_GOOGLE_KEY_EXPLICIT), which always wins,
+        // so an explicit opt-out is never overridden. Persisting
+        // the marker makes the migration one-shot.
+        val storedGate = prefs.getBoolean(KEY_USE_PHONE_GOOGLE_KEY, false)
+        val explicitGateChoice =
+            prefs.getBoolean(KEY_USE_PHONE_GOOGLE_KEY_EXPLICIT, false)
+        val migratedGate = PhoneGoogle.migratedGateEnabled(
+            googleApiKey, storedGate, explicitGateChoice
+        )
+        NavStateManager.usePhoneGoogleKey = migratedGate
+        if (migratedGate != storedGate ||
+            (migratedGate && !explicitGateChoice)
+        ) {
+            prefs.edit()
+                .putBoolean(KEY_USE_PHONE_GOOGLE_KEY, migratedGate)
+                .putBoolean(KEY_USE_PHONE_GOOGLE_KEY_EXPLICIT, true)
+                .apply()
+            if (migratedGate && !storedGate) {
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_HTTP,
+                    "google gate auto-enabled on upgrade: " +
+                        "valid saved key, no explicit opt-out"
+                )
+            }
+        }
         NavStateManager.phoneMapSource = PhoneGoogle.sanitizeMapSource(
             prefs.getString(KEY_PHONE_MAP_SOURCE, null)
         )
@@ -1255,26 +1284,61 @@ class CommaClient(private val context: Context) {
         NavStateManager.usePhoneMapboxKey = enabled
     }
 
-    /** Saves (or clears) the phone's own Google API key, mirroring [setMapboxToken]. */
-    fun setGoogleApiKey(key: String?) {
+    /**
+     * Saves (or clears) the phone's own Google API key, mirroring
+     * [setMapboxToken]. Returns false — changing nothing — for a
+     * malformed non-empty key: saving one used to force the gate
+     * on and report success while every Google call silently
+     * skipped the unusable key. Saving a valid key is the intent
+     * to use it, so the gate turns on with it (it defaulted off
+     * and lived in another settings screen, so a saved key
+     * silently never fired — "Google API not working"); clearing
+     * the key turns it back off. Either is an explicit choice the
+     * startup migration must not override.
+     */
+    fun setGoogleApiKey(key: String?): Boolean {
         val clean = key?.trim()?.takeIf { it.isNotEmpty() }
+        if (clean != null && !GoogleNav.isValidGoogleKey(clean)) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_HTTP,
+                "google key rejected on phone: malformed, not saved"
+            )
+            return false
+        }
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+            .putBoolean(KEY_USE_PHONE_GOOGLE_KEY, clean != null)
+            .putBoolean(KEY_USE_PHONE_GOOGLE_KEY_EXPLICIT, true)
+        if (clean != null) {
+            editor.putString(KEY_GOOGLE_API_KEY, clean)
+        } else {
+            editor.remove(KEY_GOOGLE_API_KEY)
+        }
+        editor.apply()
+        // All in-memory state first, one notify at the end:
+        // listeners must never observe the new key/gate with the
+        // old tiles session still in place.
         googleApiKey = clean
         NavStateManager.googleApiKey = clean
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (clean != null) {
-            prefs.edit().putString(KEY_GOOGLE_API_KEY, clean).apply()
-        } else {
-            prefs.edit().remove(KEY_GOOGLE_API_KEY).apply()
-        }
+        NavStateManager.usePhoneGoogleKey = clean != null
         // A new key invalidates any tiles session minted under the old one.
         NavStateManager.googleTilesSession = null
         NavStateManager.googleTilesSessionExpirySec = 0
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_HTTP,
+            if (clean != null) "google key saved on phone, gate on"
+            else "google key cleared on phone, gate off"
+        )
         NavStateManager.notifyChanged()
+        return true
     }
 
     fun setUsePhoneGoogleKey(enabled: Boolean) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        prefs.edit().putBoolean(KEY_USE_PHONE_GOOGLE_KEY, enabled).apply()
+        prefs.edit()
+            .putBoolean(KEY_USE_PHONE_GOOGLE_KEY, enabled)
+            .putBoolean(KEY_USE_PHONE_GOOGLE_KEY_EXPLICIT, true)
+            .apply()
         NavStateManager.usePhoneGoogleKey = enabled
         NavStateManager.notifyChanged()
     }
@@ -4411,7 +4475,13 @@ class CommaClient(private val context: Context) {
         // existing usability gate (Google: PhoneGoogle's key gate;
         // Mapbox: the key toggle + token via MapSourceChoice). OSM
         // is key-free, so the plan always has a last resort.
-        val googleKey = PhoneGoogle.effectiveGoogleKey()
+        val (googleKey, googleGateReason) =
+            PhoneGoogle.keyAndGateReason()
+        if (googleKey == null) {
+            PhoneGoogle.journalGateReason(
+                "speed limits", googleGateReason
+            )
+        }
         val token = MapSourceChoice.effectiveMapboxToken(mapboxToken)
         val plan = PhoneSourceOrder.plan(
             googleUsable = googleKey != null,
@@ -4863,6 +4933,11 @@ class CommaClient(private val context: Context) {
         private const val KEY_USE_PHONE_VECTOR_MAP = "use_phone_vector_map"
         private const val KEY_GOOGLE_API_KEY = "google_api_key"
         private const val KEY_USE_PHONE_GOOGLE_KEY = "use_phone_google_key"
+        /** Set once the user (or the one-shot upgrade migration)
+         *  has explicitly chosen the gate state; absent means the
+         *  stored gate may still be the untouched default. */
+        private const val KEY_USE_PHONE_GOOGLE_KEY_EXPLICIT =
+            "use_phone_google_key_explicit"
         private const val KEY_PHONE_MAP_SOURCE = "phone_map_source"
         /** Warm start: the persisted TransportHealth table (Param, 2026-11-29). */
         private const val KEY_TRANSPORT_TABLE = "transport_table"

@@ -29,6 +29,10 @@ object BoundedIo {
     /** Error bodies: only ever parsed for a short message. */
     const val MAX_ERROR_BYTES = 256 * 1024
 
+    /** Prefix kept from a Google error body (only ~300 chars are
+     *  ever journaled); see [readTextPrefix]. */
+    const val MAX_ERROR_PREFIX_BYTES = 8 * 1024
+
     /** Raw-bytes responses (JPEG snapshots/photos, backup docs). */
     const val MAX_BYTES_BYTES = 16 * 1024 * 1024
 
@@ -41,6 +45,32 @@ object BoundedIo {
      */
     fun readText(stream: InputStream, maxBytes: Int = MAX_JSON_BYTES): String =
         String(readBytes(stream, maxBytes), Charsets.UTF_8)
+
+    /**
+     * Reads at most [maxBytes] from [stream] as UTF-8 text and
+     * closes it, truncating instead of throwing when the body is
+     * longer. For error bodies, where only a short prefix is kept
+     * and an oversized proxy/HTML page must neither allocate
+     * hundreds of KiB nor mask the original HTTP failure with a
+     * cap exception.
+     */
+    fun readTextPrefix(
+        stream: InputStream,
+        maxBytes: Int = MAX_ERROR_PREFIX_BYTES
+    ): String {
+        stream.use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(4096)
+            var remaining = maxBytes
+            while (remaining > 0) {
+                val n = input.read(buf, 0, minOf(buf.size, remaining))
+                if (n < 0) break
+                out.write(buf, 0, n)
+                remaining -= n
+            }
+            return String(out.toByteArray(), Charsets.UTF_8)
+        }
+    }
 
     /**
      * Reads [stream] fully, throwing [IOException] once more than
