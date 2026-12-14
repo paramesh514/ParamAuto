@@ -242,6 +242,17 @@ class MainActivity : Activity() {
             // destination may restore after startup; retry cheaply
             // until a route exists (backoff/in-flight guards inside).
             if (NavStateManager.phoneRoute == null) ensureInitialPhoneRoute()
+            // Recurring speed-limit retry (backoff/in-flight gated
+            // inside): covers failure, offline recovery, reroute
+            // dropped while a fetch was in flight.
+            if (NavStateManager.usePhoneSpeedLimit &&
+                NavStateManager.routeLimitSeries == null
+            ) {
+                (NavStateManager.commaSelectedRouteForActiveTrip()
+                    ?: NavStateManager.phoneGuidanceRoute())?.let {
+                    CommaClient.instance?.maybeFetchRouteLimits(it)
+                }
+            }
             // Destination picked up from another map app's
             // notification: offer it once, never auto-navigate.
             maybeOfferExternalMapNav()
@@ -757,7 +768,12 @@ class MainActivity : Activity() {
                     updateMapPosition(gps, animate = true)
                 }
                 if (useSpd && loc.hasSpeed()) {
-                    hud.updateSpeed(loc.speed.toDouble(), latestPacket?.speedLimit?.limitMs ?: 0.0)
+                    hud.updateSpeed(
+                        loc.speed.toDouble(),
+                        (latestPacket?.speedLimit?.limitMs ?: 0.0).takeIf { it > 0.0 }
+                            ?: if (NavStateManager.usePhoneSpeedLimit)
+                                NavStateManager.speedLimitMph / Units.MS_TO_MPH else 0.0
+                    )
                 }
                 if (useLoc && loc.hasBearing() && !isNorthUp) {
                     hud.updateBearing(loc.bearing.toDouble())
@@ -968,7 +984,14 @@ class MainActivity : Activity() {
                     phoneRoute != null -> phoneRoute.id
                     else -> NavStateManager.selectedRouteId
                 }
+                // Phone-only guidance route: no comma snapshot ever
+                // triggers the speed-limit fetch, so "--" forever.
+                // maybeFetchRouteLimits self-gates (toggle, internet,
+                // route key, in-flight).
                 if (sharedRoutes != activeRoutes || sharedSel != selectedRouteId) {
+                    if (phoneRoute != null) {
+                        CommaClient.instance?.maybeFetchRouteLimits(phoneRoute)
+                    }
                     activeRoutes = sharedRoutes
                     selectedRouteId = sharedSel
                     if (sharedRoutes.isNotEmpty()) {
@@ -1506,6 +1529,17 @@ class MainActivity : Activity() {
             isScanning = client?.isScanningNow() ?: false
         )
         hud.setCommaPresent(NavStateManager.isConnected)
+        // Phone-only: no comma packet drives the HUD sign; push
+        // the route-derived limit directly.
+        if ((latestPacket?.speedLimit?.limitMs ?: 0.0) <= 0.0) {
+            val limitMs = if (NavStateManager.usePhoneSpeedLimit)
+                NavStateManager.speedLimitMph / Units.MS_TO_MPH else 0.0
+            hud.updateSpeed(NavStateManager.speedMs, limitMs)
+            hud.setSpeedLimitSource(
+                if (limitMs > 0.0) NavStateManager.routeLimitSource else null,
+                limitMs
+            )
+        }
         hud.updateDeviceState(NavStateManager.deviceState)
         hud.updateVoltage(NavStateManager.latestPower)
         hud.updateGpu(GpuStatus.parse(NavStateManager.lastSystemMonitor))

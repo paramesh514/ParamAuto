@@ -5,7 +5,7 @@ package com.parampilot.auto
  * the Mapbox key is not there — throw error and switch back."
  *
  * A Phone Data toggle whose function needs the app's Mapbox token
- * ("Use phone Mapbox key", "Use phone speed limit") must never sit
+ * ("Use phone Mapbox key", "Use phone traffic") must never sit
  * ON while no token is saved: turning it on without a token shows
  * the error and the switch goes back off, and a saved ON state found
  * without a token is switched back off when Settings opens.

@@ -1381,7 +1381,6 @@ class SettingsDialogs(private val activity: Activity) {
             NavStateManager.usePhoneLocation,
             NavStateManager.usePhoneLocationToComma,
             NavStateManager.usePhoneMapboxKey,
-            NavStateManager.usePhoneSpeedLimit,
             NavStateManager.usePhoneRoute,
             NavStateManager.usePhoneSearch,
             NavStateManager.usePhoneTraffic,
@@ -6386,12 +6385,12 @@ class SettingsDialogs(private val activity: Activity) {
             when {
                 !NavStateManager.usePhoneSpeedLimit ->
                     "Speed limit: off — comma only"
-                NavStateManager.googleBudgetExhausted ->
+                NavStateManager.googleBudgetExhausted && hasMapboxToken ->
                     "Speed limit: Mapbox (Google budget at 95%+)"
                 PhoneGoogle.effectiveGoogleKey() != null ->
                     "Speed limit: Google (Roads)"
                 hasMapboxToken -> "Speed limit: Mapbox (Directions)"
-                else -> "Speed limit: none — no phone key saved"
+                else -> "Speed limit: OpenStreetMap (free fallback)"
             }
         )
         statusLines.append("\n").append(
@@ -6447,7 +6446,7 @@ class SettingsDialogs(private val activity: Activity) {
     ) {
         val (dialog, body, pal) = createM3Dialog(
             "Phone data",
-            "Off by default - the comma is the only source until you turn a fallback on. Turning one on explains and asks for exactly the permission it needs."
+            "Speed limit fallback is on by default (Google/Mapbox/OSM); other fallbacks are off until you turn one on. Turning one on explains and asks for exactly the permission it needs."
         )
 
         // Mapbox key gate (Param, 2026-11-04): "If Mapbox function
@@ -6461,11 +6460,9 @@ class SettingsDialogs(private val activity: Activity) {
             client?.setUsePhoneMapboxKey(false)
             revertedAny = true
         }
-        if (MapboxKeyGate.mustSwitchBack(NavStateManager.usePhoneSpeedLimit, hasMapboxToken)) {
-            client?.setUsePhoneSpeedLimit(false)
-            NavStateManager.speedLimitMph = 0
-            revertedAny = true
-        }
+        // Speed limit is NOT Mapbox-gated: Google Roads and the
+        // key-free OSM fallback serve it without a Mapbox token.
+        // Gating it here forced the toggle off and "--" on screen.
         if (MapboxKeyGate.mustSwitchBack(NavStateManager.usePhoneTraffic, hasMapboxToken)) {
             client?.setUsePhoneTraffic(false)
             revertedAny = true
@@ -6626,20 +6623,14 @@ class SettingsDialogs(private val activity: Activity) {
         speedLimitRow = createSwitchRow(
             iconKind = SettingsIconView.Kind.SPEED,
             title = "Use phone speed limit",
-            subtitle = "Why: shows the limit from Mapbox route data, because the comma doesn't share its own. No system permission needed.",
+            subtitle = "Why: shows the limit from Google, Mapbox, or OpenStreetMap route data, because the comma doesn't share its own. No system permission needed.",
             initialChecked = NavStateManager.usePhoneSpeedLimit,
             pal = pal,
             subtitleMaxLines = 6
         ) { enabled ->
-            val hasToken = !(client?.mapboxToken ?: NavStateManager.mapboxToken).isNullOrBlank()
-            if (enabled && !hasToken) {
-                // The limit IS Mapbox data — same gate as the key toggle.
-                rowSwitch(speedLimitRow)?.isChecked = false
-                Toast.makeText(activity, MapboxKeyGate.ERROR_MESSAGE, Toast.LENGTH_LONG).show()
-            } else {
-                client?.setUsePhoneSpeedLimit(enabled)
-                if (!enabled) NavStateManager.speedLimitMph = 0
-            }
+            // No Mapbox gate: OSM fallback is key-free.
+            client?.setUsePhoneSpeedLimit(enabled)
+            if (!enabled) NavStateManager.speedLimitMph = 0
         }
         card.addView(speedLimitRow)
         card.addView(createDivider(pal))

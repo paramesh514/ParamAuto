@@ -1268,7 +1268,7 @@ object NavStateManager {
     var usePhoneMapboxKey: Boolean = false
 
     @Volatile
-    var usePhoneSpeedLimit: Boolean = false
+    var usePhoneSpeedLimit: Boolean = true
 
     @Volatile
     var usePhoneRoute: Boolean = false
