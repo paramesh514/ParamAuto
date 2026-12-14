@@ -90,6 +90,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
      * 142); a change forces a template rebuild so the card appears
      * and clears without waiting for a navigation event. */
     private var lastNoticeText: String? = ""
+    private var lastHostActionsJournaled: String? = null
 
     /** I-37: notice text the driver dismissed; the same text
      * stays hidden, a changed notice shows again. */
@@ -1970,8 +1971,13 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     if (notice != null) {
                         setNavigationInfo(MessageInfo.Builder(CarText.create(notice)).build())
                     }
-                    if (CarCompactMode.hostControlsVisible(compact)) {
+                    if (CarCompactMode.hostControlsVisible(compact, hasNav = false)) {
                         setActionStrip(actionStrip)
+                        journalHostActions(
+                            "idle compact=$compact actions=Search,Home,Work" +
+                                if (notice != null) ",Dismiss" else "")
+                    } else {
+                        journalHostActions("idle compact=$compact actions=none")
                     }
                 }
                 .build()
@@ -2045,61 +2051,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // a black loading card over the surface card, Param's
         // photo, 2026-11-04.)
 
-        val bookmarkAction = Action.Builder()
-            .setIcon(bookmarkIcon)
-            .setTitle("Bookmark")
-            .setOnClickListener { bookmarkHere() }
-            .build()
-
-        val endAction = Action.Builder()
-            .setIcon(endIcon)
-            .setOnClickListener { etaCloseTapped() }
-            .build()
-
-        // I-50: no Search while navigation is running — it returns
-        // when navigation closes (the idle strip above). Alt/
-        // Routes or Bookmark, plus End, are the navigating strip.
-        val actionStripBuilder = ActionStrip.Builder()
-
-        // Alternate routes (Addendum 153, C3/C4): the Alt action
-        // cycles through EVERY route in order and is titled with
-        // the offered route's own total time; the Routes action
-        // opens the chooser list, the primary selection surface.
-        // Selection goes through CarRouteSelection, which honors
-        // the comma's answer — a rejected change reverts instead
-        // of silently desyncing. The strip holds at most four
-        // actions, so while alternates exist, Alt + Routes take
-        // the Bookmark action's slot (Bookmark returns when the
-        // comma offers a single route again).
-        val altRoutes = NavStateManager.commaRoutesForActiveTrip()
-        if (altRoutes.size > 1) {
-            val nextRoute = RouteChoice.next(altRoutes, NavStateManager.selectedRouteId)
-            if (nextRoute != null) {
-                actionStripBuilder.addAction(
-                    Action.Builder()
-                        .setTitle(RouteChoice.altButtonTitle(nextRoute))
-                        .setOnClickListener {
-                            CarRouteSelection.select(carContext, client, nextRoute) {
-                                invalidate()
-                            }
-                        }
-                        .build()
-                )
-            }
-            actionStripBuilder.addAction(
-                Action.Builder()
-                    .setTitle("Routes")
-                    .setOnClickListener {
-                        screenManager.push(RoutesScreen(carContext, client))
-                    }
-                    .build()
-            )
-        } else {
-            actionStripBuilder.addAction(bookmarkAction)
-        }
-        actionStripBuilder.addAction(endAction)
-
-        val actionStrip = actionStripBuilder.build()
+        // Locked layout (2026-12-14): no host action strip while
+        // navigating — Alt/Routes/Bookmark/End duplicated the
+        // surface ETA action row + X and appeared as extra
+        // top-right buttons. Surface controls only; speeds right.
 
         // Push active trip guidance to Android Auto's native navigation HUD and instrument cluster.
         // While the host has parked our claim (NF-5: another app is
@@ -2120,13 +2075,19 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 if (estimate != null && CarCompactMode.hostEtaCardVisible(compact)) {
                     setDestinationTravelEstimate(estimate)
                 }
-                if (CarCompactMode.hostControlsVisible(compact)) {
-                    setActionStrip(actionStrip)
-                }
+                journalHostActions(
+                    "nav compact=$compact actions=none (locked layout)")
             }
             .build()
     }
 
+
+    private fun journalHostActions(detail: String) {
+        if (detail == lastHostActionsJournaled) return
+        lastHostActionsJournaled = detail
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV, "host actions shown: $detail")
+    }
 
     /** buildNavTemplate, Search action (extracted 2026-11-08). */
     private fun buildSearchAction(): Action = Action.Builder()

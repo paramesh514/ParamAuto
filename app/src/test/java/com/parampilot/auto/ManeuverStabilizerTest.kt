@@ -149,6 +149,10 @@ class ManeuverStabilizerTest {
         // in both modes — it cannot carry our X), lanes follow
         // the speed-based window.
         assertTrue(CarCompactMode.hostControlsVisible(false))
+        // Locked layout: navigating full mode has no host strip
+        // (extra top-right buttons); idle full keeps it.
+        assertFalse(CarCompactMode.hostControlsVisible(false, hasNav = true))
+        assertTrue(CarCompactMode.hostControlsVisible(false, hasNav = false))
         assertFalse(CarCompactMode.hostEtaCardVisible(false))
         assertTrue(CarCompactMode.surfaceEtaAlwaysDrawn(false))
         assertTrue(CarCompactMode.etaCloseVisible(false))

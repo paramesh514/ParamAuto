@@ -282,7 +282,13 @@ object CarCompactMode {
      *  unit it may not render at all): full mode draws the X
      *  close/end-route button on the ETA pill, compact hides it
      *  with every other control. */
-    fun hostControlsVisible(compact: Boolean): Boolean = !compact
+    /** Locked layout (Param, 2026-12-14): while navigating, NO
+     *  host action strip — it renders extra buttons top-right
+     *  (Alt/Routes/Bookmark/End) duplicating the surface rail +
+     *  ETA action row; only speeds belong on the right. Idle
+     *  keeps Search/Home/Work (no surface ETA row when idle). */
+    fun hostControlsVisible(compact: Boolean, hasNav: Boolean = false): Boolean =
+        !compact && !hasNav
     fun hostEtaCardVisible(compact: Boolean): Boolean = false
     fun surfaceEtaAlwaysDrawn(compact: Boolean): Boolean = true
     fun etaCloseVisible(compact: Boolean): Boolean = true
