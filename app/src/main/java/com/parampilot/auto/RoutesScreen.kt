@@ -78,9 +78,9 @@ class RoutesScreen(
     }
 
     private fun routeSignature(): String {
-        val routes = NavStateManager.commaRoutesForActiveTrip()
+        val routes = NavStateManager.displayRoutes()
         return routes.joinToString(",") { "${it.id}:${it.durationMin}:${it.summary}" } +
-            "|sel=${NavStateManager.selectedRouteId}"
+            "|sel=${NavStateManager.effectiveSelectedRouteId()}"
     }
 
     /** Host list limit, with a safe fallback when the host does
@@ -95,8 +95,8 @@ class RoutesScreen(
     }
 
     override fun onGetTemplate(): Template {
-        val allRoutes = NavStateManager.commaRoutesForActiveTrip()
-        val selectedId = NavStateManager.selectedRouteId
+        val allRoutes = NavStateManager.displayRoutes()
+        val selectedId = NavStateManager.effectiveSelectedRouteId()
         renderedSignature = routeSignature()
         val routes = cappedRoutes(allRoutes, selectedId, hostListLimit())
         val listBuilder = ItemList.Builder()

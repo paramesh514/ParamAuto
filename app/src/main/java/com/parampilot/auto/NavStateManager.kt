@@ -1112,18 +1112,145 @@ object NavStateManager {
     @Volatile
     var phoneRouteDestination: NavDestination? = null
 
-    fun setPhoneRoute(route: RouteOption, dest: NavDestination) {
+    /** Provider alternate routes for [phoneRoute] (gray map lines). */
+    @Volatile
+    var phoneAltRoutes: List<RouteOption> = emptyList()
+
+    private val phoneTripExecutor =
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "phone-trip-sync").apply { isDaemon = true }
+        }
+
+    @Volatile
+    private var phoneDisplayRoutes: List<RouteOption> = emptyList()
+
+    fun setPhoneRoute(
+        route: RouteOption,
+        dest: NavDestination,
+        alternates: List<RouteOption> = emptyList()
+    ) {
         withStateLock {
             phoneRoute = route
             phoneRouteDestination = dest
+            phoneAltRoutes = alternates.filter { it.id != route.id }.take(2)
+            phoneDisplayRoutes = listOf(route) + phoneAltRoutes
         }
         notifyChanged()
+    }
+
+    /** Selected + alternate routes to draw: comma routes when the
+     *  comma supplies them, else phone route + its alternates.
+     *  Shared by phone map and car renderer. Cached list identity
+     *  keeps draw fast-paths working. */
+    fun displayRoutes(): List<RouteOption> {
+        val comma = commaRoutesForActiveTrip()
+        if (comma.isNotEmpty()) return comma
+        val sel = phoneGuidanceRoute() ?: return emptyList()
+        return withStateLock {
+            val dest = activeDestination ?: queuedDestination
+            if (phoneRouteDestination?.isSameAs(dest) != true) {
+                listOf(sel)
+            } else {
+                phoneDisplayRoutes.takeIf {
+                    it.firstOrNull()?.id == sel.id
+                } ?: listOf(sel)
+            }
+        }
+    }
+
+    fun effectiveSelectedRouteId(): Int =
+        commaSelectedRouteForActiveTrip()?.id
+            ?: phoneGuidanceRoute()?.id
+            ?: selectedRouteId
+
+    /** Serialized phone-trip post (latest route wins): all
+     *  callers share one executor so posts cannot complete out
+     *  of order and overwrite a newer alternate on the comma. */
+    fun enqueuePhoneTrip(
+        route: RouteOption,
+        dest: NavDestination,
+        label: String,
+        onDone: (() -> Unit)? = null
+    ) {
+        if (!isSgGalaxy) { onDone?.invoke(); return }
+        phoneTripExecutor.execute {
+            try {
+                val ip = commaIp
+                val revision = sgRevision
+                val destNow = activeDestination ?: queuedDestination
+                if (ip == null || revision == null ||
+                    destNow?.isSameAs(dest) != true ||
+                    phoneRoute !== route
+                ) return@execute
+                val (code, resp) = SgGalaxyClient(
+                    SgGalaxyClient.baseUrlFor(ip)
+                ).postPhoneTrip(PhoneTrip.payload(route, dest, revision))
+                resp?.let { SgSnapshot.revisionOf(it) }?.let { sgRevision = it }
+                if (code in 200..299 &&
+                    (activeDestination ?: queuedDestination)
+                        ?.isSameAs(dest) == true &&
+                    phoneRoute === route
+                ) {
+                    phoneTripDestination = dest
+                    isPhoneOnlyNav = false
+                }
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "phone-trip $label to comma: HTTP $code" +
+                        (resp?.optString("error")?.let { " $it" } ?: "")
+                )
+            } catch (e: Exception) {
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "phone-trip $label failed: ${e.message}"
+                )
+            } finally {
+                onDone?.invoke()
+            }
+        }
+    }
+
+    /** Tap-to-switch a phone alternate: it becomes the guidance
+     *  route, previous route becomes an alternate. Atomic under
+     *  the state lock; also re-posts the chosen route to an SG
+     *  Galaxy comma so it guides the same road. */
+    fun selectPhoneAlternate(id: Int): Boolean {
+        if (routeSyncOutOfSync || id == RouteSync.PHONE_ROUTE_DISPLAY_ID) {
+            return false
+        }
+        val chosen = withStateLock {
+            if (commaRoutesForActiveTrip().isNotEmpty()) {
+                return@withStateLock null
+            }
+            val dest = phoneRouteDestination ?: return@withStateLock null
+            val active = activeDestination ?: queuedDestination
+            if (active == null || !dest.isSameAs(active)) {
+                return@withStateLock null
+            }
+            val current = phoneRoute ?: return@withStateLock null
+            val pick = phoneAltRoutes.firstOrNull { it.id == id }
+                ?: return@withStateLock null
+            phoneAltRoutes = (listOf(current) +
+                phoneAltRoutes.filter { it.id != id }).take(2)
+            phoneRoute = pick
+            phoneDisplayRoutes = listOf(pick) + phoneAltRoutes
+            pick to dest
+        } ?: return false
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "alternate route selected: ${chosen.first.durationMin} min"
+        )
+        enqueuePhoneTrip(chosen.first, chosen.second, "alternate")
+        notifyChanged()
+        return true
     }
 
     fun clearPhoneRoute() {
         withStateLock {
             phoneRoute = null
             phoneRouteDestination = null
+            phoneAltRoutes = emptyList()
+            phoneDisplayRoutes = emptyList()
         }
         // No phone route, nothing to be out of sync with.
         resetRouteSyncState()

@@ -28,6 +28,28 @@ object CarRouteSelection {
         route: RouteOption,
         onDone: () -> Unit
     ) {
+        // Phone alternate (no comma routes): swap locally.
+        if (NavStateManager.commaRoutesForActiveTrip().isEmpty() &&
+            NavStateManager.phoneGuidanceRoute() != null
+        ) {
+            if (route.id == NavStateManager.phoneGuidanceRoute()?.id) {
+                onDone()
+                return
+            }
+            if (!NavStateManager.selectPhoneAlternate(route.id)) {
+                CarToast.makeText(
+                    carContext, "Alternate route no longer available",
+                    CarToast.LENGTH_SHORT
+                ).show()
+                return
+            }
+            CarToast.makeText(
+                carContext, "Alternate route: ${route.durationMin} min",
+                CarToast.LENGTH_SHORT
+            ).show()
+            onDone()
+            return
+        }
         val previousId = NavStateManager.selectedRouteId
         // Ownership token (full-review ABA fix): a late settle
         // from an expired pick must not settle its replacement.

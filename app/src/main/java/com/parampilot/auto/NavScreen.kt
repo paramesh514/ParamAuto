@@ -1025,8 +1025,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         }
         // I-56: tap an alternate route line to make it active.
         val gps = NavStateManager.currentGps
-        val routes = NavStateManager.commaRoutesForActiveTrip()
-        if (gps != null && routes.size > 1) {
+        val routes = NavStateManager.displayRoutes()
+        if (!NavStateManager.routeSyncOutOfSync && gps != null && routes.size > 1) {
             // Renderer projects on an 800x480 virtual viewport at
             // integer zoom around the visible-area vehicle anchor —
             // mirror that here (agy review).
@@ -1047,7 +1047,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             val tapLng = gps.longitude + dxM /
                 (111320.0 * kotlin.math.cos(Math.toRadians(gps.latitude)))
             val alt = RouteTapPolicy.nearestAlternate(
-                routes, NavStateManager.selectedRouteId, tapLat, tapLng,
+                routes,
+                NavStateManager.effectiveSelectedRouteId(),
+                tapLat, tapLng,
                 maxDistanceM = 48.0 * mpp
             )
             if (alt != null) {

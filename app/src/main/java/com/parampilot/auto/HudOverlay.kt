@@ -117,6 +117,10 @@ class HudOverlay(
     private lateinit var gpsFeedBtn: GpsSharingView
 
     private lateinit var compassView: CompassView
+    private lateinit var muteBtn: MuteButtonView
+    private val muteListener: (Boolean) -> Unit = { enabled ->
+        if (::muteBtn.isInitialized) muteBtn.post { muteBtn.setVoiceEnabled(enabled) }
+    }
 
     private lateinit var speedLimitSign: SpeedLimitSignView
 
@@ -521,6 +525,38 @@ class HudOverlay(
         speedContainer.addView(gpsFeedBtn)
 
 
+
+        // Mute above North (Paramesh 2026-12-14): order alt routes,
+        // satellite, mute, north, speed limit, speed, sun/settings.
+        muteBtn = MuteButtonView(context).apply {
+            elevation = 6f * density
+            layoutParams = LinearLayout.LayoutParams(dp(60), dp(60)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                setMargins(0, 0, 0, dp(8))
+            }
+            setVoiceEnabled(VoiceGuidancePrefs.isEnabled(context))
+            addOnAttachStateChangeListener(
+                object : View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(v: View) {
+                        VoiceGuidancePrefs.addListener(muteListener)
+                        setVoiceEnabled(
+                            VoiceGuidancePrefs.isEnabled(context)
+                        )
+                    }
+                    override fun onViewDetachedFromWindow(v: View) {
+                        VoiceGuidancePrefs.removeListener(muteListener)
+                    }
+                }
+            )
+            setOnClickListener {
+                setVoiceEnabled(
+                    VoiceGuidancePrefs.toggle(
+                        context, VoiceGuidancePrefs.Source.PHONE
+                    )
+                )
+            }
+        }
+        speedContainer.addView(muteBtn)
 
         compassView = CompassView(context).apply {
 
@@ -1098,6 +1134,7 @@ class HudOverlay(
         recenterBtn.setTextColor(blueAccent)
 
         compassView.applyTheme(night)
+        if (::muteBtn.isInitialized) muteBtn.applyTheme(night)
 
         altRoutesBtn.applyTheme(night)
 

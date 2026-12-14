@@ -61,7 +61,8 @@ object PhoneRoutes {
             val steps = parseGoogleRoutesSteps(route, points.last())
             out.add(
                 routeOptionFromApi(
-                    out.size, points, durationSec, distanceM, "Google"
+                    out.size, points, durationSec, distanceM,
+                        route.optNonNullString("description").ifBlank { "Google" }
                 ).copy(steps = steps)
             )
         }
