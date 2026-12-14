@@ -27,7 +27,7 @@ import kotlin.math.roundToInt
  *   - Primary line: Remaining duration in Google Maps Green (e.g. "5 min")
  *   - Secondary line: Distance • Arrival Time on a single line (e.g. "1.0 mi • 2:09 PM")
  * Right side:
- *   - Clean circular Close (✕) icon button.
+ *   - Mute (voice guidance, shared with car), Share ETA, Close (✕).
  */
 class TripInfoBar(
     private val ctx: Context,
@@ -43,6 +43,10 @@ class TripInfoBar(
     private lateinit var secondaryMetaText: TextView
     private lateinit var closeBtn: CloseCircleButtonView
     private var shareBtn: TextView? = null
+    private var muteBtn: MuteButtonView? = null
+    private val muteListener: (Boolean) -> Unit = { enabled ->
+        muteBtn?.post { muteBtn?.setVoiceEnabled(enabled) }
+    }
     private var isNight: Boolean = true
     private var lastAnnouncedEtaMin: Int = Int.MIN_VALUE / 2
 
@@ -92,6 +96,24 @@ class TripInfoBar(
         infoCol.addView(secondaryMetaText)
         container.addView(infoCol)
 
+        // Mute voice guidance (Paramesh 2026-12-14): same shared
+        // persisted state as the car rail, so phone+car stay in sync.
+        muteBtn = MuteButtonView(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+                setMargins(dp(8), 0, 0, 0)
+            }
+            setOnClickListener {
+                VoiceGuidancePrefs.toggle(ctx, VoiceGuidancePrefs.Source.PHONE)
+                refreshMute()
+            }
+        }
+        container.addView(muteBtn)
+        refreshMute()
+        muteBtn?.onDetachCallback = {
+            VoiceGuidancePrefs.removeListener(muteListener)
+        }
+        VoiceGuidancePrefs.addListener(muteListener)
+
         // Share ETA (Google-Maps standard), left of the X.
         if (onShareClick != null) {
             shareBtn = TextView(ctx).apply {
@@ -129,11 +151,13 @@ class TripInfoBar(
         secondaryMetaText.setTextColor(mutedColor)
         closeBtn.applyTheme(night)
         shareBtn?.setTextColor(if (night) HudOverlay.COLOR_TEXT_MUTED else HudOverlay.COLOR_TEXT_MUTED_LIGHT)
+        muteBtn?.applyTheme(night)
     }
 
     /** Updates the trip info display with route duration and distance. */
     fun update(durationMin: Int, distanceMiles: Double) {
         container.visibility = View.VISIBLE
+        refreshMute()
         shareBtn?.visibility = View.VISIBLE
 
         val cal = Calendar.getInstance().apply { add(Calendar.MINUTE, durationMin) }
@@ -163,18 +187,110 @@ class TripInfoBar(
      */
     fun showNoEta() {
         container.visibility = View.VISIBLE
+        refreshMute()
         // Nothing to share yet: an ETA-less "I'm on my way" helps no one.
         shareBtn?.visibility = View.GONE
         primaryTimeText.text = "ETA —"
         secondaryMetaText.text = "Arrival time unavailable"
     }
 
-    fun show() { container.visibility = View.VISIBLE }
+    fun show() { container.visibility = View.VISIBLE; refreshMute() }
+
+    private fun refreshMute() {
+        muteBtn?.setVoiceEnabled(VoiceGuidancePrefs.isEnabled(ctx))
+    }
     fun hide() { container.visibility = View.GONE }
 
     companion object {
         const val COLOR_GMAPS_TIME_DARK = 0xFF81C995.toInt()
         const val COLOR_GMAPS_TIME_LIGHT = 0xFF188038.toInt()
+    }
+}
+
+
+/** Speaker icon button: waves when voice on, red slash when muted. */
+class MuteButtonView(context: Context) : View(context) {
+    private var muted = false
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL; color = 0xFF28292A.toInt()
+    }
+    private val fgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL; color = 0xFFE3E3E3.toInt()
+    }
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * resources.displayMetrics.density
+        strokeCap = Paint.Cap.ROUND; color = 0xFFE3E3E3.toInt()
+    }
+    private val slashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.6f * resources.displayMetrics.density
+        strokeCap = Paint.Cap.ROUND; color = 0xFFEA4335.toInt()
+    }
+    private val density = resources.displayMetrics.density
+    private val speakerPath = Path()
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f
+        color = 0xFF3C4043.toInt()
+    }
+
+    init {
+        isFocusable = true
+        isClickable = true
+    }
+
+    fun setVoiceEnabled(enabled: Boolean) {
+        val desc = if (enabled) "Mute voice guidance"
+            else "Unmute voice guidance"
+        if (contentDescription != desc) contentDescription = desc
+        if (muted != !enabled) {
+            muted = !enabled
+            invalidate()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        onDetachCallback?.invoke()
+    }
+
+    var onDetachCallback: (() -> Unit)? = null
+    fun applyTheme(night: Boolean) {
+        bgPaint.color = if (night) 0xFF28292A.toInt() else 0xFFF1F3F4.toInt()
+        borderPaint.color = if (night) 0xFF3C4043.toInt() else 0xFFDADCE0.toInt()
+        val fg = if (night) 0xFFE3E3E3.toInt() else 0xFF3C4043.toInt()
+        fgPaint.color = fg
+        strokePaint.color = fg
+        invalidate()
+    }
+    override fun onDraw(canvas: Canvas) {
+        val cx = width / 2f; val cy = height / 2f
+        val r = min(cx, cy) - 1f
+        if (r <= 0f) return
+        canvas.drawCircle(cx, cy, r, bgPaint)
+        canvas.drawCircle(cx, cy, r, borderPaint)
+        val d = density
+        val speaker = speakerPath.apply { reset()
+            moveTo(cx - 9f * d, cy - 3.5f * d)
+            lineTo(cx - 4f * d, cy - 3.5f * d)
+            lineTo(cx + 2f * d, cy - 8f * d)
+            lineTo(cx + 2f * d, cy + 8f * d)
+            lineTo(cx - 4f * d, cy + 3.5f * d)
+            lineTo(cx - 9f * d, cy + 3.5f * d)
+            close()
+        }
+        canvas.drawPath(speaker, fgPaint)
+        if (muted) {
+            canvas.drawLine(cx - 10f * d, cy + 10f * d,
+                cx + 10f * d, cy - 10f * d, slashPaint)
+        } else {
+            for (i in 1..2) {
+                val rr = (4f + i * 3.5f) * d
+                canvas.drawArc(cx + 2f * d - rr, cy - rr,
+                    cx + 2f * d + rr, cy + rr, -55f, 110f, false, strokePaint)
+            }
+        }
     }
 }
 

@@ -98,6 +98,21 @@ class VoiceGuidanceTest {
         assertEquals("Turn right.", a.onManeuver(unnamed.copy(distanceM = 30.0), 10.0))
     }
 
+    @Test fun muteJournalDetailPerSource() {
+        assertEquals(
+            "mute tapped (phone): voice guidance muted",
+            VoiceGuidancePrefs.journalDetail(
+                VoiceGuidancePrefs.Source.PHONE, false))
+        assertEquals(
+            "mute tapped (car): voice guidance on",
+            VoiceGuidancePrefs.journalDetail(
+                VoiceGuidancePrefs.Source.CAR, true))
+        assertEquals(
+            "mute tapped (settings): voice guidance muted",
+            VoiceGuidancePrefs.journalDetail(
+                VoiceGuidancePrefs.Source.SETTINGS, false))
+    }
+
     @Test fun etaShareText() {
         val t = EtaShare.text("Home", 25, 12.34, "7:39 PM")
         assertTrue(t.contains("Home") && t.contains("25 min") &&

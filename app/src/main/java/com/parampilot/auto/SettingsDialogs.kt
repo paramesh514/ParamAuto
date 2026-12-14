@@ -1160,8 +1160,8 @@ class SettingsDialogs(private val activity: Activity) {
             "offline_maps" -> showMapboxTokenDialog(client, onStatusRefresh)
             "map_notifications" -> showMapNotificationsDialog()
             "voice_guidance" -> {
-                val nowOn = !VoiceGuidancePrefs.isEnabled(activity)
-                VoiceGuidancePrefs.setEnabled(activity, nowOn)
+                val nowOn = VoiceGuidancePrefs.toggle(
+                    activity, VoiceGuidancePrefs.Source.SETTINGS)
                 Toast.makeText(
                     activity,
                     if (nowOn) "Voice guidance on" else "Voice guidance off",
@@ -1488,7 +1488,7 @@ class SettingsDialogs(private val activity: Activity) {
                 iconTileBg = pal.accentGreenTonalBg,
                 pal = pal
             ) {
-                VoiceGuidancePrefs.setEnabled(activity, !voiceOn)
+                VoiceGuidancePrefs.toggle(activity, VoiceGuidancePrefs.Source.SETTINGS)
                 host.dismiss()
                 onStatusRefresh()
             }
