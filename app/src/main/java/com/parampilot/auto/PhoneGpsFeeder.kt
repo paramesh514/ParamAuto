@@ -126,7 +126,7 @@ object PhoneGpsFeeder {
      * session for the same endpoint is already running. Starting for a
      * different endpoint replaces the running session.
      */
-    fun start(endpoint: String) {
+    fun start(endpoint: String, reason: String = "destination entry") {
         if (!NavStateManager.usePhoneLocationToComma) {
             Log.i(TAG, "start() ignored: phone location to comma is off")
             return
@@ -138,6 +138,8 @@ object PhoneGpsFeeder {
         val gen: Long
         synchronized(lock) {
             if (isFeeding && this.endpoint == endpoint) return
+            // Never downgrade a live navigation session to entry.
+            if (isFeeding && isNavigationSession) return
             cancelAutoStopLocked()
             this.endpoint = endpoint
             sessionStartedAtMs = System.currentTimeMillis()
@@ -151,7 +153,7 @@ object PhoneGpsFeeder {
                 synchronized(lock) {
                     if (isFeeding && generation == gen) {
                         Log.i(TAG, "Session hit the ${SESSION_TIMEOUT_MS}ms cap; stopping")
-                        stopLocked()
+                        stopLocked("entry session cap reached")
                     }
                 }
             }
@@ -159,6 +161,8 @@ object PhoneGpsFeeder {
             mainHandler.postDelayed(runnable, SESSION_TIMEOUT_MS)
         }
         Log.i(TAG, "Feeding phone GPS to $endpoint")
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "phone GPS sharing started (entry): $reason")
         mainHandler.post { NavStateManager.notifyChanged() }
     }
 
@@ -169,7 +173,17 @@ object PhoneGpsFeeder {
      * when an entry session for the same endpoint is already running —
      * it simply lifts the cap.
      */
-    fun startNavigationSession(endpoint: String) {
+    fun startNavigationSession(endpoint: String, reason: String = "navigation active") {
+        // Cancel race / phone-only guard, shared policy.
+        if (!GpsSharingPolicy.navigationSharingNeeded(
+                hasActiveDestination = NavStateManager.activeDestination != null,
+                hasQueuedDestination = NavStateManager.queuedDestination != null,
+                hasArmedWaypointRemainder = WaypointQueue.armedStopName() != null,
+                destinationPendingGrace = NavStateManager.isDestinationPendingGrace(),
+                isPhoneOnlyNav = NavStateManager.isPhoneOnlyNav)) {
+            Log.i(TAG, "startNavigationSession() ignored: sharing not needed")
+            return
+        }
         if (!NavStateManager.usePhoneLocationToComma) {
             Log.i(TAG, "startNavigationSession() ignored: phone location to comma is off")
             return
@@ -191,6 +205,8 @@ object PhoneGpsFeeder {
             generation++
         }
         Log.i(TAG, "Feeding phone GPS to $endpoint until navigation ends")
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "phone GPS sharing started (navigation): $reason")
         mainHandler.post { NavStateManager.notifyChanged() }
     }
 
@@ -199,17 +215,19 @@ object PhoneGpsFeeder {
      * abandoning destination entry must not cut the feed of a trip
      * already under way.
      */
-    fun stopEntrySession() {
-        synchronized(lock) { if (!isNavigationSession) stopLocked() }
+    fun stopEntrySession(reason: String = "destination entry ended") {
+        synchronized(lock) { if (!isNavigationSession) stopLocked(reason) }
     }
 
     /** Ends the current session, if any. Safe to call from any thread. */
-    fun stop() {
-        synchronized(lock) { stopLocked() }
+    fun stop(reason: String = "navigation ended") {
+        synchronized(lock) { stopLocked(reason) }
     }
 
-    private fun stopLocked() {
+    private fun stopLocked(reason: String = "navigation ended") {
         if (!isFeeding) return
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "phone GPS sharing stopped: $reason")
         isFeeding = false
         isNavigationSession = false
         endpoint = null
@@ -231,11 +249,43 @@ object PhoneGpsFeeder {
      * server within the server's 2 s age limit are dropped here rather
      * than posted stale. Never blocks the caller.
      */
+    /**
+     * Backstop (2026-12-14): a navigation session whose trip is over
+     * — no active/queued destination, no armed multi-stop remainder,
+     * no pending grace — stops itself instead of sharing forever on
+     * the search screen. Returns true when it stopped the session.
+     */
+    fun stopIfNothingNeedsSharing(
+        reason: String = "navigation over, nothing needs sharing",
+        includeEntry: Boolean = false
+    ): Boolean {
+        if (!isFeeding || (!isNavigationSession && !includeEntry)) return false
+        synchronized(lock) {
+            if (!isFeeding || (!isNavigationSession && !includeEntry)) return false
+            // Entry sessions stop on explicit end/send-fail even
+            // while a destination record is being rolled back.
+            if (includeEntry && !isNavigationSession) {
+                stopLocked(reason); return true
+            }
+            if (GpsSharingPolicy.navigationSharingNeeded(
+                hasActiveDestination = NavStateManager.activeDestination != null,
+                hasQueuedDestination = NavStateManager.queuedDestination != null,
+                hasArmedWaypointRemainder = WaypointQueue.armedStopName() != null,
+                destinationPendingGrace = NavStateManager.isDestinationPendingGrace(),
+                isPhoneOnlyNav = NavStateManager.isPhoneOnlyNav
+            )
+            ) return false
+            stopLocked(reason)
+            return true
+        }
+    }
+
     fun onLocation(loc: Location) {
         if (!isFeeding) return
+        if (stopIfNothingNeedsSharing()) return
         val now = System.currentTimeMillis()
         if (!isNavigationSession && now - sessionStartedAtMs > SESSION_TIMEOUT_MS) {
-            stop()
+            stop("entry session cap reached")
             return
         }
         // Fixes that can never pass server validation are skipped locally,
@@ -266,6 +316,7 @@ object PhoneGpsFeeder {
     /** Builds the exact-contract body and POSTs one fix. Runs on [executor]. */
     private fun postFix(ep: String, loc: Location) {
         if (!isFeeding || endpoint != ep) return
+        if (stopIfNothingNeedsSharing()) return
         // Addendum 126 quiet mode: no sends while a comma software
         // install is pending (connectivity checks only).
         if (NavStateManager.softwareUpdatePending) return
@@ -275,7 +326,7 @@ object PhoneGpsFeeder {
         if (!HeartbeatTransport.phoneDataAllowed(NavStateManager.activeTransport)) return
         val now = System.currentTimeMillis()
         if (!isNavigationSession && now - sessionStartedAtMs > SESSION_TIMEOUT_MS) {
-            stop()
+            stop("entry session cap reached")
             return
         }
         // The server validates the age at receipt, so ageMs and timestamp
@@ -318,7 +369,7 @@ object PhoneGpsFeeder {
                 Log.w(TAG, "Phone location 400 ($consecutive400/$MAX_CONSECUTIVE_400): $err")
                 if (consecutive400 >= MAX_CONSECUTIVE_400) {
                     Log.w(TAG, "Stopping phone GPS feed after $MAX_CONSECUTIVE_400 consecutive 400s")
-                    stop()
+                    stop("repeated 400 from comma")
                 }
             }
             403 -> {
@@ -327,7 +378,7 @@ object PhoneGpsFeeder {
                 lastError = json?.optString("error", "")?.ifEmpty { null }
                     ?: "Phone location requires a direct local connection"
                 Log.w(TAG, "Phone location 403: $lastError")
-                stop()
+                stop("comma refused phone location (403)")
             }
             else -> {
                 // -1 = network failure, anything else unexpected: transient.

@@ -602,8 +602,10 @@ class SearchScreen(
             }
             if (sendOk && !standalone && !target.isNullOrBlank()) {
                 PhoneGpsFeeder.startNavigationSession(target)
+            } else if (standalone) {
+                PhoneGpsFeeder.stopEntrySession("standalone phone navigation")
             } else if (!sendOk) {
-                PhoneGpsFeeder.stop()
+                PhoneGpsFeeder.stopIfNothingNeedsSharing("car search send failed", includeEntry = true)
             }
 
             android.os.Handler(android.os.Looper.getMainLooper()).post {

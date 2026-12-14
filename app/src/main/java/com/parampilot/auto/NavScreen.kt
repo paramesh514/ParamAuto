@@ -175,6 +175,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // Telemetry/GPS state changed: keep the phone GPS subscription in
         // sync with comma GPS freshness (unsubscribe while it's fresh).
         updatePhoneLocationSubscription()
+        PhoneGpsFeeder.stopIfNothingNeedsSharing("navigation ended (car listener)")
 
         val hasNav = NavStateManager.activeDestination != null
         var forceInvalidate = false
@@ -311,6 +312,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 hasFix = true
             )
             lastPhoneFixAtMs = if (loc.time > 0L) loc.time else System.currentTimeMillis()
+            if (!loc.hasAccuracy() || loc.accuracy <= 100f) {
+                lastPhoneFix?.let { NavStateManager.notePhoneLocation(it) }
+            }
             updateDrawingPosition()
             PhoneGpsFeeder.onLocation(loc)
             val pktNow = NavStateManager.latestPacket
@@ -967,7 +971,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                                 PhoneGpsFeeder.start(target)
                             }
                         } else if (!enable) {
-                            PhoneGpsFeeder.stop()
+                            PhoneGpsFeeder.stop("satellite toggled off (car)")
                         }
                         ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                             "rail Satellite tapped (car): phone-to-comma GPS " +
@@ -1463,7 +1467,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     }
                     CarToast.makeText(carContext, "Navigating to ${dest.name}", CarToast.LENGTH_SHORT).show()
                 } else {
-                    PhoneGpsFeeder.stop()
+                    PhoneGpsFeeder.stopIfNothingNeedsSharing("car route send failed", includeEntry = true)
                     val outOfSync = DestinationQueue.sendWasAnswered(NavigationManager.lastSendCode)
                     DestinationQueue.save(carContext, dest)
                     NavStateManager.queuedDestination = dest
@@ -1630,10 +1634,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             NavStateManager.queuedDestination = null
             NavStateManager.queuedOutOfSync = false
         }
-        // Navigation has ended: the phone-location feed stops with it.
-        PhoneGpsFeeder.stop()
         NavigationManager.stopNavigationRefresh()
         NavStateManager.clear()
+        PhoneGpsFeeder.stopIfNothingNeedsSharing("navigation ended on car", includeEntry = true)
         try {
             val carNavManager = carContext.getCarService(androidx.car.app.navigation.NavigationManager::class.java)
             carNavManager.navigationEnded()
@@ -1743,6 +1746,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 simulating = SimulationEngine.isSimulating
             )
         ) return false
+        PhoneGpsFeeder.stopEntrySession("standalone phone navigation")
         NavStateManager.markDestinationSelected(dest)
         NavStateManager.isPhoneOnlyNav = true
         NavStateManager.activeTurnCue = "Head toward ${dest.name}"
@@ -1831,7 +1835,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     drawMapOnSurface()
                     try { invalidate() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
                 } else {
-                    PhoneGpsFeeder.stop()
+                    PhoneGpsFeeder.stopIfNothingNeedsSharing("car route send failed", includeEntry = true)
                     // Addendum 122/123: queue on ANY send failure —
                     // offline, or connected but not accepted (out of
                     // sync). The flush retries every 15 s while the
