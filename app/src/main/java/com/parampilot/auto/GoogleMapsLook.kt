@@ -70,13 +70,14 @@ object GoogleMapsLook {
     // ---- Mapbox static frames (Android Auto) --------------------------------
     /**
      * The stock Mapbox styles closest to the current Google Maps
-     * look: the navigation styles when the traffic toggle wants the
-     * nav treatment, otherwise Mapbox's palest base styles (light /
-     * dark) instead of the more saturated streets / dark styles.
+     * look: the navigation styles when the traffic toggle wants
+     * the nav treatment, otherwise streets by day (light-v11
+     * washed out to blank beige in desert sun, Param's
+     * 2026-12-13 photo) and dark by night.
      */
     fun staticStyleId(isNight: Boolean, traffic: Boolean): String = when {
         traffic -> if (isNight) "navigation-night-v1" else "navigation-day-v1"
-        else -> if (isNight) "dark-v11" else "light-v11"
+        else -> if (isNight) "dark-v11" else "streets-v12"
     }
 
     // ---- Phone Mapbox vector style palette ----------------------------------

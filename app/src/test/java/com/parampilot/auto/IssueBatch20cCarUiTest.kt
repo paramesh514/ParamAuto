@@ -6,10 +6,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 20c car UI: every car-display control and status pill lives in
- * the left rail column (status/Bluetooth pill, GPS pill, zoom +/-,
- * re-centre, compass/north); only the speed-limit sign + current
- * speed sit on the right. Maneuver/ETA placement is untouched.
+ * Locked car layout (2026-12-13): left rail = Home, Globe,
+ * Satellite, Mute, North, Zoom pill; only speed-limit sign +
+ * current speed on the right.
  */
 class IssueBatch20cCarUiTest {
 
@@ -27,71 +26,48 @@ class IssueBatch20cCarUiTest {
 
     @Test fun railColumnOrderAndAlignment() {
         for (area in areas) {
-            val pills = CarControlRail.pillRects(area)
             val buttons = CarControlRail.rects(area)
             assertEquals(
-                listOf(CarRailPill.STATUS, CarRailPill.GPS), pills.map { it.pill }
-            )
-            assertEquals(
                 listOf(
-                    CarRailButton.ZOOM_IN, CarRailButton.ZOOM_OUT,
-                    CarRailButton.RECENTER, CarRailButton.COMPASS
+                    CarRailButton.HOME, CarRailButton.GLOBE,
+                    CarRailButton.SATELLITE, CarRailButton.MUTE,
+                    CarRailButton.COMPASS, CarRailButton.ZOOM_IN,
+                    CarRailButton.ZOOM_OUT
                 ),
                 buttons.map { it.button }
             )
-            // One column: same left edge, same width, stacked in
-            // order with no overlap, entirely inside the visible
-            // area and left of the reserved boundary cards start at.
-            val slots = pills.map { Triple(it.left, it.top, it.bottom) } +
-                buttons.map { Triple(it.left, it.top, it.bottom) }
-            val lefts = pills.map { it.left } + buttons.map { it.left }
-            val rights = pills.map { it.right } + buttons.map { it.right }
-            assertTrue(lefts.all { it == area.left + CarControlRail.EDGE })
-            assertTrue(rights.all { it == rights.first() })
-            assertTrue(rights.all { it <= area.left + CarControlRail.RESERVED })
-            for (i in 1 until slots.size) {
-                assertTrue(
-                    "slot $i overlaps previous in $area",
-                    slots[i].second >= slots[i - 1].third
-                )
+            assertTrue(buttons.all { it.left == area.left + CarControlRail.EDGE })
+            assertTrue(buttons.all { it.right <= area.left + CarControlRail.RESERVED })
+            for (i in 1 until buttons.size) {
+                assertTrue(buttons[i].top >= buttons[i - 1].bottom)
             }
-            assertTrue(slots.first().second >= area.top)
-            assertTrue(slots.last().third <= area.bottom)
+            // Zoom halves adjacent (one pill), circles gapped.
+            val zoomIn = buttons.first { it.button == CarRailButton.ZOOM_IN }
+            val zoomOut = buttons.first { it.button == CarRailButton.ZOOM_OUT }
+            assertEquals(zoomIn.bottom, zoomOut.top, 0.01f)
+            assertTrue(buttons.first().top >= area.top)
+            assertTrue(buttons.last().bottom <= area.bottom)
         }
     }
 
     @Test fun railScalesDownOnShortAreas() {
-        val tall = CarControlRail.rects(reported(0f, 0f, 800f, 480f)).first()
+        val tall = CarControlRail.rects(reported(0f, 0f, 800f, 620f)).first()
         assertEquals(CarControlRail.BUTTON, tall.right - tall.left, 0.01f)
         val short = CarControlRail.rects(reported(0f, 0f, 800f, 240f)).first()
         assertTrue(short.right - short.left < CarControlRail.BUTTON)
-        assertTrue(short.bottom - short.top < CarControlRail.BUTTON)
     }
 
     @Test fun unreportedColumnClearsHostButtonBand() {
-        // Before the host reports a visible area, the legacy top
-        // band (cardTop) keeps the column clear of host buttons.
         val area = CarVisibleArea.effective(null, 800f, 480f)
-        val top = CarControlRail.pillRects(area).first().top
-        assertTrue(top >= area.cardTop)
+        assertTrue(CarControlRail.rects(area).first().top >= area.cardTop)
     }
 
     @Test fun hitTestingMatchesRailRects() {
-        val area = reported(0f, 0f, 800f, 480f)
+        val area = reported(0f, 0f, 800f, 620f)
         for (rect in CarControlRail.rects(area)) {
             assertTrue(rect.contains((rect.left + rect.right) / 2f, (rect.top + rect.bottom) / 2f))
         }
-        for (rect in CarControlRail.pillRects(area)) {
-            assertTrue(rect.contains((rect.left + rect.right) / 2f, (rect.top + rect.bottom) / 2f))
-        }
-        // The old bottom-centre re-centre zone and the right edge
-        // (speed cluster) hit no rail control.
-        val centreBottom = 400f to 440f
-        val rightEdge = 760f to 240f
-        for ((x, y) in listOf(centreBottom, rightEdge)) {
-            assertFalse(CarControlRail.rects(area).any { it.contains(x, y) })
-            assertFalse(CarControlRail.pillRects(area).any { it.contains(x, y) })
-        }
+        assertFalse(CarControlRail.rects(area).any { it.contains(760f, 240f) })
     }
 
     @Test fun onlySpeedClusterOnRight() {
@@ -149,7 +125,7 @@ class IssueBatch20cCarUiTest {
         // Compact: panel area unchanged, smaller banner at its left.
         val panel = reported(0f, 0f, 700f, 620f)
         assertEquals(panel, CarCompactMode.hudArea(panel, 1280f, 720f, compact = true))
-        assertEquals(10f, CarCompactMode.maneuverLeft(panel, true), 0.01f)
+        assertEquals(8f, CarCompactMode.maneuverLeft(panel, true), 0.01f)
     }
 
     @Test fun maneuverTopHonorsPanelTop() {
@@ -169,6 +145,36 @@ class IssueBatch20cCarUiTest {
         assertEquals(8f, CarCompactMode.maneuverTop(hud), 0.01f)
     }
 
+    @Test fun turnBannerExtremeTopLeftFullAndCompact() {
+        // Param, 2026-12-13 photo: banner floated centre-screen
+        // over empty map. Full: extreme top, left-aligned right
+        // of the control rail (clear of every rail button/pill),
+        // whatever insets the host reports.
+        val hud = CarCompactMode.hudArea(
+            reported(520f, 200f, 1280f, 620f), 1280f, 720f, compact = false,
+            stable = reported(96f, 102f, 1280f, 620f)
+        )
+        assertEquals(8f, CarCompactMode.maneuverTop(hud), 0.01f)
+        val bannerLeft = CarCompactMode.maneuverLeft(hud, compact = false)
+        assertEquals(CarControlRail.RESERVED, bannerLeft, 0.01f)
+        assertTrue(CarControlRail.rects(hud).all { it.right < bannerLeft })
+        // Unreported (before first host callback): same extreme top.
+        val un = CarCompactMode.hudArea(
+            CarVisibleArea.effective(null, 1280f, 720f), 1280f, 720f, false
+        )
+        assertEquals(8f, CarCompactMode.maneuverTop(un), 0.01f)
+        assertEquals(bannerLeft, CarCompactMode.maneuverLeft(un, false), 0.01f)
+        // Compact: smaller banner at the panel's own top-left,
+        // even when the panel is offset (bottom/right split).
+        val panel = reported(640f, 380f, 1280f, 720f)
+        val compactHud = CarCompactMode.hudArea(panel, 1280f, 720f, compact = true)
+        assertEquals(388f, CarCompactMode.maneuverTop(compactHud), 0.01f)
+        assertEquals(648f, CarCompactMode.maneuverLeft(compactHud, true), 0.01f)
+        assertTrue(
+            CarCompactMode.maneuverWidth(true) < CarCompactMode.maneuverWidth(false)
+        )
+    }
+
     @Test fun hudAreaPreservesReported() {
         // Unreported fallback: reported stays false so cardTop
         // keeps the rail below the host button band.
@@ -177,7 +183,7 @@ class IssueBatch20cCarUiTest {
         )
         assertFalse(un.reported)
         assertEquals(120f, un.cardTop, 0.01f)
-        assertTrue(CarControlRail.pillRects(un).first().top >= un.cardTop)
+        assertTrue(CarControlRail.rects(un).first().top >= un.cardTop)
         // Reported full: reported stays true, cardTop at edge+12.
         val rep = CarCompactMode.hudArea(
             reported(520f, 200f, 1280f, 620f), 1280f, 720f, false
@@ -219,7 +225,7 @@ class IssueBatch20cCarUiTest {
         // below the smaller maneuver bar, aligned with it, clear
         // of the speed cluster and inside the panel.
         val panel = reported(0f, 0f, 700f, 620f)
-        assertEquals(10f, StatusPillPlacement.ribbonLeft(panel, compact = true), 0.01f)
+        assertEquals(8f, StatusPillPlacement.ribbonLeft(panel, compact = true), 0.01f)
         val staleTop = StatusPillPlacement.ribbonTop(panel, index = 0, compact = true)
         val syncTop = StatusPillPlacement.ribbonTop(panel, index = 1, compact = true)
         val bannerBottom = CarCompactMode.maneuverTop(panel) +
