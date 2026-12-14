@@ -12,7 +12,8 @@ import org.json.JSONObject
  * - GET /api/sentry/events (Galaxy session required) answers
  *   {"schemaVersion": 1, "source": "local", "scanIncomplete": bool,
  *    "capacity": 512, "events": [{"eventId": "<32 lowercase hex>",
- *    "kind": "warning"|"alarm"|"selfie", "systemTimeMs": <epoch ms>,
+ *    "kind": "warning"|"alarm"|"selfie"|"battery" (battery adds
+ *    "voltage"/"cutoff" integer tenths of a volt, 1..999), "systemTimeMs": <epoch ms>,
  *    "simulated": true (only when simulated),
  *    "images": ["wide"|"cabin"]}], "storageBytes": int,
  *    "storageIncomplete": bool}
@@ -59,18 +60,29 @@ object SentryEvents {
         val systemTimeMs: Long,
         val simulated: Boolean,
         /** Cameras with a stored photo, subset of ["wide", "cabin"]. */
-        val images: List<String>
+        val images: List<String>,
+        /** Battery voltage in tenths of a volt (battery kind only). */
+        val voltageTenths: Int? = null,
+        /** Battery cutoff in tenths of a volt (battery kind only). */
+        val cutoffTenths: Int? = null
     ) {
         val kindLabel: String
             get() = when (kind) {
                 "alarm" -> "Alarm"
                 "selfie" -> "Selfie"
+                "battery" -> "Battery"
                 else -> "Warning"
             }
 
-        /** "Alarm · Nov 27, 9:12 PM" (+ " · Simulated" when simulated). */
+        /** "Alarm · Nov 27, 9:12 PM", "Battery · 11.8V (cutoff 11.5V) · …" (+ Simulated). */
         fun rowLabel(): String {
-            val base = "${kindLabel} · " +
+            val volts = if (kind == "battery" &&
+                voltageTenths != null && voltageTenths > 0) {
+                " · ${formatTenthsVolts(voltageTenths)}" +
+                    (cutoffTenths?.takeIf { it > 0 }
+                        ?.let { " (cutoff ${formatTenthsVolts(it)})" } ?: "")
+            } else ""
+            val base = "${kindLabel}$volts · " +
                 RecordingEntry.formatDate(systemTimeMs / 1000.0)
             return if (simulated) "$base · Simulated" else base
         }
@@ -154,8 +166,24 @@ object SentryEvents {
     }
 
     private val EVENT_ID_REGEX = Regex("^[0-9a-f]{32}$")
-    private val KINDS = setOf("warning", "alarm", "selfie")
+    private val KINDS = setOf("warning", "alarm", "selfie", "battery")
     private val CAMERAS = setOf("wide", "cabin")
+    private val EVENT_KEYS = setOf(
+        "eventId", "kind", "systemTimeMs", "images", "simulated",
+        "voltage", "cutoff"
+    )
+    const val KIND_BATTERY = "battery"
+
+    private fun formatTenthsVolts(tenths: Int) =
+        "${tenths / 10}.${tenths % 10}V"
+
+    /** Integer tenths 1..999 (118.0 accepted, as JS Number.isInteger). */
+    private fun parseTenths(raw: Any?): Int? {
+        if (raw !is Number) return null
+        val d = raw.toDouble()
+        val i = raw.toInt()
+        return if (d == i.toDouble() && i in 1..999) i else null
+    }
     /** Largest systemTimeMs the portal accepts (8_640_000_000_000_000). */
     private const val MAX_SYSTEM_TIME_MS = 8_640_000_000_000_000L
 
@@ -191,9 +219,9 @@ object SentryEvents {
         for (i in 0 until eventsJson.length()) {
             val event = eventsJson.optJSONObject(i) ?: return null
             // Exact key set, as the portal checks it.
-            val keys = event.keys().asSequence().toSet()
-            if (!keys.all { it in setOf("eventId", "kind", "systemTimeMs", "images", "simulated") }) {
-                return null
+            val keyIter = event.keys()
+            while (keyIter.hasNext()) {
+                if (keyIter.next() !in EVENT_KEYS) return null
             }
             val eventId = event.optString("eventId", "")
             if (!EVENT_ID_REGEX.matches(eventId) || !seenIds.add(eventId)) return null
@@ -218,7 +246,20 @@ object SentryEvents {
                     images.add(camera)
                 }
             }
-            events.add(SentryEvent(eventId, kind, systemTimeMs, simulated, images))
+            val voltage: Int?
+            val cutoff: Int?
+            if (kind == KIND_BATTERY) {
+                voltage = parseTenths(event.opt("voltage")) ?: return null
+                cutoff = parseTenths(event.opt("cutoff")) ?: return null
+            } else {
+                if (event.has("voltage") || event.has("cutoff")) return null
+                voltage = null
+                cutoff = null
+            }
+            events.add(
+                SentryEvent(eventId, kind, systemTimeMs, simulated, images,
+                    voltage, cutoff)
+            )
         }
         events.sortByDescending { it.systemTimeMs }
         return Snapshot(
