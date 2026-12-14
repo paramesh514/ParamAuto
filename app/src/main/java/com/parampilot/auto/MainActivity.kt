@@ -119,6 +119,12 @@ class MainActivity : Activity() {
     private var isRoutesOverviewActive: Boolean = false
     private var isUserTracking: Boolean = true
     private var lastGestureBreakMs: Long = 0L
+    private var gestureStartZoom: Double = 16.0
+    private var gestureStartLat: Double = 0.0
+    private var gestureStartLng: Double = 0.0
+    private var wasTrackingAtGestureStart: Boolean = false
+    private var gestureInProgress: Boolean = false
+    private var gestureWasMultiTouch: Boolean = false
     private var currentZoom: Double = 16.0
     private var vehicleIcon: Icon? = null
     private var isNavClearedByUser: Boolean = false
@@ -1183,6 +1189,10 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         activityResumed = false
+        // A gesture interrupted by pause must not stick.
+        gestureInProgress = false
+        wasTrackingAtGestureStart = false
+        gestureWasMultiTouch = false
         // Cache the map's last frame for the next cold open
         // (Param, 2026-11-07): the snapshot callback is async and
         // the write itself runs on a background thread.
@@ -3804,9 +3814,14 @@ class MainActivity : Activity() {
         // detached forever. If tracking has been broken for over 5 s and
         // the vehicle is moving, resume following in this same call. The
         // routes overview is a deliberate mode and is never overridden.
-        if (!isUserTracking && !isRoutesOverviewActive && gps.speed > 2.0 &&
+        if (!isUserTracking && !isRoutesOverviewActive && !gestureInProgress && gps.speed > 2.0 &&
             System.currentTimeMillis() - lastGestureBreakMs > 5000L
         ) {
+            // Keep the zoom the user pinched to, not default.
+            mapLibreMap?.cameraPosition?.zoom?.let {
+                currentZoom = PinchZoom.clamp(it)
+                NavStateManager.sharedZoom = currentZoom
+            }
             isUserTracking = true
             hud.hideRecenter()
             Log.i("ParamAutoMap", "tracking auto-restored while moving")
@@ -4769,6 +4784,13 @@ class MainActivity : Activity() {
                 Log.i("ParamAutoMap", "MapLibre addOnDidFinishLoadingStyleListener fired!")
             }
             map.uiSettings.isAttributionEnabled = false; map.uiSettings.isLogoEnabled = false; map.uiSettings.isCompassEnabled = false
+            // Pinch in/out + double-tap zoom on the phone map.
+            map.uiSettings.isZoomGesturesEnabled = true
+            map.uiSettings.isScrollGesturesEnabled = true
+            map.setMinZoomPreference(PinchZoom.MIN_ZOOM)
+            map.setMaxZoomPreference(PinchZoom.MAX_ZOOM)
+            map.uiSettings.isRotateGesturesEnabled = false
+            map.uiSettings.isTiltGesturesEnabled = false
 
             map.addOnMapClickListener { latLng ->
                 handleMapClick(latLng)
@@ -4791,18 +4813,58 @@ class MainActivity : Activity() {
             map.addOnCameraMoveListener {
                 hud.updateBearing(if (!isNorthUp) map.cameraPosition.bearing else 0.0)
             }
+            mv.setOnTouchListener { _, event ->
+                if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN)
+                    gestureWasMultiTouch = false
+                if (event.pointerCount >= 2) gestureWasMultiTouch = true
+                false
+            }
             map.addOnCameraMoveStartedListener { reason ->
-                if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
-                    isUserTracking = false; hud.showRecenter()
+                if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE &&
+                    !isRoutesOverviewActive && !gestureInProgress) {
+                    gestureInProgress = true
+                    gestureStartZoom = map.cameraPosition.zoom
+                    gestureStartLat = map.cameraPosition.target?.latitude ?: 0.0
+                    gestureStartLng = map.cameraPosition.target?.longitude ?: 0.0
+                    wasTrackingAtGestureStart = isUserTracking
+                    isUserTracking = false
+                    // Recenter shown on idle only if it was a pan —
+                    // no flicker during a pinch.
                     lastGestureBreakMs = System.currentTimeMillis()
                     Log.i("ParamAutoMap", "tracking broken by gesture")
                 }
             }
             map.addOnCameraIdleListener {
-                if (!isUserTracking) {
-                    currentZoom = map.cameraPosition.zoom
-                    if (kotlin.math.abs(currentZoom - 16.0) > 0.1) hud.showRecenter()
+                if (gestureInProgress && !isUserTracking && !isRoutesOverviewActive) {
+                    val cam = map.cameraPosition
+                    val centreMoved = GuidanceMath.haversineM(
+                        gestureStartLat, gestureStartLng,
+                        cam.target?.latitude ?: gestureStartLat,
+                        cam.target?.longitude ?: gestureStartLng)
+                    if (wasTrackingAtGestureStart && cam.target != null &&
+                        PinchZoom.isZoomOnlyGesture(gestureStartZoom, cam.zoom, centreMoved,
+                            cam.target?.latitude ?: 0.0, gestureWasMultiTouch)) {
+                        // Pinch zoom: adopt the new zoom and keep
+                        // following — no snap-back to default.
+                        currentZoom = PinchZoom.clamp(cam.zoom)
+                        NavStateManager.sharedZoom = currentZoom
+                        isUserTracking = true
+                        hud.hideRecenter()
+                        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                            "pinch zoom (phone): zoom=%.1f".format(java.util.Locale.US, currentZoom))
+                        currentGps?.let { updateMapPosition(it, animate = true) }
+                    } else {
+                        currentZoom = PinchZoom.clamp(cam.zoom)
+                        NavStateManager.sharedZoom = currentZoom
+                        lastGestureBreakMs = System.currentTimeMillis()
+                        hud.showRecenter()
+                    }
                 }
+                // Always clear: an interrupted gesture (recenter tap,
+                // routes overview) must not stick gestureInProgress.
+                wasTrackingAtGestureStart = false
+                gestureInProgress = false
+                gestureWasMultiTouch = false
             }
         }
     }
