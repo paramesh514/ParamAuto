@@ -131,3 +131,20 @@ class MaxspeedAnnotationsTest {
         }
     }
 }
+// appended tests in separate class below
+class SpeedLimitAlways25Test {
+    @org.junit.Test fun unknownFarFromKnownDoesNotBorrow25() {
+        // 25 at start, then long unknown stretch (~2km), car in middle
+        val pts = (0..20).map { LatLng(33.5 + it * 0.001, -112.0) }
+        val limits = listOf<Int?>(25) + List(19) { null }
+        val s = MaxspeedAnnotations.Series(pts, limits)
+        org.junit.Assert.assertNull(MaxspeedAnnotations.limitAt(s, 33.515, -112.0))
+    }
+    @org.junit.Test fun osmCrossStreet25Rejected() {
+        val route = listOf(LatLng(33.500, -112.000), LatLng(33.502, -112.000)) // northbound arterial
+        val arterial = OsmMaxspeed.Way(listOf(LatLng(33.499,-112.0001), LatLng(33.503,-112.0001)), 45)
+        val cross = OsmMaxspeed.Way(listOf(LatLng(33.501,-112.002), LatLng(33.501,-111.998)), 25)
+        val s = OsmMaxspeed.buildSeries(route, listOf(cross, arterial))
+        org.junit.Assert.assertEquals(45, s!!.limitsMph[0])
+    }
+}

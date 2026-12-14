@@ -295,7 +295,19 @@ data class TelemetryPacket(
             }
             val limitMs = root.optDouble("PreviousSpeedLimit", 0.0)
             var limitFromFreshSource = false
-            val effectiveLimitMs = if (limitMs > 0.0) {
+            // Route series active: phone route limit is fresher than
+            // stale PreviousSpeedLimit and wins (2026-12-14 always-25).
+            val routeMph = NavStateManager.speedLimitMph
+            val routeSource = NavStateManager.routeLimitSource.ifEmpty { "route" }
+            val routeAuthoritative = NavStateManager.usePhoneSpeedLimit &&
+                NavStateManager.routeLimitSeries != null
+            val routeWins = routeAuthoritative && routeMph > 0
+            val effectiveLimitMs = if (routeWins) {
+                limitFromFreshSource = true
+                routeMph / Units.MS_TO_MPH
+            } else if (routeAuthoritative) {
+                0.0 // unknown here: UI shows last known dimmed+age, never stale Previous
+            } else if (limitMs > 0.0) {
                 limitFromFreshSource = true
                 limitMs
             } else if (NavStateManager.usePhoneSpeedLimit && NavStateManager.speedLimitMph > 0) {
@@ -346,7 +358,7 @@ data class TelemetryPacket(
                     // limit is "route" (it may come from Google,
                     // Mapbox, or OSM — labeling it "mapbox" was a
                     // fabrication, and "Previous" matched no label).
-                    source = if (limitMs >= 1.0) "sg" else if (effectiveLimitMs >= 1.0) "route" else "",
+                    source = if (routeWins) routeSource else if (limitMs >= 1.0) "sg" else if (effectiveLimitMs >= 1.0) "route" else "",
                 ),
                 leadPresent = false,
                 leadDistanceM = 0.0,
@@ -486,7 +498,7 @@ data class TelemetryPacket(
                 if (NavStateManager.usePhoneSpeedLimit) {
                     // I-16: expiring fallback only; reuse must not
                     // refresh its own freshness stamp.
-                    return@run freshLastKnownLimitMs()
+                    return@run if (NavStateManager.usePhoneSpeedLimit && NavStateManager.routeLimitSeries != null) 0.0 else freshLastKnownLimitMs()
                 }
 
                 0.0

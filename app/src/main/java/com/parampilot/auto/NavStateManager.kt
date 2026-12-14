@@ -1217,6 +1217,17 @@ object NavStateManager {
     @Volatile
     var speedLimitMph: Int = 0
 
+    /** Last known limit for dimmed+age display when current unknown. */
+    @Volatile var lastKnownSpeedLimitMph: Int = 0
+    @Volatile var lastKnownSpeedLimitAtMs: Long = 0L
+    fun lastKnownAgeLabel(nowMs: Long = System.currentTimeMillis()): String? {
+        if (lastKnownSpeedLimitMph <= 0 || lastKnownSpeedLimitAtMs <= 0L) return null
+        if (nowMs - lastKnownSpeedLimitAtMs > 30 * 60_000L) return null // TTL 30m
+        val sec = ((nowMs - lastKnownSpeedLimitAtMs) / 1000).coerceAtLeast(0)
+        val age = if (sec < 60) "${sec}s" else if (sec < 3600) "${sec / 60}m" else "${sec / 3600}h"
+        return "last · $age ago"
+    }
+
     /**
      * Mapbox maxspeed annotation series for the comma's active route
      * ("Use phone speed limit"): fetched by CommaClient when a route
@@ -1809,7 +1820,13 @@ object NavStateManager {
         if (pkt.speedMs > 0.0 || (currentGps?.speed ?: 0.0) == 0.0) {
             speedMs = pkt.speedMs
         }
-        if (pkt.speedLimit.limitMs > 0.0) {
+        if (pkt.speedLimit.limitMs > 0.0 && !(usePhoneSpeedLimit && routeLimitSeries != null)) {
+            // PreviousSpeedLimit is the comma SLC's LAST accepted
+            // limit (stale, e.g. residential 25 all trip). When a
+            // phone route series is active it is fresher and wins;
+            // this packet value is only the fallback (2026-12-14:
+            // route limit applied above was overwritten here every
+            // packet, pinning the display at 25).
             speedLimitMph = (pkt.speedLimit.limitMs * Units.MS_TO_MPH).roundToInt()
         } else if (found && routeLimitSeries == null) {
             // I-16: a found comma reporting no limit (and no
@@ -1847,28 +1864,40 @@ object NavStateManager {
 
     fun updateSpeedLimitFromRoute(lat: Double, lng: Double) {
         if (!usePhoneSpeedLimit) return
-        // No transport gate (Addendum 176, Param 2026-12-05): the
-        // route-derived phone speed limit is the phone's own
-        // navigation data — the Cloud rule gates only what is sent
-        // TO the comma, so a phone limit is used on every transport.
         val series = routeLimitSeries ?: return
-        val mph = MaxspeedAnnotations.limitAt(series, lat, lng) ?: return
-        if (mph > 0 && mph != speedLimitMph) {
-            speedLimitMph = mph
-            val slcOffset = getSlcOffsetMph(mph)
+        val hit = MaxspeedAnnotations.limitHitAt(series, lat, lng)
+        if (hit == null) {
+            // No known limit near here: clear rather than keep a
+            // stale limit from an earlier road.
+            if (speedLimitMph != 0 || (latestPacket?.speedLimit?.limitMs ?: 0.0) > 0.0) {
+                speedLimitMph = 0
+                updateLatestPacket { cur -> cur.copy(speedLimit = SpeedLimitInfo()) }
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "speed limit: none near segment (source=$routeLimitSource), showing last known dimmed"
+                )
+                notifyChanged()
+            }
+            return
+        }
+        lastKnownSpeedLimitMph = hit.mph
+        lastKnownSpeedLimitAtMs = System.currentTimeMillis()
+        if (hit.mph != speedLimitMph || latestPacket?.speedLimit?.source != routeLimitSource.ifEmpty { "route" }) {
+            speedLimitMph = hit.mph
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "speed limit: ${hit.mph} mph source=$routeLimitSource segment=${hit.segment}" +
+                    if (hit.fallback) " (borrowed)" else ""
+            )
+            val slcOffset = getSlcOffsetMph(hit.mph)
             updateLatestPacket { cur ->
-                val curLimit = cur.speedLimit
-                if (curLimit.source != "sg" || curLimit.limitMs <= 0.0) {
-                    cur.copy(
-                        speedLimit = SpeedLimitInfo(
-                            limitMs = mph / Units.MS_TO_MPH,
-                            offsetMs = slcOffset / Units.MS_TO_MPH,
-                            source = routeLimitSource
-                        )
+                cur.copy(
+                    speedLimit = SpeedLimitInfo(
+                        limitMs = hit.mph / Units.MS_TO_MPH,
+                        offsetMs = slcOffset / Units.MS_TO_MPH,
+                        source = routeLimitSource.ifEmpty { "route" }
                     )
-                } else {
-                    cur
-                }
+                )
             }
             notifyChanged()
         }
@@ -1926,6 +1955,7 @@ object NavStateManager {
     }
 
     fun clear() {
+        lastKnownSpeedLimitMph = 0; lastKnownSpeedLimitAtMs = 0L
         ManeuverStabilizer.reset()
         // Only a live destination replaces the cleared record: a
         // STUCK retry confirms with no active destination, and

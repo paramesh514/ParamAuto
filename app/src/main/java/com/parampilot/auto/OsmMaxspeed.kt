@@ -93,28 +93,48 @@ object OsmMaxspeed {
         ways: List<Way>
     ): MaxspeedAnnotations.Series? {
         if (routePoints.size < 2 || ways.isEmpty()) return null
-        // Flatten the tagged ways' vertices once: the nearest
-        // vertex to a route point names the road that point runs
-        // along (a way's limit is constant along the way).
-        val verts = ArrayList<Pair<LatLng, Int>>()
-        for (w in ways) for (p in w.points) verts.add(p to w.limitMph)
-        if (verts.isEmpty()) return null
+        // Way SEGMENTS, not vertices: nearest-vertex matched 25 mph
+        // residential cross-street vertices beside arterials, and a
+        // cross street at an intersection is distance ~0 — so also
+        // require the way segment to run roughly parallel to the
+        // route segment (dot of unit directions > 0.7, ~45 deg).
+        data class Seg(val a: LatLng, val b: LatLng, val limit: Int)
+        val segs = ArrayList<Seg>()
+        for (w in ways) for (j in 0 until w.points.size - 1) segs.add(Seg(w.points[j], w.points[j + 1], w.limitMph))
+        if (segs.isEmpty()) return null
         val corridor2 = CORRIDOR_M * CORRIDOR_M
         val limits = ArrayList<Int?>(routePoints.size - 1)
         var any = false
         for (i in 0 until routePoints.size - 1) {
-            val p = routePoints[i]
+            val p0 = routePoints[i]; val q0 = routePoints[i + 1]
+            // Midpoint reflects where segment runs; heading from a
+            // wider chord so <=1m segments don't bypass cross-street filter.
+            val p = LatLng((p0.latitude + q0.latitude) / 2, (p0.longitude + q0.longitude) / 2)
+            var ci = i; var cj = i + 1
+            while (cj < routePoints.size - 1 && kotlin.math.abs(routePoints[cj].latitude - routePoints[ci].latitude) + kotlin.math.abs(routePoints[cj].longitude - routePoints[ci].longitude) < 0.00005) cj++
+            while (ci > 0 && kotlin.math.abs(routePoints[cj].latitude - routePoints[ci].latitude) + kotlin.math.abs(routePoints[cj].longitude - routePoints[ci].longitude) < 0.00005) ci--
             val kx = METERS_PER_DEG_LAT * cos(Math.toRadians(p.latitude))
+            val rdx = (routePoints[cj].longitude - routePoints[ci].longitude) * kx
+            val rdy = (routePoints[cj].latitude - routePoints[ci].latitude) * METERS_PER_DEG_LAT
+            val rLen = kotlin.math.hypot(rdx, rdy)
             var best = Double.MAX_VALUE
             var bestLimit: Int? = null
-            for ((v, lim) in verts) {
-                val dx = (v.longitude - p.longitude) * kx
-                val dy = (v.latitude - p.latitude) * METERS_PER_DEG_LAT
-                val d = dx * dx + dy * dy
-                if (d < best) {
-                    best = d
-                    bestLimit = lim
+            for (seg in segs) {
+                val ax = (seg.a.longitude - p.longitude) * kx
+                val ay = (seg.a.latitude - p.latitude) * METERS_PER_DEG_LAT
+                val bx = (seg.b.longitude - p.longitude) * kx
+                val by = (seg.b.latitude - p.latitude) * METERS_PER_DEG_LAT
+                val dx = bx - ax; val dy = by - ay
+                val len2 = dx * dx + dy * dy
+                if (len2 <= 0.0) continue
+                if (rLen > 1.0) {
+                    val dot = kotlin.math.abs((dx * rdx + dy * rdy) / (kotlin.math.sqrt(len2) * rLen))
+                    if (dot < 0.75) continue // cross street, not our road
                 }
+                val t = (-(ax * dx + ay * dy) / len2).coerceIn(0.0, 1.0)
+                val px = ax + t * dx; val py = ay + t * dy
+                val d = px * px + py * py
+                if (d < best) { best = d; bestLimit = seg.limit }
             }
             val limit = if (bestLimit != null && best <= corridor2) bestLimit else null
             if (limit != null) any = true

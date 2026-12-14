@@ -1374,6 +1374,7 @@ class CommaClient(private val context: Context) {
             NavStateManager.speedLimitMph = 0
             NavStateManager.routeLimitSeries = null
             NavStateManager.routeLimitSource = ""
+            NavStateManager.lastKnownSpeedLimitMph = 0; NavStateManager.lastKnownSpeedLimitAtMs = 0L
             NavStateManager.speedLimitMph = 0
             NavStateManager.updateLatestPacket { cur ->
                 if (cur.speedLimit.source != "sg") {
