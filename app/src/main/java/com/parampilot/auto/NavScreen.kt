@@ -564,9 +564,14 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         }
     }
 
+    private val muteListener: (Boolean) -> Unit = {
+        mainHandler.post { drawMapOnSurface() }
+    }
+
     init {
         lifecycle.addObserver(this)
         NavStateManager.addListener(navListener)
+        VoiceGuidancePrefs.addListener(muteListener)
     }
 
     override fun onCreate(owner: LifecycleOwner) {
@@ -760,6 +765,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         phoneLocationSubscribed = false
         locationManager = null
         NavStateManager.removeListener(navListener)
+        VoiceGuidancePrefs.removeListener(muteListener)
         surfaceContainer = null
         try { renderExecutor.shutdownNow() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
         markerAnimator.cancel()
@@ -975,12 +981,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     drawMapOnSurface()
                 }
                 CarRailButton.MUTE -> {
-                    val ctx = carContext.applicationContext
-                    val enable = !VoiceGuidancePrefs.isEnabled(ctx)
-                    VoiceGuidancePrefs.setEnabled(ctx, enable)
-                    ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-                        "rail Mute tapped (car): voice guidance " +
-                        if (enable) "on" else "muted")
+                    val enable = VoiceGuidancePrefs.toggle(
+                        carContext.applicationContext, VoiceGuidancePrefs.Source.CAR)
                     CarToast.makeText(
                         carContext,
                         if (enable) "Voice guidance on" else "Voice guidance muted",

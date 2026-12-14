@@ -167,23 +167,70 @@ class VoiceGuidanceAnnouncer {
     }
 }
 
-/** On/off preference, Google-Maps default on. */
+/** On/off preference, Google-Maps default on. Shared by phone,
+ * car and settings: one persisted state + observer, so muting on
+ * any surface updates the others immediately (2026-12-14). */
 object VoiceGuidancePrefs {
+    enum class Source(val label: String) {
+        CAR("car"), PHONE("phone"), SETTINGS("settings")
+    }
+
     private const val PREFS = "voice_guidance"
     private const val KEY = "enabled"
+    private val lock = Any()
+    private val listeners =
+        java.util.concurrent.CopyOnWriteArrayList<(Boolean) -> Unit>()
 
     // Cached: read at 1 Hz by the controller ticker; the first
     // SharedPreferences load is the only disk touch.
     @Volatile private var cached: Boolean? = null
 
-    fun isEnabled(context: Context): Boolean =
-        cached ?: context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    fun addListener(listener: (Boolean) -> Unit) {
+        listeners.addIfAbsent(listener)
+    }
+
+    fun removeListener(listener: (Boolean) -> Unit) {
+        listeners.remove(listener)
+    }
+
+    fun isEnabled(context: Context): Boolean = synchronized(lock) {
+        cached ?: context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean(KEY, true).also { cached = it }
+    }
 
     fun setEnabled(context: Context, enabled: Boolean) {
-        cached = enabled
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY, enabled).apply()
+        val changed = synchronized(lock) {
+            val was = cached
+            cached = enabled
+            context.applicationContext
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY, enabled).apply()
+            was != enabled
+        }
+        if (changed) listeners.forEach { runCatching { it(enabled) } }
+    }
+
+    fun journalDetail(source: Source, enabled: Boolean): String =
+        "mute tapped (${source.label}): voice guidance " +
+            if (enabled) "on" else "muted"
+
+    /** Shared mute toggle; returns new enabled state. */
+    fun toggle(context: Context, source: Source): Boolean {
+        val enable = synchronized(lock) {
+            val next = !(cached ?: context.applicationContext
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY, true).also { cached = it })
+            cached = next
+            context.applicationContext
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY, next).apply()
+            next
+        }
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV, journalDetail(source, enable))
+        listeners.forEach { runCatching { it(enable) } }
+        return enable
     }
 }
 
@@ -404,16 +451,25 @@ object VoiceGuidanceController {
         }
     }
 
+    private val muteListener: (Boolean) -> Unit = { enabled ->
+        if (!enabled) handler.post {
+            announcer.reset()
+            speaker?.stopSpeaking()
+        }
+    }
+
     @Synchronized
     fun start(context: Context) {
         appContext = context.applicationContext
         if (started) return
         started = true
+        VoiceGuidancePrefs.addListener(muteListener)
         handler.post(ticker)
     }
 
     @Synchronized
     fun stop() {
+        VoiceGuidancePrefs.removeListener(muteListener)
         handler.removeCallbacks(ticker)
         started = false
         announcer.reset()
