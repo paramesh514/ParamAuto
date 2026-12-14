@@ -4,10 +4,9 @@ package com.parampilot.auto
  * Layer-2 placement for the transient car-surface status pills
  * ("Rerouting…", "Ending route…").
  *
- * The persistent status pills (transport/Bluetooth, phone-GPS feed)
- * moved into the left control rail column itself (20c, see
- * [CarControlRail.pillRects]) — every control and status pill is on
- * the left, only speed limit + current speed stay on the right.
+ * Persistent status lives in the locked left rail icons (Globe =
+ * comma internet, Satellite = phone-to-comma GPS, 2026-12-13);
+ * only speed limit + current speed stay on the right.
  * These transient text pills are wider than the rail, so they hang
  * off its right edge, left-aligned under the maneuver card (which
  * itself starts right of the rail), instead of floating top-centre.

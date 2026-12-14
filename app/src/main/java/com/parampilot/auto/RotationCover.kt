@@ -13,7 +13,9 @@ import kotlin.math.sin
  */
 object RotationCover {
 
-    const val MAX_SCALE = 1.8f
+    // Locked anchor (0.75,0.75) puts the far corner ~2.9x the
+    // short room away at south bearings (review r2 high).
+    const val MAX_SCALE = 3.0f
 
     /**
      * Smallest scale s in [1, MAX_SCALE] such that every surface

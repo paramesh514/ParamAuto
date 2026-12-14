@@ -152,10 +152,20 @@ class CarMapRenderer {
 
     @Volatile private var lastJournaledCompact: Boolean? = null
 
-    fun vehicleAnchor(w: Float, h: Float): Pair<Float, Float> {
-        val area = layoutArea(w, h)
-        return area.vehicleX to area.vehicleY
-    }
+    /** Last journaled turn-banner rect (Param, 2026-12-13: banner
+     *  must sit top-left; journal the exact rect on change so a
+     *  photo report can be verified against the layout inputs
+     *  instead of guessed from pixels). */
+    @Volatile private var lastJournaledBanner: String? = null
+
+    fun vehicleAnchor(w: Float, h: Float): Pair<Float, Float> =
+        CarVehicleAnchor.anchor(hudArea(w, h), isCompact(w, h))
+
+    /** ETA action-row rects as last drawn (full mode). */
+    @Volatile private var etaActionRects: Map<CarEtaAction, CarEtaRect> = emptyMap()
+    fun etaActionRects(): Map<CarEtaAction, CarEtaRect> = etaActionRects
+
+    @Volatile private var lastJournaledCommaInternet: String? = null
 
     /** Recently shown Mapbox static images, reused when the view returns to a recent state. */
     // Byte-capped (audit finding 49): 6 entries of ~1.5 MB frames
@@ -625,7 +635,7 @@ class CarMapRenderer {
         val style = GoogleMapsLook.staticStyleId(isNight, NavStateManager.usePhoneTraffic)
         val pitch = MapDisplayOptions.staticPitch(pitchBearingDeg(bearing))
         val routeHash = routePolyline?.hashCode() ?: 0
-        return "$latR,$lngR,$zoomR,$bearingBucket,$style,$pitch,$routeHash,$markerKey"
+        return "$latR,$lngR,$zoomR,$bearingBucket,$style,$pitch,$routeHash,$markerKey,1200x600"
     }
 
     /**
@@ -731,14 +741,14 @@ class CarMapRenderer {
 
         // Shift center coordinate ahead by 48px along bearing so vehicle chevron at 0.60*h aligns with Mapbox center (H7)
         val metersPerPx = 156543.03392 * kotlin.math.cos(Math.toRadians(lat)) / Math.pow(2.0, z.toDouble())
-        val shiftAheadM = 48.0 * metersPerPx
+        val shiftAheadM = 60.0 * metersPerPx // 0.10*600 frame height
         val bRad = Math.toRadians(b.toDouble())
         val centerLat = lat + (shiftAheadM * kotlin.math.cos(bRad)) / 111139.0
         val centerLng = lng + (shiftAheadM * kotlin.math.sin(bRad)) / (111139.0 * kotlin.math.cos(Math.toRadians(lat)))
 
         val urlStr = String.format(
             java.util.Locale.US,
-            "https://api.mapbox.com/styles/v1/mapbox/%s/static/%s%.5f,%.5f,%d,%d,%d/800x480?access_token=%s",
+            "https://api.mapbox.com/styles/v1/mapbox/%s/static/%s%.5f,%.5f,%d,%d,%d/1200x600?access_token=%s",
             styleId, pathPart, centerLng, centerLat, z, b, pitch, token
         )
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
@@ -1099,10 +1109,24 @@ class CarMapRenderer {
             lastJournaledCompact = compact
             ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                 "AA mode=${if (compact) "compact" else "full"} surface=${w.toInt()}x${h.toInt()} " +
-                "visible=[${area.left.toInt()},${area.top.toInt()},${area.right.toInt()},${area.bottom.toInt()}] reported=${area.reported}")
+                "visible=[${area.left.toInt()},${area.top.toInt()},${area.right.toInt()},${area.bottom.toInt()}] reported=${area.reported} " +
+                "stable=${stable?.let { "[${it.left.toInt()},${it.top.toInt()},${it.right.toInt()},${it.bottom.toInt()}]" } ?: "none"} " +
+                "hud=[${hudArea.left.toInt()},${hudArea.top.toInt()},${hudArea.right.toInt()},${hudArea.bottom.toInt()}]")
         }
-        val carX = area.vehicleX
-        val carY = area.vehicleY
+        // Locked layout puck anchor (2026-12-13): full = centre
+        // of right half at 3/4 height; compact = panel middle,
+        // ~2/3 down. Map frames shift so their baked vehicle
+        // point lands here.
+        val commaInternet = CommaInternetState.resolve(
+            NavStateManager.isConnected, NavStateManager.commaNetwork
+        )
+        if (commaInternet.name != lastJournaledCommaInternet) {
+            lastJournaledCommaInternet = commaInternet.name
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "comma internet=${commaInternet.name.lowercase()} " +
+                "(connected=${NavStateManager.isConnected} network=${NavStateManager.commaNetwork})")
+        }
+        val (carX, carY) = CarVehicleAnchor.anchor(hudArea, compact)
 
         // Heading-up orientation (Param, 2026-11-03: "North up just changing
         // arrow. It should orient map. Not arrow"): in heading-up mode the
@@ -1121,12 +1145,25 @@ class CarMapRenderer {
         // stitchCoverTarget): the cover the rotation would need
         // against the plain surface rect, plus headroom for bearing
         // drift between gated refetches.
+        // Locked anchor (0.75,0.75 full) needs overscan even
+        // unrotated, else the left/top of the surface is a blank
+        // void (review r1 high): stitch vehicle sits at
+        // (0.5,0.60) of the bitmap, so cover must reach every
+        // surface edge from the anchor.
+        val anchorCover = if (w > 0f && h > 0f) {
+            maxOf(
+                carX / (0.5f * w), (w - carX) / (0.5f * w),
+                carY / (0.60f * h), (h - carY) / (0.40f * h)
+            )
+        } else 1f
         stitchCoverTarget = if (mapRotated) {
             val baseCover = RotationCover.coverScale(
-                w, h, carX, carY, mapRotation, 0f, 0f, w, h
+                w, h, carX, carY, mapRotation,
+                carX - 0.5f * w, carY - 0.60f * h,
+                carX + 0.5f * w, carY + 0.40f * h
             )
-            (baseCover * 1.12f + 0.04f).coerceIn(1f, 1.85f)
-        } else 1f
+            maxOf(anchorCover, (baseCover * 1.12f + 0.04f).coerceIn(1f, 2.9f))
+        } else anchorCover.coerceIn(1f, 2.9f)
 
         // Bitmap destination first: the rotation's cover scale is
         // computed against it (RotationCover, layer 2). A fixed 1.25x
@@ -1145,7 +1182,13 @@ class CarMapRenderer {
                 // area's vehicle anchor (I-45/I-46); the uncovered
                 // strip falls under the host panel/bar that shrank
                 // the visible area in the first place.
-                RectF(carX - w * 0.5f, carY - h * 0.60f, carX + w * 0.5f, carY + h * 0.40f)
+                // Frame is 1200x600 (1.5x/1.25x the 800x480 base)
+                // so the locked (0.75,0.75) anchor still covers
+                // the whole surface (review r1 high).
+                val dstW = w * bmp.width / 800f
+                val dstH = h * bmp.height / 480f
+                RectF(carX - dstW * 0.5f, carY - dstH * 0.60f,
+                    carX + dstW * 0.5f, carY + dstH * 0.40f)
             } else {
                 // Stitch bitmaps are world-pixel images anchored at the
                 // vehicle (0.5, 0.60 of the bitmap). Draw at the base
@@ -1219,7 +1262,7 @@ class CarMapRenderer {
 
         if (mapRotated) canvas.restore()
 
-        drawMapWatermark(canvas, hudArea, bmpSource, hasBitmap, compact)
+        drawMapWatermark(canvas, hudArea, bmpSource, hasBitmap, compact, dest != null)
 
         // ------------------------------------------------------------------------
         // LAYER 4 (Z=4): Vehicle Position & Orientation Layer (Section 7.2)
@@ -1267,10 +1310,6 @@ class CarMapRenderer {
             )
         )
 
-        if (!compact && NavStateManager.isConnected) {
-            drawStatusPills(canvas, hudArea, power, commaIp)
-        }
-
         // I-50/20c: fixed left control rail, always visible (status
         // pills above zoom, re-centre, compass — one column, see
         // CarControlRail) — surface-drawn so the host cannot fade it
@@ -1288,7 +1327,7 @@ class CarMapRenderer {
         // (field reports, 2026-11-03) and this card - built for exactly
         // that job - was never wired into render(). Draw it whenever a
         // destination is active.
-        if (dest == null) etaCloseRect = null
+        if (dest == null) { etaCloseRect = null; etaActionRects = emptyMap() }
         if (dest != null) {
             drawActiveManeuverCard(canvas, hudArea, dest, route, compact)
             // Surface ETA pill in both modes (full carries the X
@@ -1301,7 +1340,6 @@ class CarMapRenderer {
         if (!compact) {
             drawReroutingPill(canvas, hudArea, isNavRunning)
             drawEndRoutePill(canvas, hudArea, isNavRunning)
-            drawGpsFeedPill(canvas, hudArea)
         }
         // Warning ribbons last, in their own band below the
         // maneuver card + transient pills and right of the rail
@@ -1421,7 +1459,10 @@ class CarMapRenderer {
      * Renders the signature Google Maps rounded blue pill with current street name
      * floating directly beneath the vehicle chevron (e.g. "[ NW 17th Ave ]").
      */
-    private fun drawCurrentStreetPill(canvas: Canvas, cx: Float, cy: Float, street: String) {
+    private fun drawCurrentStreetPill(canvas: Canvas, cx: Float, cy: Float, streetIn: String) {
+        // Cap width: puck now sits at 75% width, near the speed
+        // cluster; long names must not run under it (review r1).
+        val street = ellipsizeTo(streetIn, paintStreetText, 200f)
         val textWidth = paintStreetText.measureText(street)
         val pillW = textWidth + 26f
         val pillH = 26f
@@ -1458,8 +1499,15 @@ class CarMapRenderer {
         // card under the speed-limit sign on narrow split-screen
         // areas. The only floor left is a minimal readable card,
         // and the card never extends past the visible right edge.
-        val availableW = area.right - left - SpeedHudPlacement.CLUSTER_W -
-            SpeedHudPlacement.EDGE - 12f
+        // Locked layout: full banner stays in the LEFT half
+        // (right half is route + speeds); compact may use the
+        // panel width left of the speed cluster.
+        val availableW = if (compact) {
+            area.right - left - SpeedHudPlacement.CLUSTER_W -
+                SpeedHudPlacement.EDGE - 12f
+        } else {
+            area.left + area.width * 0.5f - left - 8f
+        }
         val cardW = min(CarCompactMode.maneuverWidth(compact), availableW)
             .coerceAtLeast(80f)
             .coerceAtMost(maxOf(80f, area.right - left - 12f))
@@ -1470,6 +1518,15 @@ class CarMapRenderer {
         val laneItems = if (CarCompactMode.laneStripVisible(compact, effectiveNav.distanceM, NavStateManager.speedMs)) laneItemsFor(effectiveNav) else emptyList()
         val cardH = CarCompactMode.maneuverHeight(compact, laneItems.isNotEmpty())
         val rect = RectF(left, top, left + cardW, top + cardH)
+        // Verify-from-journal (2026-12-13 top-left banner): log
+        // the drawn rect once per layout change, not per frame.
+        val bannerKey = "${if (compact) "compact" else "full"} " +
+            "[${rect.left.toInt()},${rect.top.toInt()},${rect.right.toInt()},${rect.bottom.toInt()}]"
+        if (bannerKey != lastJournaledBanner) {
+            lastJournaledBanner = bannerKey
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "AA turn banner top-left rect=$bannerKey")
+        }
 
         // Drop shadow
         canvas.drawRoundRect(RectF(rect.left, rect.top + 3f, rect.right, rect.bottom + 3f), 20f, 20f, paintDropShadow)
@@ -1740,43 +1797,6 @@ class CarMapRenderer {
 
 
     /**
-     * Phone-GPS feed pill — a pulsing location pin, no text: shown only while
-     * the phone is actively feeding its location to the comma
-     * (Param, 2026-11-04 — a status icon with animation). Sits in
-     * its reserved slot in the left control rail, under the status
-     * pill (20c); the pulse phase comes from [GpsFeedIndicator]
-     * and the surface's regular redraws animate it.
-     */
-    private fun drawGpsFeedPill(canvas: Canvas, area: CarVisibleArea) {
-        if (!GpsFeedIndicator.shouldShow(PhoneGpsFeeder.isFeeding)) return
-        val now = System.currentTimeMillis()
-        // Icon only (Param, 2026-11-05: "Convert texts into icons") — the
-        // pulsing location pin alone says the phone is feeding GPS.
-        val slot = CarControlRail.pillRect(area, CarRailPill.GPS)
-        val rect = RectF(slot.left, slot.top, slot.right, slot.bottom)
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFF1E1F20.toInt()
-            style = Paint.Style.FILL
-        }
-        canvas.drawRoundRect(rect, rect.height() / 2f, rect.height() / 2f, bgPaint)
-        val pinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFF8AB4F8.toInt()
-            style = Paint.Style.FILL
-            alpha = GpsFeedIndicator.alpha(now)
-        }
-        val cx = rect.centerX()
-        val cy = rect.centerY() - 2f
-        canvas.drawCircle(cx, cy, 5f, pinPaint)
-        val pin = Path().apply {
-            moveTo(cx - 4.5f, cy + 3f)
-            lineTo(cx + 4.5f, cy + 3f)
-            lineTo(cx, cy + 10f)
-            close()
-        }
-        canvas.drawPath(pin, pinPaint)
-    }
-
-    /**
      * "Ending route…" pill while the End Route clear is in flight
      * (backlog #3) — the car-screen counterpart of the phone banner's
      * ENDING state. Left-aligned under the maneuver card, below the
@@ -1970,205 +1990,6 @@ class CarMapRenderer {
         canvas.restore()
     }
 
-    /**
-     * Renders the connection icon chip in its slot at the top of
-     * the left control rail (20c): a transport glyph (house /
-     * Bluetooth rune / cloud) plus the status dot. No text, no
-     * voltage (Param, 2026-11-05). Placement is a layer-2 decision
-     * ([CarControlRail.pillRects]); the GPS pill takes the slot
-     * under it in the same column.
-     */
-    private fun drawStatusPills(canvas: Canvas, area: CarVisibleArea, power: PowerState?, commaIp: String?) {
-        val slot = CarControlRail.pillRect(area, CarRailPill.STATUS)
-        val topY = slot.top
-        val pillH = slot.bottom - slot.top
-
-        val shadowPaint = paintDropShadowSoft
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = 0xFF1E1F20.toInt()
-        }
-        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 1f
-            color = 0xFF3C4043.toInt()
-        }
-        val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-        }
-
-        // The connection STATE is decided once, in layer 2
-        // (ConnectionStatus — the same decision the phone pill
-        // renders); this layer only maps the state to Auto's short
-        // label and dot color.
-        val ip = commaIp ?: NavStateManager.commaIp
-        val status = ConnectionStatus.resolve(
-            ConnectionStatus.Input(
-                simulating = SimulationEngine.isSimulating,
-                mode = NavStateManager.connectionMode,
-                commaFound = NavStateManager.commaFound,
-                commaIp = ip,
-                isGalaxyCloud = NavStateManager.isGalaxyCloud,
-                isScanning = false,
-                bleConnected = BleBridgeClient.isSharedClientConnected(),
-                cloudHasPassword = GalaxyCloudSession.hasPassword(),
-                cloudAuthFailed = GalaxyCloudSession.authFailed,
-                transportKey = when (NavStateManager.activeTransport) {
-                    NavStateManager.TransportType.BLUETOOTH -> "bluetooth"
-                    NavStateManager.TransportType.IP -> "ip"
-                    NavStateManager.TransportType.CLOUD -> "cloud"
-                    NavStateManager.TransportType.NONE -> "none"
-                },
-                bleLinkUp = NavStateManager.isBleConnected
-            )
-        )
-        val dotColor = when (status.dot) {
-            ConnectionStatus.Dot.GREEN -> 0xFF34A853.toInt()
-            ConnectionStatus.Dot.BLUE -> 0xFF4285F4.toInt()
-            ConnectionStatus.Dot.RED -> 0xFFEA4335.toInt()
-            ConnectionStatus.Dot.AMBER -> 0xFFFBBC04.toInt()
-            ConnectionStatus.Dot.MUTED -> 0xFF9AA0A6.toInt()
-        }
-
-        // Icon pill (Param, 2026-11-05: "Convert texts into icons" and
-        // "Remove 13.6V as it is not relevant while driving"). The
-        // transport is a colorful glyph now — house = Local, Bluetooth
-        // rune = Bluetooth, cloud = Cloud — and the voltage suffix is
-        // gone from the car screen. The layer-2 status dot keeps its
-        // color, in the pill's top-right corner.
-        // Update-ready rides THIS pill (Param, 2026-11-20: no
-        // separate update pill): the pill widens and an amber
-        // download glyph joins the transport glyph. The transport
-        // glyph keeps its usual spot; the status dot keeps its
-        // corner.
-        val updateReady = NavStateManager.softwareUpdateReady
-        // Rail-width slot (20c): the update glyph shares the slot
-        // with the transport glyph instead of widening the pill
-        // out of the rail column.
-        val pillBox = RectF(slot.left, topY, slot.right, topY + pillH)
-        val radius = pillH / 2f
-
-        canvas.drawRoundRect(RectF(pillBox.left, pillBox.top + 2f, pillBox.right, pillBox.bottom + 2f), radius, radius, shadowPaint)
-        canvas.drawRoundRect(pillBox, radius, radius, bgPaint)
-        canvas.drawRoundRect(pillBox, radius, radius, borderPaint)
-
-        val glyphCx = if (updateReady) pillBox.left + pillBox.width() * 0.32f else pillBox.centerX()
-        drawTransportGlyph(canvas, status.kind, glyphCx, pillBox.centerY())
-        if (updateReady) {
-            drawUpdateGlyph(canvas, pillBox.left + pillBox.width() * 0.62f, pillBox.centerY() + pillH * 0.06f)
-        }
-        dotPaint.color = dotColor
-        canvas.drawCircle(pillBox.right - pillH * 0.18f, pillBox.top + pillH * 0.18f, pillH * 0.075f, dotPaint)
-    }
-
-    /** The amber download glyph the state pill gains while a comma
-     * software update is staged (Feature 14 state). */
-    private fun drawUpdateGlyph(canvas: Canvas, cx: Float, cy: Float) {
-        val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 1.9f
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-            color = 0xFFF9AB00.toInt()
-        }
-        val arrow = Path().apply {
-            moveTo(cx, cy - 6f)
-            lineTo(cx, cy + 2.5f)
-            moveTo(cx - 3.8f, cy - 1f)
-            lineTo(cx, cy + 2.8f)
-            lineTo(cx + 3.8f, cy - 1f)
-            moveTo(cx - 5.5f, cy + 6f)
-            lineTo(cx + 5.5f, cy + 6f)
-        }
-        canvas.drawPath(arrow, stroke)
-    }
-
-    /**
-     * The transport glyphs for the icon pill, drawn in a ~16px box at
-     * (cx, cy). Connected transports get their brand color; offline
-     * variants draw the same glyph muted, with the red corner dot
-     * carrying the state.
-     */
-    private fun drawTransportGlyph(canvas: Canvas, kind: ConnectionStatus.Kind, cx: Float, cy: Float) {
-        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 1.9f
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        val muted = 0xFF9AA0A6.toInt()
-        when (kind) {
-            ConnectionStatus.Kind.LOCAL_CONNECTED,
-            ConnectionStatus.Kind.LOCAL_OFFLINE -> {
-                fill.color = if (kind == ConnectionStatus.Kind.LOCAL_CONNECTED) 0xFF34A853.toInt() else muted
-                val house = Path().apply {
-                    moveTo(cx - 8f, cy + 1f)
-                    lineTo(cx, cy - 7f)
-                    lineTo(cx + 8f, cy + 1f)
-                    lineTo(cx + 5.5f, cy + 1f)
-                    lineTo(cx + 5.5f, cy + 7f)
-                    lineTo(cx - 5.5f, cy + 7f)
-                    lineTo(cx - 5.5f, cy + 1f)
-                    close()
-                }
-                canvas.drawPath(house, fill)
-            }
-            ConnectionStatus.Kind.BLUETOOTH_CONNECTED,
-            ConnectionStatus.Kind.BLUETOOTH_OFFLINE -> {
-                stroke.color = if (kind == ConnectionStatus.Kind.BLUETOOTH_CONNECTED) 0xFF8AB4F8.toInt() else muted
-                val rune = Path().apply {
-                    moveTo(cx - 4f, cy - 4.5f)
-                    lineTo(cx + 4.5f, cy + 4f)
-                    lineTo(cx, cy + 8f)
-                    lineTo(cx, cy - 8f)
-                    lineTo(cx + 4.5f, cy - 4f)
-                    lineTo(cx - 4f, cy + 4.5f)
-                }
-                canvas.drawPath(rune, stroke)
-            }
-            ConnectionStatus.Kind.CLOUD_CONNECTED,
-            ConnectionStatus.Kind.CLOUD_OFFLINE,
-            ConnectionStatus.Kind.CLOUD_CONFIG_ERROR -> {
-                fill.color = when (kind) {
-                    ConnectionStatus.Kind.CLOUD_CONNECTED -> 0xFFA8C7FA.toInt()
-                    ConnectionStatus.Kind.CLOUD_CONFIG_ERROR -> 0xFFFBBC04.toInt()
-                    else -> muted
-                }
-                canvas.drawCircle(cx - 4.5f, cy + 1.5f, 3.6f, fill)
-                canvas.drawCircle(cx + 1f, cy - 2.2f, 4.8f, fill)
-                canvas.drawCircle(cx + 5.2f, cy + 1.5f, 3.3f, fill)
-                canvas.drawRect(cx - 8f, cy + 1.5f, cx + 8.4f, cy + 5f, fill)
-            }
-            ConnectionStatus.Kind.SIMULATING -> {
-                fill.color = 0xFFF9AB00.toInt()
-                val tri = Path().apply {
-                    moveTo(cx - 4f, cy - 6f)
-                    lineTo(cx - 4f, cy + 6f)
-                    lineTo(cx + 6f, cy)
-                    close()
-                }
-                canvas.drawPath(tri, fill)
-            }
-            ConnectionStatus.Kind.SCANNING -> {
-                fill.color = muted
-                canvas.drawCircle(cx - 6f, cy, 1.8f, fill)
-                canvas.drawCircle(cx, cy, 1.8f, fill)
-                canvas.drawCircle(cx + 6f, cy, 1.8f, fill)
-            }
-            ConnectionStatus.Kind.OFFLINE -> {
-                stroke.color = 0xFFEA4335.toInt()
-                val x = Path().apply {
-                    moveTo(cx - 5f, cy - 5f)
-                    lineTo(cx + 5f, cy + 5f)
-                    moveTo(cx + 5f, cy - 5f)
-                    lineTo(cx - 5f, cy + 5f)
-                }
-                canvas.drawPath(x, stroke)
-            }
-        }
-    }
-
     /** One warning ribbon pill in the band below the maneuver
      *  card + transient pills, right of the control rail
      *  ([StatusPillPlacement.ribbonTop]); width capped clear of
@@ -2228,7 +2049,8 @@ class CarMapRenderer {
         area: CarVisibleArea,
         source: BitmapSource,
         hasBitmap: Boolean,
-        compact: Boolean = false
+        compact: Boolean = false,
+        etaCardDrawn: Boolean = false
     ) {
         // Attribution follows the tile source actually on screen (review B4);
         // the no-bitmap grid fallback shows none. Compact mode keeps a
@@ -2251,7 +2073,10 @@ class CarMapRenderer {
             // (bottom-16, 30 tall) so the two never clash.
             val maxW = (clusterLeft - 10f - (area.left + 10f)).coerceAtLeast(0f)
             val fitted = ellipsizeTo(text, paintWatermarkCompact, maxW)
-            canvas.drawText(fitted, area.left + 10f, area.bottom - 54f, paintWatermarkCompact)
+            val y = if (etaCardDrawn) {
+                area.bottom - CarEtaPill.BOTTOM_MARGIN - CarEtaPill.COMPACT_H - 8f
+            } else area.bottom - 20f
+            canvas.drawText(fitted, area.left + 10f, y, paintWatermarkCompact)
             return
         }
         // 20c: attribution on the left too — only speed limit +
@@ -2261,17 +2086,18 @@ class CarMapRenderer {
         val fitted = ellipsizeTo(
             text, paintWatermark, (clusterLeft - 10f - left).coerceAtLeast(0f)
         )
-        canvas.drawText(fitted, left, area.bottom - 64f, paintWatermark)
+        val y = if (etaCardDrawn) {
+            area.bottom - CarEtaPill.BOTTOM_MARGIN - CarEtaPill.FULL_H - 8f
+        } else area.bottom - 20f
+        canvas.drawText(fitted, left, y, paintWatermark)
     }
 
     /**
-     * I-50/20c: the fixed left control rail — status/GPS pills
-     * (drawn by drawStatusPills/drawGpsFeedPill in the slots above
-     * these buttons), zoom in/out, re-centre, compass — always
-     * visible at the left edge of the visible
-     * area like Google Maps. Surface-drawn because the host's map
-     * action strip fades when the template is not refreshed and
-     * sits on the right; NavScreen hit-tests the same rects.
+     * Locked layout rail (Param, 2026-12-13): circular icons down
+     * the extreme left — Home, Globe (comma internet), Satellite
+     * (phone-to-comma GPS), Mute, North/compass — then the Zoom
+     * +/- pill. No Settings. Surface-drawn; NavScreen hit-tests
+     * the same [CarControlRail.rects].
      */
     private fun drawControlRail(
         canvas: Canvas,
@@ -2280,47 +2106,164 @@ class CarMapRenderer {
         recenterActive: Boolean = false
     ) {
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xE61E1F20.toInt()
-            style = Paint.Style.FILL
+            color = 0xE637414B.toInt(); style = Paint.Style.FILL
         }
         val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFF3C4043.toInt()
-            strokeWidth = 1f
-            style = Paint.Style.STROKE
+            color = 0xFF3C4043.toInt(); strokeWidth = 1f; style = Paint.Style.STROKE
         }
         val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = 22f // scaled per-rect below
-            typeface = Typeface.DEFAULT_BOLD
+            color = Color.WHITE; typeface = Typeface.DEFAULT_BOLD
             textAlign = Paint.Align.CENTER
         }
-        for (rect in CarControlRail.rects(area)) {
-            glyphPaint.textSize = (rect.bottom - rect.top) * 0.46f
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE; style = Paint.Style.STROKE
+            strokeWidth = 3f; strokeCap = Paint.Cap.ROUND
+        }
+        val rects = CarControlRail.rects(area)
+        // Zoom +/- as one pill behind both halves.
+        val zoomIn = rects.first { it.button == CarRailButton.ZOOM_IN }
+        val zoomOut = rects.first { it.button == CarRailButton.ZOOM_OUT }
+        val pill = RectF(zoomIn.left, zoomIn.top, zoomOut.right, zoomOut.bottom)
+        canvas.drawRoundRect(
+            RectF(pill.left, pill.top + 2f, pill.right, pill.bottom + 2f),
+            pill.width() / 2f, pill.width() / 2f, paintDropShadowSoft
+        )
+        canvas.drawRoundRect(pill, pill.width() / 2f, pill.width() / 2f, bgPaint)
+        canvas.drawRoundRect(pill, pill.width() / 2f, pill.width() / 2f, borderPaint)
+        canvas.drawLine(
+            pill.left + 10f, zoomIn.bottom, pill.right - 10f, zoomIn.bottom,
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0x66FFFFFF; strokeWidth = 1.5f
+            }
+        )
+        val voiceOn = NavStateManager.appContext?.let {
+            VoiceGuidancePrefs.isEnabled(it)
+        } ?: true
+        val internet = CommaInternetState.resolve(
+            NavStateManager.isConnected, NavStateManager.commaNetwork
+        )
+        for (rect in rects) {
             val box = RectF(rect.left, rect.top, rect.right, rect.bottom)
-            canvas.drawRoundRect(
-                RectF(box.left, box.top + 2f, box.right, box.bottom + 2f),
-                14f, 14f, paintDropShadowSoft
-            )
-            canvas.drawRoundRect(box, 14f, 14f, bgPaint)
-            canvas.drawRoundRect(box, 14f, 14f, borderPaint)
-            val glyph = when (rect.button) {
-                CarRailButton.ZOOM_IN -> "+"
-                CarRailButton.ZOOM_OUT -> "−"
-                CarRailButton.RECENTER -> "◎"
-                CarRailButton.COMPASS -> if (isNorthUp) "N" else "↑"
-            }
-            // Latched-state tint: north-up compass, and re-centre
-            // while the view is off the default zoom/orientation
-            // (the affordance the old bottom-centre pill carried).
-            glyphPaint.color = if (
-                (rect.button == CarRailButton.COMPASS && isNorthUp) ||
-                (rect.button == CarRailButton.RECENTER && recenterActive)
+            val cx = box.centerX(); val cy = box.centerY()
+            val r = box.width() / 2f
+            if (rect.button != CarRailButton.ZOOM_IN &&
+                rect.button != CarRailButton.ZOOM_OUT
             ) {
-                0xFF8AB4F8.toInt()
-            } else {
-                Color.WHITE
+                canvas.drawCircle(cx, cy + 2f, r, paintDropShadowSoft)
+                canvas.drawCircle(cx, cy, r, bgPaint)
+                canvas.drawCircle(cx, cy, r, borderPaint)
             }
-            canvas.drawText(glyph, box.centerX(), box.centerY() + 8f, glyphPaint)
+            glyphPaint.textSize = box.width() * 0.46f
+            glyphPaint.color = Color.WHITE
+            strokePaint.color = Color.WHITE
+            when (rect.button) {
+                CarRailButton.HOME -> {
+                    val home = Path().apply {
+                        moveTo(cx - r * 0.45f, cy + r * 0.05f)
+                        lineTo(cx, cy - r * 0.45f)
+                        lineTo(cx + r * 0.45f, cy + r * 0.05f)
+                        moveTo(cx - r * 0.32f, cy - r * 0.08f)
+                        lineTo(cx - r * 0.32f, cy + r * 0.42f)
+                        lineTo(cx + r * 0.32f, cy + r * 0.42f)
+                        lineTo(cx + r * 0.32f, cy - r * 0.08f)
+                    }
+                    canvas.drawPath(home, strokePaint)
+                }
+                CarRailButton.GLOBE -> {
+                    // Green globe = comma internet; gray + red
+                    // slash = no internet; gray = unknown.
+                    strokePaint.color = when (internet) {
+                        CommaInternetState.State.ONLINE -> 0xFF34A853.toInt()
+                        else -> 0xFF9AA0A6.toInt()
+                    }
+                    val gr = r * 0.48f
+                    canvas.drawCircle(cx, cy, gr, strokePaint)
+                    canvas.drawLine(cx - gr, cy, cx + gr, cy, strokePaint)
+                    canvas.drawOval(
+                        RectF(cx - gr * 0.45f, cy - gr, cx + gr * 0.45f, cy + gr),
+                        strokePaint
+                    )
+                    if (internet == CommaInternetState.State.OFFLINE) {
+                        strokePaint.color = 0xFFEA4335.toInt()
+                        canvas.drawLine(
+                            cx - gr * 0.85f, cy + gr * 0.85f,
+                            cx + gr * 0.85f, cy - gr * 0.85f, strokePaint
+                        )
+                    }
+                    if (NavStateManager.softwareUpdateReady) {
+                        canvas.drawCircle(
+                            cx + r * 0.55f, cy - r * 0.55f, r * 0.16f,
+                            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                color = 0xFFFBBC04.toInt(); style = Paint.Style.FILL
+                            }
+                        )
+                    }
+                }
+                CarRailButton.SATELLITE -> {
+                    // Phone-to-comma GPS: blue while feeding.
+                    val feeding = PhoneGpsFeeder.isFeeding
+                    strokePaint.color = if (feeding) 0xFF8AB4F8.toInt()
+                        else 0xFF9AA0A6.toInt()
+                    canvas.drawCircle(
+                        cx - r * 0.25f, cy + r * 0.3f, r * 0.14f,
+                        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                            color = strokePaint.color; style = Paint.Style.FILL
+                        }
+                    )
+                    for (arcR in listOf(0.38f, 0.62f)) {
+                        canvas.drawArc(
+                            RectF(
+                                cx - r * 0.25f - r * arcR, cy + r * 0.3f - r * arcR,
+                                cx - r * 0.25f + r * arcR, cy + r * 0.3f + r * arcR
+                            ),
+                            -80f, 70f, false, strokePaint
+                        )
+                    }
+                }
+                CarRailButton.MUTE -> {
+                    val speaker = Path().apply {
+                        moveTo(cx - r * 0.45f, cy - r * 0.18f)
+                        lineTo(cx - r * 0.15f, cy - r * 0.18f)
+                        lineTo(cx + r * 0.15f, cy - r * 0.42f)
+                        lineTo(cx + r * 0.15f, cy + r * 0.42f)
+                        lineTo(cx - r * 0.15f, cy + r * 0.18f)
+                        lineTo(cx - r * 0.45f, cy + r * 0.18f)
+                        close()
+                    }
+                    canvas.drawPath(speaker, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = if (voiceOn) Color.WHITE else 0xFF9AA0A6.toInt()
+                        style = Paint.Style.FILL
+                    })
+                    if (voiceOn) {
+                        canvas.drawArc(
+                            RectF(cx, cy - r * 0.35f, cx + r * 0.7f, cy + r * 0.35f),
+                            -50f, 100f, false, strokePaint
+                        )
+                    } else {
+                        strokePaint.color = 0xFFEA4335.toInt()
+                        canvas.drawLine(
+                            cx + r * 0.25f, cy - r * 0.3f,
+                            cx + r * 0.55f, cy + r * 0.3f, strokePaint
+                        )
+                        canvas.drawLine(
+                            cx + r * 0.55f, cy - r * 0.3f,
+                            cx + r * 0.25f, cy + r * 0.3f, strokePaint
+                        )
+                    }
+                }
+                CarRailButton.COMPASS -> {
+                    glyphPaint.color = if (isNorthUp || recenterActive) {
+                        0xFF8AB4F8.toInt()
+                    } else Color.WHITE
+                    canvas.drawText(
+                        if (isNorthUp) "N" else "↑", cx, cy + r * 0.34f, glyphPaint
+                    )
+                }
+                CarRailButton.ZOOM_IN ->
+                    canvas.drawText("+", cx, cy + r * 0.34f, glyphPaint)
+                CarRailButton.ZOOM_OUT ->
+                    canvas.drawText("−", cx, cy + r * 0.34f, glyphPaint)
+            }
         }
     }
 
@@ -2374,43 +2317,42 @@ class CarMapRenderer {
             totalMiles != null && etaSeconds != null) return
 
         val nowMs = System.currentTimeMillis()
-        val parts = mutableListOf<String>()
+        // Locked ETA card rows (2026-12-13): row1 time remaining
+        // (green), row2 distance remaining + arrival time.
+        var timeText = "ETA —"
+        var row2Text = dest.name
         if (etaSeconds != null) {
             val arrivalMs = nowMs + etaSeconds * 1000L
             // I-43: minutes are arrival minus now, by construction.
             val minutes = maxOf(1L, GuidanceMath.remainingMinutes(arrivalMs, nowMs))
             val arrival = java.text.SimpleDateFormat("h:mm a", java.util.Locale.US)
                 .format(java.util.Date(arrivalMs))
-            parts += "$minutes min · $arrival"
-        } else {
-            parts += "ETA —"
+            timeText = when {
+                minutes >= 60 && minutes % 60 == 0L -> "${minutes / 60} hr"
+                minutes >= 60 -> "${minutes / 60} hr ${minutes % 60} min"
+                else -> "$minutes min"
+            }
+            row2Text = listOfNotNull(
+                totalMiles?.let { RouteChoice.formatMiles(it) }, arrival
+            ).joinToString(" · ")
+        } else if (totalMiles != null) {
+            row2Text = "${RouteChoice.formatMiles(totalMiles)} · ${dest.name}"
         }
-        if (totalMiles != null) parts += RouteChoice.formatMiles(totalMiles)
-        parts += dest.name.take(24)
-        val text = parts.joinToString(" · ")
-
-        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = if (compact) 13f else 16f
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        // Shared geometry (CarEtaPill): full mode reserves the X
-        // segment at the pill's right end; NavScreen hit-tests
-        // etaCloseRect, the exact rect drawn here.
         val layout = CarEtaPill.layout(
-            area, compact, textPaint.measureText(text),
+            area, compact,
             SpeedHudPlacement.CLUSTER_W, SpeedHudPlacement.EDGE
         )
         if (layout == null) {
             etaCloseRect = null
+            etaActionRects = emptyMap()
             return
         }
         etaCloseRect = layout.close
+        etaActionRects = layout.actions
         val pill = layout.pill
         val rect = RectF(pill.left, pill.top, pill.right, pill.bottom)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xE61E1F20.toInt()
-            style = Paint.Style.FILL
+            color = 0xE637414B.toInt(); style = Paint.Style.FILL
         }
         canvas.drawRoundRect(
             RectF(rect.left, rect.top + 2f, rect.right, rect.bottom + 2f),
@@ -2419,31 +2361,88 @@ class CarMapRenderer {
         canvas.drawRoundRect(rect, 20f, 20f, bgPaint)
         canvas.save()
         canvas.clipRect(rect)
-        val fitted = ellipsizeTo(text, textPaint, CarEtaPill.textMaxWidth(layout))
-        val fm = textPaint.fontMetrics
+        val textX = rect.left + CarEtaPill.CLOSE_W + 8f
+        val textW = (rect.right - textX - 14f).coerceAtLeast(0f)
+        val timePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF7EE2A0.toInt()
+            textSize = if (compact) 24f else 30f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val row2Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = if (compact) 19f else 23f
+            typeface = Typeface.DEFAULT_BOLD
+        }
         canvas.drawText(
-            fitted, rect.left + 16f,
-            rect.centerY() - (fm.ascent + fm.descent) / 2f, textPaint
+            ellipsizeTo(timeText, timePaint, textW), textX,
+            rect.top + if (compact) 36f else 42f, timePaint
         )
+        canvas.drawText(
+            ellipsizeTo(row2Text, row2Paint, textW), textX,
+            rect.top + if (compact) 68f else 78f, row2Paint
+        )
+        // Action row (full only): alternate routes, search, pin,
+        // more — glyphs drawn as strokes/text, hit rects shared.
+        if (layout.actions.isNotEmpty()) {
+            val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0x66FFFFFF; strokeWidth = 1.5f
+            }
+            val rowTop = rect.bottom - CarEtaPill.ACTION_H
+            canvas.drawLine(rect.left + 12f, rowTop, rect.right - 12f, rowTop, dividerPaint)
+            val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE; textSize = 24f
+                typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER
+            }
+            val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE; style = Paint.Style.STROKE
+                strokeWidth = 3f; strokeCap = Paint.Cap.ROUND
+            }
+            for ((action, cell) in layout.actions) {
+                val cx = (cell.left + cell.right) / 2f
+                val cy = (cell.top + cell.bottom) / 2f
+                when (action) {
+                    CarEtaAction.ALTERNATE_ROUTES -> {
+                        // Fork: one stem splitting to two heads.
+                        val fork = Path().apply {
+                            moveTo(cx, cy + 12f); lineTo(cx, cy - 2f)
+                            quadTo(cx, cy - 10f, cx - 10f, cy - 10f)
+                            moveTo(cx, cy - 2f)
+                            quadTo(cx, cy - 10f, cx + 10f, cy - 10f)
+                        }
+                        canvas.drawPath(fork, strokePaint)
+                        canvas.drawCircle(cx - 10f, cy - 12f, 3.5f, glyphPaint)
+                        canvas.drawCircle(cx + 10f, cy - 12f, 3.5f, glyphPaint)
+                    }
+                    CarEtaAction.SEARCH -> {
+                        canvas.drawCircle(cx - 3f, cy - 3f, 9f, strokePaint)
+                        canvas.drawLine(cx + 4f, cy + 4f, cx + 12f, cy + 12f, strokePaint)
+                    }
+                    CarEtaAction.PIN -> {
+                        canvas.drawCircle(cx, cy - 5f, 8f, strokePaint)
+                        val pin = Path().apply {
+                            moveTo(cx - 7f, cy + 1f); lineTo(cx + 7f, cy + 1f)
+                            lineTo(cx, cy + 14f); close()
+                        }
+                        canvas.drawPath(pin, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                            color = Color.WHITE; style = Paint.Style.FILL
+                        })
+                    }
+                    CarEtaAction.MORE ->
+                        canvas.drawText("···", cx, cy + 8f, glyphPaint)
+                }
+            }
+        }
         canvas.restore()
-        // X close/end-route on the ETA pill (full mode only;
-        // compact hides all controls). Drawn as strokes so no
-        // glyph/font dependency, with a divider from the text.
+        // X at the card's left (both modes, locked diagram):
+        // cancels only the next destination in multi-destination.
         layout.close?.let { close ->
             val xPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.WHITE
-                style = Paint.Style.STROKE
-                strokeWidth = 3f
-                strokeCap = Paint.Cap.ROUND
+                color = Color.WHITE; style = Paint.Style.STROKE
+                strokeWidth = 3.5f; strokeCap = Paint.Cap.ROUND
             }
-            canvas.drawLine(close.left, rect.top + 8f, close.left, rect.bottom - 8f,
-                Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = 0x66FFFFFF
-                    strokeWidth = 1.5f
-                })
             val cx = (close.left + close.right) / 2f
             val cy = (close.top + close.bottom) / 2f
-            val r = 7f
+            val r = 8f
             canvas.drawLine(cx - r, cy - r, cx + r, cy + r, xPaint)
             canvas.drawLine(cx - r, cy + r, cx + r, cy - r, xPaint)
         }

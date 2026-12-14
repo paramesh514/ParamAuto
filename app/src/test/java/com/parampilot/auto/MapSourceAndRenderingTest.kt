@@ -297,7 +297,7 @@ class MapSourceAndRenderingTest {
 
     @Test
     fun testGoogleMapsLookStaticStyles() {
-        assertEquals("light-v11", GoogleMapsLook.staticStyleId(isNight = false, traffic = false))
+        assertEquals("streets-v12", GoogleMapsLook.staticStyleId(isNight = false, traffic = false))
         assertEquals("dark-v11", GoogleMapsLook.staticStyleId(isNight = true, traffic = false))
         assertEquals("navigation-day-v1", GoogleMapsLook.staticStyleId(isNight = false, traffic = true))
         assertEquals("navigation-night-v1", GoogleMapsLook.staticStyleId(isNight = true, traffic = true))

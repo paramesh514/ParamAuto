@@ -878,25 +878,116 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // hit-test the exact rect CarMapRenderer drew; tap ends
         // the route through the same stopNavigation flow as the
         // host strip's End action.
-        if (!compact && NavStateManager.activeDestination != null &&
+        if (NavStateManager.activeDestination != null &&
             mapRenderer.etaCloseRect()?.contains(x, y) == true
         ) {
-            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-                "ETA X tapped (car full): end route")
-            stopNavigation()
+            etaCloseTapped()
             return
         }
-        if (!compact && CarControlRail.pillRects(railArea).any {
-                val visible = when (it.pill) {
-                    CarRailPill.STATUS -> NavStateManager.isConnected
-                    CarRailPill.GPS -> PhoneGpsFeeder.isFeeding
-                }
-                visible && it.contains(x, y)
-            }) return
+        if (!compact && NavStateManager.activeDestination != null) {
+            val actionHit = mapRenderer.etaActionRects().entries
+                .firstOrNull { it.value.contains(x, y) }?.key
+            if (actionHit != null) {
+                etaActionTapped(actionHit)
+                return
+            }
+        }
         val railHit = if (compact) null else CarControlRail.rects(railArea)
             .firstOrNull { it.contains(x, y) }
         if (railHit != null) {
             when (railHit.button) {
+                CarRailButton.HOME -> {
+                    val home = NavStateManager.commaHome
+                    ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                        "rail Home tapped (car): ${home?.name ?: "no home set, pick"}")
+                    if (home != null) startRoute(home)
+                    else if (screenManager.top === this) screenManager.push(
+                        SearchScreen(carContext, client).apply { pickLabel = "home" }
+                    )
+                }
+                CarRailButton.GLOBE -> {
+                    val state = CommaInternetState.resolve(
+                        NavStateManager.isConnected, NavStateManager.commaNetwork
+                    )
+                    ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                        "rail Globe tapped (car): comma internet=${state.name.lowercase()}")
+                    CarToast.makeText(
+                        carContext,
+                        when (state) {
+                            CommaInternetState.State.ONLINE -> "Comma: internet connected"
+                            CommaInternetState.State.OFFLINE -> "Comma: no internet"
+                            CommaInternetState.State.UNKNOWN -> "Comma internet: unknown"
+                        },
+                        CarToast.LENGTH_SHORT
+                    ).show()
+                }
+                CarRailButton.SATELLITE -> {
+                    // Phone-to-comma GPS toggle, based on actual
+                    // feeding state (icon colour source), persisted
+                    // via client, validated before toasting "on"
+                    // (review r1 high).
+                    val enable = !PhoneGpsFeeder.isFeeding
+                    val target = client.getEffectiveNavigationEndpoint()
+                    if (enable && androidx.core.content.ContextCompat
+                            .checkSelfPermission(
+                                carContext,
+                                android.Manifest.permission.ACCESS_FINE_LOCATION
+                            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                    ) {
+                        CarToast.makeText(
+                            carContext,
+                            "Grant Location permission on phone first",
+                            CarToast.LENGTH_LONG
+                        ).show()
+                        return
+                    }
+                    if (enable && (target.isNullOrBlank() ||
+                            !HeartbeatTransport.phoneDataAllowed(
+                                NavStateManager.activeTransport
+                            ))
+                    ) {
+                        CarToast.makeText(
+                            carContext,
+                            "Phone GPS to comma unavailable (no comma link)",
+                            CarToast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        client.setUsePhoneLocationToComma(enable)
+                        if (enable && !target.isNullOrBlank()) {
+                            if (NavStateManager.activeDestination != null) {
+                                PhoneGpsFeeder.startNavigationSession(target)
+                            } else {
+                                PhoneGpsFeeder.start(target)
+                            }
+                        } else if (!enable) {
+                            PhoneGpsFeeder.stop()
+                        }
+                        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                            "rail Satellite tapped (car): phone-to-comma GPS " +
+                            if (enable) "on" else "off")
+                        CarToast.makeText(
+                            carContext,
+                            if (enable) "Phone GPS to comma: on"
+                            else "Phone GPS to comma: off",
+                            CarToast.LENGTH_SHORT
+                        ).show()
+                    }
+                    drawMapOnSurface()
+                }
+                CarRailButton.MUTE -> {
+                    val ctx = carContext.applicationContext
+                    val enable = !VoiceGuidancePrefs.isEnabled(ctx)
+                    VoiceGuidancePrefs.setEnabled(ctx, enable)
+                    ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                        "rail Mute tapped (car): voice guidance " +
+                        if (enable) "on" else "muted")
+                    CarToast.makeText(
+                        carContext,
+                        if (enable) "Voice guidance on" else "Voice guidance muted",
+                        CarToast.LENGTH_SHORT
+                    ).show()
+                    drawMapOnSurface()
+                }
                 CarRailButton.ZOOM_IN -> {
                     currentZoom = (currentZoom + 1.0).coerceAtMost(18.0)
                     drawMapOnSurface()
@@ -905,7 +996,6 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     currentZoom = (currentZoom - 1.0).coerceAtLeast(10.0)
                     drawMapOnSurface()
                 }
-                CarRailButton.RECENTER -> recenter()
                 CarRailButton.COMPASS -> {
                     isNorthUp = !isNorthUp
                     drawMapOnSurface()
@@ -1388,8 +1478,68 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         }.start()
     }
 
-    private fun stopNavigation() {
-        WaypointQueue.clear(carContext.applicationContext)
+    /** ETA X (locked layout): cancel only the next destination
+     *  in multi-destination and continue to the following stop;
+     *  single destination ends the route. */
+    private fun etaCloseTapped() {
+        if (NavStateManager.endRouteState ==
+            EndRouteConfidence.State.ENDING) return
+        val stops = WaypointQueue.peek(carContext.applicationContext)
+        when (EtaClosePolicy.decide(stops.size)) {
+            EtaClosePolicy.Action.ADVANCE_TO_NEXT_STOP -> {
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "ETA X tapped (car): cancel next destination " +
+                    "'${NavStateManager.activeDestination?.name}', " +
+                    "continue to '${stops.first().name}' " +
+                    "(${stops.size} stop(s) remain)")
+                pendingAdvanceStops = stops
+                stopNavigation(advanceToNextStop = true)
+            }
+            EtaClosePolicy.Action.END_ROUTE -> {
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "ETA X tapped (car): end route (no stops remain)")
+                stopNavigation()
+            }
+        }
+    }
+
+    private fun etaActionTapped(action: CarEtaAction) {
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "ETA action tapped (car): ${action.name.lowercase()}")
+        when (action) {
+            CarEtaAction.ALTERNATE_ROUTES ->
+                if (screenManager.top === this) {
+                    screenManager.push(RoutesScreen(carContext, client))
+                }
+            CarEtaAction.SEARCH ->
+                if (screenManager.top === this) {
+                    screenManager.push(SearchScreen(carContext, client))
+                }
+            CarEtaAction.PIN -> bookmarkHere()
+            CarEtaAction.MORE -> {
+                val stops = WaypointQueue.peek(carContext.applicationContext)
+                CarToast.makeText(
+                    carContext,
+                    "To ${NavStateManager.activeDestination?.name ?: "destination"}" +
+                    if (stops.isEmpty()) "" else
+                        " · then ${stops.joinToString(" → ") { it.name }}",
+                    CarToast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    /** Stops to start after an ETA-X cancel teardown completes;
+     *  cleared if the comma refuses the clear (route stays). */
+    @Volatile private var pendingAdvanceStops: List<WaypointQueue.Stop>? = null
+
+    private fun stopNavigation(advanceToNextStop: Boolean = false) {
+        if (NavStateManager.endRouteState ==
+            EndRouteConfidence.State.ENDING) return
+        if (!advanceToNextStop) {
+            pendingAdvanceStops = null
+            WaypointQueue.clear(carContext.applicationContext)
+        }
         // Simulated trips have no comma-side navigation to confirm against:
         // keep the immediate local teardown for them.
         if (SimulationEngine.isSimulating) {
@@ -1449,6 +1599,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 } else {
                     // The clear failed: the route is still live, so the
                     // surface goes back to normal navigation.
+                    pendingAdvanceStops = null
                     NavStateManager.noteEndRouteFailed()
                     CarToast.makeText(
                         carContext,
@@ -1488,11 +1639,81 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         } catch (e: Exception) {
             Log.w("NavScreen", "Failed to end car navigation: ${e.message}")
         }
-        CarToast.makeText(carContext, "Navigation ended", CarToast.LENGTH_SHORT).show()
+        val advanceStops = pendingAdvanceStops
+        pendingAdvanceStops = null
+        if (advanceStops.isNullOrEmpty()) {
+            CarToast.makeText(carContext, "Navigation ended", CarToast.LENGTH_SHORT).show()
+        }
         mainHandler.post {
             drawMapOnSurface()
             try { invalidate() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
+            if (!advanceStops.isNullOrEmpty()) startWaypointStop(advanceStops)
         }
+    }
+
+    /** Start the first of [stops] (ETA-X cancel advance): arm the
+     *  remainder, resolve a coordinate-less stop through car
+     *  search providers, leave it queued if unresolvable. */
+    private fun startWaypointStop(stops: List<WaypointQueue.Stop>) {
+        val next = stops.firstOrNull() ?: return
+        val queuedNow = NavStateManager.queuedDestination
+            ?: DestinationQueue.loadEntry(carContext)?.displayDestination()
+        if (queuedNow != null &&
+            !queuedNow.name.equals(next.name, ignoreCase = true)
+        ) {
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "ETA X advance (car): queued destination blocks " +
+                "'${next.name}', left queued")
+            CarToast.makeText(
+                carContext,
+                "Next stop ${next.name} queued behind ${queuedNow.name}",
+                CarToast.LENGTH_LONG
+            ).show()
+            return
+        }
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "ETA X advance (car): next stop ${next.name}")
+        if (next.hasCoords) {
+            WaypointQueue.armRemainder(stops.drop(1), next.name)
+            CarToast.makeText(carContext, "Next stop: ${next.name}", CarToast.LENGTH_LONG).show()
+            startRoute(
+                NavDestination(
+                    name = next.name, placeName = next.name,
+                    latitude = next.latitude!!, longitude = next.longitude!!,
+                    source = "shared"
+                )
+            )
+            return
+        }
+        if (waypointResolveInFlight) return
+        waypointResolveInFlight = true
+        Thread {
+            val resolved = try {
+                resolveStopForCar(next.name)
+            } catch (e: Exception) {
+                Log.w("NavScreen", "Waypoint resolve failed: ${e.message}")
+                null
+            }
+            mainHandler.post {
+                waypointResolveInFlight = false
+                if (resolved != null && resolved.hasCoordinates) {
+                    WaypointQueue.armRemainder(stops.drop(1), next.name)
+                    CarToast.makeText(
+                        carContext, "Next stop: ${next.name}", CarToast.LENGTH_LONG
+                    ).show()
+                    startRoute(resolved)
+                } else {
+                    ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                        "ETA X advance (car): could not resolve " +
+                        "'${next.name}', left queued for phone/retry")
+                    CarToast.makeText(
+                        carContext,
+                        "Next stop: ${next.name} — open ParamAuto on phone to pick it",
+                        CarToast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }.start()
     }
 
     private fun bookmarkHere() {
@@ -1830,7 +2051,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
         val endAction = Action.Builder()
             .setIcon(endIcon)
-            .setOnClickListener { stopNavigation() }
+            .setOnClickListener { etaCloseTapped() }
             .build()
 
         // I-50: no Search while navigation is running — it returns

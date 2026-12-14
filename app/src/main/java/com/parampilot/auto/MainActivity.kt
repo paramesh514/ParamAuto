@@ -2967,8 +2967,28 @@ class MainActivity : Activity() {
      * Internal clears (rollback, nav-ended mirroring, simulation) keep using
      * [clearNavigation] directly and are unchanged.
      */
-    private fun endRouteByUser(onEnded: (() -> Unit)? = null) {
-        WaypointQueue.clear(this)
+    private fun endRouteByUser(onEndedIn: (() -> Unit)? = null) {
+        if (NavStateManager.endRouteState ==
+            EndRouteConfidence.State.ENDING) return
+        // ETA X (locked layout 2026-12-13): with stops remaining,
+        // cancel only the next destination and continue to the
+        // following stop instead of ending the whole trip.
+        val remainingStops = WaypointQueue.peek(this)
+        val advance = EtaClosePolicy.decide(remainingStops.size) ==
+            EtaClosePolicy.Action.ADVANCE_TO_NEXT_STOP
+        if (advance) {
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "ETA X tapped (phone): cancel next destination, " +
+                "continue to '${remainingStops.first().name}' " +
+                "(${remainingStops.size} stop(s) remain)")
+        } else {
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "ETA X tapped (phone): end route (no stops remain)")
+            WaypointQueue.clear(this)
+        }
+        val onEnded: (() -> Unit)? = if (advance) {
+            { onEndedIn?.invoke(); advanceWaypointQueue() }
+        } else onEndedIn
         // A stuck route has no local destination left to check: the retry
         // still has to reach the comma, so it bypasses the nothing-to-end
         // shortcut below.
