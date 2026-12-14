@@ -1690,13 +1690,21 @@ class CarMapRenderer {
      * rule: real lane data when present, otherwise straight lanes
      * synthesized from the lane count with the active index lit.
      */
+    private var lastLaneJournalKey: Long = Long.MIN_VALUE
     private fun laneItemsFor(nav: NavManeuver): List<LaneInfo> {
         if (!ManeuverLogic.shouldShowLaneGuidance(nav.distanceM, NavStateManager.speedMs)) return emptyList()
-        if (nav.lanes.isNotEmpty()) return nav.lanes
-        // I-57: no lane data from comma/Google — synthesize from
-        // the maneuver modifier so the turn card shows lanes.
-        if (nav.laneCount <= 0) return LaneSynthesis.synthesize(nav.modifier)
-        return (0 until nav.laneCount).map { LaneInfo(listOf("straight"), it == nav.activeLaneIndex) }
+        val lanes = LaneGuidance.lanesToShow(nav)
+        // Cheap key (count+active bitmask+source hash): journal
+        // string built only on change, not per frame.
+        var mask = 0L
+        lanes.forEachIndexed { i, l -> if (l.active && i < 40) mask = mask or (1L shl i) }
+        val key = (lanes.size.toLong() shl 48) or (mask shl 8) or
+            (nav.laneSource.hashCode().toLong() and 0xFF)
+        if (key != lastLaneJournalKey) {
+            lastLaneJournalKey = key
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV, LaneGuidance.journalLine(nav))
+        }
+        return lanes
     }
 
     /**

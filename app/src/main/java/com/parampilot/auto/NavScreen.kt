@@ -2147,14 +2147,14 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             .apply {
                 if (stepRoad.isNotEmpty()) setRoad(stepRoad)
                 val lanesToDraw = if (!CarCompactMode.laneStripVisible(mapRenderer.isCompactLast(), effectiveNav.distanceM, NavStateManager.speedMs)) emptyList()
-                    else if (nav.valid && nav.lanes.isNotEmpty()) nav.lanes else effectiveNav.lanes
+                    else LaneGuidance.lanesToShow(effectiveNav)
                 for (lane in lanesToDraw) {
                     val builder = Lane.Builder()
                     for (dir in lane.directions) {
                         builder.addDirection(
                             LaneDirection.create(
                                 laneShapeFor(dir),
-                                isRecommended(lane.directions, effectiveNav.modifier)
+                                lane.active
                             )
                         )
                     }
@@ -2211,15 +2211,13 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     }
 
     private fun laneCue(nav: NavManeuver): String {
-        if (nav.laneCount <= 0) return ""
-        val mine = if (nav.activeLaneIndex in 0 until nav.laneCount) {
-            "Lane ${nav.activeLaneIndex + 1} of ${nav.laneCount}"
-        } else {
-            "${nav.laneCount} lanes"
-        }
-        val need = when (nav.modifier) {
-            "left", "slightLeft", "sharpLeft" -> " · keep left"
-            "right", "slightRight", "sharpRight" -> " · keep right"
+        val real = LaneGuidance.lanesToShow(nav)
+        if (real.isEmpty()) return ""
+        val active = real.indexOfFirst { it.active }
+        val mine = if (active >= 0) "Lane ${active + 1} of ${real.size}" else "${real.size} lanes"
+        val need = when (nav.modifier.lowercase().replace(" ","").replace("-","").replace("_","")) {
+            "left", "slightleft", "sharpleft" -> " · keep left"
+            "right", "slightright", "sharpright" -> " · keep right"
             else -> ""
         }
         return mine + need
@@ -2228,8 +2226,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     private fun isRecommended(directions: List<String>, modifier: String): Boolean {
         if (modifier.isEmpty()) return false
         val family = when (modifier) {
-            "left", "slightLeft", "sharpLeft" -> setOf("slightLeft", "left", "sharpLeft")
-            "right", "slightRight", "sharpRight" -> setOf("slightRight", "right", "sharpRight")
+            "left", "slightLeft", "sharpleft" -> setOf("slightLeft", "left", "sharpLeft")
+            "right", "slightRight", "sharpright" -> setOf("slightRight", "right", "sharpRight")
             "straight" -> setOf("straight")
             else -> return false
         }
@@ -2272,15 +2270,15 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         }
     }
 
-    private fun laneShapeFor(direction: String): Int = when (direction) {
+    private fun laneShapeFor(direction: String): Int = when (direction.lowercase().replace(" ","").replace("-","").replace("_","")) {
         "straight" -> LaneDirection.SHAPE_STRAIGHT
-        "slightLeft" -> LaneDirection.SHAPE_SLIGHT_LEFT
+        "slightleft" -> LaneDirection.SHAPE_SLIGHT_LEFT
         "left" -> LaneDirection.SHAPE_NORMAL_LEFT
-        "sharpLeft" -> LaneDirection.SHAPE_SHARP_LEFT
-        "slightRight" -> LaneDirection.SHAPE_SLIGHT_RIGHT
+        "sharpleft" -> LaneDirection.SHAPE_SHARP_LEFT
+        "slightright" -> LaneDirection.SHAPE_SLIGHT_RIGHT
         "right" -> LaneDirection.SHAPE_NORMAL_RIGHT
-        "sharpRight" -> LaneDirection.SHAPE_SHARP_RIGHT
-        "uturn", "uTurn" -> LaneDirection.SHAPE_U_TURN_LEFT
+        "sharpright" -> LaneDirection.SHAPE_SHARP_RIGHT
+        "uturn" -> LaneDirection.SHAPE_U_TURN_LEFT
         else -> LaneDirection.SHAPE_UNKNOWN
     }
 

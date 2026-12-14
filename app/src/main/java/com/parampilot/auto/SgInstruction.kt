@@ -52,7 +52,8 @@ object SgInstruction {
             activeLaneDirection = instr.optString(
                 "activeLaneDirection", instr.optString("active_lane_direction", "")
             ),
-            lanes = lanes
+            lanes = lanes,
+            laneSource = if (lanes.isNotEmpty()) "comma" else "none"
         )
     }
 
@@ -67,7 +68,7 @@ object SgInstruction {
             if (dirsJson != null) {
                 for (j in 0 until dirsJson.length()) {
                     val d = dirsJson.optString(j, "")
-                    if (d.isNotEmpty()) dirs.add(d)
+                    val nd = d.trim().lowercase().replace(" ","").replace("-","").replace("_",""); if (nd.isNotEmpty() && nd != "null" && nd != "none") dirs.add(nd)
                 }
             }
             lanes.add(LaneInfo(dirs, l.optBoolean("active", false)))
