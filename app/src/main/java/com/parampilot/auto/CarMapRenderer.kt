@@ -1267,11 +1267,14 @@ class CarMapRenderer {
             null
         }
 
-        if (mapRotated) {
+        val mapCover = if (mapRotated) {
             val d = bmpDst ?: RectF(0f, 0f, w, h)
-            val cover = RotationCover.coverScale(
+            RotationCover.coverScale(
                 w, h, carX, carY, mapRotation, d.left, d.top, d.right, d.bottom
             )
+        } else 1f
+        if (mapRotated) {
+            val cover = mapCover
             canvas.save()
             canvas.translate(carX, carY)
             canvas.rotate(mapRotation)
@@ -1314,9 +1317,36 @@ class CarMapRenderer {
         // LAYER 4 (Z=4): Vehicle Position & Orientation Layer (Section 7.2)
         // LERP-interpolated 3D Car Chevron & Street Name Pill
         // ------------------------------------------------------------------------
-        val chevronRotation = labelRotation.chevronRotationDeg(
-            (gps?.bearing ?: 0.0).toFloat(), mapRotation)
-        drawGoogleVehicleChevron(canvas, carX, carY, chevronRotation)
+        // Heading-up Mapbox frames are fetched already oriented
+        // (mapRotation 0) and no-bitmap/no-fix frames have no map
+        // to rotate against: chevron stays up. Only north-up or
+        // stitch frames delegate (southbound labels upright).
+        val chevronRotation = if (!isNorthUp &&
+            (!hasBitmap || bmpSource == BitmapSource.MAPBOX || gps?.hasFix != true)) {
+            0f
+        } else {
+            labelRotation.chevronRotationDeg(
+                (gps?.bearing ?: 0.0).toFloat(), mapRotation)
+        }
+        // Apart/car-only with anchor on the comma: anchor chevron
+        // would duplicate under the car icon (review r2) — the
+        // marker pass draws phone chevron + car instead.
+        val markerMode = LocationMarkersPolicy.decide(
+            NavStateManager.lastPhoneLocation, CommaLocationStore.last,
+            System.currentTimeMillis()).mode
+        val anchorIsComma = gps != null && CommaLocationStore.last != null &&
+            LocationMarkersPolicy.distanceM(gps, CommaLocationStore.last!!.gps) <=
+                LocationMarkersPolicy.NEAR_M
+        val markerPassDraws = true
+        val suppressAnchorChevron = markerPassDraws &&
+            ((markerMode == LocationMarkersPolicy.Mode.CAR_ONLY &&
+              (anchorIsComma || gps == null)) ||
+             (anchorIsComma &&
+              markerMode == LocationMarkersPolicy.Mode.ARROW_PLUS_CAR))
+        if (!suppressAnchorChevron) {
+            drawGoogleVehicleChevron(canvas, carX, carY, chevronRotation)
+        }
+        drawCommaCarMarker(canvas, w, h, lat, lng, zoom, carX, carY, mapRotation, baseIsMapbox, isNorthUp, gps, mapCover, !suppressAnchorChevron)
 
         // Street pill below the chevron, idle only. I-51: while
         // navigating this blue pill duplicated the green turn card
@@ -1335,7 +1365,7 @@ class CarMapRenderer {
         // ------------------------------------------------------------------------
         val isNavRunning = dest != null
 
-        val slcOffset = NavStateManager.getSlcOffsetMph(speedLimitMph)
+        val slcOffset = NavStateManager.getSlcOffsetMph(if (speedLimitMph > 0) speedLimitMph else NavStateManager.lastKnownSpeedLimitMph)
         // Placement is a layer-2 decision (SpeedHudPlacement): the
         // speed-limit sign + current speed are the only elements on
         // the right (20c); every control/status pill is on the left rail.
@@ -1345,16 +1375,19 @@ class CarMapRenderer {
             startX = hudAnchor.startX,
             bottomY = hudAnchor.bottomY,
             speedMps = speedMs,
-            slcLimitMph = speedLimitMph,
+            slcLimitMph = if (speedLimitMph > 0) speedLimitMph else NavStateManager.lastKnownSpeedLimitMph,
             slcOffsetMph = slcOffset,
             controlsActive = NavStateManager.controlsActive,
             lateralActive = NavStateManager.lateralControlActive,
             longitudinalActive = NavStateManager.longitudinalControlActive,
             lateralPid = NavStateManager.lateralPid,
             isNight = isNight,
-            speedLimitSourceLabel = SpeedLimitSource.label(
+            speedLimitSourceLabel = if (speedLimitMph <= 0 && NavStateManager.lastKnownSpeedLimitMph > 0)
+                NavStateManager.lastKnownAgeLabel()
+            else SpeedLimitSource.label(
                 NavStateManager.latestPacket?.speedLimit?.source, speedLimitMph
-            )
+            ),
+            speedLimitStale = speedLimitMph <= 0 && NavStateManager.lastKnownSpeedLimitMph > 0
         )
 
         // I-50/20c: fixed left control rail, always visible (status
@@ -1738,13 +1771,21 @@ class CarMapRenderer {
      * rule: real lane data when present, otherwise straight lanes
      * synthesized from the lane count with the active index lit.
      */
+    private var lastLaneJournalKey: Long = Long.MIN_VALUE
     private fun laneItemsFor(nav: NavManeuver): List<LaneInfo> {
         if (!ManeuverLogic.shouldShowLaneGuidance(nav.distanceM, NavStateManager.speedMs)) return emptyList()
-        if (nav.lanes.isNotEmpty()) return nav.lanes
-        // I-57: no lane data from comma/Google — synthesize from
-        // the maneuver modifier so the turn card shows lanes.
-        if (nav.laneCount <= 0) return LaneSynthesis.synthesize(nav.modifier)
-        return (0 until nav.laneCount).map { LaneInfo(listOf("straight"), it == nav.activeLaneIndex) }
+        val lanes = LaneGuidance.lanesToShow(nav)
+        // Cheap key (count+active bitmask+source hash): journal
+        // string built only on change, not per frame.
+        var mask = 0L
+        lanes.forEachIndexed { i, l -> if (l.active && i < 40) mask = mask or (1L shl i) }
+        val key = (lanes.size.toLong() shl 48) or (mask shl 8) or
+            (nav.laneSource.hashCode().toLong() and 0xFF)
+        if (key != lastLaneJournalKey) {
+            lastLaneJournalKey = key
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV, LaneGuidance.journalLine(nav))
+        }
+        return lanes
     }
 
     /**
@@ -2555,8 +2596,8 @@ class CarMapRenderer {
         anchorX: Float = w * 0.5f,
         anchorY: Float = h * 0.60f
     ) {
-        val allRoutes = NavStateManager.commaRoutesForActiveTrip()
-        val selectedId = NavStateManager.selectedRouteId
+        val allRoutes = NavStateManager.displayRoutes()
+        val selectedId = route?.id ?: NavStateManager.selectedRouteId
         // RouteSync dual draw: comma route magenta under the
         // phone route blue, even on Mapbox frames (alternatesOnly)
         // where the baked route cannot show both.
@@ -2677,6 +2718,131 @@ class CarMapRenderer {
         paintEmoji.textSize = 30f * s
         val fm = paintEmoji.fontMetrics
         canvas.drawText(emoji, cx, cy - (fm.ascent + fm.descent) / 2f, paintEmoji)
+    }
+
+
+    private var lastMarkerMode: String? = null
+
+    /**
+     * Phone blue arrow (chevron) + comma car icon (2026-12-14):
+     * near = chevron only; apart = chevron at the phone and 🚗 at
+     * the last Bluetooth comma location, with an age pill when
+     * stale/BT-disconnected. Shared [LocationMarkersPolicy].
+     * Skipped on Mapbox static frames (pre-rotated/pitched; flat
+     * projection would misplace it, same as route markers).
+     */
+    private fun drawCommaCarMarker(
+        canvas: Canvas, w: Float, h: Float,
+        centerLat: Double, centerLng: Double, zoom: Double,
+        anchorX: Float, anchorY: Float, mapRotation: Float,
+        baseIsMapbox: Boolean, isNorthUp: Boolean, gps: GpsPosition?,
+        mapCover: Float, anchorChevronDrawn: Boolean
+    ) {
+        // Mapbox static frames are shifted/pitched; flat
+        // projection would misplace (same as route markers).
+        // But when the anchor IS the comma, the car icon belongs
+        // exactly at the anchor — no projection needed.
+        if (baseIsMapbox) {
+            val comma0 = CommaLocationStore.last ?: return
+            val mode0 = LocationMarkersPolicy.decide(
+                NavStateManager.lastPhoneLocation, comma0,
+                System.currentTimeMillis()).mode
+            val anchorComma = gps != null &&
+                LocationMarkersPolicy.distanceM(gps, comma0.gps) <=
+                    LocationMarkersPolicy.NEAR_M
+            if (anchorComma && (mode0 ==
+                    LocationMarkersPolicy.Mode.ARROW_PLUS_CAR ||
+                    mode0 == LocationMarkersPolicy.Mode.CAR_ONLY)) {
+                drawEmojiMarker(canvas, "🚗", anchorX, anchorY,
+                    (w / 800.0).toFloat())
+                val now0 = System.currentTimeMillis()
+                if (CommaLocationStore.freshness(comma0.atMs, now0) !=
+                        CommaLocationStore.Freshness.FRESH ||
+                    !BleBridgeClient.isSharedClientConnected()) {
+                    paintEmoji.textSize = 22f * (w / 800.0).toFloat()
+                    paintEmoji.textAlign = android.graphics.Paint.Align.CENTER
+                    paintEmoji.color = android.graphics.Color.WHITE
+                    paintEmoji.setShadowLayer(6f, 0f, 0f,
+                        android.graphics.Color.BLACK)
+                    canvas.drawText(
+                        "Parked · ${CommaLocationStore.ageLabel(comma0.atMs, now0)}",
+                        anchorX, anchorY + 42f * (w / 800.0).toFloat(), paintEmoji)
+                    paintEmoji.clearShadowLayer()
+                }
+            }
+            return
+        }
+        val now = System.currentTimeMillis()
+        val comma = CommaLocationStore.last ?: return
+        val phone = NavStateManager.lastPhoneLocation
+        val decision = LocationMarkersPolicy.decide(phone, comma, now)
+        val key = "${decision.mode}:${(decision.distanceM?.toInt() ?: -1) / 100}"
+        if (key != lastMarkerMode) {
+            lastMarkerMode = key
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "location markers (car): ${decision.mode} " +
+                "phone-comma=${decision.distanceM?.toInt()}m " +
+                "commaAge=${CommaLocationStore.ageLabel(comma.atMs, now)} " +
+                "bt=${BleBridgeClient.isSharedClientConnected()}")
+        }
+        if (decision.mode != LocationMarkersPolicy.Mode.ARROW_PLUS_CAR &&
+            decision.mode != LocationMarkersPolicy.Mode.CAR_ONLY) return
+        val z = zoom.roundToInt().coerceIn(10, 18)
+        val n = (1 shl z) * 256.0
+        val scaleX = w / 800.0
+        val scaleY = h / 480.0
+        fun projX(lng: Double) = (lng + 180.0) / 360.0 * n
+        fun projY(lat: Double): Double {
+            val r = Math.toRadians(lat)
+            return (1.0 - kotlin.math.asinh(kotlin.math.tan(r)) / Math.PI) / 2.0 * n
+        }
+        val cx = projX(centerLng); val cy = projY(centerLat)
+        val carPx = anchorX + ((projX(comma.gps.longitude) - cx) * scaleX).toFloat()
+        val carPy = anchorY + ((projY(comma.gps.latitude) - cy) * scaleY).toFloat()
+        val bound = kotlin.math.hypot(w, h)
+        // Same rotation+cover the map layers use, applied to the
+        // point mathematically so glyphs stay upright (review r3).
+        val cover = mapCover
+        fun transformX(px: Float, py: Float): Float {
+            val rad = Math.toRadians(mapRotation.toDouble())
+            val dx = (px - anchorX) * cover; val dy = (py - anchorY) * cover
+            return anchorX + (dx * kotlin.math.cos(rad) - dy * kotlin.math.sin(rad)).toFloat()
+        }
+        fun transformY(px: Float, py: Float): Float {
+            val rad = Math.toRadians(mapRotation.toDouble())
+            val dx = (px - anchorX) * cover; val dy = (py - anchorY) * cover
+            return anchorY + (dx * kotlin.math.sin(rad) + dy * kotlin.math.cos(rad)).toFloat()
+        }
+        // Phone chevron at its projected spot when the anchor
+        // (drawing position) is the comma, not the phone.
+        if (phone != null && !anchorChevronDrawn && decision.mode ==
+                LocationMarkersPolicy.Mode.ARROW_PLUS_CAR) {
+            val phX = anchorX + ((projX(phone.longitude) - cx) * scaleX).toFloat()
+            val phY = anchorY + ((projY(phone.latitude) - cy) * scaleY).toFloat()
+            val sx = transformX(phX, phY); val sy = transformY(phX, phY)
+            if (sx > -bound && sx < w + bound && sy > -bound && sy < h + bound) {
+                drawGoogleVehicleChevron(canvas, sx, sy,
+                    phone.bearing.toFloat() + mapRotation)
+            }
+        }
+        val carSx = transformX(carPx, carPy); val carSy = transformY(carPx, carPy)
+        if (carSx > -bound && carSx < w + bound && carSy > -bound && carSy < h + bound) {
+            drawEmojiMarker(canvas, "🚗", carSx, carSy, scaleX.toFloat())
+            val stale = CommaLocationStore.freshness(comma.atMs, now) !=
+                CommaLocationStore.Freshness.FRESH ||
+                !BleBridgeClient.isSharedClientConnected()
+            if (stale) {
+                paintEmoji.textSize = 22f * scaleX.toFloat()
+                paintEmoji.textAlign = android.graphics.Paint.Align.CENTER
+                paintEmoji.color = android.graphics.Color.WHITE
+                paintEmoji.setShadowLayer(6f, 0f, 0f, android.graphics.Color.BLACK)
+                canvas.drawText(
+                    "Parked · ${CommaLocationStore.ageLabel(comma.atMs, now)}",
+                    carSx, carSy + 42f * scaleX.toFloat(), paintEmoji)
+                paintEmoji.clearShadowLayer()
+                paintEmoji.textAlign = android.graphics.Paint.Align.CENTER
+            }
+        }
     }
 
     /**

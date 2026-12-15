@@ -198,6 +198,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // Telemetry/GPS state changed: keep the phone GPS subscription in
         // sync with comma GPS freshness (unsubscribe while it's fresh).
         updatePhoneLocationSubscription()
+        PhoneGpsFeeder.stopIfNothingNeedsSharing("navigation ended (car listener)")
 
         val hasNav = NavStateManager.activeDestination != null
         var forceInvalidate = false
@@ -334,6 +335,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 hasFix = true
             )
             lastPhoneFixAtMs = if (loc.time > 0L) loc.time else System.currentTimeMillis()
+            if (!loc.hasAccuracy() || loc.accuracy <= 100f) {
+                lastPhoneFix?.let { NavStateManager.notePhoneLocation(it) }
+            }
             updateDrawingPosition()
             PhoneGpsFeeder.onLocation(loc)
             val pktNow = NavStateManager.latestPacket
@@ -786,6 +790,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             locationManager?.removeUpdates(locationListener)
         } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
         mainHandler.removeCallbacks(freshnessTicker)
+        mainHandler.removeCallbacks(pinchJournalRunnable)
         mainHandler.removeCallbacks(noticeRecheck)
         mainHandler.removeCallbacks(modeRecheck)
         phoneLocationSubscribed = false
@@ -998,7 +1003,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                                 PhoneGpsFeeder.start(target)
                             }
                         } else if (!enable) {
-                            PhoneGpsFeeder.stop()
+                            PhoneGpsFeeder.stop("satellite toggled off (car)")
                         }
                         ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                             "rail Satellite tapped (car): phone-to-comma GPS " +
@@ -1022,14 +1027,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     ).show()
                     drawMapOnSurface()
                 }
-                CarRailButton.ZOOM_IN -> {
-                    currentZoom = (currentZoom + 1.0).coerceAtMost(18.0)
-                    drawMapOnSurface()
-                }
-                CarRailButton.ZOOM_OUT -> {
-                    currentZoom = (currentZoom - 1.0).coerceAtLeast(10.0)
-                    drawMapOnSurface()
-                }
+                CarRailButton.ZOOM_IN -> stepZoom(1.0, "zoom in (car button)")
+                CarRailButton.ZOOM_OUT -> stepZoom(-1.0, "zoom out (car button)")
                 CarRailButton.COMPASS -> {
                     isNorthUp = !isNorthUp
                     drawMapOnSurface()
@@ -1056,8 +1055,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         }
         // I-56: tap an alternate route line to make it active.
         val gps = NavStateManager.currentGps
-        val routes = NavStateManager.commaRoutesForActiveTrip()
-        if (gps != null && routes.size > 1) {
+        val routes = NavStateManager.displayRoutes()
+        if (!NavStateManager.routeSyncOutOfSync && gps != null && routes.size > 1) {
             // Renderer projects on an 800x480 virtual viewport at
             // integer zoom around the visible-area vehicle anchor —
             // mirror that here (agy review).
@@ -1078,7 +1077,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             val tapLng = gps.longitude + dxM /
                 (111320.0 * kotlin.math.cos(Math.toRadians(gps.latitude)))
             val alt = RouteTapPolicy.nearestAlternate(
-                routes, NavStateManager.selectedRouteId, tapLat, tapLng,
+                routes,
+                NavStateManager.effectiveSelectedRouteId(),
+                tapLat, tapLng,
                 maxDistanceM = 48.0 * mpp
             )
             if (alt != null) {
@@ -1093,12 +1094,34 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // must not silently reset zoom/orientation.
     }
 
+    private val pinchJournalRunnable = Runnable {
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "pinch zoom (car): zoom=%.1f".format(java.util.Locale.US, currentZoom))
+    }
+
+    private fun stepZoom(delta: Double, label: String) {
+        mainHandler.removeCallbacks(pinchJournalRunnable)
+        val next = PinchZoom.clamp(currentZoom + delta)
+        if (next == currentZoom) return
+        currentZoom = next
+        NavStateManager.sharedZoom = currentZoom
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "$label: zoom=%.1f".format(java.util.Locale.US, currentZoom))
+        drawMapOnSurface()
+    }
+
     override fun onScale(focusX: Float, focusY: Float, scaleFactor: Float) {
-        // Proportional pinch steps (Addendum 154, D3): the step
-        // follows the gesture's actual scale factor via
-        // PinchZoom, instead of a flat ±0.5 per event no matter
-        // how far the fingers moved.
-        currentZoom = (currentZoom + PinchZoom.step(scaleFactor)).coerceIn(10.0, 18.0)
+        // Pinch in/out on the car surface (host forwards the
+        // two-finger gesture here): proportional step via the
+        // shared PinchZoom policy, same range as the phone.
+        if (!PinchZoom.isPinch(scaleFactor)) return
+        val next = PinchZoom.apply(currentZoom, scaleFactor)
+        if (next == currentZoom) return
+        currentZoom = next
+        NavStateManager.sharedZoom = currentZoom
+        // Journal the settled zoom once the pinch stops.
+        mainHandler.removeCallbacks(pinchJournalRunnable)
+        mainHandler.postDelayed(pinchJournalRunnable, 800L)
         drawMapOnSurface()
     }
 
@@ -1500,7 +1523,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     }
                     CarToast.makeText(carContext, "Navigating to ${dest.name}", CarToast.LENGTH_SHORT).show()
                 } else {
-                    PhoneGpsFeeder.stop()
+                    PhoneGpsFeeder.stopIfNothingNeedsSharing("car route send failed", includeEntry = true)
                     val outOfSync = DestinationQueue.sendWasAnswered(NavigationManager.lastSendCode)
                     DestinationQueue.save(carContext, dest)
                     NavStateManager.queuedDestination = dest
@@ -1667,10 +1690,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             NavStateManager.queuedDestination = null
             NavStateManager.queuedOutOfSync = false
         }
-        // Navigation has ended: the phone-location feed stops with it.
-        PhoneGpsFeeder.stop()
         NavigationManager.stopNavigationRefresh()
         NavStateManager.clear()
+        PhoneGpsFeeder.stopIfNothingNeedsSharing("navigation ended on car", includeEntry = true)
         try {
             val carNavManager = carContext.getCarService(androidx.car.app.navigation.NavigationManager::class.java)
             carNavManager.navigationEnded()
@@ -1780,6 +1802,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 simulating = SimulationEngine.isSimulating
             )
         ) return false
+        PhoneGpsFeeder.stopEntrySession("standalone phone navigation")
         NavStateManager.markDestinationSelected(dest)
         NavStateManager.isPhoneOnlyNav = true
         NavStateManager.activeTurnCue = "Head toward ${dest.name}"
@@ -1868,7 +1891,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     drawMapOnSurface()
                     try { invalidate() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
                 } else {
-                    PhoneGpsFeeder.stop()
+                    PhoneGpsFeeder.stopIfNothingNeedsSharing("car route send failed", includeEntry = true)
                     // Addendum 122/123: queue on ANY send failure —
                     // offline, or connected but not accepted (out of
                     // sync). The flush retries every 15 s while the
@@ -2177,14 +2200,14 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             .apply {
                 if (stepRoad.isNotEmpty()) setRoad(stepRoad)
                 val lanesToDraw = if (!CarCompactMode.laneStripVisible(mapRenderer.isCompactLast(), effectiveNav.distanceM, NavStateManager.speedMs)) emptyList()
-                    else if (nav.valid && nav.lanes.isNotEmpty()) nav.lanes else effectiveNav.lanes
+                    else LaneGuidance.lanesToShow(effectiveNav)
                 for (lane in lanesToDraw) {
                     val builder = Lane.Builder()
                     for (dir in lane.directions) {
                         builder.addDirection(
                             LaneDirection.create(
                                 laneShapeFor(dir),
-                                isRecommended(lane.directions, effectiveNav.modifier)
+                                lane.active
                             )
                         )
                     }
@@ -2241,15 +2264,13 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     }
 
     private fun laneCue(nav: NavManeuver): String {
-        if (nav.laneCount <= 0) return ""
-        val mine = if (nav.activeLaneIndex in 0 until nav.laneCount) {
-            "Lane ${nav.activeLaneIndex + 1} of ${nav.laneCount}"
-        } else {
-            "${nav.laneCount} lanes"
-        }
-        val need = when (nav.modifier) {
-            "left", "slightLeft", "sharpLeft" -> " · keep left"
-            "right", "slightRight", "sharpRight" -> " · keep right"
+        val real = LaneGuidance.lanesToShow(nav)
+        if (real.isEmpty()) return ""
+        val active = real.indexOfFirst { it.active }
+        val mine = if (active >= 0) "Lane ${active + 1} of ${real.size}" else "${real.size} lanes"
+        val need = when (nav.modifier.lowercase().replace(" ","").replace("-","").replace("_","")) {
+            "left", "slightleft", "sharpleft" -> " · keep left"
+            "right", "slightright", "sharpright" -> " · keep right"
             else -> ""
         }
         return mine + need
@@ -2258,8 +2279,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     private fun isRecommended(directions: List<String>, modifier: String): Boolean {
         if (modifier.isEmpty()) return false
         val family = when (modifier) {
-            "left", "slightLeft", "sharpLeft" -> setOf("slightLeft", "left", "sharpLeft")
-            "right", "slightRight", "sharpRight" -> setOf("slightRight", "right", "sharpRight")
+            "left", "slightLeft", "sharpleft" -> setOf("slightLeft", "left", "sharpLeft")
+            "right", "slightRight", "sharpright" -> setOf("slightRight", "right", "sharpRight")
             "straight" -> setOf("straight")
             else -> return false
         }
@@ -2302,15 +2323,15 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         }
     }
 
-    private fun laneShapeFor(direction: String): Int = when (direction) {
+    private fun laneShapeFor(direction: String): Int = when (direction.lowercase().replace(" ","").replace("-","").replace("_","")) {
         "straight" -> LaneDirection.SHAPE_STRAIGHT
-        "slightLeft" -> LaneDirection.SHAPE_SLIGHT_LEFT
+        "slightleft" -> LaneDirection.SHAPE_SLIGHT_LEFT
         "left" -> LaneDirection.SHAPE_NORMAL_LEFT
-        "sharpLeft" -> LaneDirection.SHAPE_SHARP_LEFT
-        "slightRight" -> LaneDirection.SHAPE_SLIGHT_RIGHT
+        "sharpleft" -> LaneDirection.SHAPE_SHARP_LEFT
+        "slightright" -> LaneDirection.SHAPE_SLIGHT_RIGHT
         "right" -> LaneDirection.SHAPE_NORMAL_RIGHT
-        "sharpRight" -> LaneDirection.SHAPE_SHARP_RIGHT
-        "uturn", "uTurn" -> LaneDirection.SHAPE_U_TURN_LEFT
+        "sharpright" -> LaneDirection.SHAPE_SHARP_RIGHT
+        "uturn" -> LaneDirection.SHAPE_U_TURN_LEFT
         else -> LaneDirection.SHAPE_UNKNOWN
     }
 
