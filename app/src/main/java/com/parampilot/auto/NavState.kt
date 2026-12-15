@@ -47,7 +47,66 @@ data class GpsPosition(
     val bearing: Double = 0.0,
     val speed: Double = 0.0,
     val hasFix: Boolean = false,
-)
+    /** Horizontal accuracy metres when the payload reports it (journal/policy only, never UI). */
+    val accuracyM: Double? = null,
+    /** Remaining validity ms when reported (SG location validForMs). */
+    val validForMs: Double? = null,
+    /** Payload source tag (e.g. "comma"); "phone" means our fed fix echoed back. */
+    val sourceTag: String = "",
+    /** Fix age ms when the payload reports ageMs/timestamp; null = unreported. */
+    val fixAgeMs: Long? = null,
+) {
+    companion object {
+        private val ACCURACY_KEYS = arrayOf("horizontalAccuracy", "accuracy", "accuracyM")
+
+        /** The one comma-location JSON parse (SG status, params, snapshots). */
+        fun fromJson(loc: JSONObject, speedMs: Double, nowMs: Long = System.currentTimeMillis(), defaultHasFix: Boolean = true): GpsPosition? {
+            val lat = loc.optDouble("latitude", Double.NaN)
+            val lng = loc.optDouble("longitude", Double.NaN)
+            if (!lat.isFinite() || !lng.isFinite() || lat !in -90.0..90.0 || lng !in -180.0..180.0 ||
+                (lat == 0.0 && lng == 0.0)) return null
+            var accuracy: Double? = null
+            for (k in ACCURACY_KEYS) {
+                if (loc.has(k) && !loc.isNull(k)) {
+                    val v = loc.optDouble(k, Double.NaN)
+                    if (v.isFinite() && v > 0.0) { accuracy = v; break }
+                }
+            }
+            val validFor = if (loc.has("validForMs") && !loc.isNull("validForMs"))
+                loc.optDouble("validForMs", Double.NaN).takeIf { it.isFinite() } else null
+            val ageMs: Long? = when {
+                loc.has("ageMs") && !loc.isNull("ageMs") ->
+                    loc.optDouble("ageMs", Double.NaN).takeIf { it.isFinite() && it >= 0.0 }?.coerceAtMost(86_400_000.0)?.toLong()
+                loc.has("timestamp") && !loc.isNull("timestamp") -> {
+                    val ts = loc.optDouble("timestamp", Double.NaN)
+                    // Epoch millis (or seconds) fix stamp.
+                    when {
+                        !ts.isFinite() || ts <= 0.0 -> null
+                        ts in 1e12..1e14 -> (nowMs - ts.toLong()).coerceAtLeast(0L)
+                        ts in 1e9..1e11 -> (nowMs - (ts * 1000.0).toLong()).coerceAtLeast(0L)
+                        else -> null
+                    }
+                }
+                else -> null
+            }
+            return GpsPosition(
+                latitude = lat, longitude = lng,
+                bearing = loc.optDouble("bearing", 0.0).takeIf { it.isFinite() } ?: 0.0,
+                speed = (if (loc.has("speed") && !loc.isNull("speed")) loc.optDouble("speed", speedMs) else speedMs)
+                    .takeIf { it.isFinite() } ?: speedMs,
+                hasFix = when {
+                    validFor != null -> validFor > 0.0
+                    loc.has("hasFix") && !loc.isNull("hasFix") -> loc.optBoolean("hasFix", false)
+                    else -> defaultHasFix
+                },
+                accuracyM = accuracy,
+                validForMs = validFor,
+                sourceTag = if (loc.has("source") && !loc.isNull("source")) loc.optString("source", "") else "",
+                fixAgeMs = ageMs,
+            )
+        }
+    }
+}
 
 data class NavDestination(
     val name: String,
@@ -429,25 +488,7 @@ data class TelemetryPacket(
                 )
             } else null
 
-            val gps: GpsPosition? = navStatus.optJSONObject("location")?.let { loc ->
-                val lat = loc.optDouble("latitude", Double.NaN)
-                val lng = loc.optDouble("longitude", Double.NaN)
-                if (lat.isNaN() || lng.isNaN()) null
-                else GpsPosition(
-                    latitude = lat,
-                    longitude = lng,
-                    bearing = loc.optDouble("bearing", 0.0),
-                    speed = speedMs,
-                    // A stale lastKnown location (validForMs == 0)
-                    // is NOT a fix (bug fix, 2026-11-08): counting
-                    // it as one kept the AA/phone map drawing the
-                    // comma's stale position and defeated the
-                    // phone-location drawing fallback. Payloads
-                    // without the field keep the coords-are-enough
-                    // rule.
-                    hasFix = if (loc.has("validForMs")) loc.optDouble("validForMs", 0.0) > 0.0 else true,
-                )
-            }
+            val gps: GpsPosition? = navStatus.optJSONObject("location")?.let { GpsPosition.fromJson(it, speedMs) }
 
             val dest: NavDestination? = navStatus.optJSONObject("destination")?.let { d ->
                 val lat = d.optDouble("latitude", Double.NaN)
@@ -547,18 +588,7 @@ data class TelemetryPacket(
             )
         }
 
-        private fun parseGps(o: JSONObject): GpsPosition? {
-            val lat = o.optDouble("latitude", Double.NaN)
-            val lng = o.optDouble("longitude", Double.NaN)
-            if (lat.isNaN() || lng.isNaN()) return null
-            return GpsPosition(
-                latitude = lat,
-                longitude = lng,
-                bearing = o.optDouble("bearing", 0.0),
-                speed = o.optDouble("speed", 0.0),
-                hasFix = o.optBoolean("hasFix", false),
-            )
-        }
+        private fun parseGps(o: JSONObject): GpsPosition? = GpsPosition.fromJson(o, o.optDouble("speed", 0.0), defaultHasFix = false)
 
         private fun parseNav(n: JSONObject): NavManeuver =
             if (!n.optBoolean("valid", false)) emptyNav()

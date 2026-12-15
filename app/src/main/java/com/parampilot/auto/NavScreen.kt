@@ -934,6 +934,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     // via client, validated before toasting "on"
                     // (review r1 high).
                     val enable = !PhoneGpsFeeder.isFeeding
+                    val wasSharing = PhoneGpsFeeder.isSharingNow
                     val target = client.getEffectiveNavigationEndpoint()
                     if (enable && androidx.core.content.ContextCompat
                             .checkSelfPermission(
@@ -974,8 +975,12 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                             if (enable) "on" else "off")
                         CarToast.makeText(
                             carContext,
-                            if (enable) "Phone GPS to comma: on"
-                            else "Phone GPS to comma: off",
+                            when {
+                                enable -> "Phone GPS fallback: on"
+                                !wasSharing ->
+                                    "Phone GPS fallback: off (comma GPS was active)"
+                                else -> "Phone GPS to comma: off"
+                            },
                             CarToast.LENGTH_SHORT
                         ).show()
                     }

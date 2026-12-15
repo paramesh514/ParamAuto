@@ -182,7 +182,7 @@ class HudOverlay(
 
         applySystemBarInsets(root)
 
-        updateGpsSharing(PhoneGpsFeeder.isFeeding)
+        updateGpsSharing(PhoneGpsFeeder.isSharingNow)
 
     }
 
@@ -1426,7 +1426,7 @@ class HudOverlay(
 
         // the phone feeds its location to the comma, the pill says so.
 
-        val isSharing = GpsFeedIndicator.shouldShow(PhoneGpsFeeder.isFeeding)
+        val isSharing = GpsFeedIndicator.shouldShow(PhoneGpsFeeder.isSharingNow)
 
         val gpsSuffix = if (isSharing) " · GPS → Comma" else ""
 

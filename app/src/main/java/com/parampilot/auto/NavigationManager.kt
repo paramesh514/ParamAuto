@@ -2444,27 +2444,7 @@ class NavigationManager {
                 navManeuver.street.ifEmpty { null }
         }
 
-        val loc = json.optJSONObject("location")
-        val gps = if (loc != null) {
-            val lat = loc.optDouble("latitude", Double.NaN)
-            val lng = loc.optDouble("longitude", Double.NaN)
-            if (!lat.isNaN() && !lng.isNaN()) {
-                GpsPosition(
-                    latitude = lat,
-                    longitude = lng,
-                    bearing = loc.optDouble("bearing", 0.0),
-                    speed = NavStateManager.speedMs,
-                    // Same validity rule as the packet parse
-                    // (TelemetryPacket.fromSg): a lastKnown location
-                    // carries validForMs 0 and is NOT a live fix
-                    // (bug fix, 2026-11-09 — this writer hardcoded
-                    // true, so a stale comma position counted as a
-                    // live fix here and suppressed the phone fix in
-                    // the drawing-position choice).
-                    hasFix = if (loc.has("validForMs")) loc.optDouble("validForMs", 0.0) > 0.0 else true
-                )
-            } else null
-        } else null
+        val gps = json.optJSONObject("location")?.let { GpsPosition.fromJson(it, NavStateManager.speedMs) }
         if (gps != null) {
             NavStateManager.currentGps = gps
         }

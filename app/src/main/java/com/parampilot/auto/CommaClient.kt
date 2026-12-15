@@ -4335,13 +4335,7 @@ class CommaClient(private val context: Context) {
         val sLat = loc?.optDouble("latitude", Double.NaN) ?: Double.NaN
         val sLng = loc?.optDouble("longitude", Double.NaN) ?: Double.NaN
         if (!sLat.isNaN() && !sLng.isNaN() && NavStateManager.currentGps == null) {
-            NavStateManager.currentGps = GpsPosition(
-                latitude = sLat,
-                longitude = sLng,
-                bearing = loc?.optDouble("bearing", 0.0) ?: 0.0,
-                speed = 0.0,
-                hasFix = true
-            )
+            NavStateManager.currentGps = loc?.let { GpsPosition.fromJson(it, 0.0) }
         }
     }
 

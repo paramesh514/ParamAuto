@@ -2200,8 +2200,9 @@ class CarMapRenderer {
                     }
                 }
                 CarRailButton.SATELLITE -> {
-                    // Phone-to-comma GPS: blue while feeding.
-                    val feeding = PhoneGpsFeeder.isFeeding
+                    // Phone-to-comma GPS: blue only while actually sharing
+                    // (best-source policy may hold phone fixes back).
+                    val feeding = PhoneGpsFeeder.isSharingNow
                     strokePaint.color = if (feeding) 0xFF8AB4F8.toInt()
                         else 0xFF9AA0A6.toInt()
                     canvas.drawCircle(
