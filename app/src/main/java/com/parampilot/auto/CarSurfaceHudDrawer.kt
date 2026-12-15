@@ -105,7 +105,8 @@ class CarSurfaceHudDrawer {
         longitudinalActive: Boolean,
         @Suppress("UNUSED_PARAMETER") lateralPid: Double = 0.0,
         isNight: Boolean = false,
-        speedLimitSourceLabel: String? = null
+        speedLimitSourceLabel: String? = null,
+        speedLimitStale: Boolean = false
     ) {
         val rawMph = (speedMps * Units.MS_TO_MPH).coerceAtLeast(0.0)
         val speedMph = SpeedometerSmoother.filter(rawMph)
@@ -120,7 +121,7 @@ class CarSurfaceHudDrawer {
         val spacing = 8f
 
         val signTop = bottomY - totalSignH
-        drawSpeedLimitSign(canvas, startX, signTop, signW, limit, slcOffsetMph, speedLimitSourceLabel)
+        drawSpeedLimitSign(canvas, startX, signTop, signW, limit, slcOffsetMph, speedLimitSourceLabel, speedLimitStale)
 
         val speedLeft = startX + signW + spacing
         val speedTop = bottomY - speedBoxH
@@ -131,7 +132,7 @@ class CarSurfaceHudDrawer {
             w = speedBoxW,
             h = speedBoxH,
             speedMph = speedMph,
-            isSpeeding = limit > 0 && speedMph > limit,
+            isSpeeding = !speedLimitStale && limit > 0 && speedMph > limit,
             isNight = isNight,
             controlsActive = controlsActive,
             lateralActive = lateralActive,
@@ -153,11 +154,16 @@ class CarSurfaceHudDrawer {
         w: Float,
         limit: Int,
         offsetMph: Int,
-        sourceLabel: String? = null
+        sourceLabel: String? = null,
+        stale: Boolean = false
     ) {
         val offsetH = 26f
         val gap = 2f
 
+        val alpha = if (stale) 115 else 255
+        signBgPaint.alpha = alpha; signBorderPaint.alpha = alpha
+        signTitlePaint.alpha = alpha; signValuePaint.alpha = alpha
+        offsetBgPaint.alpha = alpha; offsetBorderPaint.alpha = alpha; offsetTextPaint.alpha = alpha
         // 1. MUTCD Main Sign
         val signRect = RectF(x, y, x + w, y + signH)
         canvas.drawRoundRect(RectF(signRect.left, signRect.top + 2f, signRect.right, signRect.bottom + 2f), 6f, 6f, cardDropShadow)

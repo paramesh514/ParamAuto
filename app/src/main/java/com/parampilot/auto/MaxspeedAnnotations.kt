@@ -83,44 +83,75 @@ object MaxspeedAnnotations {
         return Series(points, limits)
     }
 
+    /** Detailed lookup: limit + segment index + whether fallback was used. */
+    data class LimitHit(val mph: Int, val segment: Int, val fallback: Boolean)
+
+    /** Max along-route distance (m) an unknown segment may borrow a
+     *  neighbour's limit from. Unbounded borrowing pinned the first
+     *  residential 25 mph segment onto the whole trip (2026-12-14). */
+    const val FALLBACK_MAX_M = 400.0
+
+    private fun segLenM(a: LatLng, b: LatLng): Double {
+        val kx = 111139.0 * kotlin.math.cos(Math.toRadians(a.latitude))
+        val dx = (b.longitude - a.longitude) * kx
+        val dy = (b.latitude - a.latitude) * 111139.0
+        return kotlin.math.hypot(dx, dy)
+    }
+
+    fun limitAt(series: Series, lat: Double, lng: Double): Int? =
+        limitHitAt(series, lat, lng)?.mph
+
     /**
-     * The limit (mph) for the segment the car is on: the segment
-     * starting at the geometry point nearest the car. When that segment's
-     * limit is unknown (common at intersections, driveways, parking lots or ramps in OSM),
-     * searches backward (last traversed road) then forward (upcoming road along the route)
-     * for the nearest known limit.
+     * Limit for the segment the car is on, by projection onto route
+     * segments (nearest point was wrong on long segments / parallel
+     * streets). Unknown segment: borrow nearest known limit only
+     * within [FALLBACK_MAX_M] along the route, else null (no limit
+     * shown rather than a stale residential 25).
      */
-    fun limitAt(series: Series, lat: Double, lng: Double): Int? {
+    fun limitHitAt(series: Series, lat: Double, lng: Double): LimitHit? {
         val points = series.points
         if (points.size < 2 || series.limitsMph.isEmpty()) return null
-        var nearest = 0
+        val kx = 111139.0 * kotlin.math.cos(Math.toRadians(lat))
+        var nearestSeg = 0
+        var bestT = 0.0
+        var bestSegLen = 0.0
         var best = Double.MAX_VALUE
-        for (i in points.indices) {
-            val dLat = points[i].latitude - lat
-            val dLng = (points[i].longitude - lng) * 0.85 // ~Phoenix latitude shrink for equirectangular distance
-            val d = dLat * dLat + dLng * dLng
-            if (d < best) {
-                best = d
-                nearest = i
-            }
+        val segCount = minOf(points.size - 1, series.limitsMph.size)
+        for (i in 0 until segCount) {
+            val ax = (points[i].longitude - lng) * kx
+            val ay = (points[i].latitude - lat) * 111139.0
+            val bx = (points[i + 1].longitude - lng) * kx
+            val by = (points[i + 1].latitude - lat) * 111139.0
+            val dx = bx - ax; val dy = by - ay
+            val len2 = dx * dx + dy * dy
+            val t = if (len2 <= 0.0) 0.0 else (-(ax * dx + ay * dy) / len2).coerceIn(0.0, 1.0)
+            val px = ax + t * dx; val py = ay + t * dy
+            val d = px * px + py * py
+            if (d < best) { best = d; nearestSeg = i; bestT = t; bestSegLen = kotlin.math.sqrt(len2) }
         }
-        val segment = nearest.coerceAtMost(series.limitsMph.size - 1)
-        val direct = series.limitsMph[segment]
-        if (direct != null && direct > 0) return direct
-
-        // Fallback 1: search backwards along the route (the road the car was just on)
-        for (step in 1..segment) {
-            val behind = segment - step
-            val lim = series.limitsMph[behind]
-            if (lim != null && lim > 0) return lim
+        if (best > 75.0 * 75.0) return null // off-route: no limit from old route
+        val direct = series.limitsMph[nearestSeg]
+        if (direct != null && direct > 0) return LimitHit(direct, nearestSeg, false)
+        // Borrow nearest known within FALLBACK_MAX_M along route.
+        var distBack = bestT * bestSegLen
+        var back: LimitHit? = null
+        for (i in nearestSeg - 1 downTo 0) {
+            if (distBack > FALLBACK_MAX_M) break
+            val lim = series.limitsMph[i]
+            if (lim != null && lim > 0) { back = LimitHit(lim, i, true); break }
+            distBack += segLenM(points[i], points[i + 1])
         }
-
-        // Fallback 2: search forward along the route (the upcoming road on this trip)
-        for (ahead in (segment + 1) until series.limitsMph.size) {
-            val lim = series.limitsMph[ahead]
-            if (lim != null && lim > 0) return lim
+        var distFwd = (1.0 - bestT) * bestSegLen
+        var fwd: LimitHit? = null
+        for (i in nearestSeg + 1 until segCount) {
+            if (distFwd > FALLBACK_MAX_M) break
+            val lim = series.limitsMph[i]
+            if (lim != null && lim > 0) { fwd = LimitHit(lim, i, true); break }
+            distFwd += segLenM(points[i], points[i + 1])
         }
-
-        return null
+        return when {
+            back != null && fwd != null -> if (distBack <= distFwd) back else fwd
+            else -> back ?: fwd
+        }
     }
 }

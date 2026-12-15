@@ -860,10 +860,16 @@ class HudOverlay(
 
 
         val limMph = if (speedLimitMs >= 1.0) (speedLimitMs * MS_TO_MPH).roundToInt() else 0
-
-        val offsetMph = NavStateManager.getSlcOffsetMph(limMph)
-
-        speedLimitSign.setLimitAndOffset(limMph, offsetMph)
+        // No current limit: last known dimmed + age, not blank/wrong.
+        val stale = limMph <= 0 && NavStateManager.lastKnownSpeedLimitMph > 0
+        val showMph = if (stale) NavStateManager.lastKnownSpeedLimitMph else limMph
+        val offsetMph = NavStateManager.getSlcOffsetMph(showMph)
+        speedLimitSign.alpha = if (stale) 0.45f else 1f
+        speedLimitSign.setLimitAndOffset(showMph, offsetMph)
+        if (stale && ::speedLimitSourceView.isInitialized) {
+            speedLimitSourceView.text = NavStateManager.lastKnownAgeLabel()
+            speedLimitSourceView.visibility = View.VISIBLE
+        }
 
 
 
@@ -911,7 +917,9 @@ class HudOverlay(
 
         val limMph = if (speedLimitMs >= 1.0) (speedLimitMs * MS_TO_MPH).roundToInt() else 0
 
-        val label = SpeedLimitSource.label(source, limMph)
+        val label = if (limMph <= 0 && NavStateManager.lastKnownSpeedLimitMph > 0)
+            NavStateManager.lastKnownAgeLabel()
+        else SpeedLimitSource.label(source, limMph)
 
         if (label == null) {
 

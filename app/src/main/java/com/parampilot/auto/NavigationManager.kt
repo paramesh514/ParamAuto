@@ -220,6 +220,7 @@ class NavigationManager {
             if (conn.responseCode != 200) {
                 val err = conn.errorStream?.let { BoundedIo.readText(it, BoundedIo.MAX_ERROR_BYTES) }
                 Log.w(TAG, "Mapbox route limits fetch failed HTTP ${conn.responseCode}: $err")
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV, "speed limits: mapbox HTTP ${conn.responseCode}")
                 return null
             }
             val body = BoundedIo.readText(conn.inputStream)
@@ -230,6 +231,7 @@ class NavigationManager {
             parsed
         } catch (e: Exception) {
             Log.w(TAG, "Mapbox route limits fetch failed: ${e.message}")
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV, "speed limits: mapbox ${e.javaClass.simpleName}")
             null
         } finally {
             conn?.disconnect()
@@ -565,6 +567,7 @@ class NavigationManager {
             if (conn.responseCode != 200) {
                 val err = conn.errorStream?.let { BoundedIo.readText(it, BoundedIo.MAX_ERROR_BYTES) }
                 Log.w(TAG, "Overpass maxspeed fetch failed HTTP ${conn.responseCode}: $err")
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV, "speed limits: osm HTTP ${conn.responseCode}")
                 return null
             }
             val body = BoundedIo.readText(conn.inputStream)
@@ -575,6 +578,7 @@ class NavigationManager {
             series
         } catch (e: Exception) {
             Log.w(TAG, "Overpass maxspeed fetch failed: ${e.message}")
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV, "speed limits: osm ${e.javaClass.simpleName}")
             null
         } finally {
             conn?.disconnect()

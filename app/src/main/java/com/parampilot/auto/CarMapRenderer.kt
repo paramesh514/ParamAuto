@@ -1288,7 +1288,7 @@ class CarMapRenderer {
         // ------------------------------------------------------------------------
         val isNavRunning = dest != null
 
-        val slcOffset = NavStateManager.getSlcOffsetMph(speedLimitMph)
+        val slcOffset = NavStateManager.getSlcOffsetMph(if (speedLimitMph > 0) speedLimitMph else NavStateManager.lastKnownSpeedLimitMph)
         // Placement is a layer-2 decision (SpeedHudPlacement): the
         // speed-limit sign + current speed are the only elements on
         // the right (20c); every control/status pill is on the left rail.
@@ -1298,16 +1298,19 @@ class CarMapRenderer {
             startX = hudAnchor.startX,
             bottomY = hudAnchor.bottomY,
             speedMps = speedMs,
-            slcLimitMph = speedLimitMph,
+            slcLimitMph = if (speedLimitMph > 0) speedLimitMph else NavStateManager.lastKnownSpeedLimitMph,
             slcOffsetMph = slcOffset,
             controlsActive = NavStateManager.controlsActive,
             lateralActive = NavStateManager.lateralControlActive,
             longitudinalActive = NavStateManager.longitudinalControlActive,
             lateralPid = NavStateManager.lateralPid,
             isNight = isNight,
-            speedLimitSourceLabel = SpeedLimitSource.label(
+            speedLimitSourceLabel = if (speedLimitMph <= 0 && NavStateManager.lastKnownSpeedLimitMph > 0)
+                NavStateManager.lastKnownAgeLabel()
+            else SpeedLimitSource.label(
                 NavStateManager.latestPacket?.speedLimit?.source, speedLimitMph
-            )
+            ),
+            speedLimitStale = speedLimitMph <= 0 && NavStateManager.lastKnownSpeedLimitMph > 0
         )
 
         // I-50/20c: fixed left control rail, always visible (status

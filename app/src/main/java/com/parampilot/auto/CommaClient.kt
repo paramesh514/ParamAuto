@@ -862,7 +862,20 @@ class CommaClient(private val context: Context) {
         NavStateManager.usePhoneLocation = prefs.getBoolean(KEY_USE_PHONE_LOCATION, false)
         NavStateManager.usePhoneLocationToComma = prefs.getBoolean(KEY_USE_PHONE_LOCATION_TO_COMMA, false)
         NavStateManager.usePhoneMapboxKey = prefs.getBoolean(KEY_USE_PHONE_MAPBOX_KEY, false)
-        NavStateManager.usePhoneSpeedLimit = prefs.getBoolean(KEY_USE_PHONE_SPEED_LIMIT, false)
+        // Default ON (2026-12-14): speed limit showed "--" because
+        // this toggle defaulted off, unlike signals/stops. Only
+        // affects installs that never set it; explicit off stays off.
+        NavStateManager.usePhoneSpeedLimit =
+            if (!prefs.getBoolean(KEY_SPEED_LIMIT_DEFAULT_ON_MIGRATED, false)) {
+                // One-time: Mapbox gate may have persisted an
+                // involuntary false; restore default ON once.
+                prefs.edit()
+                    .putBoolean(KEY_SPEED_LIMIT_DEFAULT_ON_MIGRATED, true)
+                    .putBoolean(KEY_USE_PHONE_SPEED_LIMIT, true).apply()
+                true
+            } else {
+                prefs.getBoolean(KEY_USE_PHONE_SPEED_LIMIT, true)
+            }
         NavStateManager.usePhoneRoute = prefs.getBoolean(KEY_USE_PHONE_ROUTE, false)
         NavStateManager.usePhoneSearch = prefs.getBoolean(KEY_USE_PHONE_SEARCH, false)
         NavStateManager.usePhone3d = prefs.getBoolean(KEY_USE_PHONE_3D, false)
@@ -1360,9 +1373,19 @@ class CommaClient(private val context: Context) {
         if (!enabled) {
             NavStateManager.speedLimitMph = 0
             NavStateManager.routeLimitSeries = null
+            NavStateManager.routeLimitSource = ""
+            NavStateManager.lastKnownSpeedLimitMph = 0; NavStateManager.lastKnownSpeedLimitAtMs = 0L
+            NavStateManager.speedLimitMph = 0
+            NavStateManager.updateLatestPacket { cur ->
+                if (cur.speedLimit.source != "sg") {
+                    cur.copy(speedLimit = SpeedLimitInfo())
+                } else cur
+            }
             lastRouteLimitKey = null
+            lastRouteLimitFailure = null
         } else {
             val route = NavStateManager.commaSelectedRouteForActiveTrip()
+                ?: NavStateManager.phoneGuidanceRoute()
             if (route != null) {
                 maybeFetchRouteLimits(route)
             }
@@ -4200,6 +4223,7 @@ class CommaClient(private val context: Context) {
         if (parsed.routeUnchanged) {
             if (NavStateManager.usePhoneSpeedLimit && NavStateManager.routeLimitSeries == null) {
                 val route = NavStateManager.commaSelectedRouteForActiveTrip()
+                    ?: NavStateManager.phoneGuidanceRoute()
                 if (route != null) {
                     maybeFetchRouteLimits(route)
                 }
@@ -4406,6 +4430,8 @@ class CommaClient(private val context: Context) {
     /** Key of the route the limit series was last fetched for (destination + shape). */
     @Volatile
     private var lastRouteLimitKey: String? = null
+    private data class RouteLimitFailure(val key: String, val atMs: Long)
+    @Volatile private var lastRouteLimitFailure: RouteLimitFailure? = null
 
     /**
      * "Use phone speed limit" data fetch: the comma's payload carries
@@ -4522,7 +4548,7 @@ class CommaClient(private val context: Context) {
             mapboxUsable = token != null,
             phoneDataAllowed = true
         )
-        val dest = NavStateManager.activeDestination ?: return
+        val dest = NavStateManager.activeDestination ?: NavStateManager.queuedDestination ?: return
         if (!dest.hasCoordinates || route.points.size < 2) return
         val origin = route.points.first()
         // The key carries the route GEOMETRY fingerprint too (same
@@ -4541,6 +4567,12 @@ class CommaClient(private val context: Context) {
             NavStateManager.routeLimitSeries = null
         }
         if (key == lastRouteLimitKey && NavStateManager.routeLimitSeries != null) return
+        // Failure backoff: all sources failing must not refetch on
+        // every 1s poll / notify (Overpass 429 + journal flood).
+        val failure = lastRouteLimitFailure
+        if (failure?.key == key &&
+            android.os.SystemClock.elapsedRealtime() - failure.atMs < 60_000L
+        ) return
         if (!routeLimitsInFlight.compareAndSet(false, true)) return
         Thread({
             try {
@@ -4569,7 +4601,26 @@ class CommaClient(private val context: Context) {
                         break
                     }
                 }
-                if (series != null && isStillSelectedRoute(fp)) {
+                // Journal outcome (2026-12-14): fetch success/failure
+                // was Log-only, stripped in release, so "--" was
+                // undiagnosable from the journal.
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    if (series != null) {
+                        "speed limits: $seriesSource " +
+                            "${series.limitsMph.count { it != null }}/${series.limitsMph.size} segments"
+                    } else {
+                        "speed limits: no source produced limits " +
+                            "(plan=${plan.joinToString(",")})"
+                    }
+                )
+                if (series == null) {
+                    lastRouteLimitFailure = RouteLimitFailure(
+                        key, android.os.SystemClock.elapsedRealtime()
+                    )
+                }
+                if (series != null && NavStateManager.usePhoneSpeedLimit && isStillSelectedRoute(fp)) {
+                    lastRouteLimitFailure = null
                     lastRouteLimitKey = key
                     NavStateManager.routeLimitSeries = series
                     NavStateManager.routeLimitSource = seriesSource
@@ -4698,7 +4749,11 @@ class CommaClient(private val context: Context) {
      * selection moved on must not publish its results.
      */
     private fun isStillSelectedRoute(routeKey: String): Boolean {
-        val sel = NavStateManager.commaSelectedRouteForActiveTrip() ?: return false
+        // Phone-only guidance has no comma route; its route is the
+        // selected one for limit purposes (review r1 critical).
+        val sel = NavStateManager.commaSelectedRouteForActiveTrip()
+            ?: NavStateManager.phoneGuidanceRoute()
+            ?: return false
         if (sel.points.size < 2) return false
         return RouteFeatures.fingerprint(sel.points) == routeKey
     }
@@ -5214,6 +5269,8 @@ class CommaClient(private val context: Context) {
         private const val KEY_USE_PHONE_LOCATION_TO_COMMA = "use_phone_location_to_comma"
         private const val KEY_USE_PHONE_MAPBOX_KEY = "use_phone_mapbox_key"
         private const val KEY_USE_PHONE_SPEED_LIMIT = "use_phone_speed_limit"
+        private const val KEY_SPEED_LIMIT_DEFAULT_ON_MIGRATED =
+            "speed_limit_default_on_migrated"
         private const val KEY_USE_PHONE_ROUTE = "use_phone_route"
         private const val KEY_USE_PHONE_SEARCH = "use_phone_search"
         private const val KEY_USE_PHONE_3D = "use_phone_3d"
