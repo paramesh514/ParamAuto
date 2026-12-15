@@ -81,6 +81,11 @@ class MainActivity : Activity() {
     private var startupPlaceholder: android.widget.ImageView? = null
     private var mapLibreMap: MapLibreMap? = null
     private var vehicleMarker: Marker? = null
+    private var commaCarMarker: Marker? = null
+    private var commaCarIcon: Icon? = null
+    private var commaCarIconStale: Icon? = null
+    private var lastCommaCarStale: Boolean? = null
+    private var lastMarkerMode: String? = null
     /** Shared business-layer smooth location (glitch filter +
      *  speed/heading prediction), same component as car. */
     private val smoothLocation = SmoothLocationTracker()
@@ -735,6 +740,13 @@ class MainActivity : Activity() {
             // including when the comma's own GPS makes the rest of this
             // listener a no-op below. It self-gates on isFeeding.
             PhoneGpsFeeder.onLocation(loc)
+            if (!loc.hasAccuracy() || loc.accuracy <= 100f) {
+                NavStateManager.notePhoneLocation(GpsPosition(
+                loc.latitude, loc.longitude,
+                bearing = if (loc.hasBearing()) loc.bearing.toDouble() else 0.0,
+                speed = if (loc.hasSpeed()) loc.speed.toDouble() else 0.0,
+                hasFix = true))
+            }
             // Phone-side guidance (Addendum 145): while a destination
             // is queued the comma is not navigating, so the phone
             // guides from its own fixes. This is the standalone
@@ -877,19 +889,16 @@ class MainActivity : Activity() {
             // once and show it over the (now ended) navigation UI.
             NavStateManager.pendingArrival?.let { summary ->
                 NavStateManager.pendingArrival = null
-                // Navigation has ended: the phone-location feed stops.
-                PhoneGpsFeeder.stop()
                 if (::arrivalCard.isInitialized) arrivalCard.show(summary)
                 if (NavStateManager.claimWaypointAdvance()) advanceWaypointQueue()
+                PhoneGpsFeeder.stopIfNothingNeedsSharing("arrived at destination")
             }
             // The feed also stops when navigation ends any other way
             // (comma-side clear, end route): no active destination
             // outside the send grace window means the trip is over.
-            if (PhoneGpsFeeder.isNavigationSession && NavStateManager.activeDestination == null &&
-                !NavStateManager.isDestinationPendingGrace()
-            ) {
-                PhoneGpsFeeder.stop()
-            }
+            PhoneGpsFeeder.stopIfNothingNeedsSharing(
+                "navigation ended, no active destination")
+            mapLibreMap?.let { syncCommaCarMarker(it) }
             // Drive summary (Day 3): consume a finished trip exactly once.
             // If the arrival card just showed for this same trip, the
             // summary joins it as a "Driven:" line instead of a second
@@ -2670,7 +2679,7 @@ class MainActivity : Activity() {
             // Destination entry is over once the send resolves. On
             // success the feed continues as a navigation session until
             // navigation ends (Param, 2026-11-03); on failure it stops.
-            if (ok) PhoneGpsFeeder.startNavigationSession(target) else PhoneGpsFeeder.stop()
+            if (ok) PhoneGpsFeeder.startNavigationSession(target) else PhoneGpsFeeder.stopIfNothingNeedsSharing("destination send failed", includeEntry = true)
             runOnUiThread {
                 if (ok) clearQueueIfMatches(dest)
                 if (!ok) {
@@ -2856,6 +2865,7 @@ class MainActivity : Activity() {
                 simulating = SimulationEngine.isSimulating
             )
         ) {
+            PhoneGpsFeeder.stopEntrySession("standalone phone navigation")
             // Standalone / comma offline: navigate on the phone
             // only. Do not send the destination to the comma (it
             // cannot route, or there is no comma at all) and do
@@ -2904,7 +2914,7 @@ class MainActivity : Activity() {
             // Surface a recorded feeder error (e.g. the comma's 403 on a
             // cloud endpoint) once.
             val feederError = PhoneGpsFeeder.lastError
-            if (ok) PhoneGpsFeeder.startNavigationSession(target) else PhoneGpsFeeder.stop()
+            if (ok) PhoneGpsFeeder.startNavigationSession(target) else PhoneGpsFeeder.stopIfNothingNeedsSharing("destination send failed", includeEntry = true)
             runOnUiThread {
                 if (ok) clearQueueIfMatches(dest)
                 if (feederError != null) {
@@ -3110,10 +3120,10 @@ class MainActivity : Activity() {
         activeDestination = null; activeRoutes = emptyList(); isRoutesOverviewActive = false; isUserTracking = true
         NavigationManager.resetLastSent()
         NavigationManager.stopNavigationRefresh()
-        PhoneGpsFeeder.stop()
         if (notifySharedState) {
             NavStateManager.clear()
         }
+        PhoneGpsFeeder.stopIfNothingNeedsSharing("navigation cleared on phone", includeEntry = true)
         val map = mapLibreMap
         destinationMarker?.let { map?.removeMarker(it) }; destinationMarker = null
         altRouteMarkers.forEach { map?.removeMarker(it) }; altRouteMarkers.clear()
@@ -3819,6 +3829,72 @@ class MainActivity : Activity() {
             destinationMarker = map.addMarker(opt)
         }
     }
+    /**
+     * Phone blue arrow + comma car icon (2026-12-14): near = one
+     * arrow only; apart = car marker at the last comma location,
+     * titled with its age when stale. Shared decision/journal.
+     */
+    private fun syncCommaCarMarker(map: MapLibreMap) {
+        val now = System.currentTimeMillis()
+        val comma = CommaLocationStore.last
+        val decision = LocationMarkersPolicy.decide(
+            NavStateManager.lastPhoneLocation, comma, now)
+        val key = "${decision.mode}:${decision.distanceM?.toInt()?.div(50)}"
+        if (key != lastMarkerMode) {
+            lastMarkerMode = key
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "location markers (phone): ${decision.mode} " +
+                "phone-comma=${decision.distanceM?.toInt()}m " +
+                "commaAge=${comma?.let { CommaLocationStore.ageLabel(it.atMs, now) }}")
+        }
+        val showCar = comma != null && (decision.mode ==
+            LocationMarkersPolicy.Mode.ARROW_PLUS_CAR ||
+            decision.mode == LocationMarkersPolicy.Mode.CAR_ONLY)
+        if (!showCar) {
+            commaCarMarker?.let { try { map.removeMarker(it) } catch (_: Exception) {} }
+            commaCarMarker = null
+            return
+        }
+        val pos = LatLng(comma!!.gps.latitude, comma.gps.longitude)
+        val stale = CommaLocationStore.freshness(comma.atMs, now) !=
+            CommaLocationStore.Freshness.FRESH ||
+            !BleBridgeClient.isSharedClientConnected()
+        val title = "🚗 Comma (car) · ${CommaLocationStore.ageLabel(comma.atMs, now)}" +
+            if (stale) " · parked" else ""
+        fun carIcon(): Icon? {
+            val cached = if (stale) commaCarIconStale else commaCarIcon
+            if (cached != null) return cached
+            return try {
+                val bmp = android.graphics.Bitmap.createBitmap(96, 96,
+                    android.graphics.Bitmap.Config.ARGB_8888)
+                val canvas = android.graphics.Canvas(bmp)
+                val paint = android.graphics.Paint(
+                    android.graphics.Paint.ANTI_ALIAS_FLAG)
+                paint.textSize = 72f
+                paint.textAlign = android.graphics.Paint.Align.CENTER
+                if (stale) paint.alpha = 140
+                val fm = paint.fontMetrics
+                canvas.drawText("🚗", 48f, 48f - (fm.ascent + fm.descent) / 2f, paint)
+                IconFactory.getInstance(this).fromBitmap(bmp).also {
+                    if (stale) commaCarIconStale = it else commaCarIcon = it
+                }
+            } catch (_: Exception) { null }
+        }
+        val marker = commaCarMarker
+        if (marker != null) {
+            marker.position = pos; marker.title = title
+            if (lastCommaCarStale != stale) {
+                lastCommaCarStale = stale
+                carIcon()?.let { marker.icon = it }
+            }
+        } else {
+            lastCommaCarStale = stale
+            val opt = MarkerOptions().position(pos).title(title)
+            carIcon()?.let { opt.icon(it) }
+            commaCarMarker = map.addMarker(opt)
+        }
+    }
+
     private fun updateMapPosition(gps: GpsPosition, animate: Boolean) {
         val map = mapLibreMap ?: return
         val display = smoothLocation.onFix(
@@ -3845,10 +3921,33 @@ class MainActivity : Activity() {
             } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
         }
 
-        val markerOpt = MarkerOptions().position(pos).title("ParamAuto").snippet("${gps.latitude}, ${gps.longitude}")
-        vehicleIcon?.let { markerOpt.icon(it) }
-        vehicleMarker?.let { it.position = pos; it.snippet = "${gps.latitude}, ${gps.longitude}" }
-            ?: run { vehicleMarker = map.addMarker(markerOpt) }
+        // Apart from the car, the blue arrow is the PHONE (review
+        // r1): comma telemetry must not drag it onto the car.
+        val markerDecision = LocationMarkersPolicy.decide(
+            NavStateManager.lastPhoneLocation, CommaLocationStore.last,
+            System.currentTimeMillis())
+        val phoneLoc = NavStateManager.lastPhoneLocation
+        val markerPos = if (markerDecision.mode ==
+                LocationMarkersPolicy.Mode.ARROW_PLUS_CAR && phoneLoc != null)
+            LatLng(phoneLoc.latitude, phoneLoc.longitude) else pos
+        val gpsIsStoredCar = CommaLocationStore.last?.let {
+            LocationMarkersPolicy.distanceM(gps, it.gps) <=
+                LocationMarkersPolicy.NEAR_M
+        } == true
+        if ((markerDecision.mode == LocationMarkersPolicy.Mode.CAR_ONLY && gpsIsStoredCar) ||
+            markerDecision.mode == LocationMarkersPolicy.Mode.NONE) {
+            vehicleMarker?.let { try { map.removeMarker(it) } catch (_: Exception) {} }
+            vehicleMarker = null
+        } else {
+            val markerOpt = MarkerOptions().position(markerPos).title("ParamAuto")
+                .snippet("${markerPos.latitude}, ${markerPos.longitude}")
+            vehicleIcon?.let { markerOpt.icon(it) }
+            vehicleMarker?.let {
+                it.position = markerPos
+                it.snippet = "${markerPos.latitude}, ${markerPos.longitude}"
+            } ?: run { vehicleMarker = map.addMarker(markerOpt) }
+        }
+        syncCommaCarMarker(map)
 
         // Self-heal: a gesture (or a spurious/misclassified one) breaks
         // following, but while actually driving the camera must not stay
@@ -3872,7 +3971,10 @@ class MainActivity : Activity() {
 
         val bearing = if (isNorthUp) 0.0 else display.bearingDeg
         val tilt = MapDisplayOptions.phoneTilt(isNorthUp)
-        val cameraPos = CameraPosition.Builder().target(pos).zoom(currentZoom).bearing(bearing).tilt(tilt).build()
+        // Apart from car: camera follows the phone arrow, not car.
+        val cameraTarget = if (markerDecision.mode ==
+                LocationMarkersPolicy.Mode.ARROW_PLUS_CAR) markerPos else pos
+        val cameraPos = CameraPosition.Builder().target(cameraTarget).zoom(currentZoom).bearing(bearing).tilt(tilt).build()
         if (animate) {
             // C5: at most one camera animation per second. Updates arriving
             // sooner skip the animation; the next allowed one catches up to

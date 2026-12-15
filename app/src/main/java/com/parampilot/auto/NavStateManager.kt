@@ -66,6 +66,7 @@ object NavStateManager {
      */
     fun restoreActiveDestination(context: android.content.Context): Boolean {
         if (appContext == null) appContext = context.applicationContext
+        CommaLocationStore.load(context)
         val record = ActiveTripStore.load(context)
         if (!ActiveTripStore.shouldRestore(
                 record, System.currentTimeMillis(),
@@ -1329,6 +1330,14 @@ object NavStateManager {
     @Volatile
     var currentGps: GpsPosition? = null
 
+    /** Last phone fix (for phone-vs-comma marker decision). */
+    @Volatile
+    var lastPhoneLocation: GpsPosition? = null
+
+    fun notePhoneLocation(gps: GpsPosition) {
+        if (gps.hasFix) lastPhoneLocation = gps
+    }
+
     @Volatile
     var activeTurnCue: String? = null
 
@@ -1862,6 +1871,8 @@ object NavStateManager {
             if (pkt.gps != null) currentGps = pkt.gps
         } else if (pkt.gps != null) {
             currentGps = pkt.gps
+            // Car-location recording lives in CommaClient, before
+            // any phone-GPS substitution into pkt.gps.
             updateSpeedLimitFromRoute(pkt.gps.latitude, pkt.gps.longitude)
         }
         // Destination adoption/confirmation only from a FOUND
@@ -2123,6 +2134,10 @@ object NavStateManager {
         clearTripTracking()
         updateLatestPacket { it.copy(destination = null, nav = NavManeuver(valid = false)) }
         sgNavStatus = null
+        // Navigation ended (end route / ETA X / cancel): phone GPS
+        // sharing stops with it unless a queued destination or armed
+        // multi-stop remainder still needs it (2026-12-14).
+        PhoneGpsFeeder.stopIfNothingNeedsSharing("navigation cleared")
         notifyChanged()
     }
 

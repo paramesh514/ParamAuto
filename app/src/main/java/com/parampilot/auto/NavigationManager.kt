@@ -2434,6 +2434,7 @@ class NavigationManager {
         } else if (displayChanged) {
             NavStateManager.notifyChanged()
         }
+        PhoneGpsFeeder.stopIfNothingNeedsSharing("snapshot reported route ended/arrived")
     }
 
     /**

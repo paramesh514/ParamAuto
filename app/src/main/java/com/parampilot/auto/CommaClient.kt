@@ -1290,6 +1290,7 @@ class CommaClient(private val context: Context) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs.edit().putBoolean(KEY_USE_PHONE_LOCATION_TO_COMMA, enabled).apply()
         NavStateManager.usePhoneLocationToComma = enabled
+        if (!enabled) PhoneGpsFeeder.stop("phone location to comma disabled")
     }
 
     fun setUsePhoneMapboxKey(enabled: Boolean) {
@@ -3322,6 +3323,14 @@ class CommaClient(private val context: Context) {
                 // lacks, on every transport (Addendum 176), and
                 // only under their own display toggles (agy
                 // review, 2026-12-05).
+                // Last car location: comma's OWN fix only, only
+                // while Bluetooth-connected (not WiFi/cloud alone).
+                pkt.gps?.let { commaGps ->
+                    if (CommaLocationStore.shouldRecord(
+                            BleBridgeClient.isSharedClientConnected())
+                    ) CommaLocationStore.record(
+                        context, commaGps, System.currentTimeMillis())
+                }
                 val liveGps = pkt.gps
                     ?: if (NavStateManager.usePhoneLocation) lastPhoneGps else null
                 val liveSpeed = if (pkt.speedMs > 0.0) pkt.speedMs
@@ -4324,6 +4333,7 @@ class CommaClient(private val context: Context) {
             NavigationManager.stopNavigationRefresh()
             NavStateManager.notifyChanged()
         }
+        PhoneGpsFeeder.stopIfNothingNeedsSharing("comma route cleared after user end")
         // End Route confidence (bug fix, 2026-11-08): when the
         // comma finally drops the destination, resolve STUCK
         // here. This poll writer is the only one still running
@@ -4421,6 +4431,7 @@ class CommaClient(private val context: Context) {
             changed = true
         }
         NavigationManager.stopNavigationRefresh()
+        PhoneGpsFeeder.stopIfNothingNeedsSharing("comma reported route ended/arrived")
         if (changed) {
             NavStateManager.notifyChanged()
         }
