@@ -2464,8 +2464,8 @@ class CarMapRenderer {
         anchorX: Float = w * 0.5f,
         anchorY: Float = h * 0.60f
     ) {
-        val allRoutes = NavStateManager.commaRoutesForActiveTrip()
-        val selectedId = NavStateManager.selectedRouteId
+        val allRoutes = NavStateManager.displayRoutes()
+        val selectedId = route?.id ?: NavStateManager.selectedRouteId
         // RouteSync dual draw: comma route magenta under the
         // phone route blue, even on Mapbox frames (alternatesOnly)
         // where the baked route cannot show both.

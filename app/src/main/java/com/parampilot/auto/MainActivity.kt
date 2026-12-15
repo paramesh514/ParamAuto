@@ -981,7 +981,8 @@ class MainActivity : Activity() {
                         syncPhone.copy(id = RouteSync.PHONE_ROUTE_DISPLAY_ID),
                         syncComma
                     )
-                    phoneRoute != null -> listOf(phoneRoute)
+                    // Phone guidance: selected + gray alternates.
+                    phoneRoute != null -> NavStateManager.displayRoutes()
                     else -> commaRoutes
                 }
                 val sharedSel = when {
@@ -1978,26 +1979,15 @@ class MainActivity : Activity() {
         if (!routeSyncInFlight.compareAndSet(false, true)) return
         NavStateManager.lastRouteSyncResyncAtMs = now
         NavStateManager.routeSyncResyncDestination = dest
+        if (canPhoneTrip) {
+            NavStateManager.enqueuePhoneTrip(phoneRoute, dest, "resync") {
+                routeSyncInFlight.set(false)
+            }
+            return
+        }
         Thread {
             try {
-                if (canPhoneTrip) {
-                    val (code, resp) = SgGalaxyClient(
-                        SgGalaxyClient.baseUrlFor(ip!!)
-                    ).postPhoneTrip(
-                        PhoneTrip.payload(phoneRoute, dest, revision)
-                    )
-                    ConnectionJournal.record(
-                        ConnectionJournal.CAT_NAV,
-                        "route-sync resync phone-trip: HTTP $code" +
-                            (resp?.optString("error")?.let { " $it" } ?: "")
-                    )
-                    if (code in 200..299 &&
-                        NavStateManager.activeDestination?.isSameAs(dest) == true
-                    ) {
-                        NavStateManager.phoneTripDestination = dest
-                        NavStateManager.isPhoneOnlyNav = false
-                    }
-                } else {
+                run {
                     val ok = navManager.sendToComma(
                         ip!!, dest, client?.getGalaxyCookie()
                     )
@@ -2105,10 +2095,11 @@ class MainActivity : Activity() {
         val startLng = loc.longitude
         Thread({
             try {
-                val fetched = NavigationManager().fetchPhoneRoute(
+                val fetchedRoutes = NavigationManager().fetchPhoneRoutes(
                     startLat, startLng, dest.latitude, dest.longitude,
                     plan, googleKey, mapboxToken
                 )
+                val fetched = fetchedRoutes.firstOrNull()
                 if (fetched != null) {
                     // Install for the trip still on screen while
                     // the phone is the navigator (agy review of
@@ -2140,43 +2131,12 @@ class MainActivity : Activity() {
                         (!commaGuiding || NavStateManager.routeSyncOutOfSync)
                     ) {
                         ConnectionJournal.record(ConnectionJournal.CAT_HTTP,
-                            "phone route installed: ${fetched.distanceMiles}mi ${fetched.durationMin}min")
-                        NavStateManager.setPhoneRoute(fetched, dest)
-                        // Send full route to comma (phone-trip):
-                        // comma guides offline, no keys/internet.
-                        val ip = NavStateManager.commaIp
-                        val revision = NavStateManager.sgRevision
-                        if (NavStateManager.isSgGalaxy && ip != null &&
-                            revision != null &&
-                            routeSyncInFlight.compareAndSet(false, true)
-                        ) {
-                            Thread { try {
-                                val (code, resp) = SgGalaxyClient(
-                                    SgGalaxyClient.baseUrlFor(ip)
-                                ).postPhoneTrip(
-                                    PhoneTrip.payload(fetched, dest, revision)
-                                )
-                                if (code in 200..299 &&
-                                    NavStateManager.activeDestination
-                                        ?.isSameAs(dest) == true
-                                ) {
-                                    NavStateManager.phoneTripDestination = dest
-                                    NavStateManager.isPhoneOnlyNav = false
-                                }
-                                ConnectionJournal.record(
-                                    ConnectionJournal.CAT_NAV,
-                                    "phone-trip to comma: HTTP $code" +
-                                        (resp?.optString("error")?.let { " $it" } ?: "")
-                                )
-                            } catch (e: Exception) {
-                                ConnectionJournal.record(
-                                    ConnectionJournal.CAT_NAV,
-                                    "phone-trip failed: ${e.message}"
-                                )
-                            } finally {
-                                routeSyncInFlight.set(false)
-                            } }.start()
-                        }
+                            "phone route installed: ${fetched.distanceMiles}mi ${fetched.durationMin}min" +
+                                " alternates=${fetchedRoutes.size - 1}")
+                        NavStateManager.setPhoneRoute(
+                            fetched, dest, fetchedRoutes.drop(1)
+                        )
+                        NavStateManager.enqueuePhoneTrip(fetched, dest, "route")
                         if (isReroute) lastPhoneRerouteAtMs = System.currentTimeMillis()
                     }
                 } else {
@@ -3205,6 +3165,53 @@ class MainActivity : Activity() {
                 "route tap ignored while route-sync dual draw is showing"
             )
             onResult?.invoke(false)
+            return
+        }
+        // Phone alternate (no comma routes): swap locally, redraw;
+        // never send a phone route id to the comma.
+        if (NavStateManager.commaRoutesForActiveTrip().isEmpty() &&
+            NavStateManager.phoneGuidanceRoute() != null
+        ) {
+            if (chosen.id == NavStateManager.phoneGuidanceRoute()?.id) {
+                isRoutesOverviewActive = false
+                hud.setAltRouteOverviewActive(false)
+                hud.hideRoutes()
+                recenterToVehicle()
+                onResult?.invoke(true)
+                return
+            }
+            if (!NavStateManager.selectPhoneAlternate(chosen.id)) {
+                Toast.makeText(
+                    this, "Alternate route no longer available",
+                    Toast.LENGTH_SHORT
+                ).show()
+                onResult?.invoke(false)
+                return
+            }
+            selectedRouteId = chosen.id
+            activeRoutes = NavStateManager.displayRoutes()
+            lastDrawnRoutes = null
+            drawRoutesOnMap(activeRoutes, chosen.id)
+            if (chosen.durationMin <= 0 && chosen.distanceMiles <= 0.0) {
+                tripInfoBar.showNoEta()
+            } else {
+                tripInfoBar.update(chosen.durationMin, chosen.distanceMiles)
+            }
+            if (isRoutesOverviewActive && keepOverviewIfActive) {
+                hud.showRoutes(activeRoutes, chosen.id) {
+                    selectRoute(it, keepOverviewIfActive = true)
+                }
+            } else {
+                isRoutesOverviewActive = false
+                hud.setAltRouteOverviewActive(false)
+                hud.hideRoutes()
+                recenterToVehicle()
+            }
+            Toast.makeText(
+                this, "Alternate route: ${chosen.durationMin} min",
+                Toast.LENGTH_SHORT
+            ).show()
+            onResult?.invoke(true)
             return
         }
         // Fully transactional (2026-12-12 batch, routes-picker

@@ -27,7 +27,8 @@ import kotlin.math.roundToInt
  *   - Primary line: Remaining duration in Google Maps Green (e.g. "5 min")
  *   - Secondary line: Distance • Arrival Time on a single line (e.g. "1.0 mi • 2:09 PM")
  * Right side:
- *   - Mute (voice guidance, shared with car), Share ETA, Close (✕).
+ *   - Share ETA, Close (✕). Mute lives in the right control
+ *     column above North (Paramesh 2026-12-14), not in the ETA bar.
  */
 class TripInfoBar(
     private val ctx: Context,
@@ -43,10 +44,6 @@ class TripInfoBar(
     private lateinit var secondaryMetaText: TextView
     private lateinit var closeBtn: CloseCircleButtonView
     private var shareBtn: TextView? = null
-    private var muteBtn: MuteButtonView? = null
-    private val muteListener: (Boolean) -> Unit = { enabled ->
-        muteBtn?.post { muteBtn?.setVoiceEnabled(enabled) }
-    }
     private var isNight: Boolean = true
     private var lastAnnouncedEtaMin: Int = Int.MIN_VALUE / 2
 
@@ -96,24 +93,6 @@ class TripInfoBar(
         infoCol.addView(secondaryMetaText)
         container.addView(infoCol)
 
-        // Mute voice guidance (Paramesh 2026-12-14): same shared
-        // persisted state as the car rail, so phone+car stay in sync.
-        muteBtn = MuteButtonView(ctx).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
-                setMargins(dp(8), 0, 0, 0)
-            }
-            setOnClickListener {
-                VoiceGuidancePrefs.toggle(ctx, VoiceGuidancePrefs.Source.PHONE)
-                refreshMute()
-            }
-        }
-        container.addView(muteBtn)
-        refreshMute()
-        muteBtn?.onDetachCallback = {
-            VoiceGuidancePrefs.removeListener(muteListener)
-        }
-        VoiceGuidancePrefs.addListener(muteListener)
-
         // Share ETA (Google-Maps standard), left of the X.
         if (onShareClick != null) {
             shareBtn = TextView(ctx).apply {
@@ -151,13 +130,11 @@ class TripInfoBar(
         secondaryMetaText.setTextColor(mutedColor)
         closeBtn.applyTheme(night)
         shareBtn?.setTextColor(if (night) HudOverlay.COLOR_TEXT_MUTED else HudOverlay.COLOR_TEXT_MUTED_LIGHT)
-        muteBtn?.applyTheme(night)
     }
 
     /** Updates the trip info display with route duration and distance. */
     fun update(durationMin: Int, distanceMiles: Double) {
         container.visibility = View.VISIBLE
-        refreshMute()
         shareBtn?.visibility = View.VISIBLE
 
         val cal = Calendar.getInstance().apply { add(Calendar.MINUTE, durationMin) }
@@ -187,18 +164,14 @@ class TripInfoBar(
      */
     fun showNoEta() {
         container.visibility = View.VISIBLE
-        refreshMute()
         // Nothing to share yet: an ETA-less "I'm on my way" helps no one.
         shareBtn?.visibility = View.GONE
         primaryTimeText.text = "ETA —"
         secondaryMetaText.text = "Arrival time unavailable"
     }
 
-    fun show() { container.visibility = View.VISIBLE; refreshMute() }
+    fun show() { container.visibility = View.VISIBLE }
 
-    private fun refreshMute() {
-        muteBtn?.setVoiceEnabled(VoiceGuidancePrefs.isEnabled(ctx))
-    }
     fun hide() { container.visibility = View.GONE }
 
     companion object {

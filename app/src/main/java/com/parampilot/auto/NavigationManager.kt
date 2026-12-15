@@ -1015,7 +1015,7 @@ class NavigationManager {
             val coordsStr = String.format(java.util.Locale.US, "%.6f,%.6f;%.6f,%.6f", startLng, startLat, destLng, destLat)
             val urlStr = "https://api.mapbox.com/directions/v5/mapbox/driving-traffic/" +
                 coordsStr +
-                "?steps=true&geometries=geojson&overview=full&banner_instructions=true" +
+                "?steps=true&geometries=geojson&overview=full&banner_instructions=true&alternatives=true" +
                 "&access_token=$cleanToken"
             UsageCounters.count(UsageCounters.MAPBOX_DIRECTIONS)
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
@@ -1055,7 +1055,7 @@ class NavigationManager {
             val coordsStr = String.format(java.util.Locale.US, "%.6f,%.6f;%.6f,%.6f", startLng, startLat, destLng, destLat)
             val urlStr = "https://routing.openstreetmap.de/routed-car/route/v1/driving/" +
                 coordsStr +
-                "?overview=full&geometries=geojson&steps=true"
+                "?overview=full&geometries=geojson&steps=true&alternatives=2"
             UsageCounters.count(UsageCounters.OSRM_DIRECTIONS)
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 8000
@@ -1112,7 +1112,7 @@ class NavigationManager {
                 GoogleApiIdentity.apply(this)
                 setRequestProperty(
                     "X-Goog-FieldMask",
-                    "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline," +
+                    "routes.duration,routes.distanceMeters,routes.description,routes.polyline.encodedPolyline," +
                     "routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration," +
                     "routes.legs.steps.startLocation,routes.legs.steps.navigationInstruction"
                 )
@@ -1123,6 +1123,7 @@ class NavigationManager {
                 .put("destination", JSONObject().put("location", JSONObject().put(
                     "latLng", JSONObject().put("latitude", destLat).put("longitude", destLng))))
                 .put("travelMode", "DRIVE")
+                .put("computeAlternativeRoutes", true)
                 .toString()
             conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
             if (conn.responseCode != 200) {
@@ -1168,7 +1169,21 @@ class NavigationManager {
         plan: List<PhoneSourceOrder.Source>,
         googleKey: String?,
         mapboxToken: String?
-    ): RouteOption? {
+    ): RouteOption? = fetchPhoneRoutes(
+        startLat, startLng, destLat, destLng, plan, googleKey, mapboxToken
+    ).firstOrNull()
+
+    /** Like [fetchPhoneRoute] but keeps provider alternate routes
+     *  (gray lines on phone+car maps, Paramesh 2026-12-14). */
+    fun fetchPhoneRoutes(
+        startLat: Double,
+        startLng: Double,
+        destLat: Double,
+        destLng: Double,
+        plan: List<PhoneSourceOrder.Source>,
+        googleKey: String?,
+        mapboxToken: String?
+    ): List<RouteOption> {
         for (source in plan) {
             val routes = when (source) {
                 PhoneSourceOrder.Source.GOOGLE ->
@@ -1180,16 +1195,15 @@ class NavigationManager {
                 PhoneSourceOrder.Source.OSM ->
                     fetchRoutesOSRM(startLat, startLng, destLat, destLng)
             }
-            val route = routes.firstOrNull()
-            if (route != null) {
+            if (routes.isNotEmpty()) {
                 lastPhoneRouteError = null
                 lastPhoneRouteSource = PhoneSourceOrder.limitSourceLabel(source)
-                return route
+                return routes.take(3)
             }
         }
         lastPhoneRouteError =
             "no provider returned a route (plan=$plan googleKey=${googleKey != null} mapboxToken=${mapboxToken != null})"
-        return null
+        return emptyList()
     }
 
     fun fetchRoute(startLat: Double, startLng: Double, destLat: Double, destLng: Double, token: String): List<LatLng>? =
