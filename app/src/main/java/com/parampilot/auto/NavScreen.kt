@@ -763,6 +763,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             locationManager?.removeUpdates(locationListener)
         } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
         mainHandler.removeCallbacks(freshnessTicker)
+        mainHandler.removeCallbacks(pinchJournalRunnable)
         phoneLocationSubscribed = false
         locationManager = null
         NavStateManager.removeListener(navListener)
@@ -991,14 +992,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     ).show()
                     drawMapOnSurface()
                 }
-                CarRailButton.ZOOM_IN -> {
-                    currentZoom = (currentZoom + 1.0).coerceAtMost(18.0)
-                    drawMapOnSurface()
-                }
-                CarRailButton.ZOOM_OUT -> {
-                    currentZoom = (currentZoom - 1.0).coerceAtLeast(10.0)
-                    drawMapOnSurface()
-                }
+                CarRailButton.ZOOM_IN -> stepZoom(1.0, "zoom in (car button)")
+                CarRailButton.ZOOM_OUT -> stepZoom(-1.0, "zoom out (car button)")
                 CarRailButton.COMPASS -> {
                     isNorthUp = !isNorthUp
                     drawMapOnSurface()
@@ -1062,12 +1057,34 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // must not silently reset zoom/orientation.
     }
 
+    private val pinchJournalRunnable = Runnable {
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "pinch zoom (car): zoom=%.1f".format(java.util.Locale.US, currentZoom))
+    }
+
+    private fun stepZoom(delta: Double, label: String) {
+        mainHandler.removeCallbacks(pinchJournalRunnable)
+        val next = PinchZoom.clamp(currentZoom + delta)
+        if (next == currentZoom) return
+        currentZoom = next
+        NavStateManager.sharedZoom = currentZoom
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "$label: zoom=%.1f".format(java.util.Locale.US, currentZoom))
+        drawMapOnSurface()
+    }
+
     override fun onScale(focusX: Float, focusY: Float, scaleFactor: Float) {
-        // Proportional pinch steps (Addendum 154, D3): the step
-        // follows the gesture's actual scale factor via
-        // PinchZoom, instead of a flat ±0.5 per event no matter
-        // how far the fingers moved.
-        currentZoom = (currentZoom + PinchZoom.step(scaleFactor)).coerceIn(10.0, 18.0)
+        // Pinch in/out on the car surface (host forwards the
+        // two-finger gesture here): proportional step via the
+        // shared PinchZoom policy, same range as the phone.
+        if (!PinchZoom.isPinch(scaleFactor)) return
+        val next = PinchZoom.apply(currentZoom, scaleFactor)
+        if (next == currentZoom) return
+        currentZoom = next
+        NavStateManager.sharedZoom = currentZoom
+        // Journal the settled zoom once the pinch stops.
+        mainHandler.removeCallbacks(pinchJournalRunnable)
+        mainHandler.postDelayed(pinchJournalRunnable, 800L)
         drawMapOnSurface()
     }
 
