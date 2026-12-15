@@ -22,9 +22,6 @@ object CarScreenNotice {
     const val NO_INTERNET_SEARCH =
         "No internet connection — search needs internet"
 
-    const val COMMA_OUT_OF_SYNC_NOTICE =
-        "Comma has no Internet"
-
     const val COMMA_ONLY_NOTICE =
         "Phone has no internet — using the comma for search and routing"
 
@@ -65,8 +62,9 @@ object CarScreenNotice {
             queued != null -> DestinationQueue.label(queued, outOfSync, networks)
             scenario == ConnectivityMatrix.Scenario.NO_INTERNET ->
                 NO_INTERNET_CONNECTIVITY
-            scenario == ConnectivityMatrix.Scenario.COMMA_OUT_OF_SYNC ->
-                COMMA_OUT_OF_SYNC_NOTICE
+            // COMMA_OUT_OF_SYNC: no notice (Param, 2026-12-14) —
+            // the globe rail icon already shows comma internet;
+            // the card only flickered against the rail.
             scenario == ConnectivityMatrix.Scenario.COMMA_ONLY ->
                 COMMA_ONLY_NOTICE
             else -> null

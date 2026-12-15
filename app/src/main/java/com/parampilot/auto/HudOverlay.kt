@@ -90,6 +90,10 @@ class HudOverlay(
 
     private lateinit var statusPill: LinearLayout
 
+    /** Comma chip: collapsed = transport only; tap expands
+     *  internet/GPS/heartbeat (Param, 2026-12-14). */
+    private var chipExpanded = false
+
     /** Feature 14 state, rendered IN the state pill (Param,
      * 2026-11-20: no separate update pill). */
     private var updateReady: Boolean = false
@@ -186,7 +190,7 @@ class HudOverlay(
 
         applySystemBarInsets(root)
 
-        updateGpsSharing(PhoneGpsFeeder.isFeeding)
+        updateGpsSharing(PhoneGpsFeeder.isSharingNow)
 
     }
 
@@ -340,13 +344,22 @@ class HudOverlay(
 
             setPadding(dp(10), dp(5), dp(10), dp(5))
 
-            layoutParams = LinearLayout.LayoutParams(-2, dp(34))
+            layoutParams = LinearLayout.LayoutParams(-2, -2)
+            minimumHeight = dp(34)
 
             isClickable = true
 
             isFocusable = true
 
-            setOnClickListener { onStatusClick() }
+            setOnClickListener {
+                chipExpanded = !chipExpanded
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_TRANSPORT,
+                    "comma chip ${if (chipExpanded) "expanded" else "collapsed"}"
+                )
+                refreshUnifiedStatusPill()
+            }
+            setOnLongClickListener { onStatusClick(); true }
 
         }
 
@@ -1471,13 +1484,29 @@ class HudOverlay(
 
         // the phone feeds its location to the comma, the pill says so.
 
-        val isSharing = GpsFeedIndicator.shouldShow(PhoneGpsFeeder.isFeeding)
+        val isSharing = GpsFeedIndicator.shouldShow(PhoneGpsFeeder.isSharingNow)
 
-        val gpsSuffix = if (isSharing) " · GPS → Comma" else ""
-
-        statusLabelView.text = (if (latestFreshnessText.isEmpty()) latestConnectionText
-
-            else "$latestConnectionText · $latestFreshnessText") + gpsSuffix
+        if (statusPill.contentDescription == null || statusLabelView.isSingleLine == chipExpanded) {
+            statusLabelView.isSingleLine = !chipExpanded
+            statusLabelView.maxLines = if (chipExpanded) 2 else 1
+            statusPill.contentDescription =
+                (if (chipExpanded) "Comma status expanded, tap to collapse"
+                else "Comma status, tap to expand") +
+                    ", long-press for connection mode"
+        }
+        val chipText = (if (chipExpanded) {
+            CommaChipPolicy.expanded(
+                latestConnectionText,
+                CommaInternetState.resolve(
+                    NavStateManager.isConnected, NavStateManager.commaNetwork
+                ),
+                isSharing,
+                latestFreshnessText
+            )
+        } else {
+            CommaChipPolicy.collapsed(latestConnectionText)
+        }) + if (chipExpanded) " ▾" else " ▸"
+        if (statusLabelView.text != chipText) statusLabelView.text = chipText
 
         updateGpsSharing(isSharing)
 

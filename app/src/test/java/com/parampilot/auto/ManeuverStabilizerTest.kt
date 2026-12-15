@@ -153,6 +153,27 @@ class ManeuverStabilizerTest {
         // (extra top-right buttons); idle full keeps it.
         assertFalse(CarCompactMode.hostControlsVisible(false, hasNav = true))
         assertTrue(CarCompactMode.hostControlsVisible(false, hasNav = false))
+        // No hanging Search while navigating (Param,
+        // 2026-12-14): nav strip APP_ICON only (template
+        // requires a strip), idle keeps Search/Home/Work.
+        assertEquals(
+            listOf(CarHostAction.SEARCH, CarHostAction.HOME,
+                CarHostAction.WORK),
+            CarCompactMode.idleHostActions())
+        assertEquals(
+            listOf(CarHostAction.APP_ICON),
+            CarCompactMode.navHostActions())
+        // ACTIONS_CONSTRAINTS_NAVIGATION max 4 incl. Dismiss.
+        assertTrue(CarCompactMode.idleHostActions().size + 1 <= 4)
+        assertTrue(CarCompactMode.navHostActions().isNotEmpty())
+        assertEquals(CarCompactMode.idleHostActions(),
+            CarCompactMode.hostActions(compact = false, hasNav = false))
+        assertEquals(CarCompactMode.navHostActions(),
+            CarCompactMode.hostActions(compact = false, hasNav = true))
+        assertEquals(CarCompactMode.navHostActions(),
+            CarCompactMode.hostActions(compact = true, hasNav = false))
+        assertEquals(CarCompactMode.navHostActions(),
+            CarCompactMode.hostActions(compact = true, hasNav = true))
         assertFalse(CarCompactMode.hostEtaCardVisible(false))
         assertTrue(CarCompactMode.surfaceEtaAlwaysDrawn(false))
         assertTrue(CarCompactMode.etaCloseVisible(false))
@@ -163,7 +184,8 @@ class ManeuverStabilizerTest {
 
     @Test fun etaCardLockedLayout() {
         val area = CarVisibleArea(0f, 0f, 1280f, 620f, true)
-        // Full: X at card left, action row of 4 at card bottom.
+        // Full: X at card left, action row of 3 at card bottom
+        // (no Search — hanging button removed 2026-12-14).
         val full = CarEtaPill.layout(area, compact = false,
             clusterW = 132f, clusterEdge = 14f)!!
         assertEquals(full.pill.left, full.close!!.left, 0.01f)
@@ -172,7 +194,7 @@ class ManeuverStabilizerTest {
         assertEquals(620f - CarEtaPill.BOTTOM_MARGIN, full.pill.bottom, 0.01f)
         assertEquals(
             listOf(
-                CarEtaAction.ALTERNATE_ROUTES, CarEtaAction.SEARCH,
+                CarEtaAction.ALTERNATE_ROUTES,
                 CarEtaAction.PIN, CarEtaAction.MORE
             ),
             full.actions.keys.toList()

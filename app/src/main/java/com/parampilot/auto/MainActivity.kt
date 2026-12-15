@@ -1197,6 +1197,15 @@ class MainActivity : Activity() {
         // lifetime, visible or not).
         freshnessHandler.removeCallbacks(freshnessTicker)
         freshnessHandler.post(freshnessTicker)
+        if (!isUserTracking && !isRoutesOverviewActive &&
+            currentMapPickMode == null && lastGestureBreakMs > 0L
+        ) {
+            val remaining = (AutoRecenterPolicy.DELAY_MS -
+                (android.os.SystemClock.elapsedRealtime() - lastGestureBreakMs))
+                .coerceAtLeast(0L)
+            freshnessHandler.removeCallbacks(autoRecenterRunnable)
+            freshnessHandler.postDelayed(autoRecenterRunnable, remaining)
+        }
         startLocationUpdates()
         checkRecentCrashAndNotify()
         AnrWatchdog.showPendingReport(this)
@@ -1233,6 +1242,7 @@ class MainActivity : Activity() {
             mapLibreMap?.snapshot { bmp -> if (bmp != null) StartupMapCache.saveAsync(this@MainActivity, bmp) }
         } catch (e: Exception) { Log.w("MainActivity", "Startup snapshot failed: ${e.message}") }
         freshnessHandler.removeCallbacks(freshnessTicker)
+        freshnessHandler.removeCallbacks(autoRecenterRunnable)
         locationManager?.removeUpdates(phoneLocationListener)
         mapView?.onPause()
         super.onPause()
@@ -1254,6 +1264,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         // Voice guidance is application-scoped; it outlives this activity.
         freshnessHandler.removeCallbacks(freshnessTicker)
+        freshnessHandler.removeCallbacks(autoRecenterRunnable)
         placeConflictDialog?.let { old ->
             if (old.isShowing) {
                 old.setOnDismissListener(null)
@@ -2310,8 +2321,28 @@ class MainActivity : Activity() {
         hud.updateBearing(targetBearing)
     }
 
+    private val autoRecenterRunnable = Runnable {
+        if (AutoRecenterPolicy.shouldFire(
+                lastGestureBreakMs, android.os.SystemClock.elapsedRealtime(),
+                isUserTracking, isRoutesOverviewActive || currentMapPickMode != null
+            )
+        ) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV, "auto re-center (phone): 10s after pan"
+            )
+            recenterToVehicle()
+        }
+    }
+
+    private fun scheduleAutoRecenter() {
+        freshnessHandler.removeCallbacks(autoRecenterRunnable)
+        freshnessHandler.postDelayed(autoRecenterRunnable, AutoRecenterPolicy.DELAY_MS)
+    }
+
     private fun recenterToVehicle() {
-        isUserTracking = true; isRoutesOverviewActive = false; currentZoom = 16.0
+        freshnessHandler.removeCallbacks(autoRecenterRunnable)
+        lastGestureBreakMs = 0L
+        isUserTracking = true; isRoutesOverviewActive = false; currentZoom = 16.0; isNorthUp = false
         hud.setAltRouteOverviewActive(false); hud.hideRecenter(); hud.hideRoutes()
         turnBanner.setSuppressed(false)
         if (activeDestination != null) turnBanner.show()
@@ -3949,23 +3980,8 @@ class MainActivity : Activity() {
         }
         syncCommaCarMarker(map)
 
-        // Self-heal: a gesture (or a spurious/misclassified one) breaks
-        // following, but while actually driving the camera must not stay
-        // detached forever. If tracking has been broken for over 5 s and
-        // the vehicle is moving, resume following in this same call. The
-        // routes overview is a deliberate mode and is never overridden.
-        if (!isUserTracking && !isRoutesOverviewActive && !gestureInProgress && gps.speed > 2.0 &&
-            System.currentTimeMillis() - lastGestureBreakMs > 5000L
-        ) {
-            // Keep the zoom the user pinched to, not default.
-            mapLibreMap?.cameraPosition?.zoom?.let {
-                currentZoom = PinchZoom.clamp(it)
-                NavStateManager.sharedZoom = currentZoom
-            }
-            isUserTracking = true
-            hud.hideRecenter()
-            Log.i("ParamAutoMap", "tracking auto-restored while moving")
-        }
+        // Auto re-center is the 10 s AutoRecenterPolicy timer
+        // (Param, 2026-12-14); no legacy 5 s snap-back.
 
         if (!isUserTracking || isRoutesOverviewActive) return
 
@@ -4210,6 +4226,10 @@ class MainActivity : Activity() {
         mapPickMarker = null
         mapPickBanner.visibility = View.GONE
         topBar.setVisible(true)
+        if (!isUserTracking && !isRoutesOverviewActive) {
+            lastGestureBreakMs = android.os.SystemClock.elapsedRealtime()
+            scheduleAutoRecenter()
+        }
     }
 
     private fun handleMapLocationPicked(tapLatLng: LatLng, pickMode: MapPickMode) {
@@ -4972,8 +4992,11 @@ class MainActivity : Activity() {
                     wasTrackingAtGestureStart = isUserTracking
                     isUserTracking = false
                     // Recenter shown on idle only if it was a pan —
-                    // no flicker during a pinch.
-                    lastGestureBreakMs = System.currentTimeMillis()
+                    // no flicker during a pinch. Timer starts at
+                    // gesture END (camera idle), never mid-drag;
+                    // stamp now as fallback (monotonic).
+                    lastGestureBreakMs = android.os.SystemClock.elapsedRealtime()
+                    freshnessHandler.removeCallbacks(autoRecenterRunnable)
                     Log.i("ParamAutoMap", "tracking broken by gesture")
                 }
             }
@@ -4988,7 +5011,8 @@ class MainActivity : Activity() {
                         PinchZoom.isZoomOnlyGesture(gestureStartZoom, cam.zoom, centreMoved,
                             cam.target?.latitude ?: 0.0, gestureWasMultiTouch)) {
                         // Pinch zoom: adopt the new zoom and keep
-                        // following — no snap-back to default.
+                        // following — no snap-back to default and
+                        // no auto re-center (zoom is deliberate).
                         currentZoom = PinchZoom.clamp(cam.zoom)
                         NavStateManager.sharedZoom = currentZoom
                         isUserTracking = true
@@ -4996,11 +5020,13 @@ class MainActivity : Activity() {
                         ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                             "pinch zoom (phone): zoom=%.1f".format(java.util.Locale.US, currentZoom))
                         currentGps?.let { updateMapPosition(it, animate = true) }
-                    } else {
+                    } else if (currentMapPickMode == null) {
+                        // Pan: auto re-center ~10 s after gesture end.
                         currentZoom = PinchZoom.clamp(cam.zoom)
                         NavStateManager.sharedZoom = currentZoom
-                        lastGestureBreakMs = System.currentTimeMillis()
+                        lastGestureBreakMs = android.os.SystemClock.elapsedRealtime()
                         hud.showRecenter()
+                        scheduleAutoRecenter()
                     }
                 }
                 // Always clear: an interrupted gesture (recenter tap,

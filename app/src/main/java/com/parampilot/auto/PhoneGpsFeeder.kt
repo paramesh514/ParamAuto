@@ -3,6 +3,7 @@ package com.parampilot.auto
 import android.location.Location
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import org.json.JSONObject
 import java.util.concurrent.Executors
@@ -69,6 +70,7 @@ object PhoneGpsFeeder {
 
     /** Consecutive 400 validation errors that end a session. */
     private const val MAX_CONSECUTIVE_400 = 5
+    private const val SHARING_ACTIVE_WINDOW_MS = 6_000L
 
     /** True while a feeding session is active. */
     @Volatile
@@ -91,6 +93,32 @@ object PhoneGpsFeeder {
     @Volatile
     var lastError: String? = null
         private set
+
+    /**
+     * Best-source decision (GpsSourcePolicy): while COMMA is chosen the
+     * session stays armed but no phone fix is posted — the comma's own
+     * GPS is good. Satellite icon reads [isSharingNow], not the session.
+     */
+    @Volatile
+    var chosenSource: GpsSourcePolicy.Source = GpsSourcePolicy.Source.PHONE
+        private set
+
+    /** Monotonic time of last accepted (200, not soft-rejected) post. */
+    @Volatile
+    private var lastPostSuccessElapsedMs: Long = 0L
+
+    @Volatile
+    private var sharingExpiryRunnable: Runnable? = null
+
+    private val sourceState = GpsSourcePolicy.State()
+    private var lastEvaluatedFixKey: Long = Long.MIN_VALUE
+
+    /** True only while phone fixes are actually being accepted by the comma. */
+    val isSharingNow: Boolean
+        get() = isFeeding && chosenSource == GpsSourcePolicy.Source.PHONE &&
+            HeartbeatTransport.phoneDataAllowed(NavStateManager.activeTransport) &&
+            lastPostSuccessElapsedMs > 0L &&
+            SystemClock.elapsedRealtime() - lastPostSuccessElapsedMs < SHARING_ACTIVE_WINDOW_MS
 
     @Volatile
     private var endpoint: String? = null
@@ -148,6 +176,7 @@ object PhoneGpsFeeder {
             lastError = null
             isFeeding = true
             isNavigationSession = false
+            resetSourceLocked()
             gen = ++generation
             val runnable = Runnable {
                 synchronized(lock) {
@@ -194,6 +223,7 @@ object PhoneGpsFeeder {
         }
         synchronized(lock) {
             if (isFeeding && isNavigationSession && this.endpoint == endpoint) return
+            val sameEndpoint = isFeeding && this.endpoint == endpoint
             cancelAutoStopLocked()
             this.endpoint = endpoint
             sessionStartedAtMs = System.currentTimeMillis()
@@ -202,6 +232,7 @@ object PhoneGpsFeeder {
             lastError = null
             isFeeding = true
             isNavigationSession = true
+            if (!sameEndpoint) resetSourceLocked()
             generation++
         }
         Log.i(TAG, "Feeding phone GPS to $endpoint until navigation ends")
@@ -230,11 +261,76 @@ object PhoneGpsFeeder {
             "phone GPS sharing stopped: $reason")
         isFeeding = false
         isNavigationSession = false
+        resetSourceLocked()
         endpoint = null
         generation++
         cancelAutoStopLocked()
         Log.i(TAG, "Phone GPS feeding stopped")
         mainHandler.post { NavStateManager.notifyChanged() }
+    }
+
+    private fun resetSourceLocked() {
+        sourceState.reset()
+        chosenSource = GpsSourcePolicy.Source.PHONE
+        lastPostSuccessElapsedMs = 0L
+        lastEvaluatedFixKey = Long.MIN_VALUE
+        sharingExpiryRunnable?.let { mainHandler.removeCallbacks(it) }
+        sharingExpiryRunnable = null
+    }
+
+    /**
+     * Compares comma vs phone GPS (shared GpsSourcePolicy, hysteresis)
+     * and journals every change with both samples + reason. Returns
+     * true when phone fixes should be posted now.
+     */
+    private fun shouldPostPhoneFix(loc: Location, now: Long): Boolean {
+        val pkt = NavStateManager.latestPacket
+        val gps = pkt?.gps
+        // Fix freshness: payload fixAgeMs/validForMs when reported;
+        // packet timestamp only detects telemetry-poll stalls.
+        val pktAgeMs = if (pkt != null && pkt.timestamp > 0.0)
+            (now - (pkt.timestamp * 1000.0).toLong()).coerceAtLeast(0L) else 0L
+        val commaAgeMs = when {
+            gps == null -> null
+            gps.validForMs != null && (gps.validForMs <= 0.0 || pktAgeMs >= gps.validForMs) ->
+                GpsSourcePolicy.COMMA_MAX_AGE_MS + 1L
+            gps.fixAgeMs != null -> (gps.fixAgeMs + pktAgeMs).coerceAtMost(86_400_000L)
+            pkt != null && pkt.timestamp > 0.0 -> pktAgeMs
+            else -> null
+        }
+        val comma = GpsSourcePolicy.Sample(
+            hasFix = gps?.hasFix == true && NavStateManager.isConnected,
+            accuracyM = gps?.accuracyM,
+            ageMs = commaAgeMs,
+            sourceTag = gps?.sourceTag ?: "",
+        )
+        val phone = GpsSourcePolicy.Sample(
+            hasFix = true,
+            accuracyM = if (loc.hasAccuracy()) loc.accuracy.toDouble() else null,
+            ageMs = (now - loc.time).coerceAtLeast(0L),
+        )
+        val decision = synchronized(lock) {
+            if (!isFeeding) return false
+            // Dedupe: several listeners deliver the same fix; one vote per fix.
+            val fixKey = if (loc.elapsedRealtimeNanos > 0L) loc.elapsedRealtimeNanos else loc.time
+            if (fixKey == lastEvaluatedFixKey) {
+                return chosenSource == GpsSourcePolicy.Source.PHONE &&
+                    GpsSourcePolicy.phoneUsable(phone)
+            }
+            lastEvaluatedFixKey = if (loc.elapsedRealtimeNanos > 0L) loc.elapsedRealtimeNanos else loc.time
+            GpsSourcePolicy.decide(sourceState, comma, phone, SystemClock.elapsedRealtime())
+                .also { chosenSource = it.chosen }
+        }
+        if (decision.changed) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "gps source chosen=${decision.chosen} reason=${decision.reason} " +
+                    GpsSourcePolicy.describe(comma, phone),
+            )
+            mainHandler.post { NavStateManager.notifyChanged() }
+        }
+        return decision.chosen == GpsSourcePolicy.Source.PHONE &&
+            GpsSourcePolicy.phoneUsable(phone)
     }
 
     private fun cancelAutoStopLocked() {
@@ -293,30 +389,39 @@ object PhoneGpsFeeder {
         // be valid and not 0,0, and horizontalAccuracy is required.
         val lat = loc.latitude
         val lng = loc.longitude
+        if (!lat.isFinite() || !lng.isFinite()) return
         if (lat == 0.0 && lng == 0.0) return
         if (lat < -90.0 || lat > 90.0 || lng < -180.0 || lng > 180.0) return
         if (!loc.hasAccuracy()) return
         val accuracy = loc.accuracy
-        if (accuracy <= 0f || accuracy > 10_000f) return
+        if (!accuracy.isFinite() || accuracy <= 0f || accuracy > 10_000f) return
         // Age gate at enqueue; re-checked at send time on the executor.
         val ageMs = now - loc.time
         if (ageMs > MAX_FIX_AGE_AT_SEND_MS) return
-        // Throttle: at most one POST per MIN_POST_INTERVAL_MS.
-        if (now - lastPostAtMs < MIN_POST_INTERVAL_MS) return
-        lastPostAtMs = now
+        if (!HeartbeatTransport.phoneDataAllowed(NavStateManager.activeTransport)) return
+        // Best-source gate: comma GPS good -> do not send phone location.
+        if (!shouldPostPhoneFix(loc, now)) return
+        // Throttle: at most one POST per MIN_POST_INTERVAL_MS (monotonic).
+        val elapsed = SystemClock.elapsedRealtime()
+        val ep = synchronized(lock) {
+            if (elapsed - lastPostAtMs < MIN_POST_INTERVAL_MS) return
+            lastPostAtMs = elapsed
+            endpoint?.let { it to generation }
+        } ?: return
+        val (epName, gen) = ep
         val copy = Location(loc)
-        val ep = endpoint ?: return
         try {
-            executor.execute { postFix(ep, copy) }
+            executor.execute { postFix(epName, copy, gen) }
         } catch (_: Exception) {
             // Executor rejected (should not happen — it is never shut down).
         }
     }
 
     /** Builds the exact-contract body and POSTs one fix. Runs on [executor]. */
-    private fun postFix(ep: String, loc: Location) {
+    private fun postFix(ep: String, loc: Location, gen: Long) {
         if (!isFeeding || endpoint != ep) return
         if (stopIfNothingNeedsSharing()) return
+        if (chosenSource != GpsSourcePolicy.Source.PHONE) return
         // Addendum 126 quiet mode: no sends while a comma software
         // install is pending (connectivity checks only).
         if (NavStateManager.softwareUpdatePending) return
@@ -359,6 +464,19 @@ object PhoneGpsFeeder {
                 consecutive400 = 0
                 if (json != null && json.has("accepted") && !json.optBoolean("accepted", true)) {
                     Log.d(TAG, "Phone fix soft-rejected: ${json.optString("reason", "")}")
+                } else {
+                    synchronized(lock) {
+                        if (isFeeding && endpoint == ep && generation == gen &&
+                            chosenSource == GpsSourcePolicy.Source.PHONE) {
+                            val wasSharing = isSharingNow
+                            lastPostSuccessElapsedMs = SystemClock.elapsedRealtime()
+                            sharingExpiryRunnable?.let { mainHandler.removeCallbacks(it) }
+                            val expiry = Runnable { NavStateManager.notifyChanged() }
+                            sharingExpiryRunnable = expiry
+                            mainHandler.postDelayed(expiry, SHARING_ACTIVE_WINDOW_MS + 100L)
+                            if (!wasSharing) mainHandler.post { NavStateManager.notifyChanged() }
+                        }
+                    }
                 }
             }
             400 -> {
