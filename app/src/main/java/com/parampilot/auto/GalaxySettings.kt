@@ -20,7 +20,14 @@ import kotlin.math.roundToLong
  *            step, minimum, maximum, unit, available,
  *            reason (the row's description text), page (subpage id
  *            or ""), action, confirm, repairValue, defaultValue,
- *            resetAvailable, displayScale, revision, level}]}
+ *            resetAvailable, displayScale, revision, level,
+ *            id, heading, collapsed}]}
+ * A heading row starts a section card: the rows after it belong
+ * to it until the next heading. A heading the server marks
+ * collapsed starts closed — its rows stay hidden until the user
+ * opens the heading (the portal's rowCards/openCards behavior).
+ * Servers without headings omit the fields; every row then shows
+ * exactly as before.
  * Simple/Advanced (the comma's own classification, galaxy/
  * settings_mode.py + settings.py): every row and page carries a
  * level — "simple" (the default) or "advanced" — and every page
@@ -68,7 +75,13 @@ object GalaxySettings {
         val displayScale: String?,
         val revision: String?,
         /** "simple" or "advanced" — the comma's own level for this row. */
-        val level: String = "simple"
+        val level: String = "simple",
+        /** The server's row key ("heading:experiments"); "" on old servers. */
+        val id: String = "",
+        /** True when this row is a section heading, not a setting. */
+        val heading: Boolean = false,
+        /** True when a heading's section starts closed. */
+        val collapsed: Boolean = false
     )
 
     data class Page(
@@ -87,7 +100,7 @@ object GalaxySettings {
         val settingsMode: String = ""
     )
 
-    enum class Control { GROUP, ACTION, SWITCH, SLIDER, SELECT, READOUT }
+    enum class Control { HEADING, GROUP, ACTION, SWITCH, SLIDER, SELECT, READOUT }
 
     data class PageEntry(val id: String, val title: String, val blurb: String)
 
@@ -211,7 +224,10 @@ object GalaxySettings {
                         .ifEmpty { null },
                     revision = r.optString("revision", "").ifEmpty { null },
                     level = r.optString("level", "simple")
-                        .ifEmpty { "simple" }
+                        .ifEmpty { "simple" },
+                    id = if (r.isNull("id")) "" else r.optString("id", ""),
+                    heading = r.optBoolean("heading", false),
+                    collapsed = r.optBoolean("collapsed", false)
                 )
             )
         }
@@ -245,6 +261,72 @@ object GalaxySettings {
      */
     fun rowVisible(level: String, mode: String): Boolean =
         mode != "simple" || level != "advanced"
+
+    /** Stable key for a heading's open/closed state. */
+    fun headingKey(row: Row): String = row.id.ifEmpty { row.label }
+
+    /** True when [row] is a collapsed heading the user has opened. */
+    fun headingOpen(row: Row, openHeadings: Set<String>): Boolean =
+        !row.collapsed || headingKey(row) in openHeadings
+
+    /**
+     * Indices of the rows to render, in page order, under [mode]
+     * and the user's [openHeadings]: level-hidden rows drop out,
+     * a closed collapsed heading hides the rows under it (until
+     * the next heading), and a heading with no visible rows under
+     * it is suppressed rather than shown as an empty section. A
+     * heading hidden by level never hides its rows — the user
+     * could not open it. Indices stay the page's own, so edits
+     * still address the right row.
+     */
+    fun visibleRowIndices(
+        rows: List<Row>,
+        mode: String,
+        openHeadings: Set<String>
+    ): List<Int> {
+        val out = ArrayList<Int>(rows.size)
+        var sectionOpen = true
+        var pendingHeading = -1
+        fun flushHeading() {
+            if (pendingHeading >= 0) {
+                out.add(pendingHeading)
+                pendingHeading = -1
+            }
+        }
+        for ((index, row) in rows.withIndex()) {
+            if (row.heading) {
+                pendingHeading = -1
+                sectionOpen = true
+                if (rowVisible(row.level, mode)) {
+                    pendingHeading = index
+                    sectionOpen = headingOpen(row, openHeadings)
+                }
+                continue
+            }
+            if (!rowVisible(row.level, mode)) continue
+            // A closed heading still shows (that is how the user
+            // opens it); only its rows stay hidden.
+            flushHeading()
+            if (sectionOpen) out.add(index)
+        }
+        return out
+    }
+
+    /**
+     * True when Simple mode hides every actual setting on [page]
+     * (headings don't count — a simple heading over advanced
+     * rows still means everything is Advanced).
+     */
+    fun simpleHidesAll(page: Page): Boolean =
+        page.settingsMode == "simple" &&
+            page.rows.any { !it.heading } &&
+            page.rows.none {
+                !it.heading && rowVisible(it.level, page.settingsMode)
+            }
+
+    /** True when the "no settings to show" note should render. */
+    fun showEmptyPageNote(page: Page, visibleIndices: List<Int>): Boolean =
+        visibleIndices.isEmpty() && !simpleHidesAll(page)
 
     /** Whether a page shows under [mode], from its server-sent levels. */
     fun pageVisible(levels: List<String>, mode: String): Boolean =
@@ -297,6 +379,7 @@ object GalaxySettings {
 
     /** The web UI's settingControl(), in its own decision order. */
     fun control(row: Row): Control {
+        if (row.heading) return Control.HEADING
         if (row.page.isNotEmpty()) return Control.GROUP
         if (row.confirm || row.repairValue != null) return Control.ACTION
         if (row.choices.size == 2 && row.choices.contains("Off") &&

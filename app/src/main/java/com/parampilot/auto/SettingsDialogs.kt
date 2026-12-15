@@ -307,6 +307,154 @@ class SettingsDialogs(private val activity: Activity) {
     }
 
     /**
+     * A Galaxy settings section heading (tracker #15): the
+     * portal's card header. A collapsed heading is a toggle —
+     * 48dp target, ripple, chevron, TalkBack expanded/collapsed
+     * state — and its rows stay hidden until opened; a plain
+     * heading is a static section label. Tagged with its heading
+     * key so focus can return here after the toggle re-render.
+     */
+    private fun createHeadingHeader(
+        row: GalaxySettings.Row,
+        open: Boolean,
+        pal: M3Palette,
+        tagKey: Any,
+        onToggle: () -> Unit
+    ): LinearLayout = LinearLayout(activity).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(8), dp(14), dp(8), dp(5))
+        tag = tagKey
+        androidx.core.view.ViewCompat.setAccessibilityHeading(this, true)
+        androidx.core.view.ViewCompat.setScreenReaderFocusable(this, true)
+        addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+            importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            addView(TextView(activity).apply {
+                text = row.label
+                dpText(12.5f)
+                typeface = Typeface.create(
+                    "sans-serif-medium", Typeface.BOLD
+                )
+                setTextColor(pal.accentBlue)
+                letterSpacing = 0.05f
+            })
+            if (row.reason.isNotEmpty()) {
+                addView(TextView(activity).apply {
+                    text = row.reason
+                    dpText(12f)
+                    setTextColor(pal.textSecondary)
+                })
+            }
+        })
+        if (row.collapsed) {
+            minimumHeight = dp(48)
+            foreground = rippleForeground()
+            addView(TextView(activity).apply {
+                text = if (open) "▾" else "▸"
+                dpText(16f)
+                setTextColor(pal.textSecondary)
+                importantForAccessibility =
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            })
+            isClickable = true
+            isFocusable = true
+            contentDescription = headingDescription(row)
+            androidx.core.view.ViewCompat.setStateDescription(
+                this, if (open) "Expanded" else "Collapsed"
+            )
+            androidx.core.view.ViewCompat.replaceAccessibilityAction(
+                this,
+                if (open) {
+                    androidx.core.view.accessibility
+                        .AccessibilityNodeInfoCompat
+                        .AccessibilityActionCompat.ACTION_COLLAPSE
+                } else {
+                    androidx.core.view.accessibility
+                        .AccessibilityNodeInfoCompat
+                        .AccessibilityActionCompat.ACTION_EXPAND
+                },
+                null
+            ) { _, _ -> onToggle(); true }
+            setOnClickListener { onToggle() }
+        } else {
+            contentDescription = headingDescription(row)
+        }
+    }
+
+    /** What TalkBack speaks for a heading: label plus its reason. */
+    private fun headingDescription(row: GalaxySettings.Row): String =
+        if (row.reason.isEmpty()) row.label
+        else "${row.label}, ${row.reason}"
+
+    /** One heading header wired into [content] (both editors). */
+    private fun addHeadingHeader(
+        content: LinearLayout,
+        pageId: String,
+        row: GalaxySettings.Row,
+        openHeadings: Set<String>,
+        openByPage: MutableMap<String, MutableSet<String>>,
+        pal: M3Palette,
+        onRerender: () -> Unit
+    ) {
+        val key = GalaxySettings.headingKey(row)
+        val tagKey = pageId to key
+        content.addView(
+            createHeadingHeader(
+                row,
+                GalaxySettings.headingOpen(row, openHeadings),
+                pal,
+                tagKey
+            ) {
+                toggleHeading(
+                    openByPage.getOrPut(pageId) { HashSet() },
+                    pageId, key
+                )
+                onRerender()
+                refocusHeading(content, tagKey)
+            }
+        )
+    }
+
+    /** Toggle [key] in [openSet] and journal the new state. */
+    private fun toggleHeading(
+        openSet: MutableSet<String>,
+        pageId: String,
+        key: String
+    ) {
+        val opened = openSet.add(key)
+        if (!opened) openSet.remove(key)
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_APP,
+            "settings heading $pageId/$key " +
+                if (opened) "expanded" else "collapsed"
+        )
+    }
+
+    /**
+     * After a heading toggle re-renders the dialog, put focus
+     * back on the rebuilt header so TalkBack and scroll position
+     * stay where the user tapped (review 2026-12-15).
+     */
+    private fun refocusHeading(root: View, tagKey: Any) {
+        val header = root.findViewWithTag<View>(tagKey) ?: return
+        // Post-layout, and accessibility focus (what TalkBack
+        // tracks), not input focus — requestFocus is a no-op in
+        // touch mode.
+        header.post {
+            header.performAccessibilityAction(
+                android.view.accessibility.AccessibilityNodeInfo
+                    .ACTION_ACCESSIBILITY_FOCUS,
+                null
+            )
+        }
+    }
+
+    /**
      * Settings-menu category header (Addendum 121): the category's
      * icon in its category tint beside the name. The three menu
      * categories — Connectivity (blue), Maps & Navigation (green),
@@ -4540,6 +4688,10 @@ class SettingsDialogs(private val activity: Activity) {
         )
         val sgClient = SgGalaxyClient(baseUrl)
         var currentPage: GalaxySettings.Page? = null
+        // Collapsed headings the user opened in this dialog
+        // (tracker #15), page-scoped; survives the re-render
+        // after each save.
+        val openByPage = HashMap<String, MutableSet<String>>()
 
         val statusLine = TextView(activity).apply {
             dpText(13f)
@@ -5062,15 +5214,26 @@ class SettingsDialogs(private val activity: Activity) {
                 )
             }
 
-            page.rows.forEachIndexed { index, rawRow ->
-                // Simple mode hides the comma's Advanced rows
-                // (Addendum 175) — indices stay the page's own, so
-                // edits still address the right row.
-                if (!GalaxySettings.rowVisible(rawRow.level, page.settingsMode)) {
-                    return@forEachIndexed
-                }
+            // Simple mode hides Advanced rows (Addendum 175) and
+            // closed collapsed headings hide their rows (tracker
+            // #15); indices stay the page's own for edits.
+            val openHeadings = openByPage[pageId] ?: emptySet()
+            val visibleIndices = GalaxySettings.visibleRowIndices(
+                page.rows, page.settingsMode, openHeadings
+            )
+            for (index in visibleIndices) {
+                val rawRow = page.rows[index]
                 val row = GalaxySettings.presented(rawRow)
                 when (GalaxySettings.control(row)) {
+                    GalaxySettings.Control.HEADING -> {
+                        // Headings break the grouped card: rows
+                        // under a heading start a fresh card.
+                        card = null
+                        addHeadingHeader(
+                            content, pageId, row, openHeadings,
+                            openByPage, pal
+                        ) { render(page) }
+                    }
                     GalaxySettings.Control.GROUP -> addSimple(
                         plainRow(
                             row.label, row.reason,
@@ -5190,15 +5353,11 @@ class SettingsDialogs(private val activity: Activity) {
                     )
                 }
             }
-            if (page.rows.isEmpty()) {
+            if (GalaxySettings.showEmptyPageNote(page, visibleIndices)) {
                 content.addView(
                     noteView("This page has no settings to show.")
                 )
-            } else if (page.settingsMode == "simple" &&
-                page.rows.none {
-                    GalaxySettings.rowVisible(it.level, page.settingsMode)
-                }
-            ) {
+            } else if (GalaxySettings.simpleHidesAll(page)) {
                 content.addView(
                     noteView(
                         "Everything here is an Advanced setting. " +
@@ -5293,6 +5452,10 @@ class SettingsDialogs(private val activity: Activity) {
         val sgClient = SgGalaxyClient(baseUrl)
         val pages = LinkedHashMap<String, GalaxySettings.Page>()
         val loadErrors = HashMap<String, String>()
+        // Collapsed headings opened in this dialog (tracker
+        // #15), page-scoped so sections cannot collide; survives
+        // the re-render after each save.
+        val openByPage = HashMap<String, MutableSet<String>>()
 
         val statusLine = TextView(activity).apply {
             dpText(13f)
@@ -5591,6 +5754,14 @@ class SettingsDialogs(private val activity: Activity) {
                 reviewAction(pageId, index, row)
             fun resetDefault(index: Int, row: GalaxySettings.Row) =
                 resetDefault(pageId, index, row)
+            // Simple mode hides Advanced rows (Addendum 175) and
+            // closed collapsed headings hide their rows (tracker
+            // #15); indices stay the page's own for edits. Open
+            // state is page-scoped here (combined sections).
+            val pageOpen = openByPage[pageId] ?: emptySet()
+            val visibleIndices = GalaxySettings.visibleRowIndices(
+                page.rows, page.settingsMode, pageOpen
+            )
             if (page.subtitle.isNotEmpty()) {
                 content.addView(noteView(page.subtitle))
             }
@@ -5603,15 +5774,11 @@ class SettingsDialogs(private val activity: Activity) {
                     )
                 )
             }
-            if (page.rows.isEmpty()) {
+            if (GalaxySettings.showEmptyPageNote(page, visibleIndices)) {
                 content.addView(
                     noteView("This page has no settings to show.")
                 )
-            } else if (page.settingsMode == "simple" &&
-                page.rows.none {
-                    GalaxySettings.rowVisible(it.level, page.settingsMode)
-                }
-            ) {
+            } else if (GalaxySettings.simpleHidesAll(page)) {
                 content.addView(
                     noteView(
                         "Everything here is an Advanced setting. " +
@@ -5635,14 +5802,15 @@ class SettingsDialogs(private val activity: Activity) {
                 })
             }
 
-            page.rows.forEachIndexed { index, rawRow ->
-                // Simple mode hides Advanced rows (Addendum 175);
-                // indices stay the page's own for preview/confirm.
-                if (!GalaxySettings.rowVisible(rawRow.level, page.settingsMode)) {
-                    return@forEachIndexed
-                }
+            for (index in visibleIndices) {
+                val rawRow = page.rows[index]
                 val row = GalaxySettings.presented(rawRow)
                 when (GalaxySettings.control(row)) {
+                    GalaxySettings.Control.HEADING ->
+                        addHeadingHeader(
+                            content, pageId, row, pageOpen,
+                            openByPage, pal
+                        ) { render() }
                     GalaxySettings.Control.GROUP -> {
                         val card = cardShell()
                         val inner = LinearLayout(activity).apply {
