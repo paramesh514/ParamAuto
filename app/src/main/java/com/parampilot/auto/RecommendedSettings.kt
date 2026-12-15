@@ -111,7 +111,9 @@ object RecommendedSettings {
             val (code, resp) = sg.fetchSettingsPage(pageId)
             if (code != 200) continue
             val page = GalaxySettings.parsePage(resp) ?: continue
-            val index = page.rows.indexOfFirst { matches(item, it.label) }
+            val index = page.rows.indexOfFirst {
+                !it.heading && matches(item, it.label)
+            }
             if (index >= 0) return Located(pageId, page, index, page.rows[index])
         }
         return null
