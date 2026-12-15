@@ -18,6 +18,8 @@
         tools:targetApi="s" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="androidx.car.app.NAVIGATION_TEMPLATES" />
     <uses-permission android:name="androidx.car.app.ACCESS_SURFACE" />
 
@@ -153,6 +155,13 @@
                 android:name="androidx.car.app.minCarApiLevel"
                 android:value="1" />
         </service>
+
+        <!-- Background route feed: keeps process alive while the
+             phone route is fetched/posted to an offline comma. -->
+        <service
+            android:name=".RouteFeedService"
+            android:exported="false"
+            android:foregroundServiceType="location" />
 
         <!-- Shares the settings-backup JSON from cacheDir/shared
              (SettingsBackupDialog.shareBackup). -->
