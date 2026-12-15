@@ -10,8 +10,8 @@ import kotlin.math.sqrt
  * Last known comma (car) location, persisted with its timestamp
  * (Paramesh, 2026-12-14): recorded ONLY while the comma is
  * Bluetooth-connected (not WiFi/cloud alone) — BT proximity is what
- * makes it the car position. The marker survives BT disconnects and
- * process restarts, labelled by age instead of pretending to be live.
+ * makes it the car position. The marker shows only while the comma
+ * is reachable and parked (2026-12-15), labelled by age.
  */
 object CommaLocationStore {
     private const val PREFS = "comma_location"
@@ -101,17 +101,48 @@ object CommaLocationStore {
 }
 
 /**
- * Shared phone/comma marker decision (phone + car maps): near each
- * other = one blue arrow; apart = blue arrow (phone) + car icon
- * (comma); only one known = that one alone. An expired comma record
- * (>7 d) is not drawn.
+ * Shared phone/comma marker decision (phone + car maps): the car
+ * (comma) location marker shows ONLY while the comma state is
+ * parked with fresh contact (Paramesh, 2026-12-15) — hidden while
+ * driving/engaged/unknown/disconnected, where the blue arrow alone
+ * carries position. Parked + near = one blue arrow; parked + apart
+ * = blue arrow (phone) + car icon (comma); parked + only comma
+ * known = car alone. An expired comma record (>7 d) is not drawn.
  */
 object LocationMarkersPolicy {
     const val NEAR_M = 60.0
 
     enum class Mode { NONE, SINGLE_ARROW, ARROW_PLUS_CAR, CAR_ONLY, ARROW_ONLY }
 
-    data class Decision(val mode: Mode, val distanceM: Double?)
+    data class Decision(
+        val mode: Mode,
+        val distanceM: Double?,
+        /** Normalized comma state the decision used ("unknown" if none/stale). */
+        val commaState: String,
+        /** True only when the car marker may be drawn (parked + fresh). */
+        val carMarkerVisible: Boolean
+    )
+
+    /** Typed journal dedupe key (no per-frame string building). */
+    data class JournalKey(
+        val mode: Mode, val commaState: String,
+        val carMarkerVisible: Boolean, val distBucket: Int)
+
+    fun journalKey(decision: Decision): JournalKey = JournalKey(
+        decision.mode, decision.commaState, decision.carMarkerVisible,
+        decision.distanceM?.toInt()?.div(100) ?: -1)
+
+    fun journalLine(surface: String, decision: Decision,
+                    commaAge: String?, bt: Boolean): String =
+        "location markers ($surface): ${decision.mode} " +
+            "commaState=${decision.commaState} " +
+            "carMarker=${if (decision.carMarkerVisible) "shown" else "hidden"} " +
+            "phone-comma=${decision.distanceM?.let { "${it.toInt()}m" } ?: "none"} " +
+            "commaAge=${commaAge ?: "none"} bt=$bt"
+
+    /** Car marker gate: exact parked state + fresh comma contact. */
+    fun showCarMarker(commaState: String?, commaPresent: Boolean): Boolean =
+        commaPresent && commaState?.trim()?.equals("parked", ignoreCase = true) == true
 
     fun distanceM(a: GpsPosition, b: GpsPosition): Double {
         val dLat = Math.toRadians(b.latitude - a.latitude)
@@ -126,16 +157,33 @@ object LocationMarkersPolicy {
     fun decide(
         phone: GpsPosition?,
         comma: CommaLocationStore.Record?,
-        nowMs: Long
+        nowMs: Long,
+        commaState: String?,
+        commaPresent: Boolean
     ): Decision {
+        val state = if (commaPresent)
+            commaState?.trim()?.lowercase(java.util.Locale.ROOT)?.ifEmpty { null } ?: "unknown"
+        else "unknown"
+        val parkedGate = showCarMarker(state, commaPresent)
         val commaGps = comma?.takeIf {
             CommaLocationStore.freshness(it.atMs, nowMs) !=
                 CommaLocationStore.Freshness.EXPIRED
         }?.gps
-        if (phone == null && commaGps == null) return Decision(Mode.NONE, null)
-        if (phone == null) return Decision(Mode.CAR_ONLY, null)
-        if (commaGps == null) return Decision(Mode.ARROW_ONLY, null)
-        val d = distanceM(phone, commaGps)
-        return Decision(if (d <= NEAR_M) Mode.SINGLE_ARROW else Mode.ARROW_PLUS_CAR, d)
+        val d = if (parkedGate && phone != null && commaGps != null)
+            distanceM(phone, commaGps) else null
+        val mode = when {
+            // Car marker hidden: blue arrow alone. NONE when
+            // nothing live is known (no phone, comma absent/stale).
+            !parkedGate -> if (phone == null && !commaPresent) Mode.NONE
+                else Mode.ARROW_ONLY
+            phone == null && commaGps == null ->
+                if (commaPresent) Mode.ARROW_ONLY else Mode.NONE
+            phone == null -> Mode.CAR_ONLY
+            commaGps == null -> Mode.ARROW_ONLY
+            d != null && d <= NEAR_M -> Mode.SINGLE_ARROW
+            else -> Mode.ARROW_PLUS_CAR
+        }
+        return Decision(mode, d, state,
+            mode == Mode.ARROW_PLUS_CAR || mode == Mode.CAR_ONLY)
     }
 }

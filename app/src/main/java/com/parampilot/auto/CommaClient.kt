@@ -3624,7 +3624,7 @@ class CommaClient(private val context: Context) {
                 recordServingBeat(endpoint, ok = deviceState != null)
                 noteHeartbeatTransition(deviceState, nowQuiet)
                 val state = deviceState?.optString("state", "")?.ifEmpty { null }
-                if (state != null) {
+                if (deviceState != null) {
                     lastSgDeviceState = state
                     NavStateManager.setDeviceState(state)
                 }
@@ -3705,7 +3705,7 @@ class CommaClient(private val context: Context) {
                 commaIp?.let { lastProbedLocalIp = it }
             }
             val state = deviceState?.optString("state", "")?.ifEmpty { null }
-            if (state != null) {
+            if (deviceState != null) {
                 lastSgDeviceState = state
             }
 
@@ -3717,7 +3717,7 @@ class CommaClient(private val context: Context) {
                 // the device state fresh from it, run the install
                 // engine off it, and skip everything else in this poll
                 // (monitor, offsets, slow poll, route, telemetry).
-                if (state != null) {
+                if (deviceState != null) {
                     NavStateManager.setDeviceState(state)
                 }
                 // I-12: pending flipped mid-poll — still a quiet
@@ -3741,8 +3741,11 @@ class CommaClient(private val context: Context) {
             val volt = if (!vMonitor.isNaN() && vMonitor > 1.0) vMonitor else vState
 
             if (!volt.isNaN() && volt > 1.0) {
-                NavStateManager.updatePower(PowerState(voltageV = volt), state)
-            } else if (state != null) {
+                // Failed state beat must not wipe parked (r3).
+                if (deviceState != null)
+                    NavStateManager.updatePower(PowerState(voltageV = volt), state)
+                else NavStateManager.updatePower(PowerState(voltageV = volt))
+            } else if (deviceState != null) {
                 NavStateManager.setDeviceState(state)
             }
             Log.d(TAG, "SG device state: ${state ?: "unknown"}, volt: ${if (!volt.isNaN()) volt else "none"}")
@@ -5075,7 +5078,7 @@ class CommaClient(private val context: Context) {
                     val volt = json.optDouble("batteryVoltage", json.optDouble("voltage", Double.NaN))
                     if (!volt.isNaN() && volt > 1.0) {
                         NavStateManager.updatePower(PowerState(voltageV = volt), state)
-                    } else if (state != null) {
+                    } else {
                         NavStateManager.setDeviceState(state)
                     }
                     return
@@ -5106,7 +5109,7 @@ class CommaClient(private val context: Context) {
                 val volt = json.optDouble("batteryVoltage", json.optDouble("voltage", Double.NaN))
                 if (!volt.isNaN() && volt > 1.0) {
                     NavStateManager.updatePower(PowerState(voltageV = volt), state)
-                } else if (state != null) {
+                } else {
                     NavStateManager.setDeviceState(state)
                 }
             }
