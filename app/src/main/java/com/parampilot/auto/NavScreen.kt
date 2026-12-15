@@ -96,6 +96,29 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
      * stays hidden, a changed notice shows again. */
     private var dismissedNoticeText: String? = null
 
+    /** Anti-flicker (2026-12-14 video): notice show/hide must
+     *  persist NOTICE_HOLD_MS; heartbeat-edge flaps are suppressed
+     *  instead of alternating notice/rail ~2x/s. */
+    private val noticeStable = StableValue<String?>(StableValue.NOTICE_HOLD_MS)
+    @Volatile private var noticeRecheckScheduled = false
+    private val noticeRecheck = Runnable {
+        noticeRecheckScheduled = false
+        val settled = currentNoticeText()
+        if (settled == null) dismissedNoticeText = null
+        if (settled != lastNoticeText) {
+            lastNoticeText = settled
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "car notice settled: ${settled ?: "none"} " +
+                    "suppressedFlips=${noticeStable.suppressedFlips}")
+        }
+        drawMapOnSurface()
+    }
+    @Volatile private var modeRecheckScheduled = false
+    private val modeRecheck = Runnable {
+        modeRecheckScheduled = false
+        drawMapOnSurface()
+    }
+
     @Volatile
     private var interpolatedGps: GpsPosition? = null
 
@@ -763,6 +786,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             locationManager?.removeUpdates(locationListener)
         } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
         mainHandler.removeCallbacks(freshnessTicker)
+        mainHandler.removeCallbacks(noticeRecheck)
+        mainHandler.removeCallbacks(modeRecheck)
         phoneLocationSubscribed = false
         locationManager = null
         NavStateManager.removeListener(navListener)
@@ -880,7 +905,15 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // status/GPS pill slots above the buttons are not controls,
         // but a tap on one must not fall through to the map behind.
         val railArea = mapRenderer.hudArea(w, h)
-        val compact = mapRenderer.isCompact(w, h)
+        val compact = mapRenderer.isCompactLast()
+        val noticeTarget = mapRenderer.noticeTarget()
+        if (noticeTarget?.rect?.contains(x, y) == true) {
+            dismissedNoticeText = noticeTarget.text
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "car notice dismissed: ${dismissedNoticeText ?: "none"}")
+            drawMapOnSurface()
+            return
+        }
         // X on the ETA pill (full mode only, Param 2026-12-12):
         // hit-test the exact rect CarMapRenderer drew; tap ends
         // the route through the same stopNavigation flow as the
@@ -904,13 +937,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         if (railHit != null) {
             when (railHit.button) {
                 CarRailButton.HOME -> {
-                    val home = NavStateManager.commaHome
+                    // Status only (Param, 2026-12-14): icon shows
+                    // current transport; tap does not cycle it.
                     ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-                        "rail Home tapped (car): ${home?.name ?: "no home set, pick"}")
-                    if (home != null) startRoute(home)
-                    else if (screenManager.top === this) screenManager.push(
-                        SearchScreen(carContext, client).apply { pickLabel = "home" }
-                    )
+                        "rail transport status tapped (car): " +
+                            "${NavStateManager.activeTransport} (no action)")
                 }
                 CarRailButton.GLOBE -> {
                     val state = CommaInternetState.resolve(
@@ -1152,6 +1183,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                         isNight = isNight,
                         zoom = currentZoom,
                         isNorthUp = isNorthUp,
+                        noticeText = currentNoticeText()?.takeIf { it != dismissedNoticeText },
                         onNeedRedraw = { drawMapOnSurface() }
                     )
 
@@ -1161,6 +1193,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     // render after a split-screen start), rebuild
                     // the template so host controls/ETA follow the
                     // surface instead of duplicating it.
+                    if (mapRenderer.hasPendingModeChange() && !modeRecheckScheduled) {
+                        modeRecheckScheduled = true
+                        mainHandler.postDelayed(modeRecheck,
+                            StableValue.MODE_HOLD_MS + 50L)
+                    }
                     val compactNow = mapRenderer.isCompactLast()
                     if (compactNow != lastCompactState) {
                         lastCompactState = compactNow
@@ -1902,13 +1939,22 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
     /** The current car-screen notice text (Addendum 142/143),
      * decided in layer 2 ([CarScreenNotice]) from shared state. */
-    private fun currentNoticeText(): String? = CarScreenNotice.navNotice(
-        queued = NavStateManager.queuedDestination,
-        outOfSync = NavStateManager.queuedOutOfSync,
-        networks = NavStateManager.commaNetworks,
-        hasActiveRoute = NavStateManager.activeDestination != null,
-        scenario = ConnectivityMatrix.current()
-    )
+    private fun currentNoticeText(): String? {
+        val raw = CarScreenNotice.navNotice(
+            queued = NavStateManager.queuedDestination,
+            outOfSync = NavStateManager.queuedOutOfSync,
+            networks = NavStateManager.commaNetworks,
+            hasActiveRoute = NavStateManager.activeDestination != null,
+            scenario = ConnectivityMatrix.current()
+        )
+        val stable = noticeStable.update(raw, android.os.SystemClock.elapsedRealtime())
+        if (noticeStable.hasPendingChange() && !noticeRecheckScheduled) {
+            noticeRecheckScheduled = true
+            mainHandler.postDelayed(noticeRecheck, StableValue.NOTICE_HOLD_MS + 50L)
+        }
+        if (stable == null) dismissedNoticeText = null
+        return stable
+    }
 
     private fun buildNavTemplate(): Template {
         val pkt = NavStateManager.latestPacket ?: latest
@@ -1946,36 +1992,20 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             // and a failed send looked like nothing had happened.
             // I-37: the card is dismissible; dismissing hides
             // this exact text until the notice changes.
-            val rawNotice = currentNoticeText()
-            if (rawNotice == null) dismissedNoticeText = null
-            val notice = rawNotice?.takeIf { it != dismissedNoticeText }
-            val actionStripBuilder = ActionStrip.Builder()
+            // Notice is surface-drawn (pill right of the rail,
+            // tap dismisses): the host MessageInfo card inset the
+            // visible area and fed the compact/full flicker loop,
+            // and it covered the Home rail icon (2026-12-14 video).
+            val actionStrip = ActionStrip.Builder()
                 .addAction(searchAction)
                 .addAction(homeAction)
                 .addAction(workAction)
-            if (notice != null) {
-                actionStripBuilder.addAction(
-                    Action.Builder()
-                        .setIcon(endIcon) // icon-only: stay within title limits
-                        .setOnClickListener {
-                            dismissedNoticeText = notice
-                            lastNoticeText = null
-                            invalidate()
-                        }
-                        .build()
-                )
-            }
-            val actionStrip = actionStripBuilder.build()
+                .build()
             return templateBuilder
                 .apply {
-                    if (notice != null) {
-                        setNavigationInfo(MessageInfo.Builder(CarText.create(notice)).build())
-                    }
                     if (CarCompactMode.hostControlsVisible(compact, hasNav = false)) {
                         setActionStrip(actionStrip)
-                        journalHostActions(
-                            "idle compact=$compact actions=Search,Home,Work" +
-                                if (notice != null) ",Dismiss" else "")
+                        journalHostActions("idle compact=$compact actions=Search,Home,Work")
                     } else {
                         journalHostActions("idle compact=$compact actions=none")
                     }
