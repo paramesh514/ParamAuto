@@ -1690,7 +1690,7 @@ object NavStateManager {
         }
     }
 
-    fun updatePower(power: PowerState?, state: String? = null) {
+    fun updatePower(power: PowerState?, state: String?) {
         val prevPower = latestPower
         val prevState = _deviceState
         val prevPktPower = latestPacket?.power
@@ -1698,9 +1698,9 @@ object NavStateManager {
             latestPower = power
             updateLatestPacket { it.copy(power = power) }
         }
-        if (state != null) {
-            _deviceState = state
-        }
+        // Heartbeat callers only: a missing/empty state clears a
+        // stale "parked" to unknown (review r2).
+        _deviceState = state
         if (latestPower != prevPower || _deviceState != prevState || latestPacket?.power != prevPktPower) {
             notifyChanged()
         }

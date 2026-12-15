@@ -85,7 +85,8 @@ class MainActivity : Activity() {
     private var commaCarIcon: Icon? = null
     private var commaCarIconStale: Icon? = null
     private var lastCommaCarStale: Boolean? = null
-    private var lastMarkerMode: String? = null
+    private var lastMarkerJournal: LocationMarkersPolicy.JournalKey? = null
+    private var lastMarkerGate: List<Any?>? = null
     /** Shared business-layer smooth location (glitch filter +
      *  speed/heading prediction), same component as car. */
     private val smoothLocation = SmoothLocationTracker()
@@ -948,7 +949,20 @@ class MainActivity : Activity() {
             // outside the send grace window means the trip is over.
             PhoneGpsFeeder.stopIfNothingNeedsSharing(
                 "navigation ended, no active destination")
-            mapLibreMap?.let { syncCommaCarMarker(it) }
+            // State/presence flip only (not every telemetry tick):
+            // refresh BOTH markers now, not on the next GPS fix.
+            val markerGate = listOf(NavStateManager.deviceState,
+                NavStateManager.isConnected,
+                CommaLocationStore.last != null,
+                BleBridgeClient.isSharedClientConnected())
+            if (markerGate != lastMarkerGate && mapLibreMap != null) {
+                lastMarkerGate = markerGate
+                currentGps?.let { updateMapPosition(it, animate = false) }
+                    ?: mapLibreMap?.let { syncCommaCarMarker(it) }
+            } else if (commaCarMarker != null) {
+                // Keep parked age/dimming/expiry fresh (r4).
+                mapLibreMap?.let { syncCommaCarMarker(it) }
+            }
             // Drive summary (Day 3): consume a finished trip exactly once.
             // If the arrival card just showed for this same trip, the
             // summary joins it as a "Driven:" line instead of a second
@@ -3929,22 +3943,26 @@ class MainActivity : Activity() {
      * arrow only; apart = car marker at the last comma location,
      * titled with its age when stale. Shared decision/journal.
      */
-    private fun syncCommaCarMarker(map: MapLibreMap) {
-        val now = System.currentTimeMillis()
-        val comma = CommaLocationStore.last
-        val decision = LocationMarkersPolicy.decide(
-            NavStateManager.lastPhoneLocation, comma, now)
-        val key = "${decision.mode}:${decision.distanceM?.toInt()?.div(50)}"
-        if (key != lastMarkerMode) {
-            lastMarkerMode = key
+    private fun syncCommaCarMarker(
+        map: MapLibreMap,
+        decisionIn: LocationMarkersPolicy.Decision? = null,
+        commaIn: CommaLocationStore.Record? = null,
+        nowIn: Long? = null
+    ) {
+        val now = nowIn ?: System.currentTimeMillis()
+        val comma = commaIn ?: CommaLocationStore.last
+        val decision = decisionIn ?: LocationMarkersPolicy.decide(
+            NavStateManager.lastPhoneLocation, comma, now,
+            NavStateManager.deviceState, NavStateManager.isConnected)
+        val key = LocationMarkersPolicy.journalKey(decision)
+        if (key != lastMarkerJournal) {
+            lastMarkerJournal = key
             ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-                "location markers (phone): ${decision.mode} " +
-                "phone-comma=${decision.distanceM?.toInt()}m " +
-                "commaAge=${comma?.let { CommaLocationStore.ageLabel(it.atMs, now) }}")
+                LocationMarkersPolicy.journalLine("phone", decision,
+                    comma?.let { CommaLocationStore.ageLabel(it.atMs, now) },
+                    BleBridgeClient.isSharedClientConnected()))
         }
-        val showCar = comma != null && (decision.mode ==
-            LocationMarkersPolicy.Mode.ARROW_PLUS_CAR ||
-            decision.mode == LocationMarkersPolicy.Mode.CAR_ONLY)
+        val showCar = comma != null && decision.carMarkerVisible
         if (!showCar) {
             commaCarMarker?.let { try { map.removeMarker(it) } catch (_: Exception) {} }
             commaCarMarker = null
@@ -3954,8 +3972,8 @@ class MainActivity : Activity() {
         val stale = CommaLocationStore.freshness(comma.atMs, now) !=
             CommaLocationStore.Freshness.FRESH ||
             !BleBridgeClient.isSharedClientConnected()
-        val title = "🚗 Comma (car) · ${CommaLocationStore.ageLabel(comma.atMs, now)}" +
-            if (stale) " · parked" else ""
+        val title = "🚗 Comma (car) · Parked · " +
+            CommaLocationStore.ageLabel(comma.atMs, now)
         fun carIcon(): Icon? {
             val cached = if (stale) commaCarIconStale else commaCarIcon
             if (cached != null) return cached
@@ -4018,14 +4036,16 @@ class MainActivity : Activity() {
 
         // Apart from the car, the blue arrow is the PHONE (review
         // r1): comma telemetry must not drag it onto the car.
-        val markerDecision = LocationMarkersPolicy.decide(
-            NavStateManager.lastPhoneLocation, CommaLocationStore.last,
-            System.currentTimeMillis())
+        val commaRecord = CommaLocationStore.last
+        val markerNow = System.currentTimeMillis()
         val phoneLoc = NavStateManager.lastPhoneLocation
+        val markerDecision = LocationMarkersPolicy.decide(
+            phoneLoc, commaRecord, markerNow,
+            NavStateManager.deviceState, NavStateManager.isConnected)
         val markerPos = if (markerDecision.mode ==
                 LocationMarkersPolicy.Mode.ARROW_PLUS_CAR && phoneLoc != null)
             LatLng(phoneLoc.latitude, phoneLoc.longitude) else pos
-        val gpsIsStoredCar = CommaLocationStore.last?.let {
+        val gpsIsStoredCar = commaRecord?.let {
             LocationMarkersPolicy.distanceM(gps, it.gps) <=
                 LocationMarkersPolicy.NEAR_M
         } == true
@@ -4042,7 +4062,7 @@ class MainActivity : Activity() {
                 it.snippet = "${markerPos.latitude}, ${markerPos.longitude}"
             } ?: run { vehicleMarker = map.addMarker(markerOpt) }
         }
-        syncCommaCarMarker(map)
+        syncCommaCarMarker(map, markerDecision, commaRecord, markerNow)
 
         // Auto re-center is the 10 s AutoRecenterPolicy timer
         // (Param, 2026-12-14); no legacy 5 s snap-back.
