@@ -219,6 +219,8 @@ class CarMapRenderer {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
 
+    init { MemoryTrimPolicy.register(staticImageCache) }
+
     /** Last Mapbox static attempt (any outcome), for MapSourceChoice's retry rule. */
     @Volatile
     private var lastMapboxAttemptMs: Long? = null

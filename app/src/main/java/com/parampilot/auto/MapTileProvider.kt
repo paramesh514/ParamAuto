@@ -41,6 +41,8 @@ class MapTileProvider(
     private val commaLocalKeys = java.util.Collections.synchronizedSet(HashSet<String>())
     private val comma404Tiles = java.util.Collections.synchronizedSet(HashSet<String>())
 
+    init { MemoryTrimPolicy.register(memoryCache) }
+
     companion object {
         private const val TAG = "MapTileProvider"
 

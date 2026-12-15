@@ -45,6 +45,8 @@ object CommaTileDiskCache {
         override fun sizeOf(key: String, value: ByteArray): Int = value.size
     }
 
+    init { MemoryTrimPolicy.register(memoryTileCache) }
+
     val hitCount = AtomicLong(0L)
     val missCount = AtomicLong(0L)
     val writeCount = AtomicLong(0L)
