@@ -1,21 +1,13 @@
 package com.parampilot.auto
 
 import android.Manifest
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.Service
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.pm.ServiceInfo
 import android.location.Location
 import android.location.LocationManager
 import android.os.Build
 import android.os.Handler
-import android.os.IBinder
 import android.os.Looper
-import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -28,11 +20,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * activity. This app-scoped controller (like
  * [VoiceGuidanceController]) watches destination state and feeds
  * the route in the background: fetch the phone route, install it,
- * post phone-trip so the comma guides offline. A location-type
- * foreground service keeps the process alive for the feed while it
- * is pending; if the platform refuses the FGS start (background
- * restrictions) the feed still runs in-process, which covers the
- * Android Auto session case.
+ * post phone-trip so the comma guides offline.
+ * TEMP 2026-12-14: location foreground service removed until the
+ * Play Console FGS declaration is completed (Paramesh will sort
+ * consent at home); feed runs in-process, which covers the
+ * Android Auto session case. Re-add RouteFeedService +
+ * FOREGROUND_SERVICE(_LOCATION) after declaration.
  */
 object BackgroundRouteFeedPolicy {
     /** Grace for the comma to produce its own route before the
@@ -83,6 +76,10 @@ object BackgroundRouteFeedPolicy {
     }
 }
 
+/**
+ * TEMP 2026-12-14: location FGS removed until Play declaration;
+ * in-process/AA feed only. Re-add after declaration.
+ */
 object BackgroundRouteFeed {
     private const val TICK_MS = 3_000L
     private var appContext: Context? = null
@@ -90,7 +87,6 @@ object BackgroundRouteFeed {
     private val inFlight = AtomicBoolean(false)
     @Volatile private var lastAttemptAtMs = 0L
     @Volatile private var lastAttemptDestKey: String? = null
-    @Volatile private var serviceRunning = false
     @Volatile private var lastTickAtMs = 0L
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
@@ -131,7 +127,6 @@ object BackgroundRouteFeed {
         val dest = NavStateManager.activeDestination
             ?: NavStateManager.queuedDestination
         if (dest == null) {
-            stopService(ctx, "no destination")
             return
         }
         val key = destKey(dest)
@@ -174,13 +169,9 @@ object BackgroundRouteFeed {
             inFlight = inFlight.get(),
             offRoute = offRoute
         )
-        if (action == BackgroundRouteFeedPolicy.Action.NONE) {
-            if (!inFlight.get()) stopService(ctx, "nothing to feed")
-            return
-        }
+        if (action == BackgroundRouteFeedPolicy.Action.NONE) return
         if (!inFlight.compareAndSet(false, true)) return
         lastAttemptAtMs = now
-        startService(ctx, dest)
         if (offRoute) ConnectionJournal.record(ConnectionJournal.CAT_NAV,
             "bg route feed off-route reroute: dest=${dest.name}")
         ConnectionJournal.record(ConnectionJournal.CAT_NAV,
@@ -225,7 +216,6 @@ object BackgroundRouteFeed {
                 NavStateManager.phoneTripDestination = dest
                 NavStateManager.isPhoneOnlyNav = false
                 NavStateManager.notifyChanged()
-                handler.post { stopService(ctx, "route fed") }
             }
         } catch (e: Exception) {
             ConnectionJournal.record(ConnectionJournal.CAT_NAV,
@@ -288,8 +278,6 @@ object BackgroundRouteFeed {
                 ctx, Manifest.permission.ACCESS_COARSE_LOCATION
             ) == PackageManager.PERMISSION_GRANTED
 
-    internal fun onServiceDestroyed() { serviceRunning = false }
-
     private fun lastKnownLocation(ctx: Context): Location? {
         // Fresh phone fix first (comma snapshot GPS can be stale);
         // reject fixes older than 5 min (review r1 #6).
@@ -319,88 +307,5 @@ object BackgroundRouteFeed {
             }
         }
         return null
-    }
-
-    private fun startService(ctx: Context, dest: NavDestination) {
-        if (serviceRunning) return
-        if (!hasLocationPermission(ctx)) {
-            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-                "bg route feed FGS skipped: no location permission; feeding in-process")
-            return
-        }
-        try {
-            val intent = Intent(ctx, RouteFeedService::class.java)
-                .putExtra(RouteFeedService.EXTRA_DEST, dest.name)
-            ContextCompat.startForegroundService(ctx, intent)
-            serviceRunning = true
-            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-                "bg route feed foreground service started")
-        } catch (e: Exception) {
-            // Background FGS restrictions: feed continues in-process
-            // (Android Auto session keeps us alive in the car case).
-            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-                "bg route feed FGS start refused (${e.javaClass.simpleName}); " +
-                    "feeding in-process")
-        }
-    }
-
-    private fun stopService(ctx: Context, reason: String) {
-        if (!serviceRunning) return
-        serviceRunning = false
-        try {
-            ctx.stopService(Intent(ctx, RouteFeedService::class.java))
-        } catch (_: Exception) {}
-        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-            "bg route feed foreground service stopped: $reason")
-    }
-}
-
-/** Keeps the process alive while a background route feed is pending. */
-class RouteFeedService : Service() {
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val dest = intent?.getStringExtra(EXTRA_DEST) ?: "destination"
-        val nm = getSystemService(NotificationManager::class.java)
-        if (nm?.getNotificationChannel(CHANNEL_ID) == null) {
-            nm?.createNotificationChannel(
-                NotificationChannel(
-                    CHANNEL_ID, "Navigation route feed",
-                    NotificationManager.IMPORTANCE_LOW
-                )
-            )
-        }
-        val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("ParamAuto navigation")
-            .setContentText("Sending route to comma: $dest")
-            .setOngoing(true)
-            .build()
-        try {
-            if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(
-                    NOTIFICATION_ID, notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-                )
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
-        } catch (e: Exception) {
-            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-                "bg route feed FGS startForeground refused: ${e.javaClass.simpleName}")
-            stopSelf()
-        }
-        return START_NOT_STICKY
-    }
-
-    override fun onDestroy() {
-        BackgroundRouteFeed.onServiceDestroyed()
-        super.onDestroy()
-    }
-
-    companion object {
-        const val EXTRA_DEST = "dest"
-        private const val CHANNEL_ID = "route_feed"
-        private const val NOTIFICATION_ID = 4711
     }
 }
