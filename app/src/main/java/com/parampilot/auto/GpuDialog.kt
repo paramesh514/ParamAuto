@@ -62,6 +62,6 @@ object GpuDialog {
                 M3Sheet.primaryButton(activity, pal, "Done") { dialog.dismiss() }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
     }
 }

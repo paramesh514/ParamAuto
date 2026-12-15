@@ -125,6 +125,13 @@ class GalaxyWebActivity : Activity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // VI-1: Galaxy web UI requires phone interaction — disabled
+        // while driving.
+        if (NavStateManager.phoneLockoutActive()) {
+            Toast.makeText(this, AaQualityPolicy.LOCKOUT_MESSAGE, Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
 
         val density = resources.displayMetrics.density
         fun dp(v: Int) = (v * density).toInt()
@@ -652,12 +659,32 @@ class GalaxyWebActivity : Activity() {
     // I-61: forward lifecycle + persist WebView state so config
     // change / process death restores history and SPA route.
     override fun onPause() {
+        NavStateManager.removeListener(lockoutListener)
         super.onPause()
         if (this::webView.isInitialized) webView.onPause()
     }
 
+    private val lockoutListener: () -> Unit = {
+        runOnUiThread {
+            if (!isFinishing && NavStateManager.phoneLockoutActive()) {
+                Toast.makeText(
+                    this, AaQualityPolicy.LOCKOUT_MESSAGE, Toast.LENGTH_LONG
+                ).show()
+                finish()
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        if (NavStateManager.phoneLockoutActive()) {
+            Toast.makeText(
+                this, AaQualityPolicy.LOCKOUT_MESSAGE, Toast.LENGTH_LONG
+            ).show()
+            finish()
+            return
+        }
+        NavStateManager.addListener(lockoutListener)
         if (this::webView.isInitialized) webView.onResume()
     }
 

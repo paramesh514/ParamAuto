@@ -162,7 +162,7 @@ object DriveHistoryDialog {
                 M3Sheet.primaryButton(activity, pal, "Done") { dialog.dismiss() }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
 
         load(activity, sg, dialog, status, listBox, ::render)
     }
@@ -285,7 +285,7 @@ object DriveHistoryDialog {
                 }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
     }
 
     private fun postToggle(

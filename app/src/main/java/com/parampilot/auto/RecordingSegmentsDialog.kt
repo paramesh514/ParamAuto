@@ -53,7 +53,7 @@ object RecordingSegmentsDialog {
                 }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
 
         fun actionButton(
             label: String,

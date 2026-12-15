@@ -28,6 +28,7 @@ import androidx.car.app.navigation.model.Maneuver
 import androidx.car.app.navigation.model.Destination
 import androidx.car.app.navigation.model.Trip
 import androidx.car.app.navigation.model.NavigationTemplate
+import androidx.car.app.navigation.model.RoutingInfo
 import androidx.car.app.navigation.model.Step
 import androidx.car.app.navigation.model.TravelEstimate
 import androidx.lifecycle.DefaultLifecycleObserver
@@ -185,6 +186,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             // Host-initiated (another app took turn-by-turn): NOT
             // the user's End — the comma route must survive it.
             mainHandler.post {
+                NavigationNotification.cancel(carContext)
                 stopNavigationFromHost()
             }
         }
@@ -231,6 +233,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         PhoneGpsFeeder.stopIfNothingNeedsSharing("navigation ended (car listener)")
 
         val hasNav = NavStateManager.activeDestination != null
+        if (!hasNav) NavigationNotification.cancel(carContext)
         var forceInvalidate = false
 
         if (!hasNav && hostStopped) {
@@ -291,9 +294,16 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
         // Already on the main thread (see navListener).
         drawMapOnSurface()
-        if (shouldInvalidate) {
+        val resumed = lifecycle.currentState.isAtLeast(
+            androidx.lifecycle.Lifecycle.State.RESUMED
+        )
+        if (shouldInvalidate && resumed) {
             lastTemplateInvalidateMs = now
             try { invalidate() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
+        } else if (!resumed && hasNav) {
+            // Backgrounded: host won't call onGetTemplate, keep
+            // NF-3 TBT notification fresh directly.
+            syncTbtNotification()
         }
     }
 
@@ -530,7 +540,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     )
                     CarToast.makeText(
                         carContext,
-                        "Next stop: ${next.name} — open ParamAuto on phone to pick it",
+                        AaQualityPolicy.nextStopPhoneMessage(next.name),
                         CarToast.LENGTH_LONG
                     ).show()
                 }
@@ -819,6 +829,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     }
 
     override fun onDestroy(owner: LifecycleOwner) {
+        NavigationNotification.cancel(carContext)
         // A test-drive simulation belongs to this session's screen;
         // it does not outlive it.
         if (autoDriveEnabled && SimulationEngine.isSimulating) {
@@ -1025,7 +1036,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     ) {
                         CarToast.makeText(
                             carContext,
-                            "Grant Location permission on phone first",
+                            AaQualityPolicy.locationPermissionMessage(),
                             CarToast.LENGTH_LONG
                         ).show()
                         return
@@ -1440,6 +1451,19 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
      */
     fun handleNavigationIntent(intent: android.content.Intent?) {
         if (intent == null) return
+        // Notification reopen / ACTION_MAIN: just return to nav,
+        // never unreadable-search fallback.
+        val navAction = intent.action in setOf(
+            "androidx.car.app.action.NAVIGATE",
+            "android.intent.action.NAVIGATE",
+            android.content.Intent.ACTION_VIEW,
+            android.content.Intent.ACTION_SEARCH,
+            android.content.Intent.ACTION_SEND
+        )
+        if (!navAction && intent.data == null &&
+            intent.getStringExtra(android.content.Intent.EXTRA_TEXT) == null &&
+            intent.getStringExtra(android.app.SearchManager.QUERY) == null
+        ) return
         // Addendum 186 + review fix: try every source in precedence
         // order and take the first that actually reads — a non-null
         // but blank or unreadable dataString must not shadow a valid
@@ -1825,7 +1849,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                         "'${next.name}', left queued for phone/retry")
                     CarToast.makeText(
                         carContext,
-                        "Next stop: ${next.name} — open ParamAuto on phone to pick it",
+                        AaQualityPolicy.nextStopPhoneMessage(next.name),
                         CarToast.LENGTH_LONG
                     ).show()
                 }
@@ -2146,15 +2170,19 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             null
         }
 
-        // I-35: dual-render suppression. The surface maneuver card
-        // (CarMapRenderer.drawActiveManeuverCard) is the one turn
-        // rendering — it carries the lanes and always draws — so
-        // the template no longer also carries a native RoutingInfo
-        // for the host to draw over/next to it. The step still
-        // reaches the cluster through the Trip push below. (The
-        // loading state was already never used: the head unit drew
-        // a black loading card over the surface card, Param's
-        // photo, 2026-11-04.)
+        // NF-2 (Play Auto App Quality): text turn-by-turn, lane
+        // guidance and ETA belong on NavigationTemplate
+        // components, not only on the drawn surface. Carry the
+        // same Step (with real lanes) in RoutingInfo and the
+        // destination TravelEstimate in both full and compact
+        // modes; the surface keeps map + drive-related HUD
+        // (speed/limit/rail) in the safe area.
+        val routingInfo = when {
+            dest == null -> null
+            distance != null ->
+                RoutingInfo.Builder().setCurrentStep(step, distance).build()
+            else -> RoutingInfo.Builder().setLoading(true).build()
+        }
 
         // Locked layout (2026-12-14): APP_ICON-only host strip
         // while navigating — Alt/Routes/Bookmark/End/Search
@@ -2170,23 +2198,93 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             pushTripToCarNavManager(dest, targetRoad, estimate, distance, step, guidance.stepDurationSeconds)
         }
 
+        // NF-3: frequently-updated TBT notification (rail widget
+        // when template is in background); NF-5: never while the
+        // host has parked us for another navigation app.
+        if (AaQualityPolicy.tbtNotificationVisible(
+                dest != null, hostStopped, targetRoad.isNotBlank()
+            )
+        ) {
+            val distM = guidance.stepDistanceM
+                ?: guidance.stepDistanceMiles?.times(Units.METERS_PER_MILE)
+            val bucketM = AaQualityPolicy.distanceBucketMeters(distM)?.toDouble()
+            val distText = bucketM?.let { DisplayUnits.bannerDistance(it) }
+            val nowMs = System.currentTimeMillis()
+            val etaText = totalEtaSeconds?.let {
+                "${GuidanceMath.remainingMinutes(nowMs + it * 1000L, nowMs)} min"
+            }
+            val title = AaQualityPolicy.notificationTitle(distText, targetRoad)
+            val text = AaQualityPolicy.notificationText(dest?.name ?: "", etaText)
+            NavigationNotification.post(carContext, title, text, "$title|$text")
+        } else {
+            NavigationNotification.cancel(carContext)
+        }
+
         return templateBuilder
             .apply {
-                // No setNavigationInfo(RoutingInfo): I-35 above.
-                // No destination travel estimate when nothing real backs it.
-                // Host ETA card omitted in both modes — surface
-                // ETA pill is the ETA and carries the X in full
-                // mode (cluster trip push still carries estimate).
-                if (estimate != null && CarCompactMode.hostEtaCardVisible(compact)) {
+                if (routingInfo != null) setNavigationInfo(routingInfo)
+                if (estimate != null &&
+                    AaQualityPolicy.hostEtaVisible(dest != null, true)
+                ) {
                     setDestinationTravelEstimate(estimate)
                 }
-                setActionStrip(appIconStrip)
+                setActionStrip(
+                    if (compact) ActionStrip.Builder()
+                        .addAction(Action.APP_ICON)
+                        .addAction(
+                            Action.Builder().setTitle("End")
+                                .setOnClickListener { stopNavigation() }
+                                .build()
+                        ).build()
+                    else ActionStrip.Builder()
+                        .addAction(Action.APP_ICON)
+                        .addAction(
+                            Action.Builder().setTitle("Routes")
+                                .setOnClickListener {
+                                    etaActionTapped(CarEtaAction.ALTERNATE_ROUTES)
+                                }.build()
+                        )
+                        .addAction(
+                            Action.Builder().setTitle("End")
+                                .setOnClickListener { stopNavigation() }
+                                .build()
+                        )
+                        .build()
+                )
                 journalHostActions(
-                    "nav compact=$compact actions=AppIcon (locked layout)")
+                    "nav compact=$compact actions=AppIcon/Routes/End routingInfo=" +
+                        "${routingInfo != null} eta=${estimate != null} (NF-2)")
             }
             .build()
     }
 
+
+    /**
+     * NF-3 background sync: TBT notification must keep updating
+     * while NavScreen is backgrounded (other AA app/screen), when
+     * onGetTemplate is not called. Called from navListener.
+     */
+    private fun syncTbtNotification() {
+        val dest = NavStateManager.activeDestination ?: run {
+            NavigationNotification.cancel(carContext); return
+        }
+        if (hostStopped) {
+            NavigationNotification.cancel(carContext); return
+        }
+        val pkt = NavStateManager.latestPacket ?: latest
+        val eff = NavStateManager.getEffectiveManeuver(pkt)
+        val cue = eff.street.ifEmpty {
+            NavStateManager.activeTurnCue ?: dest.name
+        }
+        val bucketM = AaQualityPolicy.distanceBucketMeters(
+            eff.distanceM.takeIf { it > 0 }
+        )?.toDouble()
+        val title = AaQualityPolicy.notificationTitle(
+            bucketM?.let { DisplayUnits.bannerDistance(it) }, cue
+        )
+        val text = AaQualityPolicy.notificationText(dest.name, null)
+        NavigationNotification.post(carContext, title, text, "$title|$text")
+    }
 
     private fun journalHostActions(detail: String) {
         if (detail == lastHostActionsJournaled) return
@@ -2245,15 +2343,29 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
      * carries them).
      */
     private fun buildCurrentStep(effectiveNav: NavManeuver, nav: NavManeuver, dest: NavDestination?, targetRoad: String): Step {
-        val stepManeuver = Maneuver.Builder(maneuverTypeFor(effectiveNav.modifier, effectiveNav.type)).build()
+        val mType = maneuverTypeFor(effectiveNav.modifier, effectiveNav.type)
+        val stepManeuver = Maneuver.Builder(mType)
+            .apply { maneuverIcon(mType)?.let { setIcon(it) } }
+            .build()
         val stepRoad = dest?.placeName?.takeIf { it.isNotEmpty() && it != targetRoad } ?: ""
         return Step.Builder()
             .setManeuver(stepManeuver)
             .setCue(targetRoad)
             .apply {
                 if (stepRoad.isNotEmpty()) setRoad(stepRoad)
-                val lanesToDraw = if (!CarCompactMode.laneStripVisible(mapRenderer.isCompactLast(), effectiveNav.distanceM, NavStateManager.speedMs)) emptyList()
+                // NF-2: template Step carries real lane guidance
+                // in full AND compact; only the surface strip is
+                // compact-hidden.
+                val lanesToDraw =
+                    if (!ManeuverLogic.shouldShowLaneGuidance(
+                            effectiveNav.distanceM, NavStateManager.speedMs
+                        )
+                    ) emptyList()
                     else LaneGuidance.lanesToShow(effectiveNav)
+                if (lanesToDraw.isNotEmpty()) {
+                    // RoutingInfo requires lanes image with lanes.
+                    setLanesImage(lanesImage(lanesToDraw))
+                }
                 for (lane in lanesToDraw) {
                     val builder = Lane.Builder()
                     for (dir in lane.directions) {
@@ -2316,6 +2428,81 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         }
     }
 
+    private val maneuverIconCache = HashMap<Int, CarIcon>()
+
+    /** Monochrome turn-arrow icon for Maneuver (NF-2 host card). */
+    private fun maneuverIcon(type: Int): CarIcon? {
+        if (type == Maneuver.TYPE_UNKNOWN) return null
+        maneuverIconCache[type]?.let { return it }
+        val angle = when (type) {
+            Maneuver.TYPE_TURN_SHARP_LEFT, Maneuver.TYPE_KEEP_LEFT,
+            Maneuver.TYPE_FORK_LEFT -> -120f
+            Maneuver.TYPE_TURN_NORMAL_LEFT -> -90f
+            Maneuver.TYPE_TURN_SLIGHT_LEFT -> -45f
+            Maneuver.TYPE_TURN_SHARP_RIGHT, Maneuver.TYPE_KEEP_RIGHT,
+            Maneuver.TYPE_FORK_RIGHT -> 120f
+            Maneuver.TYPE_TURN_NORMAL_RIGHT -> 90f
+            Maneuver.TYPE_TURN_SLIGHT_RIGHT -> 45f
+            Maneuver.TYPE_U_TURN_LEFT, Maneuver.TYPE_U_TURN_RIGHT -> 180f
+            else -> 0f
+        }
+        val size = 96
+        val bmp = android.graphics.Bitmap.createBitmap(
+            size, size, android.graphics.Bitmap.Config.ARGB_8888
+        )
+        val canvas = android.graphics.Canvas(bmp)
+        val paint = android.graphics.Paint().apply {
+            color = android.graphics.Color.WHITE
+            strokeWidth = 12f
+            style = android.graphics.Paint.Style.STROKE
+            strokeCap = android.graphics.Paint.Cap.ROUND
+            isAntiAlias = true
+        }
+        canvas.save()
+        canvas.rotate(angle, size / 2f, size / 2f)
+        canvas.drawLine(size / 2f, size * 0.85f, size / 2f, size * 0.2f, paint)
+        canvas.drawLine(size / 2f, size * 0.15f, size * 0.28f, size * 0.42f, paint)
+        canvas.drawLine(size / 2f, size * 0.15f, size * 0.72f, size * 0.42f, paint)
+        canvas.restore()
+        val icon = CarIcon.Builder(IconCompat.createWithBitmap(bmp)).build()
+        maneuverIconCache[type] = icon
+        return icon
+    }
+
+    private var lanesImageCacheKey: String? = null
+    private var lanesImageCache: CarIcon? = null
+
+    /** Lane strip bitmap for Step.setLanesImage (NF-2), cached. */
+    private fun lanesImage(lanes: List<LaneInfo>): CarIcon {
+        val key = lanes.joinToString(";") {
+            "${it.directions.joinToString(",")}:${it.active}"
+        }
+        lanesImageCache?.let { if (key == lanesImageCacheKey) return it }
+        val w = (lanes.size * 48).coerceAtLeast(48)
+        val bmp = android.graphics.Bitmap.createBitmap(
+            w, 48, android.graphics.Bitmap.Config.ARGB_8888
+        )
+        val canvas = android.graphics.Canvas(bmp)
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = 32f
+            textAlign = android.graphics.Paint.Align.CENTER
+        }
+        lanes.forEachIndexed { i, lane ->
+            paint.color = if (lane.active) 0xFF2ECC71.toInt() else 0xFF9AA0A6.toInt()
+            val glyph = when {
+                lane.directions.any { it.contains("left", true) } -> "↰"
+                lane.directions.any { it.contains("right", true) } -> "↱"
+                lane.directions.any { it.contains("uturn", true) } -> "↩"
+                else -> "↑"
+            }
+            canvas.drawText(glyph, i * 48f + 24f, 36f, paint)
+        }
+        val icon = CarIcon.Builder(IconCompat.createWithBitmap(bmp)).build()
+        lanesImageCacheKey = key
+        lanesImageCache = icon
+        return icon
+    }
+
     private fun laneCue(nav: NavManeuver): String {
         val real = LaneGuidance.lanesToShow(nav)
         if (real.isEmpty()) return ""
@@ -2346,8 +2533,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
         if (t == "arrive" || mod == "arrive") return Maneuver.TYPE_DESTINATION
         if (t == "roundabout" || t == "rotary") {
-            return if (mod.contains("left")) Maneuver.TYPE_ROUNDABOUT_ENTER_AND_EXIT_CW_WITH_ANGLE
-            else Maneuver.TYPE_ROUNDABOUT_ENTER_AND_EXIT_CCW_WITH_ANGLE
+            // No exit number/angle in NavManeuver: _WITH_ANGLE
+            // types throw in Maneuver.Builder.build().
+            return if (mod.contains("left")) Maneuver.TYPE_ROUNDABOUT_ENTER_CW
+            else Maneuver.TYPE_ROUNDABOUT_ENTER_CCW
         }
         if (t == "fork") {
             return if (mod.contains("left")) Maneuver.TYPE_FORK_LEFT else Maneuver.TYPE_FORK_RIGHT

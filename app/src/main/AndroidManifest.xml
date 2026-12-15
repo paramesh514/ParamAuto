@@ -18,7 +18,8 @@
         tools:targetApi="s" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- TEMP 2026-12-14: FOREGROUND_SERVICE(_LOCATION) removed until Play FGS declaration done; re-add with RouteFeedService. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="androidx.car.app.NAVIGATION_TEMPLATES" />
     <uses-permission android:name="androidx.car.app.ACCESS_SURFACE" />
 
@@ -63,6 +64,37 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+                <!-- Default navigation app picker (NF-6) -->
+                <category android:name="android.intent.category.APP_MAPS" />
+            </intent-filter>
+            <!-- NF-6 navigation intent (Assistant/Gemini, AA):
+                 androidx.car.app.action.NAVIGATE geo: -->
+            <intent-filter>
+                <action android:name="androidx.car.app.action.NAVIGATE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="geo" />
+                <data android:scheme="geo.offline" />
+            </intent-filter>
+            <!-- NF-6 navigation intent (phone form factor) -->
+            <intent-filter>
+                <action android:name="android.intent.action.NAVIGATE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="geo" />
+                <data android:scheme="geo.offline" />
+            </intent-filter>
+            <!-- Search / custom-action intents -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="geo.action" />
+            </intent-filter>
+            <!-- Verified app link: bogala.in/paramauto -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="bogala.in" android:pathPrefix="/paramauto" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
@@ -154,6 +186,13 @@
                 android:name="androidx.car.app.minCarApiLevel"
                 android:value="1" />
         </service>
+
+        <!-- Background route feed: keeps process alive while the
+             phone route is fetched/posted to an offline comma. -->
+        <service
+            android:name=".RouteFeedService"
+            android:exported="false"
+            android:foregroundServiceType="location" />
 
         <!-- Shares the settings-backup JSON from cacheDir/shared
              (SettingsBackupDialog.shareBackup). -->

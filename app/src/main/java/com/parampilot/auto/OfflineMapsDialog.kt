@@ -263,7 +263,7 @@ object OfflineMapsDialog {
                 M3Sheet.primaryButton(activity, pal, "Done") { dialog.dismiss() }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
         dialog.setOnDismissListener { handler.removeCallbacks(poller) }
 
         load(activity, sg, dialog) { s, c, o, e ->
@@ -441,7 +441,7 @@ object OfflineMapsDialog {
                 }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
     }
 
     private fun cancelOperation(

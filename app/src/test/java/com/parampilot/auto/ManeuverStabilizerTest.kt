@@ -137,16 +137,16 @@ class ManeuverStabilizerTest {
     }
 
     @Test fun compactContractHidesControlsKeepsEtaAndSpeeds() {
-        // Compact: no host controls, no large host ETA card,
+        // Compact: no host controls, host ETA card present (NF-2),
         // surface smaller ETA always drawn, no lane strip even
         // inside the speed-based lane window.
         assertFalse(CarCompactMode.hostControlsVisible(true))
-        assertFalse(CarCompactMode.hostEtaCardVisible(true))
+        assertTrue(CarCompactMode.hostEtaCardVisible(true)) // NF-2
         assertTrue(CarCompactMode.surfaceEtaAlwaysDrawn(true))
         assertFalse(CarCompactMode.laneStripVisible(true, 100.0, 29.0))
         // Full: controls, surface ETA pill always drawn with the
-        // X close/end-route button on it (host ETA card omitted
-        // in both modes — it cannot carry our X), lanes follow
+        // X close/end-route button on it (host ETA card also
+        // present per NF-2), lanes follow
         // the speed-based window.
         assertTrue(CarCompactMode.hostControlsVisible(false))
         // Locked layout: navigating full mode has no host strip
@@ -174,7 +174,7 @@ class ManeuverStabilizerTest {
             CarCompactMode.hostActions(compact = true, hasNav = false))
         assertEquals(CarCompactMode.navHostActions(),
             CarCompactMode.hostActions(compact = true, hasNav = true))
-        assertFalse(CarCompactMode.hostEtaCardVisible(false))
+        assertTrue(CarCompactMode.hostEtaCardVisible(false)) // NF-2
         assertTrue(CarCompactMode.surfaceEtaAlwaysDrawn(false))
         assertTrue(CarCompactMode.etaCloseVisible(false))
         assertTrue(CarCompactMode.etaCloseVisible(true)) // locked compact keeps X

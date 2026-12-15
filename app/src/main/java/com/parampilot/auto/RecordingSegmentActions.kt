@@ -51,7 +51,7 @@ object RecordingSegmentActions {
                 }
             })
         }
-        dialog.show()
+        DialogRegistry.show(dialog)
     }
 
     fun showSummary(
@@ -76,7 +76,7 @@ object RecordingSegmentActions {
                 }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
         Thread {
             val (code, json) = sg.fetchSegmentSummary(segment.segmentName)
             activity.runOnUiThread {
@@ -193,6 +193,6 @@ object RecordingSegmentActions {
                 }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
     }
 }

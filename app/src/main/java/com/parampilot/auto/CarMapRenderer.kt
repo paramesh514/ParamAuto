@@ -219,8 +219,6 @@ class CarMapRenderer {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
 
-    init { MemoryTrimPolicy.register(staticImageCache) }
-
     /** Last Mapbox static attempt (any outcome), for MapSourceChoice's retry rule. */
     @Volatile
     private var lastMapboxAttemptMs: Long? = null
@@ -1410,13 +1408,10 @@ class CarMapRenderer {
         // (field reports, 2026-11-03) and this card - built for exactly
         // that job - was never wired into render(). Draw it whenever a
         // destination is active.
-        if (dest == null) { etaCloseRect = null; etaActionRects = emptyMap() }
-        if (dest != null) {
-            drawActiveManeuverCard(canvas, hudArea, dest, route, compact)
-            // Surface ETA pill in both modes (full carries the X
-            // close/end-route button; host card omitted).
-            drawFallbackEtaPill(canvas, hudArea, dest, route, gps, speedMs, compact)
-        }
+        // NF-2: host NavigationTemplate owns text TBT, lanes and
+        // ETA (RoutingInfo + TravelEstimate). Surface draws only
+        // map + drive-related HUD; no duplicate maneuver/ETA cards.
+        etaCloseRect = null; etaActionRects = emptyMap()
 
         // Same transient states the phone shows (Param, 2026-11-03:
         // everything except Settings also belongs on the car screen).

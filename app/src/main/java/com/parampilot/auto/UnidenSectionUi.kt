@@ -272,7 +272,7 @@ internal class UnidenSectionUi(
                 body.addView(M3Sheet.buttonRow(activity, clearBtn, M3Sheet.tonalButton(activity, pickerPal, "Cancel") { d.dismiss() }))
             }
         }
-        d.show()
+        DialogRegistry.show(d)
     }
 
     private fun confirmUnlock(lock: UnidenDetector.Lockout) {
@@ -290,6 +290,6 @@ internal class UnidenSectionUi(
                 }
             }
         ))
-        d.show()
+        DialogRegistry.show(d)
     }
 }

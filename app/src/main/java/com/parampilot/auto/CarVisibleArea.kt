@@ -308,7 +308,7 @@ object CarCompactMode {
     fun hostActions(compact: Boolean, hasNav: Boolean): List<CarHostAction> =
         if (hostControlsVisible(compact, hasNav)) idleHostActions()
         else navHostActions()
-    fun hostEtaCardVisible(compact: Boolean): Boolean = false
+    fun hostEtaCardVisible(compact: Boolean): Boolean = true // NF-2 template ETA, both modes
     fun surfaceEtaAlwaysDrawn(compact: Boolean): Boolean = true
     fun etaCloseVisible(compact: Boolean): Boolean = true
     fun laneStripVisible(compact: Boolean, maneuverDistanceM: Double, speedMs: Double): Boolean =
