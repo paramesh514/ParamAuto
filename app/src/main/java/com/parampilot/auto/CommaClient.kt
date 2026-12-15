@@ -4616,7 +4616,7 @@ class CommaClient(private val context: Context) {
                     ConnectionJournal.CAT_NAV,
                     if (series != null) {
                         "speed limits: $seriesSource " +
-                            "${series.limitsMph.count { it != null }}/${series.limitsMph.size} segments"
+                            "${series.knownCount}/${series.limitsMph.size} segments"
                     } else {
                         "speed limits: no source produced limits " +
                             "(plan=${plan.joinToString(",")})"
@@ -4627,13 +4627,25 @@ class CommaClient(private val context: Context) {
                         key, android.os.SystemClock.elapsedRealtime()
                     )
                 }
-                if (series != null && NavStateManager.usePhoneSpeedLimit && isStillSelectedRoute(fp)) {
-                    lastRouteLimitFailure = null
-                    lastRouteLimitKey = key
-                    NavStateManager.routeLimitSeries = series
-                    NavStateManager.routeLimitSource = seriesSource
-                    applyRouteLimitSeries()
-                    NavStateManager.notifyChanged()
+                if (series != null && NavStateManager.usePhoneSpeedLimit) {
+                    if (isStillSelectedRoute(fp)) {
+                        lastRouteLimitFailure = null
+                        lastRouteLimitKey = key
+                        NavStateManager.routeLimitSeries = series
+                        NavStateManager.routeLimitSource = seriesSource
+                        applyRouteLimitSeries()
+                        NavStateManager.notifyChanged()
+                    } else {
+                        // Fetched but discarded (route changed /
+                        // fingerprint mismatch): journal it — silent
+                        // discard left "--" with a success line and
+                        // no explanation.
+                        ConnectionJournal.record(
+                            ConnectionJournal.CAT_NAV,
+                            "speed limits: fetched $seriesSource series discarded, " +
+                                "not the selected route"
+                        )
+                    }
                 }
             } finally {
                 routeLimitsInFlight.set(false)

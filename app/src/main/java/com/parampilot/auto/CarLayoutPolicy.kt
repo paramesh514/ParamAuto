@@ -13,6 +13,11 @@ object CarVehicleAnchor {
     fun anchor(area: CarVisibleArea, compact: Boolean): Pair<Float, Float> =
         if (compact) {
             area.centerX to area.top + area.height * 0.66f
+        } else if (area.left > 0f) {
+            // Host cards already own the left of the surface and
+            // hudArea starts right of them: centre in that area,
+            // else 75% again crams puck into speed cluster.
+            area.centerX to area.top + area.height * 0.75f
         } else {
             area.left + area.width * 0.75f to area.top + area.height * 0.75f
         }

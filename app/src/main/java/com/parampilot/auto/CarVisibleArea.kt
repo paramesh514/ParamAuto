@@ -133,18 +133,21 @@ object CarControlRail {
 object CarCompactMode {
     /** Right edge at/below this = another app panel on the right. */
     const val RIGHT_PANEL_FRACTION = 0.78f
+    /** Left inset at/above this = host NavigationTemplate cards
+     *  (widescreen cards ~19% of 1920; dock inset <=10%). */
+    const val HOST_CARD_LEFT_FRACTION = 0.15f
     /** Height at/below this = true top/bottom split, not host bars. */
     const val HEIGHT_FRACTION = 0.50f
-    /** Left edge at/after this fraction = a left-side split panel
-     *  (RHD / media card on the left) when the STABLE area is inset
-     *  that far; a visible-only left inset is a host template card
-     *  (2026-12-12 screenshot: left 520, top 200 on 1280x720 stayed
-     *  FULL). Without a stable area, the top must also be within
-     *  [LEFT_PANEL_MAX_TOP_FRACTION] of the height — relative, so a
-     *  tall top status bar on a 1080p/1440p RHD unit (56-80px)
-     *  still reads as a side split, not full. */
-    const val LEFT_PANEL_FRACTION = 0.22f
-    const val LEFT_PANEL_MAX_TOP_FRACTION = 0.14f
+    // NOTE: a left inset is NOT a compact trigger (2026-12-15
+    // v91 photo): the host NavigationTemplate maneuver + ETA
+    // cards occupy the left ~47% persistently, so the stable
+    // area (smallest always-visible rect) is inset from the left
+    // exactly like a left split panel — indistinguishable
+    // geometrically, and it hid the whole control rail in full
+    // view. Compact is only a right panel or a height split;
+    // a genuine left panel keeps full controls (rail may sit
+    // under that panel, but false-compact on every LHD
+    // navigation is worse).
     /** AA bottom bar reserve when host has not reported an area:
      *  HUD bottom sits above the bar, never behind it. */
     const val AA_BAR_RESERVE = 84f
@@ -172,14 +175,8 @@ object CarCompactMode {
         // still keeps the HUD left of that panel.
         val panel = stable?.takeIf { it.reported }
         val rightSplit = (panel?.right ?: area.right) <= surfaceW * RIGHT_PANEL_FRACTION
-        val leftSplit = if (panel != null) {
-            panel.left >= surfaceW * LEFT_PANEL_FRACTION
-        } else {
-            area.left >= surfaceW * LEFT_PANEL_FRACTION &&
-                area.top <= surfaceH * LEFT_PANEL_MAX_TOP_FRACTION
-        }
         val heightSplit = (panel?.height ?: area.height) <= surfaceH * HEIGHT_FRACTION
-        return rightSplit || leftSplit || heightSplit
+        return rightSplit || heightSplit
     }
 
     /** HUD layout area, distinct from map visible area. Full:
@@ -226,9 +223,13 @@ object CarCompactMode {
             }
             return sanitized(left, top, right, bottom, surfaceW, surfaceH, reported = true)
         }
-        // Full view: extreme top-left of the surface (see above);
-        // only right/bottom still respect the reported areas.
-        val left = 0f
+        // Full view: top at surface top; left at surface edge
+        // unless host NavigationTemplate cards inset the visible
+        // area far left (>=15%: maneuver+ETA cards, v91 photo) —
+        // then HUD/rail anchor inside the visible area, right of
+        // the cards, instead of drawing behind them at x=12.
+        val left = if (area.reported && surfaceW > 0f &&
+            area.left >= surfaceW * HOST_CARD_LEFT_FRACTION) area.left else 0f
         val top = 0f
         var right = if (area.reported) area.right else surfaceW
         if (panel != null) right = minOf(right, panel.right)

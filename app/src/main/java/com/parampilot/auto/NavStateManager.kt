@@ -347,6 +347,7 @@ object NavStateManager {
         }
         if (routeLimitSeries != null) {
             routeLimitSeries = null
+            lastJournaledNoLimitKey = null
             changed = true
         }
         if (routeSignals.isNotEmpty()) {
@@ -1455,6 +1456,11 @@ object NavStateManager {
     @Volatile
     var usePhoneSpeedLimit: Boolean = true
 
+    /** Last journaled no-limit-near-segment key, so the "--"
+     *  state journals once per series instead of every GPS fix. */
+    @Volatile
+    private var lastJournaledNoLimitKey: String? = null
+
     @Volatile
     var usePhoneRoute: Boolean = false
 
@@ -2044,18 +2050,29 @@ object NavStateManager {
         val hit = MaxspeedAnnotations.limitHitAt(series, lat, lng)
         if (hit == null) {
             // No known limit near here: clear rather than keep a
-            // stale limit from an earlier road.
+            // stale limit from an earlier road. Journal once per
+            // source/known-count even at trip start (both limits
+            // already 0): v91 photo showed "--" with no journal
+            // line at all, so the cause was undiagnosable.
+            val known = series.knownCount
+            val noHitKey = "$routeLimitSource/$known/${series.limitsMph.size}"
+            if (noHitKey != lastJournaledNoLimitKey) {
+                lastJournaledNoLimitKey = noHitKey
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "speed limit: none near segment (source=$routeLimitSource " +
+                        "known=$known/${series.limitsMph.size}), showing " +
+                        if (lastKnownSpeedLimitMph > 0) "last known dimmed" else "--"
+                )
+            }
             if (speedLimitMph != 0 || (latestPacket?.speedLimit?.limitMs ?: 0.0) > 0.0) {
                 speedLimitMph = 0
                 updateLatestPacket { cur -> cur.copy(speedLimit = SpeedLimitInfo()) }
-                ConnectionJournal.record(
-                    ConnectionJournal.CAT_NAV,
-                    "speed limit: none near segment (source=$routeLimitSource), showing last known dimmed"
-                )
                 notifyChanged()
             }
             return
         }
+        lastJournaledNoLimitKey = null
         lastKnownSpeedLimitMph = hit.mph
         lastKnownSpeedLimitAtMs = System.currentTimeMillis()
         if (hit.mph != speedLimitMph || latestPacket?.speedLimit?.source != routeLimitSource.ifEmpty { "route" }) {
@@ -2133,6 +2150,7 @@ object NavStateManager {
 
     fun clear() {
         lastKnownSpeedLimitMph = 0; lastKnownSpeedLimitAtMs = 0L
+        lastJournaledNoLimitKey = null
         ManeuverStabilizer.reset()
         // Only a live destination replaces the cleared record: a
         // STUCK retry confirms with no active destination, and

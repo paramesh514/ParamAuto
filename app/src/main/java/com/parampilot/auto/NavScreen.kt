@@ -17,6 +17,7 @@ import androidx.car.app.SurfaceCallback
 import androidx.car.app.SurfaceContainer
 import androidx.car.app.model.Action
 import androidx.car.app.model.ActionStrip
+import androidx.car.app.model.CarColor
 import androidx.car.app.model.CarIcon
 import androidx.car.app.model.CarText
 import androidx.car.app.model.Distance
@@ -137,6 +138,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     // Pre-cached CarIcon instances to prevent allocation and binding dropouts under IPC load
     private val searchIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_search)).build() }
     private val appIconStrip by lazy { ActionStrip.Builder().addAction(Action.APP_ICON).build() }
+    private val NAV_CARD_BG: CarColor = CarColor.createCustom(
+        GoogleMapsLook.NAV_GREEN, GoogleMapsLook.NAV_GREEN_DEEP
+    )
     private val homeIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_home)).build() }
     private val workIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_work)).build() }
 
@@ -2228,6 +2232,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
         return templateBuilder
             .apply {
+                // Host cards own maneuver/ETA (NF-2); without a
+                // background color they render plain white in day
+                // theme (2026-12-15 v91 photo) instead of locked
+                // nav-green. Active navigation only.
+                if (routingInfo != null) setBackgroundColor(NAV_CARD_BG)
                 if (routingInfo != null) setNavigationInfo(routingInfo)
                 if (estimate != null &&
                     AaQualityPolicy.hostEtaVisible(dest != null, true)

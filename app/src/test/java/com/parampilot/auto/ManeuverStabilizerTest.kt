@@ -87,11 +87,16 @@ class ManeuverStabilizerTest {
         assertFalse(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 720f, 1180f, true), 720f, 1280f))
         // Wide near-square full display stays FULL.
         assertFalse(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 1024f, 1024f, true), 1024f, 1024f))
-        // RHD left-panel split: media left, nav right, top near 0
-        // -> compact, and HUD area is the panel itself so controls
-        // never draw under the media panel.
+        // Left inset is NOT compact (2026-12-15 v91 photo): host
+        // NavigationTemplate maneuver/ETA cards occupy the left
+        // ~47% persistently, insetting the stable area exactly
+        // like a left split panel; treating it as compact hid
+        // the whole control rail in full view. Rail stays.
         val leftPanel = CarVisibleArea(580f, 0f, 1280f, 620f, true)
-        assertTrue(CarCompactMode.isCompact(leftPanel, 1280f, 720f))
+        assertFalse(CarCompactMode.isCompact(leftPanel, 1280f, 720f))
+        assertFalse(CarCompactMode.isCompact(
+            CarVisibleArea(520f, 200f, 1280f, 620f, true), 1280f, 720f,
+            stable = CarVisibleArea(600f, 0f, 1280f, 620f, true)))
         assertEquals(
             leftPanel,
             CarCompactMode.hudArea(leftPanel, 1280f, 720f, compact = true)
@@ -99,11 +104,10 @@ class ManeuverStabilizerTest {
         // Widescreen right split panel (1152 of 1920) -> compact
         // via right-edge fraction despite wide aspect.
         assertTrue(CarCompactMode.isCompact(CarVisibleArea(0f, 0f, 1152f, 620f, true), 1920f, 720f))
-        // RHD left split under a tall top status bar (top 80 on
-        // 1080p): relative threshold / stable area still compact.
-        assertTrue(CarCompactMode.isCompact(
+        // Left inset at any top stays FULL (host cards, above).
+        assertFalse(CarCompactMode.isCompact(
             CarVisibleArea(700f, 80f, 1920f, 1000f, true), 1920f, 1080f))
-        assertTrue(CarCompactMode.isCompact(
+        assertFalse(CarCompactMode.isCompact(
             CarVisibleArea(700f, 200f, 1920f, 1000f, true), 1920f, 1080f,
             stable = CarVisibleArea(700f, 80f, 1920f, 1000f, true)))
         // Host card left/top inset but stable area full -> FULL.
@@ -116,24 +120,24 @@ class ManeuverStabilizerTest {
         assertFalse(CarCompactMode.isCompact(wide, 1920f, 720f))
         assertEquals(1536f,
             CarCompactMode.hudArea(wide, 1920f, 720f, compact = false).right, 0.01f)
-        // Full HUD anchors to the surface corner, ignoring stable
-        // insets too (Param, 2026-12-13 photo: phantom insets
-        // floated the banner down/in over empty map; "Move turn
-        // banner top and left"). Right/bottom still respect the
-        // reported areas.
+        // Full HUD top anchors to surface top; left anchors
+        // inside the visible area when host cards inset it
+        // >=15% (2026-12-15 v91: rail at x=12 drew behind host
+        // maneuver/ETA cards). Rail rects must lie in visible.
         val docked = CarCompactMode.hudArea(
             CarVisibleArea(520f, 200f, 1280f, 620f, true), 1280f, 720f,
             compact = false,
             stable = CarVisibleArea(96f, 56f, 1280f, 620f, true))
-        assertEquals(0f, docked.left, 0.01f)
+        assertEquals(520f, docked.left, 0.01f)
         assertEquals(0f, docked.top, 0.01f)
         assertEquals(1280f, docked.right, 0.01f)
         assertEquals(620f, docked.bottom, 0.01f)
         assertEquals(8f, CarCompactMode.maneuverTop(docked), 0.01f)
         assertEquals(
-            CarControlRail.RESERVED,
+            520f + CarControlRail.RESERVED,
             CarCompactMode.maneuverLeft(docked, compact = false), 0.01f
         )
+        assertTrue(CarControlRail.rects(docked).all { it.left >= 520f })
     }
 
     @Test fun compactContractHidesControlsKeepsEtaAndSpeeds() {
