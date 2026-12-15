@@ -110,12 +110,16 @@ class IssueBatch20cCarUiTest {
     }
 
     @Test fun fullHudAnchoredLeftTopBottomAboveBar() {
-        // Host cards inset visible area; full HUD ignores them.
+        // Host cards inset visible area; full HUD anchors inside
+        // it so rail is right of cards, not behind them (v91).
         val visible = reported(520f, 200f, 1280f, 620f)
         val hud = CarCompactMode.hudArea(visible, 1280f, 720f, compact = false)
-        assertEquals(0f, hud.left, 0.01f); assertEquals(0f, hud.top, 0.01f)
+        assertEquals(520f, hud.left, 0.01f); assertEquals(0f, hud.top, 0.01f)
         assertEquals(1280f, hud.right, 0.01f); assertEquals(620f, hud.bottom, 0.01f)
-        assertEquals(CarControlRail.RESERVED, CarCompactMode.maneuverLeft(hud, false), 0.01f)
+        assertEquals(520f + CarControlRail.RESERVED, CarCompactMode.maneuverLeft(hud, false), 0.01f)
+        // Small dock inset (<15%) still anchors at surface edge.
+        val dock = CarCompactMode.hudArea(reported(96f, 56f, 1280f, 620f), 1280f, 720f, false)
+        assertEquals(0f, dock.left, 0.01f)
         assertEquals(8f, CarCompactMode.maneuverTop(hud), 0.01f)
         assertTrue(CarCompactMode.maneuverWidth(false) > CarCompactMode.maneuverWidth(true))
         assertTrue(CarCompactMode.maneuverHeight(false, false) > CarCompactMode.maneuverHeight(true, false))
@@ -156,14 +160,14 @@ class IssueBatch20cCarUiTest {
         )
         assertEquals(8f, CarCompactMode.maneuverTop(hud), 0.01f)
         val bannerLeft = CarCompactMode.maneuverLeft(hud, compact = false)
-        assertEquals(CarControlRail.RESERVED, bannerLeft, 0.01f)
+        assertEquals(520f + CarControlRail.RESERVED, bannerLeft, 0.01f)
         assertTrue(CarControlRail.rects(hud).all { it.right < bannerLeft })
         // Unreported (before first host callback): same extreme top.
         val un = CarCompactMode.hudArea(
             CarVisibleArea.effective(null, 1280f, 720f), 1280f, 720f, false
         )
         assertEquals(8f, CarCompactMode.maneuverTop(un), 0.01f)
-        assertEquals(bannerLeft, CarCompactMode.maneuverLeft(un, false), 0.01f)
+        assertEquals(CarControlRail.RESERVED, CarCompactMode.maneuverLeft(un, false), 0.01f)
         // Compact: smaller banner at the panel's own top-left,
         // even when the panel is offset (bottom/right split).
         val panel = reported(640f, 380f, 1280f, 720f)

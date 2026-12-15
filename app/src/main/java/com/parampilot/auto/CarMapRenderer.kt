@@ -364,9 +364,9 @@ class CarMapRenderer {
      * bitmap goes through the filter — route, chevron and HUD keep
      * their authored colors.
      */
-    private fun mapColorFilter(saturation: Float, contrast: Float): ColorMatrixColorFilter {
+    private fun mapColorFilter(saturation: Float, contrast: Float, brightness: Float = 0f): ColorMatrixColorFilter {
         val matrix = ColorMatrix().apply { setSaturation(saturation) }
-        val translate = (1f - contrast) * 127.5f
+        val translate = (1f - contrast) * 127.5f + brightness
         val contrastMatrix = ColorMatrix(
             floatArrayOf(
                 contrast, 0f, 0f, 0f, translate,
@@ -379,7 +379,7 @@ class CarMapRenderer {
         return ColorMatrixColorFilter(matrix)
     }
 
-    private val mapFilterDay by lazy { mapColorFilter(saturation = 1.65f, contrast = 1.24f) }
+    private val mapFilterDay by lazy { mapColorFilter(saturation = 1.55f, contrast = 1.22f, brightness = -14f) }
     private val mapFilterNight by lazy { mapColorFilter(saturation = 1.18f, contrast = 1.06f) }
     private val paintMapBitmap by lazy {
         Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)

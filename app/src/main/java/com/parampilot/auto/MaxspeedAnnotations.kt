@@ -30,7 +30,10 @@ import kotlin.math.roundToInt
 object MaxspeedAnnotations {
 
     /** The fetched series: geometry points + per-segment limits (mph, null = unknown). */
-    data class Series(val points: List<LatLng>, val limitsMph: List<Int?>)
+    data class Series(val points: List<LatLng>, val limitsMph: List<Int?>) {
+        /** Cached once: journaling "--" must not rescan per GPS fix. */
+        val knownCount: Int = limitsMph.count { it != null }
+    }
 
     /** Parses one leg's `annotation.maxspeed` array into per-segment mph values. */
     fun parseMaxspeed(annotation: JSONArray?): List<Int?> {
