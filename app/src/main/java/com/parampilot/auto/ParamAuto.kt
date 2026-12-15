@@ -14,6 +14,24 @@ import android.widget.Toast
  */
 class ParamAuto : Application() {
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        trimCaches(level)
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        @Suppress("DEPRECATION")
+        trimCaches(android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
+    }
+
+    private fun trimCaches(level: Int) {
+        val retain = MemoryTrimPolicy.trimAll(level)
+        if (retain >= 1.0) return
+        // Journal sink is null-safe pre-install; record only on real trim.
+        ConnectionJournal.record(ConnectionJournal.CAT_APP, "memory trim level=$level retain=$retain")
+    }
+
     override fun onCreate() {
         super.onCreate()
 
