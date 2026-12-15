@@ -508,13 +508,13 @@ class TurnBannerView(
 
     private fun buildLanes(lanes: List<LaneInfo>, cnt: Int, activeIdx: Int, @Suppress("UNUSED_PARAMETER") nav: NavManeuver? = null) {
         laneArrowsContainer.removeAllViews()
-        if (lanes.isEmpty() && cnt <= 0) {
+        // Real lanes only (2026-12-14): a bare count fabricated
+        // straight lanes + a guessed selected lane. Hide instead.
+        if (lanes.isEmpty() || lanes.any { it.directions.isEmpty() }) {
             laneRow.visibility = View.GONE
             return
         }
-        val items = lanes.ifEmpty {
-            (0 until cnt).map { LaneInfo(listOf("straight"), it == activeIdx) }
-        }
+        val items = lanes
         val halfScreen = (ctx.resources.displayMetrics.widthPixels * 0.5f).roundToInt()
         val availW = halfScreen - dp(24)
         val count = items.size.coerceAtLeast(1)

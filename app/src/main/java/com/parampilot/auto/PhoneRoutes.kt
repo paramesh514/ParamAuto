@@ -419,8 +419,37 @@ object PhoneRoutes {
             instruction = banner ?: instructionFor(type, modifier, name),
             distanceM = step.optDouble("distance"),
             durationSec = step.optDouble("duration"),
-            location = locArr?.let { LatLng(it.optDouble(1), it.optDouble(0)) }
+            location = locArr?.let { LatLng(it.optDouble(1), it.optDouble(0)) },
+            lanes = mapboxLanes(step)
         )
+    }
+
+    /**
+     * Real lane guidance for this step's maneuver: Mapbox
+     * intersections[0].lanes (valid_indications + active) — the
+     * intersection at the step start, aligned with its maneuver.
+     * banner_instructions belong to the NEXT maneuver, so they
+     * are deliberately not used here. Empty = unknown.
+     */
+    fun mapboxLanes(step: JSONObject): List<LaneInfo> {
+        val arr = step.optJSONArray("intersections")
+            ?.optJSONObject(0)?.optJSONArray("lanes") ?: return emptyList()
+        val lanes = ArrayList<LaneInfo>(arr.length())
+        for (l in 0 until arr.length()) {
+            if (arr.isNull(l)) return emptyList()
+            val lane = arr.optJSONObject(l) ?: return emptyList()
+            val ind = lane.optJSONArray("indications") ?: lane.optJSONArray("valid_indications") ?: return emptyList()
+            val dirs = ArrayList<String>(ind.length())
+            for (d in 0 until ind.length()) {
+                if (ind.isNull(d)) continue
+                val dir = ind.optString(d).trim().lowercase()
+                    .replace(" ", "").replace("-", "").replace("_", "")
+                if (dir.isNotBlank() && dir != "null" && dir != "none") dirs.add(dir)
+            }
+            if (dirs.isEmpty()) return emptyList()
+            lanes.add(LaneInfo(dirs, lane.optBoolean("active", lane.optBoolean("valid", false))))
+        }
+        return lanes
     }
 
     /** GeoJSON LineString coordinates ([lng, lat] pairs) → points. */

@@ -2255,7 +2255,11 @@ object NavStateManager {
                             type = actionType,
                             modifier = actionMod,
                             distanceM = candidateDistM,
-                            street = targetStreet
+                            street = targetStreet,
+                            laneCount = candidateStep.lanes.size,
+                            activeLaneIndex = candidateStep.lanes.indexOfFirst { it.active },
+                            lanes = candidateStep.lanes,
+                            laneSource = if (candidateStep.lanes.isNotEmpty()) "mapbox" else "none"
                         )
                 }
             }

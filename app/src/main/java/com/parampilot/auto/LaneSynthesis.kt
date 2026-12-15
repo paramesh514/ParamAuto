@@ -1,31 +1,27 @@
 package com.parampilot.auto
 
 /**
- * I-57: when the comma/Google routing supplies no lane data, the
- * phone synthesizes a minimal lane strip from the maneuver
- * modifier so the car turn card is never blank: turn lanes on the
- * turn side (active), through lanes beside them.
+ * Lane guidance policy (Paramesh 2026-12-14: "always 2 lanes,
+ * selected lane wrong"). Root cause: with no real lane data the
+ * car synthesized a fixed 2-lane strip from the modifier, so the
+ * count and highlighted lane were fabricated. Now: show lanes
+ * ONLY when a real source supplied per-lane directions + active
+ * flags (comma instruction or Mapbox banner/intersections).
+ * A bare laneCount without directions is not enough — hide.
  */
-object LaneSynthesis {
-    fun synthesize(modifier: String?): List<LaneInfo> {
-        val m = modifier?.lowercase() ?: return emptyList()
-        return when {
-            m.contains("uturn") || m.contains("u-turn") -> listOf(
-                LaneInfo(listOf("uturn"), true),
-                LaneInfo(listOf("straight"), false)
-            )
-            m.contains("left") -> listOf(
-                LaneInfo(listOf("left"), true),
-                LaneInfo(listOf("straight"), false)
-            )
-            m.contains("right") -> listOf(
-                LaneInfo(listOf("straight"), false),
-                LaneInfo(listOf("right"), true)
-            )
-            m.contains("straight") || m.contains("continue") -> listOf(
-                LaneInfo(listOf("straight"), true)
-            )
-            else -> emptyList()
+object LaneGuidance {
+    fun lanesToShow(nav: NavManeuver): List<LaneInfo> =
+        if (nav.lanes.isNotEmpty() && nav.lanes.all { it.directions.isNotEmpty() }) nav.lanes
+        else emptyList()
+
+    fun journalLine(nav: NavManeuver): String {
+        val shown = lanesToShow(nav)
+        val selected = shown.indices.filter { shown[it].active }
+        val source = nav.laneSource.ifEmpty {
+            if (nav.lanes.isNotEmpty()) "comma" else "none"
         }
+        return "lanes: count=${shown.size} selected=$selected source=$source" +
+            if (shown.isEmpty()) " (hidden, no real lane data)" else ""
     }
 }
+

@@ -39,6 +39,8 @@ data class NavManeuver(
     val activeLaneIndex: Int = -1,
     val sameSideLaneCount: Int = 0,
     val lanes: List<LaneInfo> = emptyList(),
+    /** Lane data provenance for journal: comma/mapbox/none. */
+    val laneSource: String = "",
 )
 
 data class GpsPosition(
@@ -106,6 +108,8 @@ data class RouteStep(
     val distanceM: Double = 0.0,
     val durationSec: Double = 0.0,
     val location: LatLng? = null,
+    /** Real per-lane guidance from provider (Mapbox banner/intersections); empty = unknown, never synthesized. */
+    val lanes: List<LaneInfo> = emptyList(),
 )
 
 data class RouteOption(
