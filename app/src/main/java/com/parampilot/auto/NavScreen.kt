@@ -41,7 +41,7 @@ import kotlin.math.roundToInt
  * Authentic Android Auto Navigation Screen:
  * - Direct Mapbox vector/traffic map projection via [CarMapRenderer]
  * - Cockpit HUD on car display: Digital Speedometer, US MUTCD Speed Limit badge, Rotating Compass, 12V Power
- * - Native Android Auto [SearchScreen] accessible directly from car screen
+ * - [SearchScreen] idle-only (no Search button while navigating)
  * - Full [NavigationTemplate] with active turn cues, remaining distance, ETA, and speed/limit
  * - 100% synchronized with phone app via [NavStateManager]
  */
@@ -113,9 +113,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
     // Pre-cached CarIcon instances to prevent allocation and binding dropouts under IPC load
     private val searchIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_search)).build() }
+    private val appIconStrip by lazy { ActionStrip.Builder().addAction(Action.APP_ICON).build() }
     private val homeIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_home)).build() }
     private val workIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_work)).build() }
-    private val bookmarkIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_bookmark)).build() }
     private val endIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_close)).build() }
 
     private fun recenter() {
@@ -1514,10 +1514,6 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 if (screenManager.top === this) {
                     screenManager.push(RoutesScreen(carContext, client))
                 }
-            CarEtaAction.SEARCH ->
-                if (screenManager.top === this) {
-                    screenManager.push(SearchScreen(carContext, client))
-                }
             CarEtaAction.PIN -> bookmarkHere()
             CarEtaAction.MORE -> {
                 val stops = WaypointQueue.peek(carContext.applicationContext)
@@ -1875,17 +1871,6 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             buildNavTemplate()
         } catch (e: Exception) {
             Log.e("NavScreen", "Failed to build navigation template: ${e.message}", e)
-            val fallbackStrip = ActionStrip.Builder()
-                .addAction(
-                    Action.Builder()
-                        .setIcon(searchIcon)
-                        .setTitle("Search")
-                        .setOnClickListener {
-                            screenManager.push(SearchScreen(carContext, client))
-                        }
-                        .build()
-                )
-                .build()
             // PAN only, like the main template (20c): zoom /
             // re-centre / compass live on the surface's left rail,
             // never in the host's right-side map action strip —
@@ -1893,8 +1878,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             val fallbackMapStrip = ActionStrip.Builder()
                 .addAction(Action.PAN)
                 .build()
+            // APP_ICON only, never Search: template requires a
+            // strip; a Search fallback hung over the map while
+            // navigating (Param, 2026-12-14).
             NavigationTemplate.Builder()
-                .setActionStrip(fallbackStrip)
+                .setActionStrip(appIconStrip)
                 .setMapActionStrip(fallbackMapStrip)
                 .build()
         }
@@ -1918,13 +1906,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val route = NavStateManager.commaSelectedRouteForActiveTrip() ?: NavStateManager.phoneGuidanceRoute()
         val nav = pkt?.nav ?: NavManeuver()
 
-        val searchAction = buildSearchAction()
-        val homeAction = buildHomeAction()
-        val workAction = buildWorkAction()
-
         val hasNav = dest != null
         // Compact/off-screen (Param, 2026-12-12): hide ALL
-        // controls — no host action strip either; keep smaller
+        // controls — APP_ICON strip only; keep smaller
         // maneuver bar (surface), smaller ETA (surface pill),
         // speed limit + current speed. PAN map strip stays: it
         // renders no visible control and host touch delivery is
@@ -1949,36 +1933,37 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             val rawNotice = currentNoticeText()
             if (rawNotice == null) dismissedNoticeText = null
             val notice = rawNotice?.takeIf { it != dismissedNoticeText }
-            val actionStripBuilder = ActionStrip.Builder()
-                .addAction(searchAction)
-                .addAction(homeAction)
-                .addAction(workAction)
-            if (notice != null) {
-                actionStripBuilder.addAction(
-                    Action.Builder()
-                        .setIcon(endIcon) // icon-only: stay within title limits
+            val showIdleControls =
+                CarCompactMode.hostControlsVisible(compact, hasNav = false)
+            val effectiveNotice = if (showIdleControls) notice else null
+            val hostActions = CarCompactMode.hostActions(compact, hasNav = false)
+            val actionStrip = if (!showIdleControls && effectiveNotice == null) {
+                appIconStrip
+            } else {
+                val b = ActionStrip.Builder()
+                for (a in hostActions) b.addAction(when (a) {
+                    CarHostAction.SEARCH -> buildSearchAction(a.title)
+                    CarHostAction.HOME -> buildHomeAction(a.title)
+                    CarHostAction.WORK -> buildWorkAction(a.title)
+                    CarHostAction.APP_ICON -> Action.APP_ICON
+                })
+                if (effectiveNotice != null) b.addAction(
+                    Action.Builder().setIcon(endIcon)
                         .setOnClickListener {
-                            dismissedNoticeText = notice
-                            lastNoticeText = null
-                            invalidate()
-                        }
-                        .build()
-                )
+                            dismissedNoticeText = effectiveNotice
+                            lastNoticeText = null; invalidate()
+                        }.build())
+                b.build()
             }
-            val actionStrip = actionStripBuilder.build()
             return templateBuilder
                 .apply {
-                    if (notice != null) {
-                        setNavigationInfo(MessageInfo.Builder(CarText.create(notice)).build())
+                    if (effectiveNotice != null) {
+                        setNavigationInfo(MessageInfo.Builder(CarText.create(effectiveNotice)).build())
                     }
-                    if (CarCompactMode.hostControlsVisible(compact, hasNav = false)) {
-                        setActionStrip(actionStrip)
-                        journalHostActions(
-                            "idle compact=$compact actions=Search,Home,Work" +
-                                if (notice != null) ",Dismiss" else "")
-                    } else {
-                        journalHostActions("idle compact=$compact actions=none")
-                    }
+                    setActionStrip(actionStrip)
+                    journalHostActions(
+                        "idle compact=$compact actions=${hostActions.joinToString(",") { it.title }}" +
+                            if (effectiveNotice != null) ",Dismiss" else "")
                 }
                 .build()
         }
@@ -2051,10 +2036,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // a black loading card over the surface card, Param's
         // photo, 2026-11-04.)
 
-        // Locked layout (2026-12-14): no host action strip while
-        // navigating — Alt/Routes/Bookmark/End duplicated the
-        // surface ETA action row + X and appeared as extra
-        // top-right buttons. Surface controls only; speeds right.
+        // Locked layout (2026-12-14): APP_ICON-only host strip
+        // while navigating — Alt/Routes/Bookmark/End/Search
+        // duplicated surface controls / hung over the map.
+        // Template requires a strip; APP_ICON is the minimum.
 
         // Push active trip guidance to Android Auto's native navigation HUD and instrument cluster.
         // While the host has parked our claim (NF-5: another app is
@@ -2075,8 +2060,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 if (estimate != null && CarCompactMode.hostEtaCardVisible(compact)) {
                     setDestinationTravelEstimate(estimate)
                 }
+                setActionStrip(appIconStrip)
                 journalHostActions(
-                    "nav compact=$compact actions=none (locked layout)")
+                    "nav compact=$compact actions=AppIcon (locked layout)")
             }
             .build()
     }
@@ -2089,19 +2075,19 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             ConnectionJournal.CAT_NAV, "host actions shown: $detail")
     }
 
-    /** buildNavTemplate, Search action (extracted 2026-11-08). */
-    private fun buildSearchAction(): Action = Action.Builder()
+    /** Idle-only Search action; never while navigating. */
+    private fun buildSearchAction(title: String): Action = Action.Builder()
         .setIcon(searchIcon)
-        .setTitle("Search")
+        .setTitle(title)
         .setOnClickListener {
             screenManager.push(SearchScreen(carContext, client))
         }
         .build()
 
     /** buildNavTemplate, Home action (extracted 2026-11-08). Home is the comma favorite labeled "home" (Addendum 158). */
-    private fun buildHomeAction(): Action = Action.Builder()
+    private fun buildHomeAction(title: String): Action = Action.Builder()
         .setIcon(homeIcon)
-        .setTitle("Home")
+        .setTitle(title)
         .setOnClickListener {
             val currentHome = NavStateManager.commaHome
             if (currentHome != null) {
@@ -2116,9 +2102,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         .build()
 
     /** buildNavTemplate, Work action (extracted 2026-11-08). Work is the comma favorite labeled "work" (Addendum 158). */
-    private fun buildWorkAction(): Action = Action.Builder()
+    private fun buildWorkAction(title: String): Action = Action.Builder()
         .setIcon(workIcon)
-        .setTitle("Work")
+        .setTitle(title)
         .setOnClickListener {
             val currentOffice = NavStateManager.commaWork
             if (currentOffice != null) {

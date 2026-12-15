@@ -2381,7 +2381,7 @@ class CarMapRenderer {
             ellipsizeTo(row2Text, row2Paint, textW), textX,
             rect.top + if (compact) 68f else 78f, row2Paint
         )
-        // Action row (full only): alternate routes, search, pin,
+        // Action row (full only): alternate routes, pin,
         // more — glyphs drawn as strokes/text, hit rects shared.
         if (layout.actions.isNotEmpty()) {
             val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -2412,10 +2412,6 @@ class CarMapRenderer {
                         canvas.drawPath(fork, strokePaint)
                         canvas.drawCircle(cx - 10f, cy - 12f, 3.5f, glyphPaint)
                         canvas.drawCircle(cx + 10f, cy - 12f, 3.5f, glyphPaint)
-                    }
-                    CarEtaAction.SEARCH -> {
-                        canvas.drawCircle(cx - 3f, cy - 3f, 9f, strokePaint)
-                        canvas.drawLine(cx + 4f, cy + 4f, cx + 12f, cy + 12f, strokePaint)
                     }
                     CarEtaAction.PIN -> {
                         canvas.drawCircle(cx, cy - 5f, 8f, strokePaint)

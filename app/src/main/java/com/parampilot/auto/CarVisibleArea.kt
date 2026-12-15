@@ -285,10 +285,29 @@ object CarCompactMode {
     /** Locked layout (Param, 2026-12-14): while navigating, NO
      *  host action strip — it renders extra buttons top-right
      *  (Alt/Routes/Bookmark/End) duplicating the surface rail +
-     *  ETA action row; only speeds belong on the right. Idle
-     *  keeps Search/Home/Work (no surface ETA row when idle). */
+     *  ETA action row; only speeds belong on the right.
+     *  NavigationTemplate REQUIRES an action strip, so while
+     *  navigating/compact the strip is Action.APP_ICON only
+     *  (no Search/Alt/End buttons). Idle full keeps
+     *  Search/Home/Work. Param (2026-12-14): Search hung
+     *  visible while navigating — that was the error fallback
+     *  strip after build() threw on the missing strip. */
     fun hostControlsVisible(compact: Boolean, hasNav: Boolean = false): Boolean =
         !compact && !hasNav
+    /** Idle host strip actions, in order (Search idle-only).
+     *  NavScreen builds the strip from this list. */
+    fun idleHostActions(): List<CarHostAction> =
+        listOf(CarHostAction.SEARCH, CarHostAction.HOME,
+            CarHostAction.WORK)
+    /** Navigating/compact strip: APP_ICON placeholder only —
+     *  template build() throws without a strip, and any real
+     *  button would hang over the map on button presses. */
+    fun navHostActions(): List<CarHostAction> =
+        listOf(CarHostAction.APP_ICON)
+    /** Single source for host strip in every state. */
+    fun hostActions(compact: Boolean, hasNav: Boolean): List<CarHostAction> =
+        if (hostControlsVisible(compact, hasNav)) idleHostActions()
+        else navHostActions()
     fun hostEtaCardVisible(compact: Boolean): Boolean = false
     fun surfaceEtaAlwaysDrawn(compact: Boolean): Boolean = true
     fun etaCloseVisible(compact: Boolean): Boolean = true
@@ -301,7 +320,7 @@ object CarCompactMode {
  *  and NavScreen (hit-tests X + action row), so the buttons
  *  tapped are exactly the ones drawn. Full: bottom-left card,
  *  X at its left, time row, distance+arrival row, action row
- *  (alternate routes / search / pin / more). Compact: smaller,
+ *  (alternate routes / pin / more). Compact: smaller,
  *  reduced-height card, X + two text rows, no action row. */
 data class CarEtaRect(
     val left: Float, val top: Float, val right: Float, val bottom: Float
@@ -312,9 +331,16 @@ data class CarEtaRect(
         x >= left && x <= right && y >= top && y <= bottom
 }
 
-enum class CarEtaAction { ALTERNATE_ROUTES, SEARCH, PIN, MORE }
+enum class CarHostAction(val title: String) {
+    SEARCH("Search"), HOME("Home"), WORK("Work"), APP_ICON("AppIcon")
+}
+
+// No SEARCH: hanging search button on car while navigating
+// removed (Param, 2026-12-14); alt/pin/more remain.
+enum class CarEtaAction { ALTERNATE_ROUTES, PIN, MORE }
 
 object CarEtaPill {
+    private val ETA_ACTIONS = CarEtaAction.entries
     const val CLOSE_W = 44f
     const val BOTTOM_MARGIN = 16f
     const val FULL_W = 440f
@@ -331,9 +357,8 @@ object CarEtaPill {
 
     /** Null when even a minimal card cannot fit left of the
      *  speed cluster (narrow panel) — draw nothing rather than
-     *  slide under the cluster. [textWidth] kept for call-site
-     *  compatibility; the locked card has a fixed width so the
-     *  rows never jump as numbers change. */
+     *  slide under the cluster. Fixed card width so the rows
+     *  never jump as numbers change. */
     fun layout(
         area: CarVisibleArea, compact: Boolean,
         clusterW: Float, clusterEdge: Float
@@ -356,8 +381,8 @@ object CarEtaPill {
         val close = CarEtaRect(pill.left, pill.top, pill.left + CLOSE_W, pill.top + CLOSE_W)
         val actions = if (compact) emptyMap() else {
             val rowTop = pill.bottom - ACTION_H
-            val cellW = pill.width / CarEtaAction.values().size
-            CarEtaAction.values().mapIndexed { i, action ->
+            val cellW = pill.width / ETA_ACTIONS.size
+            ETA_ACTIONS.mapIndexed { i, action ->
                 action to CarEtaRect(
                     pill.left + i * cellW, rowTop,
                     pill.left + (i + 1) * cellW, pill.bottom
