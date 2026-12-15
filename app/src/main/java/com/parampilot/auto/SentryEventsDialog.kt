@@ -52,7 +52,7 @@ object SentryEventsDialog {
         val (dialog, body, pal) = M3Sheet.create(
             activity,
             "Sentry events",
-            "Motion events from the parked car — timestamps use the device clock and may be inaccurate"
+            "Sentry events from the parked car — timestamps use the device clock and may be inaccurate"
         )
         val status = TextView(activity).apply {
             text = "Loading Sentry events…"
@@ -220,6 +220,13 @@ object SentryEventsDialog {
             val (code, json) = sg.fetchSentryEvents()
             val (notifCode, notifJson) = sg.fetchSentryNotifications()
             val snapshot = SentryEvents.parse(json)
+            if (code in 200..299 && json != null && snapshot == null) {
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_APP,
+                    "sentry events: code=$code schemaInvalid " +
+                        "rawEvents=${json.optJSONArray("events")?.length() ?: -1}"
+                )
+            }
             val notifState = SentryEvents.parseNotifications(notifJson)
             activity.runOnUiThread {
                 if (!dialog.isShowing) return@runOnUiThread
@@ -237,7 +244,7 @@ object SentryEventsDialog {
                         warn.visibility = View.GONE
                         bluetoothNote.visibility = View.GONE
                         notifications.text = ""
-                        status.text = "Local motion records are unavailable"
+                        status.text = "Local Sentry records are unavailable"
                     }
                     else -> {
                         val notifText = notifState?.summaryLine()
