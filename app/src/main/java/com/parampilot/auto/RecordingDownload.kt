@@ -95,7 +95,7 @@ object RecordingDownload {
             .setNegativeButton("Cancel") { _, _ -> cancelled.set(true) }
             .create()
         progressDialog.setOnCancelListener { cancelled.set(true) }
-        progressDialog.show()
+        DialogRegistry.show(progressDialog)
         Thread {
             val result = try {
                 val stream = resolver.openOutputStream(uri)

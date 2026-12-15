@@ -56,6 +56,8 @@ class ParamAutoSession : Session() {
             }
 
             override fun onDestroy(owner: LifecycleOwner) {
+                NavigationNotification.cancel(carContext)
+                NavStateManager.carSessionEnded()
                 stopFeederLocation()
                 client?.detach()
                 client = null
@@ -65,6 +67,7 @@ class ParamAutoSession : Session() {
     }
 
     override fun onCreateScreen(intent: Intent): Screen {
+        NavStateManager.carSessionStarted()
         val c = CommaClient.getInstance(carContext).attach()
         client = c
         val mode = c.getConnectionMode()

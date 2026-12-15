@@ -200,7 +200,7 @@ object SentryEventsDialog {
                 M3Sheet.primaryButton(activity, pal, "Done") { dialog.dismiss() }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
 
         load(activity, sg, dialog, status, warn, notifications, bluetoothNote, listBox, ::render)
     }
@@ -383,7 +383,7 @@ object SentryEventsDialog {
                 }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
     }
 
     private fun confirmDeleteAll(
@@ -418,7 +418,7 @@ object SentryEventsDialog {
                 }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
     }
 
     private fun delete(

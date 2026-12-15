@@ -282,7 +282,7 @@ object SettingsBackupDialog {
                     }
                 )
             )
-            if (!activity.isFinishing && !activity.isDestroyed) cdialog.show()
+            if (!activity.isFinishing && !activity.isDestroyed) DialogRegistry.show(cdialog)
         }
 
         fun reviewSelected(ids: List<Int>) {
@@ -562,7 +562,7 @@ object SettingsBackupDialog {
             )
         )
         if (activity.isFinishing || activity.isDestroyed) return
-        dialog.show()
+        DialogRegistry.show(dialog)
 
         loadNonDefaults()
         pendingRestoreUri?.let { uri ->

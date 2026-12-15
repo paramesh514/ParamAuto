@@ -36,6 +36,16 @@ object SharedTextParser {
     fun parse(text: String?): SharedTarget {
         var raw = text?.trim().orEmpty()
         if (raw.isEmpty()) return SharedTarget.Unreadable
+        if (raw.contains("bogala.in/paramauto", ignoreCase = true)) {
+            val query = raw.substringAfter('?', "").substringBefore('#')
+            val q = query.split('&').firstNotNullOfOrNull {
+                if (it.startsWith("q=")) try {
+                    java.net.URLDecoder.decode(it.substring(2), "UTF-8")
+                } catch (_: Exception) { null } else null
+            }
+            return if (q.isNullOrBlank()) SharedTarget.Unreadable
+            else parse(q)
+        }
 
         val url = URL_REGEX.find(raw)?.value?.trimEnd('.', ',', ')')
         if (url != null) {
@@ -177,6 +187,24 @@ object SharedTextParser {
     fun parseNavigationUri(uri: String?): SharedTarget {
         val raw = uri?.trim().orEmpty()
         if (raw.isEmpty()) return SharedTarget.Unreadable
+        if (raw.startsWith("https://bogala.in/paramauto", ignoreCase = true)) {
+            val q = raw.substringAfter('?', "")
+                .split('&').firstNotNullOfOrNull {
+                    if (it.startsWith("q=")) try {
+                        java.net.URLDecoder.decode(
+                            it.substring(2).substringBefore('#'), "UTF-8"
+                        )
+                    } catch (_: Exception) { null } else null
+                }
+            return if (q.isNullOrBlank()) SharedTarget.Unreadable
+            else parse(q)
+        }
+        if (raw.startsWith("geo.offline:", ignoreCase = true)) {
+            return parseGeoUri("geo:" + raw.substringAfter(':'))
+        }
+        if (raw.startsWith("geo.action:", ignoreCase = true)) {
+            return parseGeoUri("geo:" + raw.substringAfter(':'))
+        }
         if (raw.startsWith("geo:", ignoreCase = true)) return parseGeoUri(raw)
         if (raw.startsWith("google.navigation:", ignoreCase = true)) {
             val params = raw.substringAfter(':').split('&')

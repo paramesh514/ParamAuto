@@ -249,6 +249,7 @@ class MainActivity : Activity() {
                 hud.setCommaPresent(NavStateManager.refreshCommaPresence())
             }
             updateKeepScreenOn()
+            updateDrivingLockout()
             // Event-driven initial phone route (GeminiClaude F1):
             // destination may restore after startup; retry cheaply
             // until a route exists (backoff/in-flight guards inside).
@@ -282,6 +283,7 @@ class MainActivity : Activity() {
     private fun maybeOfferExternalMapNav() {
         val offer = ExternalMapNav.peekOffer() ?: return
         if (!activityResumed || isFinishing || isDestroyed) return
+        if (drivingLockoutShown) return
         if (externalNavDialog?.isShowing == true ||
             multiStopDialog?.isShowing == true ||
             sharedDestinationDialog?.isShowing == true
@@ -302,7 +304,7 @@ class MainActivity : Activity() {
                 ExternalMapNav.consumeOffer()
                 topBar.submitExternalQuery(dest)
             }
-            .show()
+            .create().also { DialogRegistry.show(it) }
     }
 
     /**
@@ -322,6 +324,53 @@ class MainActivity : Activity() {
             window.addFlags(flag)
         } else if (!want && has) {
             window.clearFlags(flag)
+        }
+    }
+
+    private var drivingLockoutOverlay: LinearLayout? = null
+    private var drivingLockoutDestTv: TextView? = null
+    @Volatile private var drivingLockoutShown = false
+
+    /**
+     * VI-1 (Play vc66): while driving, phone features requiring
+     * interaction are disabled — a full-screen lockout blocks
+     * every touch (dispatchTouchEvent) and back, showing only
+     * glanceable destination text. Parked/idle removes it.
+     */
+    private fun updateDrivingLockout() {
+        val locked = NavStateManager.phoneLockoutActive()
+        if (locked != drivingLockoutShown) {
+            drivingLockoutShown = locked
+            if (locked) {
+                externalNavDialog?.dismiss(); externalNavDialog = null
+                multiStopDialog?.dismiss(); multiStopDialog = null
+                sharedDestinationDialog?.dismiss(); sharedDestinationDialog = null
+                closePlaceConflictSheetProgrammatically()
+            DialogRegistry.dismissAll()
+                try {
+                    val imm = getSystemService(
+                        android.view.inputmethod.InputMethodManager::class.java
+                    )
+                    imm?.hideSoftInputFromWindow(window.decorView.windowToken, 0)
+                } catch (_: Exception) {}
+                currentFocus?.clearFocus()
+            }
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "driving-mode phone lockout: ${if (locked) "on" else "off"} " +
+                    "(aa=${NavStateManager.carSessionActive} " +
+                    "state=${NavStateManager.deviceState} " +
+                    "speed=${NavStateManager.speedMs})"
+            )
+        }
+        drivingLockoutOverlay?.visibility =
+            if (locked) View.VISIBLE else View.GONE
+        if (locked) {
+            val destText =
+                NavStateManager.activeDestination?.let { "To ${it.name}" } ?: ""
+            if (drivingLockoutDestTv?.text != destText) {
+                drivingLockoutDestTv?.text = destText
+            }
         }
     }
 
@@ -355,9 +404,9 @@ class MainActivity : Activity() {
             )
         }
         AppNotifications.ensureChannel(this)
-        // POST_NOTIFICATIONS is not requested at launch: it would
-        // cancel the location/Bluetooth permission requests and
-        // re-prompt deniers every launch (GeminiClaude review).
+        // POST_NOTIFICATIONS requested once from onResume (NF-3
+        // TBT notification needs it on Android 13+), not at launch
+        // alongside location/Bluetooth prompts.
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
@@ -824,6 +873,7 @@ class MainActivity : Activity() {
 
     private val navStateListener: () -> Unit = {
         runOnUiThread {
+            updateDrivingLockout()
             updateStatus()
             // Home-screen widget (Feature 20): persist the last-known
             // comma state for the widget; change-gated inside the updater.
@@ -1190,8 +1240,22 @@ class MainActivity : Activity() {
     }
 
     override fun onResume() {
-        super.onResume(); mapView?.onResume()
+        super.onResume()
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED &&
+            !NavStateManager.phoneLockoutActive()
+        ) {
+            val prefs = getSharedPreferences("paramauto", MODE_PRIVATE)
+            if (!prefs.getBoolean("post_notif_asked", false)) {
+                prefs.edit().putBoolean("post_notif_asked", true).apply()
+                requestPermissions(
+                    arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1002
+                )
+            }
+        }; mapView?.onResume()
         activityResumed = true
+        updateDrivingLockout()
         // The freshness ticker pauses with the activity (audit
         // finding 51: it used to run 1 Hz for the activity's whole
         // lifetime, visible or not).
@@ -1406,7 +1470,7 @@ class MainActivity : Activity() {
                         )
                     }
                     .setNegativeButton("Not now", null)
-                    .show()
+                    .create().also { DialogRegistry.show(it) }
             }
             if (granted && requestCode == PermissionFlow.REQUEST_LOCATION) startLocationUpdates()
             if (granted && requestCode == PermissionFlow.REQUEST_BLUETOOTH) {
@@ -4364,7 +4428,7 @@ class MainActivity : Activity() {
             performSaveFavorite(dest.copy(name = name), name) { dialog.dismiss() }
         }
         sheetBody.addView(M3Sheet.buttonRow(this, *buttons.toTypedArray()))
-        dialog.show()
+        DialogRegistry.show(dialog)
     }
 
     /**
@@ -4562,7 +4626,7 @@ class MainActivity : Activity() {
                 }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
     }
 
     /**
@@ -4572,6 +4636,7 @@ class MainActivity : Activity() {
      * use. Shown once per conflict per session.
      */
     private fun maybeShowPlaceNameConflict() {
+        if (NavStateManager.phoneLockoutActive()) return
         // agy round-6 F1: the in-flight guard covers the WHOLE
         // function — the dismiss-listener re-check runs after the
         // sheet flag has cleared, and it must not open a fresh
@@ -4739,7 +4804,7 @@ class MainActivity : Activity() {
                 }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
     }
 
     /**
@@ -4822,7 +4887,22 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        val allowed = event.keyCode in setOf(
+            android.view.KeyEvent.KEYCODE_BACK,
+            android.view.KeyEvent.KEYCODE_VOLUME_UP,
+            android.view.KeyEvent.KEYCODE_VOLUME_DOWN,
+            android.view.KeyEvent.KEYCODE_VOLUME_MUTE,
+            android.view.KeyEvent.KEYCODE_HEADSETHOOK,
+            android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+        )
+        if (drivingLockoutShown && !allowed) return true
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        // VI-1: no phone interaction while driving.
+        if (drivingLockoutShown) return true
         if (ev.action == MotionEvent.ACTION_DOWN) {
             if (::topBar.isInitialized && topBar.isShowingSuggestions() && !topBar.isTouchInside(ev.rawX, ev.rawY)) {
                 topBar.collapse(activeDestination)
@@ -4835,6 +4915,8 @@ class MainActivity : Activity() {
     // I-64: predictive back (API 33+); onBackPressed is the
     // pre-33 fallback. Registered in onCreate.
     private fun handleBack(): Boolean {
+        // Locked: no in-app back actions; Back leaves activity.
+        if (drivingLockoutShown) return false
         if (::topBar.isInitialized && topBar.isShowingSuggestions()) {
             topBar.collapse(activeDestination)
             return true
@@ -5127,6 +5209,47 @@ class MainActivity : Activity() {
             insets
         }
         root.addView(createMapPickBanner())
+        // VI-1 driving-mode lockout overlay: topmost, opaque,
+        // no controls. Touches are also swallowed in
+        // dispatchTouchEvent so nothing underneath can act.
+        val lockDensity = resources.displayMetrics.density
+        fun lockDp(v: Int) = (v * lockDensity).roundToInt()
+        val lockout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(0xFF101418.toInt())
+            setPadding(lockDp(32), lockDp(32), lockDp(32), lockDp(32))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+        }
+        lockout.addView(TextView(this).apply {
+            text = AaQualityPolicy.LOCKOUT_TITLE
+            textSize = 32f
+            setTextColor(0xFFFFFFFF.toInt())
+            gravity = Gravity.CENTER
+        })
+        lockout.addView(TextView(this).apply {
+            text = AaQualityPolicy.LOCKOUT_MESSAGE
+            textSize = 18f
+            setTextColor(0xFFD0D7DE.toInt())
+            gravity = Gravity.CENTER
+            setPadding(0, lockDp(16), 0, 0)
+        })
+        val lockDest = TextView(this).apply {
+            textSize = 20f
+            setTextColor(0xFFFFFFFF.toInt())
+            gravity = Gravity.CENTER
+            setPadding(0, lockDp(24), 0, 0)
+        }
+        lockout.addView(lockDest)
+        drivingLockoutOverlay = lockout
+        drivingLockoutDestTv = lockDest
+        root.addView(lockout)
 
         val isNight = ThemeManager.isNightMode(this)
         hud.applyTheme(isNight); topBar.applyTheme(isNight); turnBanner.applyTheme(isNight); tripInfoBar.applyTheme(isNight); arrivalCard.applyTheme(isNight); driveSummaryCard.applyTheme(isNight); lastDriveCard.applyTheme(isNight)
@@ -5163,12 +5286,25 @@ class MainActivity : Activity() {
      * Consumed like the share intent so a rotation never re-sends.
      */
     private fun handleViewIntent(intent: Intent?) {
-        if (intent == null || intent.action != Intent.ACTION_VIEW) return
+        // NF-6: VIEW, phone NAVIGATE and AA NAVIGATE actions.
+        if (intent == null || intent.action !in setOf(
+                Intent.ACTION_VIEW,
+                "android.intent.action.NAVIGATE",
+                "androidx.car.app.action.NAVIGATE"
+            )
+        ) return
         val data = intent.data ?: return
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "navigation intent received: action=${intent.action} scheme=${data.scheme}"
+        )
         intent.data = null
         intent.action = null
         setIntent(intent)
-        val target = if (data.scheme == "geo" || data.scheme == "google.navigation") {
+        val target = if (data.scheme in setOf(
+                "geo", "geo.offline", "geo.action", "google.navigation"
+            )
+        ) {
             SharedTextParser.parseNavigationUri(data.toString())
         } else {
             SharedTextParser.parse(data.toString())
@@ -5229,11 +5365,19 @@ class MainActivity : Activity() {
             .setPositiveButton("Navigate") { _, _ ->
                 handleDestinationSelected(dest)
             }
-            .show()
+            .create().also { DialogRegistry.show(it) }
     }
 
     /** Routes one parsed share/view target to its action. */
     private fun dispatchSharedTarget(target: SharedTarget) {
+        // VI-1: no phone dialogs while driving lockout is active.
+        if (NavStateManager.phoneLockoutActive()) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "phone prompt deferred: driving lockout"
+            )
+            return
+        }
         // A new shared target supersedes an armed multi-stop stop
         // still awaiting its picker (r4 HIGH).
         if (target !is SharedTarget.MultiStop) WaypointQueue.disarm()
@@ -5277,7 +5421,7 @@ class MainActivity : Activity() {
                 )
                 goToStop(stops.first())
             }
-            .show()
+            .create().also { DialogRegistry.show(it) }
     }
 
     private fun goToStop(stop: WaypointQueue.Stop) {

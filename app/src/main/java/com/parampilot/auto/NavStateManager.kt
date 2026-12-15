@@ -25,6 +25,39 @@ object NavStateManager {
     @Volatile var sharedZoom: Double = 15.0
     @Volatile var sharedNorthUp: Boolean = false
 
+    /** Live Android Auto sessions (VI-1 driving-mode lockout). */
+    private val carSessionCount = java.util.concurrent.atomic.AtomicInteger(0)
+    val carSessionActive: Boolean get() = carSessionCount.get() > 0
+    fun carSessionStarted() { carSessionCount.incrementAndGet(); notifyChanged() }
+    fun carSessionEnded() {
+        carSessionCount.updateAndGet { maxOf(0, it - 1) }
+        notifyChanged()
+    }
+
+    /** VI-1: phone interaction disabled while driving. */
+    @Volatile var lastGpsUpdatedAtMs: Long = 0L
+
+    fun phoneLockoutActive(): Boolean {
+        // Stale speed must not lock forever after disconnect;
+        // fresh phone GPS speed counts without a comma (VI-1).
+        val now = System.currentTimeMillis()
+        val packetFresh = lastPacketReceivedAtMs > 0 &&
+            now - lastPacketReceivedAtMs < 10_000
+        val gpsFresh = lastGpsUpdatedAtMs > 0 &&
+            now - lastGpsUpdatedAtMs < 10_000
+        val phoneFresh = lastPhoneLocationAtMs > 0 &&
+            now - lastPhoneLocationAtMs < 10_000
+        val freshSpeed = maxOf(
+            if (packetFresh) maxOf(speedMs, latestPacket?.speedMs ?: 0.0) else 0.0,
+            if (gpsFresh) currentGps?.speed ?: 0.0 else 0.0,
+            if (phoneFresh) lastPhoneLocation?.speed ?: 0.0 else 0.0
+        )
+        return AaQualityPolicy.phoneLockout(
+            carSessionActive, if (packetFresh) deviceState else null, freshSpeed,
+            hasActiveDestination = activeDestination != null
+        )
+    }
+
 
     @Volatile
     var appContext: android.content.Context? = null
@@ -1334,8 +1367,13 @@ object NavStateManager {
     @Volatile
     var lastPhoneLocation: GpsPosition? = null
 
+    @Volatile var lastPhoneLocationAtMs: Long = 0L
+
     fun notePhoneLocation(gps: GpsPosition) {
-        if (gps.hasFix) lastPhoneLocation = gps
+        if (gps.hasFix) {
+            lastPhoneLocation = gps
+            lastPhoneLocationAtMs = System.currentTimeMillis()
+        }
     }
 
     @Volatile
@@ -2047,6 +2085,7 @@ object NavStateManager {
         if (commaFound && latestPacket?.gps?.hasFix == true) {
             return
         }
+        if (gps.hasFix) lastGpsUpdatedAtMs = System.currentTimeMillis()
         val prevGps = currentGps
         val prevSpeedMs = speedMs
         currentGps = gps

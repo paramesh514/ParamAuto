@@ -258,7 +258,7 @@ object BluetoothDevicesDialog {
         }
         dialog.setOnDismissListener { handler.removeCallbacks(pollRunnable) }
         body.addView(M3Sheet.buttonRow(activity, M3Sheet.primaryButton(activity, pal, "Done") { dialog.dismiss() }))
-        dialog.show()
+        DialogRegistry.show(dialog)
         pollRunnable.run()
         uniden.refreshLocks()
     }
@@ -271,6 +271,6 @@ object BluetoothDevicesDialog {
             M3Sheet.tonalButton(activity, pal, "Cancel") { d.dismiss() },
             M3Sheet.dangerButton(activity, pal, "Forget") { d.dismiss(); onConfirm() }
         ))
-        d.show()
+        DialogRegistry.show(d)
     }
 }

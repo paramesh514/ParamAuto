@@ -54,7 +54,7 @@ object RecommendedSettingsDialog {
                 M3Sheet.primaryButton(activity, pal, "Done") { dialog.dismiss() }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
 
         fun render(current: Map<RecommendedSettings.Item, String>) {
             if (!dialog.isShowing) return
@@ -155,6 +155,6 @@ object RecommendedSettingsDialog {
                 }.start()
             }
             .setNegativeButton("Cancel", null)
-            .show()
+            .create().also { DialogRegistry.show(it) }
     }
 }

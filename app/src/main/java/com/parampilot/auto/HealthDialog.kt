@@ -112,7 +112,7 @@ object HealthDialog {
                 M3Sheet.primaryButton(activity, pal, "Done") { dialog.dismiss() }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
     }
 
     /** The connection journal viewer: recent events, share, clear. */
@@ -149,7 +149,7 @@ object HealthDialog {
                 }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
     }
 }
 

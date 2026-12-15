@@ -201,7 +201,7 @@ object CrashReportsDialog {
                 M3Sheet.primaryButton(activity, pal, "Done") { dialog.dismiss() }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
 
         loadInitial()
         handler.postDelayed(pollRunnable, POLL_MS)
@@ -235,7 +235,7 @@ object CrashReportsDialog {
                 M3Sheet.primaryButton(activity, pal, "Done") { dialog.dismiss() }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
         if (bluetooth) {
             textView.text = "Report text needs a local or Cloud connection — " +
                 "Bluetooth can't carry it."
@@ -312,7 +312,7 @@ object CrashReportsDialog {
                 }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
     }
 
     private fun confirmDeleteAll(
@@ -349,7 +349,7 @@ object CrashReportsDialog {
                 }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
     }
 
     private fun delete(

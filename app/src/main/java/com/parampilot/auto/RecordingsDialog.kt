@@ -85,7 +85,7 @@ object RecordingsDialog {
                 M3Sheet.primaryButton(activity, pal, "Done") { dialog.dismiss() }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
 
         // Per-render detail state (Fix C). [generation] invalidates the
         // detail thread of a superseded render (e.g. after a delete
@@ -322,7 +322,7 @@ object RecordingsDialog {
             }
             body.addView(row)
         }
-        dialog.show()
+        DialogRegistry.show(dialog)
     }
 
     /**
@@ -397,7 +397,7 @@ object RecordingsDialog {
                     emptyMap()
                 }
                 video.setVideoURI(Uri.parse(url), headers)
-                playerDialog.show()
+                DialogRegistry.show(playerDialog)
             }
         }.start()
     }
@@ -468,7 +468,7 @@ object RecordingsDialog {
             .setNegativeButton("Cancel") { _, _ -> cancelled.set(true) }
             .create()
         progressDialog.setOnCancelListener { cancelled.set(true) }
-        progressDialog.show()
+        DialogRegistry.show(progressDialog)
         val path = RecordingMedia.routeVideoPath(entry.routeId, camera.id)
         Thread {
             val result = try {
@@ -593,6 +593,6 @@ object RecordingsDialog {
                 }
             )
         )
-        dialog.show()
+        DialogRegistry.show(dialog)
     }
 }

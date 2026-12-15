@@ -236,7 +236,7 @@ object LiveChartsDialog {
                 else "Show controller terms"
         }
         dialog.setOnDismissListener { feeds.stop() }
-        dialog.show()
+        DialogRegistry.show(dialog)
         LiveChartsRender.plots(views, pal, plotHistory, lastPlot, "Connecting…")
         LiveChartsRender.monitor(
             views, pal, monitorHistory, lastMonitor,

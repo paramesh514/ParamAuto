@@ -61,7 +61,14 @@ class SettingsDialogs(private val activity: Activity) {
      */
     private fun showDialogSafely(dialog: Dialog) {
         if (activity.isFinishing || activity.isDestroyed) return
+        // VI-1: no interactive dialog windows while driving.
+        if (NavStateManager.phoneLockoutActive()) return
+        DialogRegistry.register(dialog)
         dialog.show()
+    }
+
+    companion object {
+        fun dismissActive() = DialogRegistry.dismissAll()
     }
     private fun TextView.dpText(sizeDp: Float) = setTextSize(TypedValue.COMPLEX_UNIT_DIP, sizeDp)
 
@@ -6223,7 +6230,7 @@ class SettingsDialogs(private val activity: Activity) {
                     ).show()
                 }
             }
-            .show()
+            .create().also { DialogRegistry.show(it) }
     }
 
     fun showProvidersDialog(client: CommaClient?) {
