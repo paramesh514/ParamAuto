@@ -1158,6 +1158,15 @@ class MainActivity : Activity() {
         // lifetime, visible or not).
         freshnessHandler.removeCallbacks(freshnessTicker)
         freshnessHandler.post(freshnessTicker)
+        if (!isUserTracking && !isRoutesOverviewActive &&
+            currentMapPickMode == null && lastGestureBreakMs > 0L
+        ) {
+            val remaining = (AutoRecenterPolicy.DELAY_MS -
+                (android.os.SystemClock.elapsedRealtime() - lastGestureBreakMs))
+                .coerceAtLeast(0L)
+            freshnessHandler.removeCallbacks(autoRecenterRunnable)
+            freshnessHandler.postDelayed(autoRecenterRunnable, remaining)
+        }
         startLocationUpdates()
         checkRecentCrashAndNotify()
         AnrWatchdog.showPendingReport(this)
@@ -1190,6 +1199,7 @@ class MainActivity : Activity() {
             mapLibreMap?.snapshot { bmp -> if (bmp != null) StartupMapCache.saveAsync(this@MainActivity, bmp) }
         } catch (e: Exception) { Log.w("MainActivity", "Startup snapshot failed: ${e.message}") }
         freshnessHandler.removeCallbacks(freshnessTicker)
+        freshnessHandler.removeCallbacks(autoRecenterRunnable)
         locationManager?.removeUpdates(phoneLocationListener)
         mapView?.onPause()
         super.onPause()
@@ -1211,6 +1221,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         // Voice guidance is application-scoped; it outlives this activity.
         freshnessHandler.removeCallbacks(freshnessTicker)
+        freshnessHandler.removeCallbacks(autoRecenterRunnable)
         placeConflictDialog?.let { old ->
             if (old.isShowing) {
                 old.setOnDismissListener(null)
@@ -2297,8 +2308,28 @@ class MainActivity : Activity() {
         hud.updateBearing(targetBearing)
     }
 
+    private val autoRecenterRunnable = Runnable {
+        if (AutoRecenterPolicy.shouldFire(
+                lastGestureBreakMs, android.os.SystemClock.elapsedRealtime(),
+                isUserTracking, isRoutesOverviewActive || currentMapPickMode != null
+            )
+        ) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV, "auto re-center (phone): 10s after pan"
+            )
+            recenterToVehicle()
+        }
+    }
+
+    private fun scheduleAutoRecenter() {
+        freshnessHandler.removeCallbacks(autoRecenterRunnable)
+        freshnessHandler.postDelayed(autoRecenterRunnable, AutoRecenterPolicy.DELAY_MS)
+    }
+
     private fun recenterToVehicle() {
-        isUserTracking = true; isRoutesOverviewActive = false; currentZoom = 16.0
+        freshnessHandler.removeCallbacks(autoRecenterRunnable)
+        lastGestureBreakMs = 0L
+        isUserTracking = true; isRoutesOverviewActive = false; currentZoom = 16.0; isNorthUp = false
         hud.setAltRouteOverviewActive(false); hud.hideRecenter(); hud.hideRoutes()
         turnBanner.setSuppressed(false)
         if (activeDestination != null) turnBanner.show()
@@ -3799,18 +3830,8 @@ class MainActivity : Activity() {
         vehicleMarker?.let { it.position = pos; it.snippet = "${gps.latitude}, ${gps.longitude}" }
             ?: run { vehicleMarker = map.addMarker(markerOpt) }
 
-        // Self-heal: a gesture (or a spurious/misclassified one) breaks
-        // following, but while actually driving the camera must not stay
-        // detached forever. If tracking has been broken for over 5 s and
-        // the vehicle is moving, resume following in this same call. The
-        // routes overview is a deliberate mode and is never overridden.
-        if (!isUserTracking && !isRoutesOverviewActive && gps.speed > 2.0 &&
-            System.currentTimeMillis() - lastGestureBreakMs > 5000L
-        ) {
-            isUserTracking = true
-            hud.hideRecenter()
-            Log.i("ParamAutoMap", "tracking auto-restored while moving")
-        }
+        // Auto re-center is the 10 s AutoRecenterPolicy timer
+        // (Param, 2026-12-14); no legacy 5 s snap-back.
 
         if (!isUserTracking || isRoutesOverviewActive) return
 
@@ -4052,6 +4073,10 @@ class MainActivity : Activity() {
         mapPickMarker = null
         mapPickBanner.visibility = View.GONE
         topBar.setVisible(true)
+        if (!isUserTracking && !isRoutesOverviewActive) {
+            lastGestureBreakMs = android.os.SystemClock.elapsedRealtime()
+            scheduleAutoRecenter()
+        }
     }
 
     private fun handleMapLocationPicked(tapLatLng: LatLng, pickMode: MapPickMode) {
@@ -4794,14 +4819,20 @@ class MainActivity : Activity() {
             map.addOnCameraMoveStartedListener { reason ->
                 if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
                     isUserTracking = false; hud.showRecenter()
-                    lastGestureBreakMs = System.currentTimeMillis()
+                    // Timer starts at gesture END (camera idle),
+                    // never mid-drag; stamp now as fallback so a
+                    // pause mid-gesture never reads a stale time.
+                    lastGestureBreakMs = android.os.SystemClock.elapsedRealtime()
+                    freshnessHandler.removeCallbacks(autoRecenterRunnable)
                     Log.i("ParamAutoMap", "tracking broken by gesture")
                 }
             }
             map.addOnCameraIdleListener {
-                if (!isUserTracking) {
+                if (!isUserTracking && !isRoutesOverviewActive && currentMapPickMode == null) {
                     currentZoom = map.cameraPosition.zoom
                     if (kotlin.math.abs(currentZoom - 16.0) > 0.1) hud.showRecenter()
+                    lastGestureBreakMs = android.os.SystemClock.elapsedRealtime()
+                    scheduleAutoRecenter()
                 }
             }
         }

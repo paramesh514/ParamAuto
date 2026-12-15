@@ -68,7 +68,7 @@ data class CarVisibleArea(
  *  right are the speed-limit sign + current speed
  *  ([SpeedHudPlacement]); turn banner and ETA card sit right of
  *  [CarControlRail.RESERVED] in the left half. */
-enum class CarRailButton { HOME, GLOBE, SATELLITE, MUTE, COMPASS, ZOOM_IN, ZOOM_OUT }
+enum class CarRailButton { HOME, GLOBE, SATELLITE, MUTE, COMPASS, RECENTER, ZOOM_IN, ZOOM_OUT }
 
 data class CarRailRect(
     val button: CarRailButton,
@@ -82,15 +82,15 @@ data class CarRailRect(
 }
 
 object CarControlRail {
-    const val BUTTON = 52f
-    const val GAP = 10f
+    const val BUTTON = 48f
+    const val GAP = 8f
     const val EDGE = 12f
 
     /** Width the rail reserves at the left of the HUD area;
      *  banner/ETA cards start right of this. */
     const val RESERVED = EDGE + BUTTON + 8f
 
-    /** One column: five circles, then zoom +/- as one pill (two
+    /** One column: six circles, then zoom +/- as one pill (two
      *  adjacent rects, no gap). Top-anchored at the HUD top;
      *  scales down on short areas so it never overflows. Before
      *  the host reports an area, cardTop clears its button band. */

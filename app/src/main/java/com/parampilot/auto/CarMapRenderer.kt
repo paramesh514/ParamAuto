@@ -2252,12 +2252,28 @@ class CarMapRenderer {
                     }
                 }
                 CarRailButton.COMPASS -> {
-                    glyphPaint.color = if (isNorthUp || recenterActive) {
+                    glyphPaint.color = if (isNorthUp) {
                         0xFF8AB4F8.toInt()
                     } else Color.WHITE
                     canvas.drawText(
                         if (isNorthUp) "N" else "↑", cx, cy + r * 0.34f, glyphPaint
                     )
+                }
+                CarRailButton.RECENTER -> {
+                    // Target glyph (Param, 2026-12-14: re-center
+                    // button was missing on car); blue while the
+                    // view is deviated from vehicle/default zoom.
+                    strokePaint.color = if (recenterActive) 0xFF8AB4F8.toInt()
+                        else Color.WHITE
+                    canvas.drawCircle(cx, cy, r * 0.42f, strokePaint)
+                    glyphPaint.color = strokePaint.color
+                    canvas.drawCircle(cx, cy, r * 0.13f, glyphPaint)
+                    canvas.drawLine(cx, cy - r * 0.78f, cx, cy - r * 0.55f, strokePaint)
+                    canvas.drawLine(cx, cy + r * 0.55f, cx, cy + r * 0.78f, strokePaint)
+                    canvas.drawLine(cx - r * 0.78f, cy, cx - r * 0.55f, cy, strokePaint)
+                    canvas.drawLine(cx + r * 0.55f, cy, cx + r * 0.78f, cy, strokePaint)
+                    glyphPaint.color = Color.WHITE
+                    strokePaint.color = Color.WHITE
                 }
                 CarRailButton.ZOOM_IN ->
                     canvas.drawText("+", cx, cy + r * 0.34f, glyphPaint)

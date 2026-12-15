@@ -118,7 +118,39 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     private val bookmarkIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_bookmark)).build() }
     private val endIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_close)).build() }
 
+    private var deviatedAtMs = 0L
+    private val autoRecenterRunnable = Runnable {
+        if (AutoRecenterPolicy.shouldFire(
+                deviatedAtMs, android.os.SystemClock.elapsedRealtime(),
+                isTracking = !isViewDeviated(), overviewActive = false
+            )
+        ) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV, "auto re-center (car): 10s after deviation"
+            )
+            recenter()
+        }
+    }
+
+    private fun isViewDeviated(): Boolean =
+        kotlin.math.abs(currentZoom - DEFAULT_ZOOM) > 0.1 || isNorthUp
+
+    /** Zoom/north deviation: auto re-center in ~10 s unless the
+     *  user re-centers first (Param, 2026-12-14). */
+    private fun scheduleAutoRecenter() {
+        if (!isViewDeviated()) {
+            deviatedAtMs = 0L
+            mainHandler.removeCallbacks(autoRecenterRunnable)
+            return
+        }
+        deviatedAtMs = android.os.SystemClock.elapsedRealtime()
+        mainHandler.removeCallbacks(autoRecenterRunnable)
+        mainHandler.postDelayed(autoRecenterRunnable, AutoRecenterPolicy.DELAY_MS)
+    }
+
     private fun recenter() {
+        deviatedAtMs = 0L
+        mainHandler.removeCallbacks(autoRecenterRunnable)
         currentZoom = DEFAULT_ZOOM
         isNorthUp = false
         NavStateManager.sharedZoom = currentZoom
@@ -747,6 +779,20 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         }
     }
 
+    override fun onStop(owner: LifecycleOwner) {
+        mainHandler.removeCallbacks(autoRecenterRunnable)
+    }
+
+    override fun onStart(owner: LifecycleOwner) {
+        if (isViewDeviated() && deviatedAtMs > 0L) {
+            val remaining = (AutoRecenterPolicy.DELAY_MS -
+                (android.os.SystemClock.elapsedRealtime() - deviatedAtMs))
+                .coerceAtLeast(0L)
+            mainHandler.removeCallbacks(autoRecenterRunnable)
+            mainHandler.postDelayed(autoRecenterRunnable, remaining)
+        }
+    }
+
     override fun onDestroy(owner: LifecycleOwner) {
         // A test-drive simulation belongs to this session's screen;
         // it does not outlive it.
@@ -763,6 +809,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             locationManager?.removeUpdates(locationListener)
         } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
         mainHandler.removeCallbacks(freshnessTicker)
+        mainHandler.removeCallbacks(autoRecenterRunnable)
         phoneLocationSubscribed = false
         locationManager = null
         NavStateManager.removeListener(navListener)
@@ -991,16 +1038,25 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     ).show()
                     drawMapOnSurface()
                 }
+                CarRailButton.RECENTER -> {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV, "re-center tapped (car rail)"
+                    )
+                    recenter()
+                }
                 CarRailButton.ZOOM_IN -> {
                     currentZoom = (currentZoom + 1.0).coerceAtMost(18.0)
+                    scheduleAutoRecenter()
                     drawMapOnSurface()
                 }
                 CarRailButton.ZOOM_OUT -> {
                     currentZoom = (currentZoom - 1.0).coerceAtLeast(10.0)
+                    scheduleAutoRecenter()
                     drawMapOnSurface()
                 }
                 CarRailButton.COMPASS -> {
                     isNorthUp = !isNorthUp
+                    scheduleAutoRecenter()
                     drawMapOnSurface()
                     CarToast.makeText(
                         carContext,
@@ -1068,6 +1124,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // PinchZoom, instead of a flat ±0.5 per event no matter
         // how far the fingers moved.
         currentZoom = (currentZoom + PinchZoom.step(scaleFactor)).coerceIn(10.0, 18.0)
+        scheduleAutoRecenter()
         drawMapOnSurface()
     }
 

@@ -31,7 +31,7 @@ class IssueBatch20cCarUiTest {
                 listOf(
                     CarRailButton.HOME, CarRailButton.GLOBE,
                     CarRailButton.SATELLITE, CarRailButton.MUTE,
-                    CarRailButton.COMPASS, CarRailButton.ZOOM_IN,
+                    CarRailButton.COMPASS, CarRailButton.RECENTER, CarRailButton.ZOOM_IN,
                     CarRailButton.ZOOM_OUT
                 ),
                 buttons.map { it.button }
