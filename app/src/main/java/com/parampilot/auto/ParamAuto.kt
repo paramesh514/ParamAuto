@@ -34,6 +34,11 @@ class ParamAuto : Application() {
         // Auto / backgrounded phone, not only in MainActivity).
         VoiceGuidanceController.start(this)
 
+        // Background route feed: destination set while comma has
+        // no Internet must start the route without opening the
+        // phone app (2026-12-14).
+        BackgroundRouteFeed.start(this)
+
         val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
 
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
