@@ -125,12 +125,37 @@ class CarMapRenderer {
     fun stableArea(w: Float, h: Float): CarVisibleArea? =
         CarVisibleArea.effective(reportedStableArea, w, h).takeIf { it.reported }
 
-    fun isCompact(w: Float, h: Float): Boolean =
-        CarCompactMode.isCompact(layoutArea(w, h), w, h, stableArea(w, h))
+    /** Anti-flicker (2026-12-14 video): raw compact flips driven
+     *  by host-card insets / heartbeat edges alternated rail and
+     *  notice ~2x/s. A mode must persist before it applies. */
+    private val compactStable = StableValue<Boolean>(StableValue.MODE_HOLD_MS)
+    private val labelRotation = MapLabelRotation()
+    private val internetStable =
+        StableValue<CommaInternetState.State>(StableValue.NOTICE_HOLD_MS)
+    @Volatile private var lastRawCompact: Boolean? = null
+    @Volatile private var lastCompact: Boolean = false
+
+    fun hasPendingModeChange(): Boolean =
+        compactStable.hasPendingChange() || internetStable.hasPendingChange()
+
+    fun isCompact(w: Float, h: Float): Boolean {
+        if (!layoutArea(w, h).reported) return false
+        val raw = CarCompactMode.isCompact(layoutArea(w, h), w, h, stableArea(w, h))
+        val stable = compactStable.update(raw, android.os.SystemClock.elapsedRealtime())
+        if (raw != lastRawCompact) {
+            lastRawCompact = raw
+            if (raw != stable) ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "AA mode flip suppressed: raw=${if (raw) "compact" else "full"} " +
+                    "held=${if (stable) "compact" else "full"} " +
+                    "suppressed=${compactStable.suppressedFlips}")
+        }
+        lastCompact = stable
+        return stable
+    }
 
     /** Compact state at the last rendered surface size (AA template). */
-    fun isCompactLast(): Boolean =
-        lastSurfaceW > 0f && isCompact(lastSurfaceW, lastSurfaceH)
+    fun isCompactLast(): Boolean = lastCompact
 
     /** HUD area (controls/banner/speeds/ETA): full anchored to
      *  surface left/top, bottom above AA bar; compact = panel.
@@ -138,9 +163,7 @@ class CarMapRenderer {
     fun hudArea(w: Float, h: Float): CarVisibleArea {
         val area = layoutArea(w, h)
         val stable = stableArea(w, h)
-        return CarCompactMode.hudArea(
-            area, w, h, CarCompactMode.isCompact(area, w, h, stable), stable
-        )
+        return CarCompactMode.hudArea(area, w, h, isCompact(w, h), stable)
     }
 
     /** X close/end-route rect on the surface ETA pill as last
@@ -166,6 +189,25 @@ class CarMapRenderer {
     fun etaActionRects(): Map<CarEtaAction, CarEtaRect> = etaActionRects
 
     @Volatile private var lastJournaledCommaInternet: String? = null
+
+    /** Surface notice pill rect as last drawn (tap dismisses);
+     *  null when no notice. Surface-drawn right of the rail
+     *  instead of a host MessageInfo card, whose inset fed the
+     *  compact/full flicker loop and covered the Home icon. */
+    data class NoticeHitTarget(val rect: CarEtaRect, val text: String)
+    @Volatile private var noticeTarget: NoticeHitTarget? = null
+    fun noticeTarget(): NoticeHitTarget? = noticeTarget
+    private val noticeTextPaint by lazy {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFFFFFFF.toInt(); textSize = 17f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+    }
+    private val noticeBgPaint by lazy {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xE61E1F20.toInt(); style = Paint.Style.FILL
+        }
+    }
 
     /** Recently shown Mapbox static images, reused when the view returns to a recent state. */
     // Byte-capped (audit finding 49): 6 entries of ~1.5 MB frames
@@ -320,7 +362,7 @@ class CarMapRenderer {
         return ColorMatrixColorFilter(matrix)
     }
 
-    private val mapFilterDay by lazy { mapColorFilter(saturation = 1.45f, contrast = 1.14f) }
+    private val mapFilterDay by lazy { mapColorFilter(saturation = 1.65f, contrast = 1.24f) }
     private val mapFilterNight by lazy { mapColorFilter(saturation = 1.18f, contrast = 1.06f) }
     private val paintMapBitmap by lazy {
         Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -1048,6 +1090,7 @@ class CarMapRenderer {
         isNight: Boolean,
         zoom: Double,
         isNorthUp: Boolean,
+        noticeText: String? = null,
         onNeedRedraw: () -> Unit
     ) {
         // Position: a real fix, else the destination, else
@@ -1103,7 +1146,7 @@ class CarMapRenderer {
         val area = layoutArea(w, h)
         lastSurfaceW = w; lastSurfaceH = h
         val stable = stableArea(w, h)
-        val compact = CarCompactMode.isCompact(area, w, h, stable)
+        val compact = isCompact(w, h)
         val hudArea = CarCompactMode.hudArea(area, w, h, compact, stable)
         if (area.reported && compact != lastJournaledCompact) {
             lastJournaledCompact = compact
@@ -1117,9 +1160,10 @@ class CarMapRenderer {
         // of right half at 3/4 height; compact = panel middle,
         // ~2/3 down. Map frames shift so their baked vehicle
         // point lands here.
-        val commaInternet = CommaInternetState.resolve(
-            NavStateManager.isConnected, NavStateManager.commaNetwork
-        )
+        val commaInternet = internetStable.update(
+            CommaInternetState.resolve(
+                NavStateManager.isConnected, NavStateManager.commaNetwork),
+            android.os.SystemClock.elapsedRealtime())
         if (commaInternet.name != lastJournaledCommaInternet) {
             lastJournaledCommaInternet = commaInternet.name
             ConnectionJournal.record(ConnectionJournal.CAT_NAV,
@@ -1137,7 +1181,9 @@ class CarMapRenderer {
         // covers the corners the rotation exposes; the bitmap and the route
         // geometry are drawn inside the same transform so they stay aligned.
         val mapRotation = if (!isNorthUp && hasBitmap && bmpSource != BitmapSource.MAPBOX && gps?.hasFix == true) {
-            -gps.bearing.toFloat()
+            // Southbound: baked raster labels would go upside-down;
+            // keep map north-up, chevron rotates (MapLabelRotation).
+            labelRotation.mapRotationDeg(gps.bearing.toFloat())
         } else 0f
         val mapRotated = mapRotation != 0f
 
@@ -1271,7 +1317,17 @@ class CarMapRenderer {
         // LAYER 4 (Z=4): Vehicle Position & Orientation Layer (Section 7.2)
         // LERP-interpolated 3D Car Chevron & Street Name Pill
         // ------------------------------------------------------------------------
-        val chevronRotation = if (isNorthUp) (gps?.bearing ?: 0.0).toFloat() else 0f
+        // Heading-up Mapbox frames are fetched already oriented
+        // (mapRotation 0) and no-bitmap/no-fix frames have no map
+        // to rotate against: chevron stays up. Only north-up or
+        // stitch frames delegate (southbound labels upright).
+        val chevronRotation = if (!isNorthUp &&
+            (!hasBitmap || bmpSource == BitmapSource.MAPBOX || gps?.hasFix != true)) {
+            0f
+        } else {
+            labelRotation.chevronRotationDeg(
+                (gps?.bearing ?: 0.0).toFloat(), mapRotation)
+        }
         // Apart/car-only with anchor on the comma: anchor chevron
         // would duplicate under the car icon (review r2) — the
         // marker pass draws phone chevron + car instead.
@@ -1341,8 +1397,9 @@ class CarMapRenderer {
         // against CarControlRail.rects for the same area. There is
         // no second bottom-centre Re-center pill any more; the rail
         // button tints while the view is off the default instead.
+        drawNoticePill(canvas, hudArea, compact, if (dest == null) noticeText else null)
         if (!compact) drawControlRail(
-            canvas, hudArea, isNorthUp,
+            canvas, hudArea, isNorthUp, internet = commaInternet,
             recenterActive = kotlin.math.abs(zoom - 16.0) > 0.1 || isNorthUp
         )
 
@@ -2131,11 +2188,35 @@ class CarMapRenderer {
      * +/- pill. No Settings. Surface-drawn; NavScreen hit-tests
      * the same [CarControlRail.rects].
      */
+    private fun drawNoticePill(
+        canvas: Canvas, area: CarVisibleArea, compact: Boolean, text: String?
+    ) {
+        if (text.isNullOrBlank()) { noticeTarget = null; return }
+        val left = area.left + if (compact) 8f else CarControlRail.RESERVED + 8f
+        val maxW = minOf(area.width * 0.78f, area.right - left - 8f)
+        if (maxW < 80f) { noticeTarget = null; return }
+        val avail = maxW - 64f
+        val count = noticeTextPaint.breakText(text, true, avail, null)
+        val label = if (count >= text.length) text
+            else text.take((count - 1).coerceAtLeast(0)).trimEnd() + "…"
+        val pillW = noticeTextPaint.measureText(label) + 64f
+        val top = area.top + 8f
+        val rect = RectF(left, top, left + pillW, top + 44f)
+        canvas.drawRoundRect(rect, 22f, 22f, noticeBgPaint)
+        val fm = noticeTextPaint.fontMetrics
+        val baseline = rect.centerY() - (fm.ascent + fm.descent) / 2f
+        canvas.drawText(label, rect.left + 18f, baseline, noticeTextPaint)
+        canvas.drawText("✕", rect.right - 34f, baseline, noticeTextPaint)
+        noticeTarget = NoticeHitTarget(
+            CarEtaRect(rect.left, rect.top, rect.right, rect.bottom), text)
+    }
+
     private fun drawControlRail(
         canvas: Canvas,
         area: CarVisibleArea,
         isNorthUp: Boolean,
-        recenterActive: Boolean = false
+        recenterActive: Boolean = false,
+        internet: CommaInternetState.State = CommaInternetState.State.UNKNOWN
     ) {
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xE637414B.toInt(); style = Paint.Style.FILL
@@ -2171,9 +2252,6 @@ class CarMapRenderer {
         val voiceOn = NavStateManager.appContext?.let {
             VoiceGuidancePrefs.isEnabled(it)
         } ?: true
-        val internet = CommaInternetState.resolve(
-            NavStateManager.isConnected, NavStateManager.commaNetwork
-        )
         for (rect in rects) {
             val box = RectF(rect.left, rect.top, rect.right, rect.bottom)
             val cx = box.centerX(); val cy = box.centerY()
@@ -2190,6 +2268,29 @@ class CarMapRenderer {
             strokePaint.color = Color.WHITE
             when (rect.button) {
                 CarRailButton.HOME -> {
+                    // Icon = current transport (Param, 2026-12-14):
+                    // Bluetooth / Home (local) / Cloud; status only.
+                    when (NavStateManager.activeTransport) {
+                        NavStateManager.TransportType.BLUETOOTH -> {
+                            val bt = Path().apply {
+                                moveTo(cx - r * 0.22f, cy - r * 0.45f)
+                                lineTo(cx + r * 0.28f, cy - r * 0.12f)
+                                lineTo(cx - r * 0.22f, cy + r * 0.18f)
+                                lineTo(cx - r * 0.22f, cy - r * 0.45f)
+                                moveTo(cx - r * 0.22f, cy + r * 0.45f)
+                                lineTo(cx + r * 0.28f, cy + r * 0.12f)
+                                lineTo(cx - r * 0.22f, cy - r * 0.18f)
+                            }
+                            canvas.drawPath(bt, strokePaint)
+                            canvas.drawLine(cx - r * 0.22f, cy - r * 0.45f, cx - r * 0.22f, cy + r * 0.45f, strokePaint)
+                        }
+                        NavStateManager.TransportType.CLOUD -> {
+                            canvas.drawArc(RectF(cx - r*0.45f, cy - r*0.15f, cx - r*0.05f, cy + r*0.35f), 90f, 180f, false, strokePaint)
+                            canvas.drawArc(RectF(cx - r*0.2f, cy - r*0.42f, cx + r*0.25f, cy + r*0.2f), 180f, 180f, false, strokePaint)
+                            canvas.drawArc(RectF(cx + r*0.05f, cy - r*0.15f, cx + r*0.45f, cy + r*0.35f), 270f, 180f, false, strokePaint)
+                            canvas.drawLine(cx - r*0.25f, cy + r*0.35f, cx + r*0.25f, cy + r*0.35f, strokePaint)
+                        }
+                        else -> {
                     val home = Path().apply {
                         moveTo(cx - r * 0.45f, cy + r * 0.05f)
                         lineTo(cx, cy - r * 0.45f)
@@ -2200,6 +2301,8 @@ class CarMapRenderer {
                         lineTo(cx + r * 0.32f, cy - r * 0.08f)
                     }
                     canvas.drawPath(home, strokePaint)
+                        }
+                    }
                 }
                 CarRailButton.GLOBE -> {
                     // Green globe = comma internet; gray + red
@@ -2232,8 +2335,9 @@ class CarMapRenderer {
                     }
                 }
                 CarRailButton.SATELLITE -> {
-                    // Phone-to-comma GPS: blue while feeding.
-                    val feeding = PhoneGpsFeeder.isFeeding
+                    // Phone-to-comma GPS: blue only while actually sharing
+                    // (best-source policy may hold phone fixes back).
+                    val feeding = PhoneGpsFeeder.isSharingNow
                     strokePaint.color = if (feeding) 0xFF8AB4F8.toInt()
                         else 0xFF9AA0A6.toInt()
                     canvas.drawCircle(
@@ -2284,12 +2388,28 @@ class CarMapRenderer {
                     }
                 }
                 CarRailButton.COMPASS -> {
-                    glyphPaint.color = if (isNorthUp || recenterActive) {
+                    glyphPaint.color = if (isNorthUp) {
                         0xFF8AB4F8.toInt()
                     } else Color.WHITE
                     canvas.drawText(
                         if (isNorthUp) "N" else "↑", cx, cy + r * 0.34f, glyphPaint
                     )
+                }
+                CarRailButton.RECENTER -> {
+                    // Target glyph (Param, 2026-12-14: re-center
+                    // button was missing on car); blue while the
+                    // view is deviated from vehicle/default zoom.
+                    strokePaint.color = if (recenterActive) 0xFF8AB4F8.toInt()
+                        else Color.WHITE
+                    canvas.drawCircle(cx, cy, r * 0.42f, strokePaint)
+                    glyphPaint.color = strokePaint.color
+                    canvas.drawCircle(cx, cy, r * 0.13f, glyphPaint)
+                    canvas.drawLine(cx, cy - r * 0.78f, cx, cy - r * 0.55f, strokePaint)
+                    canvas.drawLine(cx, cy + r * 0.55f, cx, cy + r * 0.78f, strokePaint)
+                    canvas.drawLine(cx - r * 0.78f, cy, cx - r * 0.55f, cy, strokePaint)
+                    canvas.drawLine(cx + r * 0.55f, cy, cx + r * 0.78f, cy, strokePaint)
+                    glyphPaint.color = Color.WHITE
+                    strokePaint.color = Color.WHITE
                 }
                 CarRailButton.ZOOM_IN ->
                     canvas.drawText("+", cx, cy + r * 0.34f, glyphPaint)
@@ -2413,7 +2533,7 @@ class CarMapRenderer {
             ellipsizeTo(row2Text, row2Paint, textW), textX,
             rect.top + if (compact) 68f else 78f, row2Paint
         )
-        // Action row (full only): alternate routes, search, pin,
+        // Action row (full only): alternate routes, pin,
         // more — glyphs drawn as strokes/text, hit rects shared.
         if (layout.actions.isNotEmpty()) {
             val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -2444,10 +2564,6 @@ class CarMapRenderer {
                         canvas.drawPath(fork, strokePaint)
                         canvas.drawCircle(cx - 10f, cy - 12f, 3.5f, glyphPaint)
                         canvas.drawCircle(cx + 10f, cy - 12f, 3.5f, glyphPaint)
-                    }
-                    CarEtaAction.SEARCH -> {
-                        canvas.drawCircle(cx - 3f, cy - 3f, 9f, strokePaint)
-                        canvas.drawLine(cx + 4f, cy + 4f, cx + 12f, cy + 12f, strokePaint)
                     }
                     CarEtaAction.PIN -> {
                         canvas.drawCircle(cx, cy - 5f, 8f, strokePaint)

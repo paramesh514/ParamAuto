@@ -25,7 +25,6 @@ import androidx.core.graphics.drawable.IconCompat
 import androidx.car.app.navigation.model.Lane
 import androidx.car.app.navigation.model.LaneDirection
 import androidx.car.app.navigation.model.Maneuver
-import androidx.car.app.navigation.model.MessageInfo
 import androidx.car.app.navigation.model.Destination
 import androidx.car.app.navigation.model.Trip
 import androidx.car.app.navigation.model.NavigationTemplate
@@ -41,7 +40,7 @@ import kotlin.math.roundToInt
  * Authentic Android Auto Navigation Screen:
  * - Direct Mapbox vector/traffic map projection via [CarMapRenderer]
  * - Cockpit HUD on car display: Digital Speedometer, US MUTCD Speed Limit badge, Rotating Compass, 12V Power
- * - Native Android Auto [SearchScreen] accessible directly from car screen
+ * - [SearchScreen] idle-only (no Search button while navigating)
  * - Full [NavigationTemplate] with active turn cues, remaining distance, ETA, and speed/limit
  * - 100% synchronized with phone app via [NavStateManager]
  */
@@ -94,7 +93,30 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
     /** I-37: notice text the driver dismissed; the same text
      * stays hidden, a changed notice shows again. */
-    private var dismissedNoticeText: String? = null
+    @Volatile private var dismissedNoticeText: String? = null
+
+    /** Anti-flicker (2026-12-14 video): notice show/hide must
+     *  persist NOTICE_HOLD_MS; heartbeat-edge flaps are suppressed
+     *  instead of alternating notice/rail ~2x/s. */
+    private val noticeStable = StableValue<String?>(StableValue.NOTICE_HOLD_MS)
+    @Volatile private var noticeRecheckScheduled = false
+    private val noticeRecheck = Runnable {
+        noticeRecheckScheduled = false
+        val settled = currentNoticeText()
+        if (settled == null) dismissedNoticeText = null
+        if (settled != lastNoticeText) {
+            lastNoticeText = settled
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "car notice settled: ${settled ?: "none"} " +
+                    "suppressedFlips=${noticeStable.suppressedFlips}")
+        }
+        drawMapOnSurface()
+    }
+    @Volatile private var modeRecheckScheduled = false
+    private val modeRecheck = Runnable {
+        modeRecheckScheduled = false
+        drawMapOnSurface()
+    }
 
     @Volatile
     private var interpolatedGps: GpsPosition? = null
@@ -113,12 +135,43 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
     // Pre-cached CarIcon instances to prevent allocation and binding dropouts under IPC load
     private val searchIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_search)).build() }
+    private val appIconStrip by lazy { ActionStrip.Builder().addAction(Action.APP_ICON).build() }
     private val homeIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_home)).build() }
     private val workIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_work)).build() }
-    private val bookmarkIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_bookmark)).build() }
-    private val endIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_close)).build() }
+
+    private var deviatedAtMs = 0L
+    private val autoRecenterRunnable = Runnable {
+        if (AutoRecenterPolicy.shouldFire(
+                deviatedAtMs, android.os.SystemClock.elapsedRealtime(),
+                isTracking = !isViewDeviated(), overviewActive = false
+            )
+        ) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV, "auto re-center (car): 10s after deviation"
+            )
+            recenter()
+        }
+    }
+
+    private fun isViewDeviated(): Boolean =
+        kotlin.math.abs(currentZoom - DEFAULT_ZOOM) > 0.1 || isNorthUp
+
+    /** Zoom/north deviation: auto re-center in ~10 s unless the
+     *  user re-centers first (Param, 2026-12-14). */
+    private fun scheduleAutoRecenter() {
+        if (!isViewDeviated()) {
+            deviatedAtMs = 0L
+            mainHandler.removeCallbacks(autoRecenterRunnable)
+            return
+        }
+        deviatedAtMs = android.os.SystemClock.elapsedRealtime()
+        mainHandler.removeCallbacks(autoRecenterRunnable)
+        mainHandler.postDelayed(autoRecenterRunnable, AutoRecenterPolicy.DELAY_MS)
+    }
 
     private fun recenter() {
+        deviatedAtMs = 0L
+        mainHandler.removeCallbacks(autoRecenterRunnable)
         currentZoom = DEFAULT_ZOOM
         isNorthUp = false
         NavStateManager.sharedZoom = currentZoom
@@ -751,6 +804,20 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         }
     }
 
+    override fun onStop(owner: LifecycleOwner) {
+        mainHandler.removeCallbacks(autoRecenterRunnable)
+    }
+
+    override fun onStart(owner: LifecycleOwner) {
+        if (isViewDeviated() && deviatedAtMs > 0L) {
+            val remaining = (AutoRecenterPolicy.DELAY_MS -
+                (android.os.SystemClock.elapsedRealtime() - deviatedAtMs))
+                .coerceAtLeast(0L)
+            mainHandler.removeCallbacks(autoRecenterRunnable)
+            mainHandler.postDelayed(autoRecenterRunnable, remaining)
+        }
+    }
+
     override fun onDestroy(owner: LifecycleOwner) {
         // A test-drive simulation belongs to this session's screen;
         // it does not outlive it.
@@ -768,6 +835,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
         mainHandler.removeCallbacks(freshnessTicker)
         mainHandler.removeCallbacks(pinchJournalRunnable)
+        mainHandler.removeCallbacks(noticeRecheck)
+        mainHandler.removeCallbacks(modeRecheck)
+        mainHandler.removeCallbacks(autoRecenterRunnable)
         phoneLocationSubscribed = false
         locationManager = null
         NavStateManager.removeListener(navListener)
@@ -885,7 +955,15 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // status/GPS pill slots above the buttons are not controls,
         // but a tap on one must not fall through to the map behind.
         val railArea = mapRenderer.hudArea(w, h)
-        val compact = mapRenderer.isCompact(w, h)
+        val compact = mapRenderer.isCompactLast()
+        val noticeTarget = mapRenderer.noticeTarget()
+        if (noticeTarget?.rect?.contains(x, y) == true) {
+            dismissedNoticeText = noticeTarget.text
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "car notice dismissed: ${dismissedNoticeText ?: "none"}")
+            drawMapOnSurface()
+            return
+        }
         // X on the ETA pill (full mode only, Param 2026-12-12):
         // hit-test the exact rect CarMapRenderer drew; tap ends
         // the route through the same stopNavigation flow as the
@@ -909,13 +987,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         if (railHit != null) {
             when (railHit.button) {
                 CarRailButton.HOME -> {
-                    val home = NavStateManager.commaHome
+                    // Status only (Param, 2026-12-14): icon shows
+                    // current transport; tap does not cycle it.
                     ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-                        "rail Home tapped (car): ${home?.name ?: "no home set, pick"}")
-                    if (home != null) startRoute(home)
-                    else if (screenManager.top === this) screenManager.push(
-                        SearchScreen(carContext, client).apply { pickLabel = "home" }
-                    )
+                        "rail transport status tapped (car): " +
+                            "${NavStateManager.activeTransport} (no action)")
                 }
                 CarRailButton.GLOBE -> {
                     val state = CommaInternetState.resolve(
@@ -939,6 +1015,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     // via client, validated before toasting "on"
                     // (review r1 high).
                     val enable = !PhoneGpsFeeder.isFeeding
+                    val wasSharing = PhoneGpsFeeder.isSharingNow
                     val target = client.getEffectiveNavigationEndpoint()
                     if (enable && androidx.core.content.ContextCompat
                             .checkSelfPermission(
@@ -979,8 +1056,12 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                             if (enable) "on" else "off")
                         CarToast.makeText(
                             carContext,
-                            if (enable) "Phone GPS to comma: on"
-                            else "Phone GPS to comma: off",
+                            when {
+                                enable -> "Phone GPS fallback: on"
+                                !wasSharing ->
+                                    "Phone GPS fallback: off (comma GPS was active)"
+                                else -> "Phone GPS to comma: off"
+                            },
                             CarToast.LENGTH_SHORT
                         ).show()
                     }
@@ -996,10 +1077,17 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     ).show()
                     drawMapOnSurface()
                 }
+                CarRailButton.RECENTER -> {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV, "re-center tapped (car rail)"
+                    )
+                    recenter()
+                }
                 CarRailButton.ZOOM_IN -> stepZoom(1.0, "zoom in (car button)")
                 CarRailButton.ZOOM_OUT -> stepZoom(-1.0, "zoom out (car button)")
                 CarRailButton.COMPASS -> {
                     isNorthUp = !isNorthUp
+                    scheduleAutoRecenter()
                     drawMapOnSurface()
                     CarToast.makeText(
                         carContext,
@@ -1076,6 +1164,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         NavStateManager.sharedZoom = currentZoom
         ConnectionJournal.record(ConnectionJournal.CAT_NAV,
             "$label: zoom=%.1f".format(java.util.Locale.US, currentZoom))
+        scheduleAutoRecenter()
         drawMapOnSurface()
     }
 
@@ -1085,12 +1174,13 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // shared PinchZoom policy, same range as the phone.
         if (!PinchZoom.isPinch(scaleFactor)) return
         val next = PinchZoom.apply(currentZoom, scaleFactor)
-        if (next == currentZoom) return
+        if (next == currentZoom) { scheduleAutoRecenter(); return }
         currentZoom = next
         NavStateManager.sharedZoom = currentZoom
         // Journal the settled zoom once the pinch stops.
         mainHandler.removeCallbacks(pinchJournalRunnable)
         mainHandler.postDelayed(pinchJournalRunnable, 800L)
+        scheduleAutoRecenter()
         drawMapOnSurface()
     }
 
@@ -1175,6 +1265,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                         isNight = isNight,
                         zoom = currentZoom,
                         isNorthUp = isNorthUp,
+                        noticeText = currentNoticeText()?.takeIf { it != dismissedNoticeText },
                         onNeedRedraw = { drawMapOnSurface() }
                     )
 
@@ -1184,6 +1275,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     // render after a split-screen start), rebuild
                     // the template so host controls/ETA follow the
                     // surface instead of duplicating it.
+                    if (mapRenderer.hasPendingModeChange() && !modeRecheckScheduled) {
+                        modeRecheckScheduled = true
+                        mainHandler.postDelayed(modeRecheck,
+                            StableValue.MODE_HOLD_MS + 50L)
+                    }
                     val compactNow = mapRenderer.isCompactLast()
                     if (compactNow != lastCompactState) {
                         lastCompactState = compactNow
@@ -1536,10 +1632,6 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             CarEtaAction.ALTERNATE_ROUTES ->
                 if (screenManager.top === this) {
                     screenManager.push(RoutesScreen(carContext, client))
-                }
-            CarEtaAction.SEARCH ->
-                if (screenManager.top === this) {
-                    screenManager.push(SearchScreen(carContext, client))
                 }
             CarEtaAction.PIN -> bookmarkHere()
             CarEtaAction.MORE -> {
@@ -1898,17 +1990,6 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             buildNavTemplate()
         } catch (e: Exception) {
             Log.e("NavScreen", "Failed to build navigation template: ${e.message}", e)
-            val fallbackStrip = ActionStrip.Builder()
-                .addAction(
-                    Action.Builder()
-                        .setIcon(searchIcon)
-                        .setTitle("Search")
-                        .setOnClickListener {
-                            screenManager.push(SearchScreen(carContext, client))
-                        }
-                        .build()
-                )
-                .build()
             // PAN only, like the main template (20c): zoom /
             // re-centre / compass live on the surface's left rail,
             // never in the host's right-side map action strip —
@@ -1916,8 +1997,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             val fallbackMapStrip = ActionStrip.Builder()
                 .addAction(Action.PAN)
                 .build()
+            // APP_ICON only, never Search: template requires a
+            // strip; a Search fallback hung over the map while
+            // navigating (Param, 2026-12-14).
             NavigationTemplate.Builder()
-                .setActionStrip(fallbackStrip)
+                .setActionStrip(appIconStrip)
                 .setMapActionStrip(fallbackMapStrip)
                 .build()
         }
@@ -1925,13 +2009,22 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
     /** The current car-screen notice text (Addendum 142/143),
      * decided in layer 2 ([CarScreenNotice]) from shared state. */
-    private fun currentNoticeText(): String? = CarScreenNotice.navNotice(
-        queued = NavStateManager.queuedDestination,
-        outOfSync = NavStateManager.queuedOutOfSync,
-        networks = NavStateManager.commaNetworks,
-        hasActiveRoute = NavStateManager.activeDestination != null,
-        scenario = ConnectivityMatrix.current()
-    )
+    private fun currentNoticeText(): String? {
+        val raw = CarScreenNotice.navNotice(
+            queued = NavStateManager.queuedDestination,
+            outOfSync = NavStateManager.queuedOutOfSync,
+            networks = NavStateManager.commaNetworks,
+            hasActiveRoute = NavStateManager.activeDestination != null,
+            scenario = ConnectivityMatrix.current()
+        )
+        val stable = noticeStable.update(raw, android.os.SystemClock.elapsedRealtime())
+        if (noticeStable.hasPendingChange() && !noticeRecheckScheduled) {
+            noticeRecheckScheduled = true
+            mainHandler.postDelayed(noticeRecheck, StableValue.NOTICE_HOLD_MS + 50L)
+        }
+        if (stable == null) dismissedNoticeText = null
+        return stable
+    }
 
     private fun buildNavTemplate(): Template {
         val pkt = NavStateManager.latestPacket ?: latest
@@ -1941,13 +2034,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val route = NavStateManager.commaSelectedRouteForActiveTrip() ?: NavStateManager.phoneGuidanceRoute()
         val nav = pkt?.nav ?: NavManeuver()
 
-        val searchAction = buildSearchAction()
-        val homeAction = buildHomeAction()
-        val workAction = buildWorkAction()
-
         val hasNav = dest != null
         // Compact/off-screen (Param, 2026-12-12): hide ALL
-        // controls — no host action strip either; keep smaller
+        // controls — APP_ICON strip only; keep smaller
         // maneuver bar (surface), smaller ETA (surface pill),
         // speed limit + current speed. PAN map strip stays: it
         // renders no visible control and host touch delivery is
@@ -1969,39 +2058,32 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             // and a failed send looked like nothing had happened.
             // I-37: the card is dismissible; dismissing hides
             // this exact text until the notice changes.
-            val rawNotice = currentNoticeText()
-            if (rawNotice == null) dismissedNoticeText = null
-            val notice = rawNotice?.takeIf { it != dismissedNoticeText }
-            val actionStripBuilder = ActionStrip.Builder()
-                .addAction(searchAction)
-                .addAction(homeAction)
-                .addAction(workAction)
-            if (notice != null) {
-                actionStripBuilder.addAction(
-                    Action.Builder()
-                        .setIcon(endIcon) // icon-only: stay within title limits
-                        .setOnClickListener {
-                            dismissedNoticeText = notice
-                            lastNoticeText = null
-                            invalidate()
-                        }
-                        .build()
-                )
+            // Notice is surface-drawn (pill right of the rail,
+            // tap dismisses): the host MessageInfo card inset the
+            // visible area and fed the compact/full flicker loop,
+            // and it covered the Home rail icon (2026-12-14 video).
+            // Host strip from CarCompactMode.hostActions: idle
+            // full Search/Home/Work, compact APP_ICON only (a
+            // missing strip throws in build() and the fallback
+            // Search strip hung over the map, 2026-12-14).
+            val hostActions = CarCompactMode.hostActions(compact, hasNav = false)
+            val actionStrip = if (hostActions == listOf(CarHostAction.APP_ICON)) {
+                appIconStrip
+            } else {
+                val b = ActionStrip.Builder()
+                for (a in hostActions) b.addAction(when (a) {
+                    CarHostAction.SEARCH -> buildSearchAction(a.title)
+                    CarHostAction.HOME -> buildHomeAction(a.title)
+                    CarHostAction.WORK -> buildWorkAction(a.title)
+                    CarHostAction.APP_ICON -> Action.APP_ICON
+                })
+                b.build()
             }
-            val actionStrip = actionStripBuilder.build()
             return templateBuilder
                 .apply {
-                    if (notice != null) {
-                        setNavigationInfo(MessageInfo.Builder(CarText.create(notice)).build())
-                    }
-                    if (CarCompactMode.hostControlsVisible(compact, hasNav = false)) {
-                        setActionStrip(actionStrip)
-                        journalHostActions(
-                            "idle compact=$compact actions=Search,Home,Work" +
-                                if (notice != null) ",Dismiss" else "")
-                    } else {
-                        journalHostActions("idle compact=$compact actions=none")
-                    }
+                    setActionStrip(actionStrip)
+                    journalHostActions(
+                        "idle compact=$compact actions=${hostActions.joinToString(",") { it.title }}")
                 }
                 .build()
         }
@@ -2074,10 +2156,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // a black loading card over the surface card, Param's
         // photo, 2026-11-04.)
 
-        // Locked layout (2026-12-14): no host action strip while
-        // navigating — Alt/Routes/Bookmark/End duplicated the
-        // surface ETA action row + X and appeared as extra
-        // top-right buttons. Surface controls only; speeds right.
+        // Locked layout (2026-12-14): APP_ICON-only host strip
+        // while navigating — Alt/Routes/Bookmark/End/Search
+        // duplicated surface controls / hung over the map.
+        // Template requires a strip; APP_ICON is the minimum.
 
         // Push active trip guidance to Android Auto's native navigation HUD and instrument cluster.
         // While the host has parked our claim (NF-5: another app is
@@ -2098,8 +2180,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 if (estimate != null && CarCompactMode.hostEtaCardVisible(compact)) {
                     setDestinationTravelEstimate(estimate)
                 }
+                setActionStrip(appIconStrip)
                 journalHostActions(
-                    "nav compact=$compact actions=none (locked layout)")
+                    "nav compact=$compact actions=AppIcon (locked layout)")
             }
             .build()
     }
@@ -2112,19 +2195,19 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             ConnectionJournal.CAT_NAV, "host actions shown: $detail")
     }
 
-    /** buildNavTemplate, Search action (extracted 2026-11-08). */
-    private fun buildSearchAction(): Action = Action.Builder()
+    /** Idle-only Search action; never while navigating. */
+    private fun buildSearchAction(title: String): Action = Action.Builder()
         .setIcon(searchIcon)
-        .setTitle("Search")
+        .setTitle(title)
         .setOnClickListener {
             screenManager.push(SearchScreen(carContext, client))
         }
         .build()
 
     /** buildNavTemplate, Home action (extracted 2026-11-08). Home is the comma favorite labeled "home" (Addendum 158). */
-    private fun buildHomeAction(): Action = Action.Builder()
+    private fun buildHomeAction(title: String): Action = Action.Builder()
         .setIcon(homeIcon)
-        .setTitle("Home")
+        .setTitle(title)
         .setOnClickListener {
             val currentHome = NavStateManager.commaHome
             if (currentHome != null) {
@@ -2139,9 +2222,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         .build()
 
     /** buildNavTemplate, Work action (extracted 2026-11-08). Work is the comma favorite labeled "work" (Addendum 158). */
-    private fun buildWorkAction(): Action = Action.Builder()
+    private fun buildWorkAction(title: String): Action = Action.Builder()
         .setIcon(workIcon)
-        .setTitle("Work")
+        .setTitle(title)
         .setOnClickListener {
             val currentOffice = NavStateManager.commaWork
             if (currentOffice != null) {
