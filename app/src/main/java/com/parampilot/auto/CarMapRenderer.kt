@@ -129,7 +129,6 @@ class CarMapRenderer {
      *  by host-card insets / heartbeat edges alternated rail and
      *  notice ~2x/s. A mode must persist before it applies. */
     private val compactStable = StableValue<Boolean>(StableValue.MODE_HOLD_MS)
-    private val labelRotation = MapLabelRotation()
     private val internetStable =
         StableValue<CommaInternetState.State>(StableValue.NOTICE_HOLD_MS)
     @Volatile private var lastRawCompact: Boolean? = null
@@ -190,6 +189,15 @@ class CarMapRenderer {
 
     @Volatile private var lastJournaledCommaInternet: String? = null
 
+    /** Last journaled heading state (mode + 15° bearing/rotation
+     *  buckets + bitmap source), so a photo report like
+     *  2026-12-15 "north up instead of true heading" can be
+     *  verified from the journal without spamming every frame. */
+    @Volatile private var lastHeadingMode: String? = null
+    @Volatile private var lastBearingBucket: Int = Int.MIN_VALUE
+    @Volatile private var lastMapRotBucket: Int = Int.MIN_VALUE
+    @Volatile private var lastChevronBucket: Int = Int.MIN_VALUE
+
     /** Surface notice pill rect as last drawn (tap dismisses);
      *  null when no notice. Surface-drawn right of the rail
      *  instead of a host MessageInfo card, whose inset fed the
@@ -235,6 +243,14 @@ class CarMapRenderer {
     @Volatile
     private var lastFetchBearing: Double = 0.0
 
+    /** Compass north/heading mode last seen / awaiting a fetch:
+     *  a toggle must bypass the 2.5s Mapbox fetch gate, else a
+     *  stopped car keeps the old-orientation frame (review r1). */
+    @Volatile private var lastSeenNorthUp: Boolean? = null
+    @Volatile private var pendingOrientationToggle: Boolean = false
+    @Volatile private var lastFetchNorthUp: Boolean? = null
+    @Volatile private var currentFetchNorthUp: Boolean = false
+
     @Volatile
     private var lastFetchTimeMs: Long = 0L
 
@@ -252,6 +268,7 @@ class CarMapRenderer {
         lastFetchLng = lng
         lastFetchZoom = zoom
         lastFetchBearing = bearing
+        lastFetchNorthUp = currentFetchNorthUp
         lastFetchPolyline = routePolyline
     }
 
@@ -479,7 +496,7 @@ class CarMapRenderer {
         return if (normalized == 0) 1 else normalized
     }
 
-    fun requestMapUpdate(
+    private fun requestMapUpdate(
         lat: Double,
         lng: Double,
         zoom: Double,
@@ -487,8 +504,13 @@ class CarMapRenderer {
         token: String?,
         isNight: Boolean,
         routePolyline: String? = null,
+        isNorthUp: Boolean = false,
         onBitmapReady: () -> Unit
     ) {
+        if (lastSeenNorthUp != null && lastSeenNorthUp != isNorthUp) {
+            pendingOrientationToggle = true
+        }
+        lastSeenNorthUp = isNorthUp
         if (isFetching.get()) return
 
         val polylineChanged = routePolyline != lastFetchPolyline
@@ -514,7 +536,7 @@ class CarMapRenderer {
         val stitchUpgrade = cachedMapBitmap != null &&
             cachedBitmapSource != BitmapSource.MAPBOX &&
             (cachedMapBitmap?.width ?: 0) < neededStitchW - 4
-        if (!retryDue && !stitchUpgrade && cachedMapBitmap != null && !polylineChanged && (now - lastFetchTimeMs) < 2500L) {
+        if (!retryDue && !stitchUpgrade && !pendingOrientationToggle && cachedMapBitmap != null && !polylineChanged && (now - lastFetchTimeMs) < 2500L) {
             return
         }
 
@@ -534,11 +556,16 @@ class CarMapRenderer {
         val viewportHeightM = metersPerPixel * 480.0
         val moveThresholdM = (0.25 * viewportHeightM).coerceIn(40.0, 400.0)
 
-        if (!retryDue && !stitchUpgrade && cachedMapBitmap != null && !polylineChanged && distMoved < moveThresholdM && zoomDiff < 0.3 && bearingDiff < 12.0) {
+        if (!retryDue && !stitchUpgrade &&
+            !CarHeadingRotation.orientationGateBypass(
+                pendingOrientationToggle, lastFetchNorthUp, isNorthUp) &&
+            cachedMapBitmap != null && !polylineChanged && distMoved < moveThresholdM && zoomDiff < 0.3 && bearingDiff < 12.0) {
             return
         }
 
         if (!isFetching.compareAndSet(false, true)) return
+        pendingOrientationToggle = false
+        currentFetchNorthUp = isNorthUp
         lastFetchTimeMs = now
 
         mapFetchExecutor.execute {
@@ -1111,9 +1138,9 @@ class CarMapRenderer {
         // unavailable. Route changes invalidate the Mapbox bitmap because its
         // overlay is part of the image.
         val polyline = route?.geometry ?: (route?.points?.takeIf { it.size >= 2 }?.let { NavigationManager.encodePolyline(it) })
-        if (hasPosition) {
-            requestMapUpdate(lat, lng, zoom, bearing, token, isNight, polyline, onNeedRedraw)
-        }
+        // requestMapUpdate runs after mapRotation/stitchCoverTarget
+        // are computed below, so a turn's overscan upgrade and a
+        // compass toggle trigger on this frame, not the next.
 
         // ------------------------------------------------------------------------
         // LAYER 1 (Z=1): Base Canvas Background Surface (Section 7.2)
@@ -1180,10 +1207,12 @@ class CarMapRenderer {
         // are fetched already oriented (bearing + pitch). A slight scale
         // covers the corners the rotation exposes; the bitmap and the route
         // geometry are drawn inside the same transform so they stay aligned.
+        // True heading-up at every bearing (2026-12-15): no
+        // southbound north-up hold — that hold stuck eastbound
+        // after a southbound stretch and left the map north-up
+        // with a sideways puck. North-up only via user toggle.
         val mapRotation = if (!isNorthUp && hasBitmap && bmpSource != BitmapSource.MAPBOX && gps?.hasFix == true) {
-            // Southbound: baked raster labels would go upside-down;
-            // keep map north-up, chevron rotates (MapLabelRotation).
-            labelRotation.mapRotationDeg(gps.bearing.toFloat())
+            CarHeadingRotation.mapRotationDeg(gps.bearing.toFloat())
         } else 0f
         val mapRotated = mapRotation != 0f
 
@@ -1202,14 +1231,25 @@ class CarMapRenderer {
                 carY / (0.60f * h), (h - carY) / (0.40f * h)
             )
         } else 1f
-        stitchCoverTarget = if (mapRotated) {
+        // Cold start: predict rotation from bearing so the first
+        // stitch already carries overscan (no double fetch).
+        val coverRotation = if (mapRotated) mapRotation
+            else if (!isNorthUp && gps?.hasFix == true &&
+                bmpSource != BitmapSource.MAPBOX)
+                CarHeadingRotation.mapRotationDeg(gps.bearing.toFloat())
+            else 0f
+        stitchCoverTarget = if (coverRotation != 0f) {
             val baseCover = RotationCover.coverScale(
-                w, h, carX, carY, mapRotation,
+                w, h, carX, carY, coverRotation,
                 carX - 0.5f * w, carY - 0.60f * h,
                 carX + 0.5f * w, carY + 0.40f * h
             )
             maxOf(anchorCover, (baseCover * 1.12f + 0.04f).coerceIn(1f, 2.9f))
         } else anchorCover.coerceIn(1f, 2.9f)
+        if (hasPosition) {
+            requestMapUpdate(lat, lng, zoom, bearing, token, isNight,
+                polyline, isNorthUp, onNeedRedraw)
+        }
 
         // Bitmap destination first: the rotation's cover scale is
         // computed against it (RotationCover, layer 2). A fixed 1.25x
@@ -1298,18 +1338,24 @@ class CarMapRenderer {
         // ------------------------------------------------------------------------
         val baseIsMapbox = hasBitmap && bmpSource == BitmapSource.MAPBOX
         if (!baseIsMapbox) {
-            drawRouteGeometry(canvas, w, h, route, dest, lat, lng, zoom, mapRotation, anchorX = carX, anchorY = carY)
-            drawRouteFeatureMarkers(canvas, w, h, lat, lng, zoom, carX, carY)
+            drawRouteGeometry(canvas, w, h, route, dest, lat, lng, zoom, mapRotation, anchorX = carX, anchorY = carY, mapCover = mapCover)
         } else {
             // Addendum 153 (C2): alternates are drawn on Mapbox
             // frames too, as a canvas overlay — the selected route
             // stays the one baked into the static image, but the
             // alternates (with their time/distance labels) are
             // visible in every map mode, not only on stitch frames.
-            drawRouteGeometry(canvas, w, h, route, dest, lat, lng, zoom, mapRotation, alternatesOnly = true, anchorX = carX, anchorY = carY)
+            drawRouteGeometry(canvas, w, h, route, dest, lat, lng, zoom, mapRotation, alternatesOnly = true, anchorX = carX, anchorY = carY, mapCover = mapCover)
         }
 
         if (mapRotated) canvas.restore()
+        // Feature markers in screen space (transform applied
+        // mathematically): culling/glyph size stay correct at
+        // every heading, incl. southbound (review r1).
+        if (!baseIsMapbox) {
+            drawRouteFeatureMarkers(canvas, w, h, lat, lng, zoom,
+                carX, carY, mapRotation, mapCover)
+        }
 
         drawMapWatermark(canvas, hudArea, bmpSource, hasBitmap, compact, dest != null)
 
@@ -1317,16 +1363,40 @@ class CarMapRenderer {
         // LAYER 4 (Z=4): Vehicle Position & Orientation Layer (Section 7.2)
         // LERP-interpolated 3D Car Chevron & Street Name Pill
         // ------------------------------------------------------------------------
-        // Heading-up Mapbox frames are fetched already oriented
-        // (mapRotation 0) and no-bitmap/no-fix frames have no map
-        // to rotate against: chevron stays up. Only north-up or
-        // stitch frames delegate (southbound labels upright).
-        val chevronRotation = if (!isNorthUp &&
-            (!hasBitmap || bmpSource == BitmapSource.MAPBOX || gps?.hasFix != true)) {
-            0f
-        } else {
-            labelRotation.chevronRotationDeg(
-                (gps?.bearing ?: 0.0).toFloat(), mapRotation)
+        // Chevron points up in heading-up (map rotated, or Mapbox
+        // frame fetched pre-oriented); it rotates with the raw
+        // bearing only in user-selected north-up.
+        val chevronRotation = CarHeadingRotation.chevronRotationDeg(
+            (gps?.bearing ?: 0.0).toFloat(), isNorthUp)
+        // Journal heading/rotation/mode on change (15° buckets):
+        // proves from the journal whether the map was truly
+        // heading-up, user north-up, or waiting on a frame/fix.
+        run {
+            val mode = when {
+                isNorthUp -> "north-up(user)"
+                !hasBitmap -> "heading-up(no-frame)"
+                bmpSource == BitmapSource.MAPBOX -> "heading-up(mapbox)"
+                gps?.hasFix != true -> "heading-up(no-fix)"
+                else -> "heading-up(stitch)"
+            }
+            val bearingDeg = gps?.bearing ?: Double.NaN
+            val bBucket = CarHeadingRotation.journalBucket(bearingDeg)
+            val rBucket = CarHeadingRotation.journalBucket(
+                mapRotation.toDouble())
+            val cBucket = CarHeadingRotation.journalBucket(
+                chevronRotation.toDouble())
+            if (mode != lastHeadingMode || bBucket != lastBearingBucket ||
+                rBucket != lastMapRotBucket || cBucket != lastChevronBucket) {
+                lastHeadingMode = mode; lastBearingBucket = bBucket
+                lastMapRotBucket = rBucket; lastChevronBucket = cBucket
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "car heading mode=$mode " +
+                    "bearing=${if (bearingDeg.isFinite()) bearingDeg.toInt() else "none"} " +
+                    "mapRotation=${mapRotation.toInt()} " +
+                    "chevron=${chevronRotation.toInt()} " +
+                    "source=${if (hasBitmap) bmpSource.name else "none"} " +
+                    "fix=${gps?.hasFix == true}")
+            }
         }
         // Apart/car-only with anchor on the comma: anchor chevron
         // would duplicate under the car icon (review r2) — the
@@ -2604,7 +2674,8 @@ class CarMapRenderer {
         canvasRotation: Float = 0f,
         alternatesOnly: Boolean = false,
         anchorX: Float = w * 0.5f,
-        anchorY: Float = h * 0.60f
+        anchorY: Float = h * 0.60f,
+        mapCover: Float = 1f
     ) {
         val allRoutes = NavStateManager.displayRoutes()
         val selectedId = route?.id ?: NavStateManager.selectedRouteId
@@ -2638,7 +2709,8 @@ class CarMapRenderer {
                 if (alt.id != selectedId && alt.points.size >= 2) {
                     val mid = drawRoutePath(canvas, w, h, alt.points, centerLat, centerLng, zoom, isAlt = true, anchorX = anchorX, anchorY = anchorY)
                     if (mid != null) {
-                        drawAltRouteLabel(canvas, mid, alt, canvasRotation, w, h)
+                        drawAltRouteLabel(canvas, mid, alt, canvasRotation, w, h,
+                        anchorX, anchorY, mapCover)
                     }
                 }
             }
@@ -2673,8 +2745,10 @@ class CarMapRenderer {
     /**
      * Route feature markers on the Auto map (Param, 2026-11-10):
      * traffic signals + stop signs along the route, projected with
-     * the same Web-Mercator math as drawRoutePath and drawn inside
-     * the same map transform, so heading-up rotation stays aligned.
+     * the same Web-Mercator math as drawRoutePath, transformed to
+     * screen space (rotation + cover) and drawn after the map
+     * canvas restore, so heading-up rotation stays aligned and
+     * culling/glyph size are screen-correct at every heading.
      * Called only when the base is NOT a Mapbox static image (there
      * the route is baked into the image and this projection would
      * not align). Each kind follows its own Phone Data toggle;
@@ -2683,7 +2757,8 @@ class CarMapRenderer {
     private fun drawRouteFeatureMarkers(
         canvas: Canvas, w: Float, h: Float,
         centerLat: Double, centerLng: Double, zoom: Double,
-        anchorX: Float = w * 0.5f, anchorY: Float = h * 0.60f
+        anchorX: Float = w * 0.5f, anchorY: Float = h * 0.60f,
+        canvasRotation: Float = 0f, mapCover: Float = 1f
     ) {
         val signals = if (NavStateManager.usePhoneSignals) NavStateManager.routeSignals else emptyList()
         val stops = if (NavStateManager.usePhoneStops) NavStateManager.routeStops else emptyList()
@@ -2706,16 +2781,30 @@ class CarMapRenderer {
                 ((pyExact * 256.0 - topPx) * scaleY).toFloat()
             )
         }
-        for (m in signals) {
-            val (x, y) = project(m.position)
-            if (x < -30f || x > w + 30f || y < -30f || y > h + 30f) continue
-            drawEmojiMarker(canvas, "🚦", x, y, scaleX.toFloat())
+        // Screen-space positions (rotation + cover about the
+        // vehicle anchor, applied mathematically after the map
+        // canvas restore): culling and glyph size are correct at
+        // every heading — north-up bounds dropped markers ahead
+        // of the car southbound/eastbound (review r1).
+        val rad = Math.toRadians(canvasRotation.toDouble())
+        val cosR = kotlin.math.cos(rad); val sinR = kotlin.math.sin(rad)
+        val margin = 30f * scaleX.toFloat().coerceAtLeast(1f)
+        fun drawMarkers(
+            markers: List<RouteFeatures.Marker>, emoji: String
+        ) {
+            for (m in markers) {
+                val (x, y) = project(m.position)
+                val dx = (x - anchorX) * mapCover
+                val dy = (y - anchorY) * mapCover
+                val sx = anchorX + (dx * cosR - dy * sinR).toFloat()
+                val sy = anchorY + (dx * sinR + dy * cosR).toFloat()
+                if (sx < -margin || sx > w + margin ||
+                    sy < -margin || sy > h + margin) continue
+                drawEmojiMarker(canvas, emoji, sx, sy, scaleX.toFloat())
+            }
         }
-        for (m in stops) {
-            val (x, y) = project(m.position)
-            if (x < -30f || x > w + 30f || y < -30f || y > h + 30f) continue
-            drawEmojiMarker(canvas, "🛑", x, y, scaleX.toFloat())
-        }
+        drawMarkers(signals, "🚦")
+        drawMarkers(stops, "🛑")
     }
 
     /**
@@ -2812,30 +2901,22 @@ class CarMapRenderer {
         val bound = kotlin.math.hypot(w, h)
         // Same rotation+cover the map layers use, applied to the
         // point mathematically so glyphs stay upright (review r3).
-        val cover = mapCover
-        fun transformX(px: Float, py: Float): Float {
-            val rad = Math.toRadians(mapRotation.toDouble())
-            val dx = (px - anchorX) * cover; val dy = (py - anchorY) * cover
-            return anchorX + (dx * kotlin.math.cos(rad) - dy * kotlin.math.sin(rad)).toFloat()
-        }
-        fun transformY(px: Float, py: Float): Float {
-            val rad = Math.toRadians(mapRotation.toDouble())
-            val dx = (px - anchorX) * cover; val dy = (py - anchorY) * cover
-            return anchorY + (dx * kotlin.math.sin(rad) + dy * kotlin.math.cos(rad)).toFloat()
-        }
+        fun transform(px: Float, py: Float): Pair<Float, Float> =
+            CarHeadingRotation.screenPoint(
+                px, py, anchorX, anchorY, mapRotation, mapCover)
         // Phone chevron at its projected spot when the anchor
         // (drawing position) is the comma, not the phone.
         if (phone != null && !anchorChevronDrawn && decision.mode ==
                 LocationMarkersPolicy.Mode.ARROW_PLUS_CAR) {
             val phX = anchorX + ((projX(phone.longitude) - cx) * scaleX).toFloat()
             val phY = anchorY + ((projY(phone.latitude) - cy) * scaleY).toFloat()
-            val sx = transformX(phX, phY); val sy = transformY(phX, phY)
+            val (sx, sy) = transform(phX, phY)
             if (sx > -bound && sx < w + bound && sy > -bound && sy < h + bound) {
                 drawGoogleVehicleChevron(canvas, sx, sy,
                     phone.bearing.toFloat() + mapRotation)
             }
         }
-        val carSx = transformX(carPx, carPy); val carSy = transformY(carPx, carPy)
+        val (carSx, carSy) = transform(carPx, carPy)
         if (carSx > -bound && carSx < w + bound && carSy > -bound && carSy < h + bound) {
             drawEmojiMarker(canvas, "🚗", carSx, carSy, scaleX.toFloat())
             val stale = CommaLocationStore.freshness(comma.atMs, now) !=
@@ -2973,15 +3054,29 @@ class CarMapRenderer {
         route: RouteOption,
         canvasRotation: Float,
         w: Float,
-        h: Float
+        h: Float,
+        vehicleAnchorX: Float = w * 0.5f,
+        vehicleAnchorY: Float = h * 0.60f,
+        mapCover: Float = 1f
     ) {
-        if (anchor.x < 50f || anchor.x > w - 50f || anchor.y < 30f || anchor.y > h - 30f) return
+        // Cull in screen space: the anchor is north-up projected
+        // and drawn inside the rotation transform, so north-up
+        // bounds would drop labels ahead of the car southbound.
+        val (sx, sy) = CarHeadingRotation.screenPoint(
+            anchor.x, anchor.y, vehicleAnchorX, vehicleAnchorY,
+            canvasRotation, mapCover)
+        if (sx < 50f || sx > w - 50f || sy < 30f || sy > h - 30f) return
         val text = RouteChoice.labelText(route)
         val pillW = paintAltLabelText.measureText(text) + 22f
         val pillH = 27f
         canvas.save()
         canvas.translate(anchor.x, anchor.y)
         if (canvasRotation != 0f) canvas.rotate(-canvasRotation)
+        // Undo map cover scale so the pill keeps normal size
+        // before the overscan stitch lands (review r2).
+        if (mapCover != 1f && mapCover > 0f) {
+            canvas.scale(1f / mapCover, 1f / mapCover)
+        }
         val rect = RectF(-pillW * 0.5f, -pillH * 0.5f, pillW * 0.5f, pillH * 0.5f)
         canvas.drawRoundRect(rect, 13.5f, 13.5f, paintAltLabelBg)
         canvas.drawText(text, 0f, 4.5f, paintAltLabelText)

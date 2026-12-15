@@ -1098,6 +1098,12 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 CarRailButton.ZOOM_OUT -> stepZoom(-1.0, "zoom out (car button)")
                 CarRailButton.COMPASS -> {
                     isNorthUp = !isNorthUp
+                    NavStateManager.sharedNorthUp = isNorthUp
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "car heading mode toggled (compass): " +
+                            if (isNorthUp) "north-up(user)" else "heading-up"
+                    )
                     scheduleAutoRecenter()
                     drawMapOnSurface()
                     CarToast.makeText(
