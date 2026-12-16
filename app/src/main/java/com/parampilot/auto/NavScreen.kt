@@ -147,12 +147,13 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     private val NAV_CARD_BG: CarColor = CarColor.createCustom(
         GoogleMapsLook.NAV_GREEN, GoogleMapsLook.NAV_GREEN_DEEP
     )
-    // ETA text foreground: dark green on white day card, bright
-    // green on dark night card (review r1: NAV_CARD_BG deep
-    // variant is illegible as text at night).
-    private val NAV_ETA_TEXT: CarColor = CarColor.createCustom(
-        GoogleMapsLook.NAV_GREEN, 0xFF81C995.toInt()
-    )
+    // ETA text foreground: MUST be a standard CarColor.
+    // TravelEstimate remaining-time/distance colors validate
+    // STANDARD_ONLY and throw IllegalArgumentException on
+    // createCustom — that throw stripped BOTH host cards
+    // (bare fallback template) whenever an estimate existed:
+    // v95 photo, direction card missing + surface fallback ETA.
+    private val NAV_ETA_TEXT: CarColor = CarColor.GREEN
     private val homeIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_home)).build() }
     private val workIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_work)).build() }
 
@@ -2043,6 +2044,12 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             // fallback pill must show instead of vanishing.
             lastHostEstimatePresent = false
             Log.e("NavScreen", "Failed to build navigation template: ${e.message}", e)
+            // Journal it: Logcat is stripped/unavailable in the
+            // car, and a bare fallback template (no RoutingInfo,
+            // no ETA card) was undiagnosable from the journal
+            // (2026-12-16 v95 photo).
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "host template build failed: ${e.javaClass.simpleName}: ${e.message}")
             // PAN only, like the main template (20c): zoom /
             // re-centre / compass live on the surface's left rail,
             // never in the host's right-side map action strip —
@@ -2161,13 +2168,19 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val effectiveNav = NavStateManager.getEffectiveManeuver(pkt)
 
         val targetRoad = effectiveNav.street.ifEmpty { dest?.name ?: "Route" }
-        val step = buildCurrentStep(effectiveNav, nav, dest, targetRoad)
 
         // Distance/ETA decisions live in GuidanceMath (layer 2,
         // 3-layer refactor): this layer only gathers the state,
         // translates its result into car-app objects, and builds.
-        val rawSpeedMs = pkt?.speedMs ?: NavStateManager.speedMs
+        // Same guidance inputs as the surface fallback ETA
+        // (CarMapRenderer): a 0 packet speed / missing packet GPS
+        // must not starve the host estimate while the surface
+        // pill shows real minutes/distance (2026-12-16 v95).
+        val rawSpeedMs = pkt?.speedMs?.takeIf { it.isFinite() && it > 0.0 }
+            ?: NavStateManager.speedMs.takeIf { it.isFinite() && it > 0.0 }
+            ?: 0.0
         val progressGps = NavStateManager.currentGps ?: pkt?.gps
+            ?: interpolatedGps
         val progress = if (route != null && progressGps != null) {
             RouteProgress.compute(route.points, progressGps.latitude, progressGps.longitude)
         } else {
@@ -2185,8 +2198,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             )
         )
         fun guidanceDistance(meters: Double?, miles: Double?): Distance? = when {
-            meters != null -> carDistance(meters)
-            miles != null -> Distance.create(miles, Distance.UNIT_MILES)
+            meters != null && meters.isFinite() && meters > 0.0 ->
+                carDistance(meters)
+            miles != null && miles.isFinite() && miles > 0.0 ->
+                Distance.create(miles, Distance.UNIT_MILES)
             else -> null
         }
         val distance: Distance? =
@@ -2196,7 +2211,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val totalEtaSeconds: Long? = guidance.totalEtaSeconds
         // The destination TravelEstimate exists only when a real distance
         // AND a real ETA back it; otherwise the template carries none.
-        val estimate: TravelEstimate? = if (totalDistance != null && totalEtaSeconds != null) {
+        // Guarded separately: an estimate build error must never
+        // strip RoutingInfo via the outer template catch.
+        val estimate: TravelEstimate? = try {
+        if (totalDistance != null && totalEtaSeconds != null) {
             // I-43: one arrival instant; the remaining seconds the
             // host turns into "minutes" are derived as arrival
             // minus now, so minutes and arrival clock agree.
@@ -2218,6 +2236,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         } else {
             null
         }
+        } catch (e: Exception) {
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "host ETA estimate build failed: ${e.javaClass.simpleName}: ${e.message}")
+            null
+        }
 
         // NF-2 (Play Auto App Quality): text turn-by-turn, lane
         // guidance and ETA belong on NavigationTemplate
@@ -2226,10 +2249,34 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // destination TravelEstimate in both full and compact
         // modes; the surface keeps map + drive-related HUD
         // (speed/limit/rail) in the safe area.
+        // Never loading-only while a destination is active: the
+        // head unit renders loading RoutingInfo as no direction
+        // card at all (2026-12-16 v95 photo). Fall back to the
+        // trip-total distance with the destination cue; loading
+        // only when no honest distance exists anywhere.
+        val hostStepM = AaQualityPolicy.hostStepDistanceM(
+            guidance.stepDistanceM, guidance.stepDistanceMiles,
+            guidance.totalDistanceM, guidance.totalDistanceMiles)
+        val hostStepFallback = AaQualityPolicy.hostStepIsTotalFallback(
+            guidance.stepDistanceM, guidance.stepDistanceMiles) &&
+            hostStepM != null
+        val hostDistance = distance ?: hostStepM?.let { carDistance(it) }
+        // Total-distance fallback pairs with a neutral
+        // destination cue, never a stale turn arrow/street.
+        val step = if (hostStepFallback) {
+            Step.Builder()
+                .setManeuver(Maneuver.Builder(Maneuver.TYPE_STRAIGHT)
+                    .apply { maneuverIcon(Maneuver.TYPE_STRAIGHT)
+                        ?.let { setIcon(it) } }
+                    .build())
+                .setCue(dest?.name?.ifBlank { "Destination" }
+                    ?: "Destination")
+                .build()
+        } else buildCurrentStep(effectiveNav, nav, dest, targetRoad)
         val routingInfo = when {
             dest == null -> null
-            distance != null ->
-                RoutingInfo.Builder().setCurrentStep(step, distance).build()
+            hostDistance != null ->
+                RoutingInfo.Builder().setCurrentStep(step, hostDistance).build()
             else -> RoutingInfo.Builder().setLoading(true).build()
         }
 
@@ -2310,7 +2357,14 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     "nav compact=$compact actions=" +
                         (if (compact) "AppIcon/$endTitle" else "AppIcon") +
                         " routingInfo=" +
-                        "${routingInfo != null} eta=${estimate != null} (NF-2)")
+                        "${routingInfo != null} eta=${estimate != null} (NF-2)" +
+                        " step=${guidance.stepDistanceM != null || guidance.stepDistanceMiles != null}" +
+                        " total=${guidance.totalDistanceM != null ||
+                            guidance.totalDistanceMiles != null}" +
+                        " etaSec=${totalEtaSeconds != null}" +
+                        " effValid=${effectiveNav.valid}" +
+                        " stepFallback=$hostStepFallback" +
+                        " route=${route != null} gps=${progressGps != null}")
             }
             .build()
     }

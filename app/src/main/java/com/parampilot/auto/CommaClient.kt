@@ -4528,15 +4528,23 @@ class CommaClient(private val context: Context) {
         }, "google-budget-switch").start()
     }
 
+    @Volatile private var lastLimitGateJournaled: String? = null
+    private fun journalLimitGate(reason: String) {
+        if (reason == lastLimitGateJournaled) return
+        lastLimitGateJournaled = reason
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "speed limits: fetch gated ($reason)")
+    }
+
     internal fun maybeFetchRouteLimits(route: RouteOption) {
-        if (!NavStateManager.usePhoneSpeedLimit) return
+        if (!NavStateManager.usePhoneSpeedLimit) { journalLimitGate("toggle-off"); return }
         // No transport gate (Addendum 176): the phone speed limit
         // is the phone's own display data — the Cloud rule gates
         // only what is sent TO the comma.
         // Matrix gate (Addendum 143, scenarios 2 and 4): with no
         // phone internet there are no phone data fetches — the
         // comma's own limit (or none) is what shows.
-        if (!NavStateManager.phoneInternet) return
+        if (!NavStateManager.phoneInternet) { journalLimitGate("no-phone-internet"); return }
         if (routeLimitsInFlight.get()) return
         // Only the displayed route's limits may fetch/clear the
         // series (review r3): other callers passing comma/phone
@@ -4546,10 +4554,12 @@ class CommaClient(private val context: Context) {
         // route must not fetch and clear/replace the series (the
         // "--" ping-pong class). BackgroundRouteFeed re-ticks and
         // triggers once a route is displayed, so nothing is lost.
-        if (displayed == null) return
+        if (displayed == null) { journalLimitGate("no-displayed-route"); return }
         if (displayed !== route &&
             RouteFeatures.fingerprint(displayed.points) !=
-                RouteFeatures.fingerprint(route.points)) return
+                RouteFeatures.fingerprint(route.points)) {
+            journalLimitGate("stale-route"); return
+        }
         // The source order is the maps order (Addendum 161, Param
         // 2026-11-28): Google, then Mapbox, then OpenStreetMap —
         // decided in layer 2 (PhoneSourceOrder) from each source's
@@ -4569,8 +4579,12 @@ class CommaClient(private val context: Context) {
             mapboxUsable = token != null,
             phoneDataAllowed = true
         )
-        val dest = NavStateManager.activeDestination ?: NavStateManager.queuedDestination ?: return
-        if (!dest.hasCoordinates || route.points.size < 2) return
+        val dest = NavStateManager.activeDestination ?: NavStateManager.queuedDestination
+            ?: run { journalLimitGate("no-destination"); return }
+        if (!dest.hasCoordinates || route.points.size < 2) {
+            journalLimitGate("dest-no-coords-or-route-short"); return
+        }
+        lastLimitGateJournaled = null // all gates passed; re-arm
         val origin = route.points.first()
         // The key carries the route GEOMETRY fingerprint too (same
         // fix as the feature markers, 2026-11-10): alternatives

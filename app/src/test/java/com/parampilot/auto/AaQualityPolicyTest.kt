@@ -47,6 +47,23 @@ class AaQualityPolicyTest {
         assertFalse(CarCompactMode.surfaceEtaFallbackVisible(true))
     }
 
+    @Test fun hostStepDistanceNeverLoadingWhenTotalExists() {
+        // v95 photo: loading-only RoutingInfo = no direction card.
+        assertEquals(500.0, AaQualityPolicy.hostStepDistanceM(
+            500.0, null, 1400.0, null)!!, 0.001)
+        assertEquals(1400.0, AaQualityPolicy.hostStepDistanceM(
+            null, null, 1400.0, null)!!, 0.001)
+        assertEquals(0.9 * Units.METERS_PER_MILE,
+            AaQualityPolicy.hostStepDistanceM(
+                0.0, null, null, 0.9)!!, 0.001)
+        assertNull(AaQualityPolicy.hostStepDistanceM(
+            null, null, null, null))
+        assertNull(AaQualityPolicy.hostStepDistanceM(
+            Double.NaN, -1.0, 0.0, Double.POSITIVE_INFINITY))
+        assertTrue(AaQualityPolicy.hostStepIsTotalFallback(null, null))
+        assertFalse(AaQualityPolicy.hostStepIsTotalFallback(500.0, null))
+    }
+
     @Test fun nf3NotificationOnlyWhileWeGuide() {
         assertTrue(AaQualityPolicy.tbtNotificationVisible(true, false, true))
         assertFalse(AaQualityPolicy.tbtNotificationVisible(true, true, true)) // NF-5

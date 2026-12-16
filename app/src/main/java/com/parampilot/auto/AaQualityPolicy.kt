@@ -20,6 +20,32 @@ object AaQualityPolicy {
     fun hostEtaVisible(hasDestination: Boolean, hasEstimate: Boolean): Boolean =
         hasDestination && hasEstimate
 
+    /**
+     * Host step distance (2026-12-16 v95 photo: direction card
+     * missing entirely, only surface fallback ETA shown). A
+     * loading-only RoutingInfo renders as NO card on the head
+     * unit, so while a destination is active the host step must
+     * carry a real distance whenever any honest distance exists:
+     * next-maneuver first, else trip-total remaining (cue names
+     * the destination then — never a fabricated turn). Null only
+     * when nothing real backs a number.
+     */
+    fun hostStepDistanceM(
+        stepM: Double?, stepMiles: Double?,
+        totalM: Double?, totalMiles: Double?
+    ): Double? {
+        fun ok(v: Double?) = v?.takeIf { it.isFinite() && it > 0.0 }
+        return ok(stepM)
+            ?: ok(stepMiles)?.times(Units.METERS_PER_MILE)
+            ?: ok(totalM)
+            ?: ok(totalMiles)?.times(Units.METERS_PER_MILE)
+    }
+
+    /** True when [hostStepDistanceM] fell back to trip total. */
+    fun hostStepIsTotalFallback(stepM: Double?, stepMiles: Double?): Boolean =
+        !(stepM != null && stepM.isFinite() && stepM > 0.0) &&
+            !(stepMiles != null && stepMiles.isFinite() && stepMiles > 0.0)
+
     /** NF-3/NF-5: TBT notification only while we are guiding. */
     fun tbtNotificationVisible(
         hasDestination: Boolean,
