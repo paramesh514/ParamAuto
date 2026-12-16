@@ -1855,10 +1855,12 @@ object NavStateManager {
      *  phone route, otherwise comma-selected, else phone
      *  guidance. Fetch trigger and publish check must agree or
      *  they ping-pong the series to "--". */
-    fun displayedRouteForLimits(): RouteOption? =
+    fun displayedRoute(): RouteOption? =
         if (routeSyncOutOfSync) phoneRouteForActiveTrip()
             ?: commaSelectedRouteForActiveTrip()
         else commaSelectedRouteForActiveTrip() ?: phoneGuidanceRoute()
+
+    fun displayedRouteForLimits(): RouteOption? = displayedRoute()
 
     private val listeners = mutableListOf<() -> Unit>()
 

@@ -36,6 +36,9 @@ import kotlin.math.roundToInt
 class CarMapRenderer {
 
     companion object {
+        private val ETA_ARRIVAL_FORMAT =
+            java.time.format.DateTimeFormatter.ofPattern(
+                "h:mm a", java.util.Locale.US)
         private val tileStitchExecutor = java.util.concurrent.Executors.newFixedThreadPool(8) { r ->
             Thread(r, "car-tile-stitch").apply { isDaemon = true }
         }
@@ -165,27 +168,19 @@ class CarMapRenderer {
         return CarCompactMode.hudArea(area, w, h, isCompact(w, h), stable)
     }
 
-    /** X close/end-route rect on the surface ETA pill as last
-     *  drawn (full mode only; null in compact / no destination /
-     *  pill did not fit). NavScreen hit-tests taps against this
-     *  exact rect. Written on the render thread, read on click. */
+    /** X rect on the surface fallback ETA pill as last drawn
+     *  (compact only; full X is the right-column ETA_X; null
+     *  when host ETA shows / no destination / pill did not fit).
+     *  NavScreen hit-tests this exact rect. */
     @Volatile private var etaCloseRect: CarEtaRect? = null
     fun etaCloseRect(): CarEtaRect? = etaCloseRect
 
     @Volatile private var lastJournaledCompact: Boolean? = null
 
-    /** Last journaled turn-banner rect (Param, 2026-12-13: banner
-     *  must sit top-left; journal the exact rect on change so a
-     *  photo report can be verified against the layout inputs
-     *  instead of guessed from pixels). */
-    @Volatile private var lastJournaledBanner: String? = null
+    @Volatile private var lastJournaledEtaFallback: String? = null
 
     fun vehicleAnchor(w: Float, h: Float): Pair<Float, Float> =
         CarVehicleAnchor.anchor(hudArea(w, h), isCompact(w, h))
-
-    /** ETA action-row rects as last drawn (full mode). */
-    @Volatile private var etaActionRects: Map<CarEtaAction, CarEtaRect> = emptyMap()
-    fun etaActionRects(): Map<CarEtaAction, CarEtaRect> = etaActionRects
 
     /** Rail rects as last drawn; NavScreen hit-tests these exact
      *  rects (review r1: recomputing with a possibly different
@@ -232,6 +227,11 @@ class CarMapRenderer {
     private val staticImageCache = object : android.util.LruCache<String, Bitmap>(12 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
+
+    // Play 2027 memory compliance (PR #91): trim this cache in
+    // background like the tile caches. Registration was dropped
+    // when PR #92 (based pre-#91) merged — restored 2026-12-15.
+    init { MemoryTrimPolicy.register(staticImageCache) }
 
     /** Last Mapbox static attempt (any outcome), for MapSourceChoice's retry rule. */
     @Volatile
@@ -302,6 +302,15 @@ class CarMapRenderer {
     // frame, created once instead of per render() call. Paints whose color or
     // width is chosen per frame (speeding state, status pills) stay local.
     private val paintDropShadow by lazy { Paint().apply { color = 0x66000000; style = Paint.Style.FILL; isAntiAlias = true } }
+    private val paintEtaFallbackBg by lazy { Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xE637414B.toInt(); style = Paint.Style.FILL } }
+    private val paintEtaFallbackTime by lazy { Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF7EE2A0.toInt(); typeface = Typeface.DEFAULT_BOLD } }
+    private val paintEtaFallbackRow2 by lazy { Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; typeface = Typeface.DEFAULT_BOLD } }
+    private val paintEtaFallbackX by lazy { Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 3.5f; strokeCap = Paint.Cap.ROUND } }
+    private val paintTransientText by lazy { Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE; textSize = 15f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) } }
+    private val paintTransientBg by lazy { Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xE61E1F20.toInt(); style = Paint.Style.FILL } }
     private val paintDropShadowSoft by lazy { Paint().apply { color = 0x55000000; style = Paint.Style.FILL; isAntiAlias = true } }
     private val paintGrid by lazy { Paint().apply { color = 0x2238BDF8.toInt(); strokeWidth = 2f; style = Paint.Style.STROKE; isAntiAlias = true } }
     private val paintChevronGlow by lazy { Paint().apply { style = Paint.Style.FILL; isAntiAlias = true } }
@@ -312,12 +321,6 @@ class CarMapRenderer {
     private val paintStreetText by lazy { Paint().apply { color = Color.WHITE; textSize = 13.5f; typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER; isAntiAlias = true } }
     private val paintStreetBg by lazy { Paint().apply { color = 0xFF1A73E8.toInt(); style = Paint.Style.FILL; isAntiAlias = true } }
     private val paintStreetBorder by lazy { Paint().apply { color = 0x33FFFFFF; strokeWidth = 1f; style = Paint.Style.STROKE; isAntiAlias = true } }
-    private val paintManeuverBg by lazy { Paint().apply { color = GoogleMapsLook.NAV_GREEN; style = Paint.Style.FILL; isAntiAlias = true } }
-    private val paintManeuverArrow by lazy { Paint().apply { color = Color.WHITE; strokeWidth = 4.5f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
-    private val paintManeuverArrowFill by lazy { Paint().apply { color = Color.WHITE; style = Paint.Style.FILL; isAntiAlias = true } }
-    private val paintManeuverDist by lazy { Paint().apply { color = Color.WHITE; textSize = 25f; typeface = Typeface.DEFAULT_BOLD; isAntiAlias = true } }
-    private val paintManeuverAction by lazy { Paint().apply { color = 0xEEFFFFFF.toInt(); textSize = 15f; typeface = Typeface.DEFAULT_BOLD; isAntiAlias = true } }
-    private val paintManeuverStreet by lazy { Paint().apply { color = Color.WHITE; textSize = 16f; typeface = Typeface.DEFAULT_BOLD; isAntiAlias = true } }
     private val paintRouteCasing by lazy { Paint().apply { color = GoogleMapsLook.ROUTE_CASING; strokeWidth = 16f; // I-53 bolder route
          style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
     private val paintRouteGlow by lazy { Paint().apply { color = GoogleMapsLook.ROUTE_GLOW; strokeWidth = 22f; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; isAntiAlias = true } }
@@ -1124,6 +1127,10 @@ class CarMapRenderer {
         zoom: Double,
         isNorthUp: Boolean,
         noticeText: String? = null,
+        // Whether the host template actually returned carries a
+        // TravelEstimate (NavScreen tracks it): single source so
+        // surface fallback and host ETA never both show/vanish.
+        hostEstimatePresent: Boolean = true,
         onNeedRedraw: () -> Unit
     ) {
         // Position: a real fix, else the destination, else
@@ -1363,8 +1370,6 @@ class CarMapRenderer {
                 carX, carY, mapRotation, mapCover)
         }
 
-        drawMapWatermark(canvas, hudArea, bmpSource, hasBitmap, compact, dest != null)
-
         // ------------------------------------------------------------------------
         // LAYER 4 (Z=4): Vehicle Position & Orientation Layer (Section 7.2)
         // LERP-interpolated 3D Car Chevron & Street Name Pill
@@ -1441,8 +1446,8 @@ class CarMapRenderer {
 
         // ------------------------------------------------------------------------
         // LAYER 5 (Z=5): HUD & Overlay Layer (Always on top, never clipped)
-        // Surface draws the turn banner (drawActiveManeuverCard below),
-        // Speedometer, Speed Limit Sign, and compact Status Pill.
+        // Host draws turn banner + ETA; surface draws speedometer,
+        // speed-limit sign, control columns, fallback ETA pill.
         // ------------------------------------------------------------------------
         val isNavRunning = dest != null
 
@@ -1484,31 +1489,44 @@ class CarMapRenderer {
             recenterActive = kotlin.math.abs(zoom - 16.0) > 0.1 || isNorthUp
         ) else railRects = emptyList()
 
-        // Turn-by-turn banner on the surface itself: the native
-        // NavigationTemplate banner never rendered on Param's head unit
-        // (field reports, 2026-11-03) and this card - built for exactly
-        // that job - was never wired into render(). Draw it whenever a
-        // destination is active.
-        // NF-2: host NavigationTemplate owns text TBT, lanes and
-        // ETA (RoutingInfo + TravelEstimate). Surface draws only
-        // map + drive-related HUD; no duplicate maneuver/ETA cards.
-        etaCloseRect = null; etaActionRects = emptyMap()
+        // NF-2 + our logic merged (Param, 2026-12-15): host
+        // NavigationTemplate owns text TBT, lanes and ETA
+        // (RoutingInfo + TravelEstimate, nav-green) — no duplicate
+        // surface maneuver/ETA cards while the host shows them.
+        // But nothing existing is dropped: when no real
+        // distance+ETA pair backs a TravelEstimate the host ETA
+        // card vanishes, so the surface fallback pill restores
+        // partial ETA/destination (drawFallbackEtaPill self-gates
+        // on exactly that). Full-mode X/actions live in the right
+        // column; compact fallback keeps its X.
+        val leftReserve = CarCompactMode.leftReserve(hudArea, w, compact)
+        val fallbackEtaTop = if (dest != null) {
+            drawFallbackEtaPill(canvas, hudArea, dest, route, gps,
+                speedMs, compact, surfaceW = w,
+                hostEstimatePresent = hostEstimatePresent)
+        } else {
+            etaCloseRect = null
+            lastJournaledEtaFallback = null
+            null
+        }
+        drawMapWatermark(canvas, hudArea, bmpSource, hasBitmap, compact,
+            fallbackEtaTop, leftReserve)
 
         // Same transient states the phone shows (Param, 2026-11-03:
         // everything except Settings also belongs on the car screen).
         if (!compact) {
-            drawReroutingPill(canvas, hudArea, isNavRunning)
-            drawEndRoutePill(canvas, hudArea, isNavRunning)
+            drawReroutingPill(canvas, hudArea, isNavRunning,
+                fallbackEtaTop, leftReserve)
+            drawEndRoutePill(canvas, hudArea, isNavRunning,
+                fallbackEtaTop, leftReserve)
         }
-        // Warning ribbons last, in their own band below the
-        // maneuver card + transient pills and right of the rail
-        // (StatusPillPlacement.ribbonTop), so nothing paints over
-        // them and they paint over nothing.
-        // Warning ribbons draw in compact too: stale telemetry /
-        // route-sync are safety/state alerts, not controls (r4).
+        // Warning ribbons below transient pills, right of the
+        // gap column; skipped when they would overlap the
+        // fallback ETA pill on short areas (review 2026-12-15).
+        // Ribbons draw in compact too: safety/state alerts.
         if (NavStateManager.isConnected) {
-            drawStaleDataRibbon(canvas, hudArea, compact)
-            drawRouteSyncRibbon(canvas, hudArea, compact)
+            drawStaleDataRibbon(canvas, hudArea, compact, fallbackEtaTop, leftReserve)
+            drawRouteSyncRibbon(canvas, hudArea, compact, fallbackEtaTop, leftReserve)
         }
         if (!compact && dest == null) {
             // Drive summary on the car screen (Day 5, display parity):
@@ -1644,350 +1662,50 @@ class CarMapRenderer {
     }
 
 
-    /**
-     * Active Turn Maneuver Card (Google Maps Green Navigation Banner at top-left)
-     */
-    private fun drawActiveManeuverCard(canvas: Canvas, area: CarVisibleArea, dest: NavDestination, route: RouteOption?, compact: Boolean = false) {
-        // I-45/I-46: inside the visible area, right of the fixed
-        // left control rail, width clamped to the navigation half
-        // so it never runs under the split-screen music panel.
-        val left = CarCompactMode.maneuverLeft(area, compact)
-        val top = CarCompactMode.maneuverTop(area) // extreme top of HUD/panel
-        // Width stops short of the speed HUD cluster (HIGH,
-        // 2026-12-12): the old coerceIn(120f, ...) floor forced the
-        // card under the speed-limit sign on narrow split-screen
-        // areas. The only floor left is a minimal readable card,
-        // and the card never extends past the visible right edge.
-        // Locked layout: full banner stays in the LEFT half
-        // (right half is route + speeds); compact may use the
-        // panel width left of the speed cluster.
-        val availableW = if (compact) {
-            area.right - left - SpeedHudPlacement.CLUSTER_W -
-                SpeedHudPlacement.EDGE - 12f
-        } else {
-            area.left + area.width * 0.5f - left - 8f
-        }
-        val cardW = min(CarCompactMode.maneuverWidth(compact), availableW)
-            .coerceAtLeast(80f)
-            .coerceAtMost(maxOf(80f, area.right - left - 12f))
-
-        val effectiveNav = NavStateManager.getEffectiveManeuver()
-        // Lane strip (the phone banner has always drawn one; the car
-        // card gains it here — same lanes, same source).
-        val laneItems = if (CarCompactMode.laneStripVisible(compact, effectiveNav.distanceM, NavStateManager.speedMs)) laneItemsFor(effectiveNav) else emptyList()
-        val cardH = CarCompactMode.maneuverHeight(compact, laneItems.isNotEmpty())
-        val rect = RectF(left, top, left + cardW, top + cardH)
-        // Verify-from-journal (2026-12-13 top-left banner): log
-        // the drawn rect once per layout change, not per frame.
-        val bannerKey = "${if (compact) "compact" else "full"} " +
-            "[${rect.left.toInt()},${rect.top.toInt()},${rect.right.toInt()},${rect.bottom.toInt()}]"
-        if (bannerKey != lastJournaledBanner) {
-            lastJournaledBanner = bannerKey
-            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-                "AA turn banner top-left rect=$bannerKey")
-        }
-
-        // Drop shadow
-        canvas.drawRoundRect(RectF(rect.left, rect.top + 3f, rect.right, rect.bottom + 3f), 20f, 20f, paintDropShadow)
-
-        // Google Navigation Green background
-        canvas.drawRoundRect(rect, 20f, 20f, paintManeuverBg)
-        // Nothing in the card may draw outside it (HIGH, 2026-12-12):
-        // arrow, text and lane strip are clipped to the card rect,
-        // and the text lines below are ellipsized to fit as well.
-        canvas.save()
-        canvas.clipRect(rect)
-        val mod = effectiveNav.modifier.lowercase().trim()
-        val t = effectiveNav.type.lowercase().trim()
-        val isLeft = mod.contains("left")
-        val isRight = mod.contains("right")
-        val isSharp = mod.contains("sharp")
-        val isSlight = mod.contains("slight")
-        val isUturn = mod.contains("uturn") || mod.contains("u-turn")
-        val isArrive = t == "arrive" || mod == "arrive"
-
-        // Turn Arrow Icon (hoisted paints, review C6)
-        val arrowPaint = paintManeuverArrow
-        val arrowFillPaint = paintManeuverArrowFill
-
-        val ax = left + if (compact) 28f else 40f
-        val ay = top + if (compact) 34f else 48f
-
-        if (isArrive) {
-            val pinPath = Path().apply {
-                moveTo(ax, ay + 14f)
-                lineTo(ax, ay - 4f)
-            }
-            canvas.drawPath(pinPath, arrowPaint)
-            canvas.drawCircle(ax, ay - 10f, 8f, arrowPaint)
-            canvas.drawCircle(ax, ay - 10f, 3f, arrowFillPaint)
-        } else if (isUturn) {
-            val uPath = Path().apply {
-                moveTo(ax + 10f, ay + 14f)
-                lineTo(ax + 10f, ay - 4f)
-                quadTo(ax + 10f, ay - 16f, ax, ay - 16f)
-                quadTo(ax - 10f, ay - 16f, ax - 10f, ay - 4f)
-                lineTo(ax - 10f, ay + 8f)
-                lineTo(ax - 16f, ay + 2f)
-                moveTo(ax - 10f, ay + 8f)
-                lineTo(ax - 4f, ay + 2f)
-            }
-            canvas.drawPath(uPath, arrowPaint)
-        } else if (isLeft) {
-            val arrPath = Path().apply {
-                moveTo(ax, ay + 16f)
-                if (isSlight) {
-                    lineTo(ax, ay + 2f)
-                    lineTo(ax - 14f, ay - 12f)
-                    lineTo(ax - 14f, ay - 4f)
-                    moveTo(ax - 14f, ay - 12f)
-                    lineTo(ax - 6f, ay - 12f)
-                } else if (isSharp) {
-                    lineTo(ax, ay - 4f)
-                    quadTo(ax, ay - 14f, ax - 8f, ay - 10f)
-                    lineTo(ax - 14f, ay + 2f)
-                    lineTo(ax - 14f, ay - 6f)
-                    moveTo(ax - 14f, ay + 2f)
-                    lineTo(ax - 6f, ay + 2f)
-                } else {
-                    lineTo(ax, ay - 4f)
-                    lineTo(ax - 16f, ay - 4f)
-                    lineTo(ax - 10f, ay - 10f)
-                    moveTo(ax - 16f, ay - 4f)
-                    lineTo(ax - 10f, ay + 2f)
-                }
-            }
-            canvas.drawPath(arrPath, arrowPaint)
-        } else if (isRight) {
-            val arrPath = Path().apply {
-                moveTo(ax, ay + 16f)
-                if (isSlight) {
-                    lineTo(ax, ay + 2f)
-                    lineTo(ax + 14f, ay - 12f)
-                    lineTo(ax + 14f, ay - 4f)
-                    moveTo(ax + 14f, ay - 12f)
-                    lineTo(ax + 6f, ay - 12f)
-                } else if (isSharp) {
-                    lineTo(ax, ay - 4f)
-                    quadTo(ax, ay - 14f, ax + 8f, ay - 10f)
-                    lineTo(ax + 14f, ay + 2f)
-                    lineTo(ax + 14f, ay - 6f)
-                    moveTo(ax + 14f, ay + 2f)
-                    lineTo(ax + 6f, ay + 2f)
-                } else {
-                    lineTo(ax, ay - 4f)
-                    lineTo(ax + 16f, ay - 4f)
-                    lineTo(ax + 10f, ay - 10f)
-                    moveTo(ax + 16f, ay - 4f)
-                    lineTo(ax + 10f, ay + 2f)
-                }
-            }
-            canvas.drawPath(arrPath, arrowPaint)
-        } else {
-            val arrPath = Path().apply {
-                moveTo(ax, ay + 16f)
-                lineTo(ax, ay - 12f)
-                lineTo(ax - 6f, ay - 6f)
-                moveTo(ax, ay - 12f)
-                lineTo(ax + 6f, ay - 6f)
-            }
-            canvas.drawPath(arrPath, arrowPaint)
-        }
-
-        // Countdown distance text — the shared DisplayUnits rule, the
-        // same text the phone banner shows for the same maneuver.
-        val distText = DisplayUnits.bannerDistance(effectiveNav.distanceM)
-
-        val actionText = when {
-            isArrive -> "Arriving at"
-            isUturn -> "Make a U-turn"
-            isSharp && isRight -> "Sharp right onto"
-            isSharp && isLeft -> "Sharp left onto"
-            isSlight && isRight -> "Slight right onto"
-            isSlight && isLeft -> "Slight left onto"
-            isRight -> "Turn right onto"
-            isLeft -> "Turn left onto"
-            t.contains("ramp") -> "Take ramp onto"
-            t.contains("merge") -> "Merge onto"
-            else -> "Continue onto"
-        }
-
-        val textX = left + if (compact) 54f else 76f
-        val distY = top + if (compact) 30f else 42f
-        // Text sizes are set explicitly for both modes on every draw
-        // (never mutate-then-restore: a throw between the two left
-        // the shared paints at compact size).
-        paintManeuverDist.textSize = if (compact) 18f else 25f
-        paintManeuverAction.textSize = if (compact) 13f else 15f
-        paintManeuverStreet.textSize = if (compact) 14f else 16f
-        val textAvailW = (rect.right - textX - 12f).coerceAtLeast(0f)
-        val fittedDist = ellipsizeTo(distText, paintManeuverDist, textAvailW)
-        canvas.drawText(fittedDist, textX, distY, paintManeuverDist)
-        val shortAction = actionText.substringBefore(" onto")
-        val distWidth = paintManeuverDist.measureText(fittedDist)
-        val actionAvailW = textAvailW - distWidth - 10f
-        if (actionAvailW >= 30f) {
-            val fittedAction = ellipsizeTo("· $shortAction", paintManeuverAction, actionAvailW)
-            canvas.drawText(fittedAction, textX + 10f + distWidth, distY, paintManeuverAction)
-        }
-        val targetName = effectiveNav.street.ifEmpty {
-            route?.summary?.ifEmpty { null } ?: dest.placeName.ifEmpty { dest.name }
-        }
-        canvas.drawText(
-            ellipsizeTo(targetName, paintManeuverStreet, textAvailW),
-            textX, top + if (compact) 54f else 72f, paintManeuverStreet
-        )
-
-        if (laneItems.isNotEmpty()) {
-            drawLaneStrip(canvas, left + 76f, top + 114f, laneItems)
-        }
-        canvas.restore()
+    private fun drawTransientPill(
+        canvas: Canvas, area: CarVisibleArea, slot: Int, text: String,
+        fallbackEtaTop: Float?, leftReserve: Float
+    ) {
+        val top = StatusPillPlacement.transientTop(area, slot)
+        if (top + StatusPillPlacement.PILL_H > area.bottom) return
+        if (fallbackEtaTop != null &&
+            top + StatusPillPlacement.PILL_H > fallbackEtaTop - 4f) return
+        val left = StatusPillPlacement.transientLeft(area, leftReserve)
+        val pillW = minOf(
+            paintTransientText.measureText(text) + 32f,
+            (SpeedHudPlacement.clusterLeft(area, compact = false) -
+                12f - left).coerceAtLeast(0f))
+        if (pillW < 60f) return
+        val rect = RectF(left, top, left + pillW,
+            top + StatusPillPlacement.PILL_H)
+        canvas.drawRoundRect(rect, 17f, 17f, paintTransientBg)
+        canvas.drawText(text, rect.left + 16f, top + 23f, paintTransientText)
     }
 
-    /**
-     * The lanes to draw for a maneuver, mirroring the phone banner's
-     * rule: real lane data when present, otherwise straight lanes
-     * synthesized from the lane count with the active index lit.
-     */
-    private var lastLaneJournalKey: Long = Long.MIN_VALUE
-    private fun laneItemsFor(nav: NavManeuver): List<LaneInfo> {
-        if (!ManeuverLogic.shouldShowLaneGuidance(nav.distanceM, NavStateManager.speedMs)) return emptyList()
-        val lanes = LaneGuidance.lanesToShow(nav)
-        // Cheap key (count+active bitmask+source hash): journal
-        // string built only on change, not per frame.
-        var mask = 0L
-        lanes.forEachIndexed { i, l -> if (l.active && i < 40) mask = mask or (1L shl i) }
-        val key = (lanes.size.toLong() shl 48) or (mask shl 8) or
-            (nav.laneSource.hashCode().toLong() and 0xFF)
-        if (key != lastLaneJournalKey) {
-            lastLaneJournalKey = key
-            ConnectionJournal.record(ConnectionJournal.CAT_NAV, LaneGuidance.journalLine(nav))
-        }
-        return lanes
-    }
-
-    /**
-     * Draws the lane-guidance strip inside the maneuver card: one
-     * arrow glyph per lane (active lanes bright, others dim) plus the
-     * cue text ("Use left lane" / "Stay in lane" / …), mirroring the
-     * phone banner's lane row.
-     */
-    private fun drawLaneStrip(canvas: Canvas, startX: Float, centerY: Float, lanes: List<LaneInfo>) {
-        val activePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFFFFFFFF.toInt()
-            style = Paint.Style.STROKE
-            strokeWidth = 3f
-            strokeCap = Paint.Cap.ROUND
-        }
-        val dimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0x59FFFFFF.toInt()
-            style = Paint.Style.STROKE
-            strokeWidth = 3f
-            strokeCap = Paint.Cap.ROUND
-        }
-        val slotW = 30f
-        lanes.forEachIndexed { i, lane ->
-            val cx = startX + i * slotW + 12f
-            val dir = when {
-                lane.directions.any { it.contains("left") } -> "left"
-                lane.directions.any { it.contains("right") } -> "right"
-                lane.directions.any { it.contains("uturn") || it.contains("u-turn") } -> "left"
-                else -> "straight"
-            }
-            drawLaneGlyph(canvas, cx, centerY, dir, if (lane.active) activePaint else dimPaint)
-        }
-    }
-
-    /** One lane arrow: a shaft with a head, bent for turns. */
-    private fun drawLaneGlyph(canvas: Canvas, cx: Float, cy: Float, dir: String, paint: Paint) {
-        val path = Path()
-        when (dir) {
-            "left" -> {
-                path.moveTo(cx, cy + 9f)
-                path.lineTo(cx, cy - 1f)
-                path.lineTo(cx - 7f, cy - 1f)
-                canvas.drawPath(path, paint)
-                canvas.drawLine(cx - 7f, cy - 1f, cx - 3f, cy - 5f, paint)
-                canvas.drawLine(cx - 7f, cy - 1f, cx - 3f, cy + 3f, paint)
-            }
-            "right" -> {
-                path.moveTo(cx, cy + 9f)
-                path.lineTo(cx, cy - 1f)
-                path.lineTo(cx + 7f, cy - 1f)
-                canvas.drawPath(path, paint)
-                canvas.drawLine(cx + 7f, cy - 1f, cx + 3f, cy - 5f, paint)
-                canvas.drawLine(cx + 7f, cy - 1f, cx + 3f, cy + 3f, paint)
-            }
-            else -> {
-                canvas.drawLine(cx, cy + 9f, cx, cy - 7f, paint)
-                canvas.drawLine(cx, cy - 7f, cx - 4f, cy - 2f, paint)
-                canvas.drawLine(cx, cy - 7f, cx + 4f, cy - 2f, paint)
-            }
-        }
-    }
-
-    /** Maneuver card height for the current frame (lane strip or not). */
-    private fun maneuverCardHeightForFrame(): Float {
-        val pkt = NavStateManager.latestPacket
-        val hasLanes = pkt != null &&
-            laneItemsFor(NavStateManager.getEffectiveManeuver(pkt)).isNotEmpty()
-        return StatusPillPlacement.maneuverCardHeight(hasLanes)
-    }
-
-    /**
-     * "Rerouting…" pill, left-aligned under the maneuver card (20c:
-     * status pills live on the left, not top-centre), shown for the
-     * same 3 s window the phone banner uses after the route changes
-     * under an unchanged destination.
-     */
-    private fun drawReroutingPill(canvas: Canvas, area: CarVisibleArea, isNavRunning: Boolean) {
+    /** "Rerouting…" pill, same 3 s window as phone banner. */
+    private fun drawReroutingPill(
+        canvas: Canvas, area: CarVisibleArea, isNavRunning: Boolean,
+        fallbackEtaTop: Float? = null,
+        leftReserve: Float = CarControlRail.RESERVED
+    ) {
         if (!isNavRunning) return
         val at = NavStateManager.reroutingAtMs
         if (at <= 0L || System.currentTimeMillis() - at >= 3000L) return
-        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFFFFFFFF.toInt()
-            textSize = 15f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        }
-        val text = "Rerouting…"
-        val pillW = textPaint.measureText(text) + 32f
-        val top = StatusPillPlacement.transientTop(area, maneuverCardHeightForFrame(), slot = 0)
-        val left = StatusPillPlacement.transientLeft(area)
-        val rect = RectF(left, top, left + pillW, top + StatusPillPlacement.PILL_H)
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xE61E1F20.toInt()
-            style = Paint.Style.FILL
-        }
-        canvas.drawRoundRect(rect, 17f, 17f, bgPaint)
-        canvas.drawText(text, rect.left + 16f, top + 23f, textPaint)
+        drawTransientPill(canvas, area, 0, "Rerouting…",
+            fallbackEtaTop, leftReserve)
     }
 
-
-    /**
-     * "Ending route…" pill while the End Route clear is in flight
-     * (backlog #3) — the car-screen counterpart of the phone banner's
-     * ENDING state. Left-aligned under the maneuver card, below the
-     * rerouting pill's slot so the two never overlap (20c).
-     */
-    private fun drawEndRoutePill(canvas: Canvas, area: CarVisibleArea, isNavRunning: Boolean) {
+    /** "Ending route…" pill while End Route clear in flight. */
+    private fun drawEndRoutePill(
+        canvas: Canvas, area: CarVisibleArea, isNavRunning: Boolean,
+        fallbackEtaTop: Float? = null,
+        leftReserve: Float = CarControlRail.RESERVED
+    ) {
         if (!isNavRunning) return
-        if (NavStateManager.endRouteState != EndRouteConfidence.State.ENDING) return
-        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFFFFFFFF.toInt()
-            textSize = 15f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        }
-        val text = "Ending route…"
-        val pillW = textPaint.measureText(text) + 32f
-        val top = StatusPillPlacement.transientTop(area, maneuverCardHeightForFrame(), slot = 1)
-        val left = StatusPillPlacement.transientLeft(area)
-        val rect = RectF(left, top, left + pillW, top + StatusPillPlacement.PILL_H)
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xE61E1F20.toInt()
-            style = Paint.Style.FILL
-        }
-        canvas.drawRoundRect(rect, 17f, 17f, bgPaint)
-        canvas.drawText(text, rect.left + 16f, top + 23f, textPaint)
+        if (NavStateManager.endRouteState !=
+            EndRouteConfidence.State.ENDING) return
+        drawTransientPill(canvas, area, 1, "Ending route…",
+            fallbackEtaTop, leftReserve)
     }
 
     /**
@@ -2165,15 +1883,19 @@ class CarMapRenderer {
      *  full area) rather than overlapping what is above it. */
     private fun drawWarningRibbon(
         canvas: Canvas, area: CarVisibleArea, index: Int, text: String,
-        bgPaint: Paint, compact: Boolean = false
+        bgPaint: Paint, compact: Boolean = false,
+        fallbackEtaTop: Float? = null,
+        leftReserve: Float? = null
     ) {
         val top = StatusPillPlacement.ribbonTop(area, index, compact)
         if (top + StatusPillPlacement.RIBBON_H > area.bottom) return
-        val maxW = StatusPillPlacement.ribbonMaxWidth(area, compact)
+        if (fallbackEtaTop != null &&
+            top + StatusPillPlacement.RIBBON_H > fallbackEtaTop - 4f) return
+        val maxW = StatusPillPlacement.ribbonMaxWidth(area, compact, leftReserve)
         if (maxW < 80f) return
         val fitted = ellipsizeTo(text, paintStaleText, maxW - 32f)
         val pillW = min(paintStaleText.measureText(fitted) + 32f, maxW)
-        val left = StatusPillPlacement.ribbonLeft(area, compact)
+        val left = StatusPillPlacement.ribbonLeft(area, compact, leftReserve)
         val rect = RectF(left, top, left + pillW, top + StatusPillPlacement.RIBBON_H)
         canvas.drawRoundRect(rect, 17f, 17f, bgPaint)
         canvas.drawText(fitted, rect.centerX(), top + 22f, paintStaleText)
@@ -2182,18 +1904,21 @@ class CarMapRenderer {
     /** RouteSync out-of-sync ribbon (magenta, matching the
      *  comma route), below the stale ribbon's slot. */
     private fun drawRouteSyncRibbon(
-        canvas: Canvas, area: CarVisibleArea, compact: Boolean = false
+        canvas: Canvas, area: CarVisibleArea, compact: Boolean = false,
+        fallbackEtaTop: Float? = null, leftReserve: Float? = null
     ) {
         if (!NavStateManager.routeSyncOutOfSync) return
         val text = NavStateManager.routeSyncMessage ?: return
         drawWarningRibbon(
             canvas, area, index = 1, text = text,
-            bgPaint = paintRouteSyncBg, compact = compact
+            bgPaint = paintRouteSyncBg, compact = compact,
+            fallbackEtaTop = fallbackEtaTop, leftReserve = leftReserve
         )
     }
 
     private fun drawStaleDataRibbon(
-        canvas: Canvas, area: CarVisibleArea, compact: Boolean = false
+        canvas: Canvas, area: CarVisibleArea, compact: Boolean = false,
+        fallbackEtaTop: Float? = null, leftReserve: Float? = null
     ) {
         val ageMs = NavStateManager.dataAgeMs() ?: return
         // Staleness is graded per transport (StaleDataPolicy, layer 2):
@@ -2207,7 +1932,8 @@ class CarMapRenderer {
         drawWarningRibbon(
             canvas, area, index = 0,
             text = "⚠ STALE DATA — last update $ageText ago",
-            bgPaint = paintStaleBg, compact = compact
+            bgPaint = paintStaleBg, compact = compact,
+            fallbackEtaTop = fallbackEtaTop, leftReserve = leftReserve
         )
     }
 
@@ -2217,7 +1943,8 @@ class CarMapRenderer {
         source: BitmapSource,
         hasBitmap: Boolean,
         compact: Boolean = false,
-        etaCardDrawn: Boolean = false
+        fallbackEtaTop: Float? = null,
+        leftReserve: Float = CarControlRail.RESERVED
     ) {
         // Attribution follows the tile source actually on screen (review B4);
         // the no-bitmap grid fallback shows none. Compact mode keeps a
@@ -2239,22 +1966,18 @@ class CarMapRenderer {
             // (bottom-16, 30 tall) so the two never clash.
             val maxW = (clusterLeft - 10f - (area.left + 10f)).coerceAtLeast(0f)
             val fitted = ellipsizeTo(text, paintWatermarkCompact, maxW)
-            val y = if (etaCardDrawn) {
-                area.bottom - CarEtaPill.BOTTOM_MARGIN - CarEtaPill.COMPACT_H - 8f
-            } else area.bottom - 20f
+            val y = fallbackEtaTop?.let { it - 8f } ?: (area.bottom - 20f)
             canvas.drawText(fitted, area.left + 10f, y, paintWatermarkCompact)
             return
         }
         // 20c: attribution on the left too — only speed limit +
         // current speed sit on the right. Above the fallback ETA
         // pill's slot (bottom-left, 40 tall) so the two never clash.
-        val left = area.left + CarControlRail.RESERVED
+        val left = area.left + leftReserve
         val fitted = ellipsizeTo(
             text, paintWatermark, (clusterLeft - 10f - left).coerceAtLeast(0f)
         )
-        val y = if (etaCardDrawn) {
-            area.bottom - CarEtaPill.BOTTOM_MARGIN - CarEtaPill.FULL_H - 8f
-        } else area.bottom - 20f
+        val y = fallbackEtaTop?.let { it - 8f } ?: (area.bottom - 20f)
         canvas.drawText(fitted, left, y, paintWatermark)
     }
 
@@ -2539,8 +2262,8 @@ class CarMapRenderer {
      * I-49/I-35: fallback ETA pill, bottom-left inside the visible
      * area, shown only while a destination is active but no real
      * distance+ETA pair backs the host's destination card — the
-     * state where the ETA used to vanish entirely and come back on
-     * its own. Whatever partial truth exists is shown (minutes and
+     * state where the ETA vanishes entirely under NF-2 host-only
+     * rendering. Whatever partial truth exists is shown (minutes and
      * arrival from the same instant, I-43, and/or distance);
      * with neither, the pill still names the destination and says
      * the ETA is unknown instead of showing nothing.
@@ -2552,12 +2275,21 @@ class CarMapRenderer {
         route: RouteOption?,
         gps: GpsPosition?,
         speedMs: Double,
-        compact: Boolean = false
-    ) {
+        compact: Boolean = false,
+        surfaceW: Float = area.right,
+        hostEstimatePresent: Boolean = true
+    ): Float? {
+        // Single source (review 2026-12-15): NavScreen tracks
+        // whether the returned host template carries a
+        // TravelEstimate. Gate FIRST — no RouteProgress/
+        // GuidanceMath per frame on normal host-ETA frames, and
+        // pill/host can never both show or both vanish.
+        if (!CarCompactMode.surfaceEtaFallbackVisible(hostEstimatePresent)) {
+            etaCloseRect = null
+            lastJournaledEtaFallback = null
+            return null
+        }
         val pkt = NavStateManager.latestPacket
-        // Same inputs NavScreen's estimate uses, so "estimate is
-        // null" means the same thing on both surfaces — otherwise
-        // pill and host card could both show, or both vanish.
         val guidanceGps = NavStateManager.currentGps ?: pkt?.gps ?: gps
         val progress = if (route != null && guidanceGps != null) {
             RouteProgress.compute(route.points, guidanceGps.latitude, guidanceGps.longitude)
@@ -2578,11 +2310,6 @@ class CarMapRenderer {
         val totalMiles = guidance.totalDistanceMiles
             ?: guidance.totalDistanceM?.let { it * Units.METERS_TO_MILES }
         val etaSeconds = guidance.totalEtaSeconds
-        // Surface pill IS the ETA in both modes (host card
-        // omitted, CarCompactMode.hostEtaCardVisible): full mode
-        // needs the X on the ETA itself (Param, 2026-12-12).
-        if (!CarCompactMode.surfaceEtaAlwaysDrawn(compact) &&
-            totalMiles != null && etaSeconds != null) return
 
         val nowMs = System.currentTimeMillis()
         // Locked ETA card rows (2026-12-13): row1 time remaining
@@ -2593,8 +2320,9 @@ class CarMapRenderer {
             val arrivalMs = nowMs + etaSeconds * 1000L
             // I-43: minutes are arrival minus now, by construction.
             val minutes = maxOf(1L, GuidanceMath.remainingMinutes(arrivalMs, nowMs))
-            val arrival = java.text.SimpleDateFormat("h:mm a", java.util.Locale.US)
-                .format(java.util.Date(arrivalMs))
+            val arrival = ETA_ARRIVAL_FORMAT.format(
+                java.time.Instant.ofEpochMilli(arrivalMs)
+                    .atZone(java.time.ZoneId.systemDefault()))
             timeText = when {
                 minutes >= 60 && minutes % 60 == 0L -> "${minutes / 60} hr"
                 minutes >= 60 -> "${minutes / 60} hr ${minutes % 60} min"
@@ -2606,110 +2334,65 @@ class CarMapRenderer {
         } else if (totalMiles != null) {
             row2Text = "${RouteChoice.formatMiles(totalMiles)} · ${dest.name}"
         }
+        // Full: right column carries alt/search/pin/more/X, so
+        // the fallback is text-only (no duplicate action row/X)
+        // and must clear that column + speed cluster; gap column
+        // sits in the host-card gap left of the HUD area, so no
+        // rail reserve is needed when host cards inset the area.
         val layout = CarEtaPill.layout(
             area, compact,
-            SpeedHudPlacement.CLUSTER_W, SpeedHudPlacement.EDGE
+            // Right reserve from single clusterLeft source.
+            clusterW = area.right -
+                SpeedHudPlacement.clusterLeft(area, compact),
+            clusterEdge = 0f,
+            leftReserve = CarCompactMode.leftReserve(area, surfaceW, compact)
         )
         if (layout == null) {
             etaCloseRect = null
-            etaActionRects = emptyMap()
-            return
+            lastJournaledEtaFallback = null
+            return null
+        }
+        val fallbackKey = "compact=$compact miles=${totalMiles != null} " +
+            "eta=${etaSeconds != null}"
+        if (fallbackKey != lastJournaledEtaFallback) {
+            lastJournaledEtaFallback = fallbackKey
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "car ETA fallback pill shown (host estimate absent): $fallbackKey")
         }
         etaCloseRect = layout.close
-        etaActionRects = layout.actions
         val pill = layout.pill
         val rect = RectF(pill.left, pill.top, pill.right, pill.bottom)
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xE637414B.toInt(); style = Paint.Style.FILL
-        }
         canvas.drawRoundRect(
             RectF(rect.left, rect.top + 2f, rect.right, rect.bottom + 2f),
             20f, 20f, paintDropShadowSoft
         )
-        canvas.drawRoundRect(rect, 20f, 20f, bgPaint)
+        canvas.drawRoundRect(rect, 20f, 20f, paintEtaFallbackBg)
         canvas.save()
         canvas.clipRect(rect)
-        val textX = rect.left + CarEtaPill.CLOSE_W + 8f
+        val textX = rect.left + CarEtaPill.textLeftInset(layout)
         val textW = (rect.right - textX - 14f).coerceAtLeast(0f)
-        val timePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFF7EE2A0.toInt()
-            textSize = if (compact) 24f else 30f
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        val row2Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = if (compact) 19f else 23f
-            typeface = Typeface.DEFAULT_BOLD
-        }
+        paintEtaFallbackTime.textSize = if (compact) 24f else 30f
+        paintEtaFallbackRow2.textSize = if (compact) 19f else 23f
         canvas.drawText(
-            ellipsizeTo(timeText, timePaint, textW), textX,
-            rect.top + if (compact) 36f else 42f, timePaint
+            ellipsizeTo(timeText, paintEtaFallbackTime, textW), textX,
+            rect.top + if (compact) 36f else 42f, paintEtaFallbackTime
         )
         canvas.drawText(
-            ellipsizeTo(row2Text, row2Paint, textW), textX,
-            rect.top + if (compact) 68f else 78f, row2Paint
+            ellipsizeTo(row2Text, paintEtaFallbackRow2, textW), textX,
+            rect.top + if (compact) 68f else 78f, paintEtaFallbackRow2
         )
-        // Action row (full only): alternate routes, pin,
-        // more — glyphs drawn as strokes/text, hit rects shared.
-        if (layout.actions.isNotEmpty()) {
-            val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = 0x66FFFFFF; strokeWidth = 1.5f
-            }
-            val rowTop = rect.bottom - CarEtaPill.ACTION_H
-            canvas.drawLine(rect.left + 12f, rowTop, rect.right - 12f, rowTop, dividerPaint)
-            val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.WHITE; textSize = 24f
-                typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER
-            }
-            val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.WHITE; style = Paint.Style.STROKE
-                strokeWidth = 3f; strokeCap = Paint.Cap.ROUND
-            }
-            for ((action, cell) in layout.actions) {
-                val cx = (cell.left + cell.right) / 2f
-                val cy = (cell.top + cell.bottom) / 2f
-                when (action) {
-                    CarEtaAction.ALTERNATE_ROUTES -> {
-                        // Fork: one stem splitting to two heads.
-                        val fork = Path().apply {
-                            moveTo(cx, cy + 12f); lineTo(cx, cy - 2f)
-                            quadTo(cx, cy - 10f, cx - 10f, cy - 10f)
-                            moveTo(cx, cy - 2f)
-                            quadTo(cx, cy - 10f, cx + 10f, cy - 10f)
-                        }
-                        canvas.drawPath(fork, strokePaint)
-                        canvas.drawCircle(cx - 10f, cy - 12f, 3.5f, glyphPaint)
-                        canvas.drawCircle(cx + 10f, cy - 12f, 3.5f, glyphPaint)
-                    }
-                    CarEtaAction.PIN -> {
-                        canvas.drawCircle(cx, cy - 5f, 8f, strokePaint)
-                        val pin = Path().apply {
-                            moveTo(cx - 7f, cy + 1f); lineTo(cx + 7f, cy + 1f)
-                            lineTo(cx, cy + 14f); close()
-                        }
-                        canvas.drawPath(pin, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                            color = Color.WHITE; style = Paint.Style.FILL
-                        })
-                    }
-                    CarEtaAction.MORE ->
-                        canvas.drawText("···", cx, cy + 8f, glyphPaint)
-                }
-            }
-        }
         canvas.restore()
-        // X at the card's left (both modes, locked diagram):
-        // cancels only the next destination in multi-destination.
+        // X at the card's left, compact only (full X is the
+        // right-column ETA_X): cancels only the next destination
+        // in multi-destination, same as host compact End.
         layout.close?.let { close ->
-            val xPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.WHITE; style = Paint.Style.STROKE
-                strokeWidth = 3.5f; strokeCap = Paint.Cap.ROUND
-            }
             val cx = (close.left + close.right) / 2f
             val cy = (close.top + close.bottom) / 2f
             val r = 8f
-            canvas.drawLine(cx - r, cy - r, cx + r, cy + r, xPaint)
-            canvas.drawLine(cx - r, cy + r, cx + r, cy - r, xPaint)
+            canvas.drawLine(cx - r, cy - r, cx + r, cy + r, paintEtaFallbackX)
+            canvas.drawLine(cx - r, cy + r, cx + r, cy - r, paintEtaFallbackX)
         }
+        return pill.top
     }
     private fun drawRouteGeometry(
         canvas: Canvas,

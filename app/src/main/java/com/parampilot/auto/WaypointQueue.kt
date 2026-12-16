@@ -153,8 +153,11 @@ object WaypointQueue {
         return stops
     }
 
+    @Volatile private var cachedHasRemaining: Boolean? = null
+
     @Synchronized fun save(context: Context, stops: List<Stop>) {
         if (stops.isEmpty()) { clear(context); return }
+        cachedHasRemaining = true
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putString(KEY_STOPS, encode(stops)).apply()
         ConnectionJournal.record(
@@ -164,10 +167,19 @@ object WaypointQueue {
         )
     }
 
-    fun peek(context: Context): List<Stop> = decode(
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_STOPS, null)
-    )
+    @Synchronized fun peek(context: Context): List<Stop> {
+        val stops = decode(
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_STOPS, null)
+        )
+        cachedHasRemaining = stops.isNotEmpty()
+        return stops
+    }
+
+    /** Cheap remaining check for 1 Hz template builds: cached
+     *  on save/clear/peek, no JSON parse per call. */
+    fun hasRemaining(context: Context): Boolean =
+        cachedHasRemaining ?: peek(context).isNotEmpty()
 
     /** Removes and returns the next stop, persisting the rest. */
     @Synchronized fun popNext(context: Context): Stop? {
@@ -178,6 +190,7 @@ object WaypointQueue {
     }
 
     @Synchronized fun clear(context: Context) {
+        cachedHasRemaining = false
         disarm()
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().remove(KEY_STOPS).apply()

@@ -134,8 +134,8 @@ class ManeuverStabilizerTest {
         assertEquals(620f, docked.bottom, 0.01f)
         assertEquals(8f, CarCompactMode.maneuverTop(docked), 0.01f)
         assertEquals(
-            520f + CarControlRail.RESERVED,
-            CarCompactMode.maneuverLeft(docked, compact = false), 0.01f
+            520f + CarControlRail.EDGE,
+            docked.left + CarCompactMode.leftReserve(docked, 1280f, false), 0.01f
         )
         // Gap column in host-card gap at surface edge; status
         // column extreme right inside visible area.
@@ -146,16 +146,15 @@ class ManeuverStabilizerTest {
 
     @Test fun compactContractHidesControlsKeepsEtaAndSpeeds() {
         // Compact: no host controls, host ETA card present (NF-2),
-        // surface smaller ETA always drawn, no lane strip even
-        // inside the speed-based lane window.
+        // surface ETA fallback only when host estimate absent,
+        // no lane strip even inside the speed-based lane window.
         assertFalse(CarCompactMode.hostControlsVisible(true))
-        assertTrue(CarCompactMode.hostEtaCardVisible(true)) // NF-2
-        assertTrue(CarCompactMode.surfaceEtaAlwaysDrawn(true))
-        assertFalse(CarCompactMode.laneStripVisible(true, 100.0, 29.0))
-        // Full: controls, surface ETA pill always drawn with the
-        // X close/end-route button on it (host ETA card also
-        // present per NF-2), lanes follow
-        // the speed-based window.
+        assertTrue(CarCompactMode.surfaceEtaFallbackVisible(false))
+        assertFalse(CarCompactMode.surfaceEtaFallbackVisible(true))
+        assertFalse(ManeuverLogic.shouldShowLaneGuidance(3.0 * Units.METERS_PER_MILE, 29.0))
+        // Full: controls, host ETA card present per NF-2 with
+        // surface fallback only when it cannot exist, lanes
+        // follow the speed-based window.
         assertTrue(CarCompactMode.hostControlsVisible(false))
         // Locked layout: navigating full mode has no host strip
         // (extra top-right buttons); idle full keeps it.
@@ -185,41 +184,42 @@ class ManeuverStabilizerTest {
             CarCompactMode.hostActions(compact = true, hasNav = true))
         assertEquals(listOf(CarHostAction.APP_ICON),
             CarCompactMode.hostActions(compact = true, hasNav = false))
-        assertTrue(CarCompactMode.hostEtaCardVisible(false)) // NF-2
-        assertTrue(CarCompactMode.surfaceEtaAlwaysDrawn(false))
-        assertTrue(CarCompactMode.etaCloseVisible(false))
-        assertTrue(CarCompactMode.etaCloseVisible(true)) // locked compact keeps X
-        assertTrue(CarCompactMode.laneStripVisible(false, 100.0, 29.0))
-        assertFalse(CarCompactMode.laneStripVisible(false, 3.0 * Units.METERS_PER_MILE, 29.0))
+        assertTrue(CarCompactMode.surfaceEtaFallbackVisible(false))
+        assertFalse(CarCompactMode.surfaceEtaFallbackVisible(true))
+        // Host Step lanes follow the speed-based window.
+        assertTrue(ManeuverLogic.shouldShowLaneGuidance(100.0, 29.0))
+        assertFalse(ManeuverLogic.shouldShowLaneGuidance(3.0 * Units.METERS_PER_MILE, 29.0))
     }
 
     @Test fun etaCardLockedLayout() {
         val area = CarVisibleArea(0f, 0f, 1280f, 620f, true)
-        // Full: X at card left, action row of 3 at card bottom
-        // (no Search — hanging button removed 2026-12-14).
+        // Full fallback: text-only (right column has X/actions).
         val full = CarEtaPill.layout(area, compact = false,
             clusterW = 132f, clusterEdge = 14f)!!
-        assertEquals(full.pill.left, full.close!!.left, 0.01f)
-        assertEquals(CarEtaPill.CLOSE_W, full.close!!.width, 0.01f)
+        assertTrue(full.close == null)
         assertEquals(CarControlRail.RESERVED, full.pill.left, 0.01f)
         assertEquals(620f - CarEtaPill.BOTTOM_MARGIN, full.pill.bottom, 0.01f)
-        assertEquals(
-            listOf(
-                CarEtaAction.ALTERNATE_ROUTES,
-                CarEtaAction.PIN, CarEtaAction.MORE
-            ),
-            full.actions.keys.toList()
-        )
-        assertTrue(full.actions.values.all { it.bottom == full.pill.bottom })
-        // Compact: reduced-height card, X kept, no action row.
+        assertEquals(16f, CarEtaPill.textLeftInset(full), 0.01f)
+        // Compact: reduced-height card, X kept.
         val compact = CarEtaPill.layout(area, compact = true,
             clusterW = 132f, clusterEdge = 14f)!!
         assertTrue(compact.close != null)
-        assertTrue(compact.actions.isEmpty())
+        assertEquals(compact.pill.left, compact.close!!.left, 0.01f)
         assertTrue(compact.pill.height < full.pill.height)
         assertTrue(CarEtaPill.layout(
             CarVisibleArea(0f, 0f, 200f, 620f, true), compact = false,
             clusterW = 132f, clusterEdge = 14f) == null)
+        // Full fallback (host estimate absent): text-only, no
+        // duplicate action row, shorter card, host-card-gap
+        // reserve instead of rail reserve.
+        val fallback = CarEtaPill.layout(
+            CarVisibleArea(520f, 0f, 1280f, 620f, true),
+            compact = false, clusterW = 180f, clusterEdge = 20f,
+            leftReserve = CarControlRail.EDGE)!!
+        assertTrue(fallback.close == null)
+        assertEquals(CarEtaPill.FULL_FALLBACK_H, fallback.pill.height, 0.01f)
+        assertEquals(520f + CarControlRail.EDGE, fallback.pill.left, 0.01f)
+        assertTrue(fallback.pill.right <= 1280f - 180f)
     }
 
     @Test fun laneThresholdSpeedBasedValues() {
