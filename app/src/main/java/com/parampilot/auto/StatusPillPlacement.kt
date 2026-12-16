@@ -63,6 +63,6 @@ object StatusPillPlacement {
      *  (compact), clear of the speed cluster on the right and
      *  the HUD right edge. */
     fun ribbonMaxWidth(area: CarVisibleArea, compact: Boolean = false): Float =
-        (area.right - SpeedHudPlacement.CLUSTER_W - SpeedHudPlacement.EDGE -
+        (SpeedHudPlacement.clusterLeft(area, compact) -
             12f - ribbonLeft(area, compact)).coerceAtLeast(0f)
 }

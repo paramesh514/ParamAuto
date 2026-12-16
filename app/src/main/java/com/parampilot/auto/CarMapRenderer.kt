@@ -187,6 +187,12 @@ class CarMapRenderer {
     @Volatile private var etaActionRects: Map<CarEtaAction, CarEtaRect> = emptyMap()
     fun etaActionRects(): Map<CarEtaAction, CarEtaRect> = etaActionRects
 
+    /** Rail rects as last drawn; NavScreen hit-tests these exact
+     *  rects (review r1: recomputing with a possibly different
+     *  navigating flag shifted every button). */
+    @Volatile private var railRects: List<CarRailRect> = emptyList()
+    fun railRects(): List<CarRailRect> = railRects
+
     @Volatile private var lastJournaledCommaInternet: String? = null
 
     /** Last journaled heading state (mode + 15° bearing/rotation
@@ -1444,7 +1450,7 @@ class CarMapRenderer {
         // Placement is a layer-2 decision (SpeedHudPlacement): the
         // speed-limit sign + current speed are the only elements on
         // the right (20c); every control/status pill is on the left rail.
-        val hudAnchor = SpeedHudPlacement.anchor(hudArea)
+        val hudAnchor = SpeedHudPlacement.anchor(hudArea, compact)
         hudDrawer.draw(
             canvas = canvas,
             startX = hudAnchor.startX,
@@ -1474,9 +1480,9 @@ class CarMapRenderer {
         // button tints while the view is off the default instead.
         drawNoticePill(canvas, hudArea, compact, if (dest == null) noticeText else null)
         if (!compact) drawControlRail(
-            canvas, hudArea, isNorthUp, internet = commaInternet,
+            canvas, hudArea, w, isNorthUp, navigating = dest != null, gapTop = area.top, internet = commaInternet,
             recenterActive = kotlin.math.abs(zoom - 16.0) > 0.1 || isNorthUp
-        )
+        ) else railRects = emptyList()
 
         // Turn-by-turn banner on the surface itself: the native
         // NavigationTemplate banner never rendered on Param's head unit
@@ -2227,8 +2233,7 @@ class CarMapRenderer {
         }
         // Width clamped clear of the bottom-right speed cluster
         // in both modes (attribution must not run under it).
-        val clusterLeft = area.right - SpeedHudPlacement.EDGE -
-            SpeedHudPlacement.CLUSTER_W
+        val clusterLeft = SpeedHudPlacement.clusterLeft(area, compact)
         if (compact) {
             // Bottom-left, above the compact ETA pill's slot
             // (bottom-16, 30 tall) so the two never clash.
@@ -2286,7 +2291,10 @@ class CarMapRenderer {
     private fun drawControlRail(
         canvas: Canvas,
         area: CarVisibleArea,
+        surfaceW: Float,
         isNorthUp: Boolean,
+        navigating: Boolean = false,
+        gapTop: Float = area.top,
         recenterActive: Boolean = false,
         internet: CommaInternetState.State = CommaInternetState.State.UNKNOWN
     ) {
@@ -2304,7 +2312,8 @@ class CarMapRenderer {
             color = Color.WHITE; style = Paint.Style.STROKE
             strokeWidth = 3f; strokeCap = Paint.Cap.ROUND
         }
-        val rects = CarControlRail.rects(area)
+        val rects = CarControlRail.rects(area, surfaceW, navigating, gapTop)
+        railRects = rects
         // Zoom +/- as one pill behind both halves.
         val zoomIn = rects.first { it.button == CarRailButton.ZOOM_IN }
         val zoomOut = rects.first { it.button == CarRailButton.ZOOM_OUT }
@@ -2487,6 +2496,41 @@ class CarMapRenderer {
                     canvas.drawText("+", cx, cy + r * 0.34f, glyphPaint)
                 CarRailButton.ZOOM_OUT ->
                     canvas.drawText("−", cx, cy + r * 0.34f, glyphPaint)
+                CarRailButton.ALTERNATE_ROUTES -> {
+                    val fork = Path().apply {
+                        moveTo(cx, cy + r * 0.5f); lineTo(cx, cy - r * 0.05f)
+                        quadTo(cx, cy - r * 0.4f, cx - r * 0.4f, cy - r * 0.4f)
+                        moveTo(cx, cy - r * 0.05f)
+                        quadTo(cx, cy - r * 0.4f, cx + r * 0.4f, cy - r * 0.4f)
+                    }
+                    canvas.drawPath(fork, strokePaint)
+                    canvas.drawCircle(cx - r * 0.4f, cy - r * 0.48f, r * 0.14f, glyphPaint)
+                    canvas.drawCircle(cx + r * 0.4f, cy - r * 0.48f, r * 0.14f, glyphPaint)
+                }
+                CarRailButton.SEARCH -> {
+                    canvas.drawCircle(cx - r * 0.12f, cy - r * 0.12f, r * 0.34f, strokePaint)
+                    canvas.drawLine(cx + r * 0.14f, cy + r * 0.14f,
+                        cx + r * 0.48f, cy + r * 0.48f, strokePaint)
+                }
+                CarRailButton.PIN -> {
+                    canvas.drawCircle(cx, cy - r * 0.18f, r * 0.32f, strokePaint)
+                    val pin = Path().apply {
+                        moveTo(cx - r * 0.28f, cy + r * 0.05f)
+                        lineTo(cx + r * 0.28f, cy + r * 0.05f)
+                        lineTo(cx, cy + r * 0.55f); close()
+                    }
+                    canvas.drawPath(pin, glyphPaint)
+                }
+                CarRailButton.MORE ->
+                    canvas.drawText("···", cx, cy + r * 0.3f, glyphPaint)
+                CarRailButton.ETA_X -> {
+                    strokePaint.color = 0xFFEA4335.toInt()
+                    canvas.drawLine(cx - r * 0.32f, cy - r * 0.32f,
+                        cx + r * 0.32f, cy + r * 0.32f, strokePaint)
+                    canvas.drawLine(cx - r * 0.32f, cy + r * 0.32f,
+                        cx + r * 0.32f, cy - r * 0.32f, strokePaint)
+                    strokePaint.color = Color.WHITE
+                }
             }
         }
     }

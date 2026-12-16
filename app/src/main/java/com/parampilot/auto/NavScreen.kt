@@ -141,6 +141,12 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     private val NAV_CARD_BG: CarColor = CarColor.createCustom(
         GoogleMapsLook.NAV_GREEN, GoogleMapsLook.NAV_GREEN_DEEP
     )
+    // ETA text foreground: dark green on white day card, bright
+    // green on dark night card (review r1: NAV_CARD_BG deep
+    // variant is illegible as text at night).
+    private val NAV_ETA_TEXT: CarColor = CarColor.createCustom(
+        GoogleMapsLook.NAV_GREEN, 0xFF81C995.toInt()
+    )
     private val homeIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_home)).build() }
     private val workIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_work)).build() }
 
@@ -969,7 +975,6 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // CarMapRenderer); hit-test the same rects it draws. The
         // status/GPS pill slots above the buttons are not controls,
         // but a tap on one must not fall through to the map behind.
-        val railArea = mapRenderer.hudArea(w, h)
         val compact = mapRenderer.isCompactLast()
         val noticeTarget = mapRenderer.noticeTarget()
         if (noticeTarget?.rect?.contains(x, y) == true) {
@@ -997,8 +1002,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 return
             }
         }
-        val railHit = if (compact) null else CarControlRail.rects(railArea)
-            .firstOrNull { it.contains(x, y) }
+        val railHit = if (compact) null else mapRenderer.railRects()
+            .firstOrNull { it.contains(x, y) &&
+                (it.button !in CarControlRail.ETA_BUTTONS ||
+                    NavStateManager.activeDestination != null) }
         if (railHit != null) {
             when (railHit.button) {
                 CarRailButton.HOME -> {
@@ -1098,6 +1105,18 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     )
                     recenter()
                 }
+                CarRailButton.ALTERNATE_ROUTES ->
+                    etaActionTapped(CarEtaAction.ALTERNATE_ROUTES)
+                CarRailButton.SEARCH -> {
+                    ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                        "search tapped (car right controls)")
+                    if (screenManager.top === this) {
+                        screenManager.push(SearchScreen(carContext, client))
+                    }
+                }
+                CarRailButton.PIN -> etaActionTapped(CarEtaAction.PIN)
+                CarRailButton.MORE -> etaActionTapped(CarEtaAction.MORE)
+                CarRailButton.ETA_X -> etaCloseTapped()
                 CarRailButton.ZOOM_IN -> stepZoom(1.0, "zoom in (car button)")
                 CarRailButton.ZOOM_OUT -> stepZoom(-1.0, "zoom out (car button)")
                 CarRailButton.COMPASS -> {
@@ -2110,6 +2129,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     CarHostAction.HOME -> buildHomeAction(a.title)
                     CarHostAction.WORK -> buildWorkAction(a.title)
                     CarHostAction.APP_ICON -> Action.APP_ICON
+                    CarHostAction.END -> Action.APP_ICON // nav-only, never idle
                 })
                 b.build()
             }
@@ -2174,6 +2194,13 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 totalDistance, ZonedDateTime.now().plusSeconds(totalEtaSeconds)
             )
                 .setRemainingTimeSeconds(totalEtaSeconds)
+                // Host ETA card background is not ours to color
+                // (setBackgroundColor colors RoutingInfo only;
+                // v92 photo: direction green, ETA white) — the
+                // remaining time/distance TEXT colors are the
+                // compliant green (Param, 2026-12-15).
+                .setRemainingTimeColor(NAV_ETA_TEXT)
+                .setRemainingDistanceColor(NAV_ETA_TEXT)
                 .setTripText(CarText.create(dest?.name ?: ""))
                 .build()
         } else {
@@ -2251,23 +2278,19 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                                 .setOnClickListener { stopNavigation() }
                                 .build()
                         ).build()
+                    // Full: APP_ICON only — alternate routes and
+                    // ETA X are surface right-column buttons now
+                    // (2026-12-15); host Routes/End duplicated
+                    // them and collided top-right. Compact keeps
+                    // End (no surface rail in compact).
                     else ActionStrip.Builder()
                         .addAction(Action.APP_ICON)
-                        .addAction(
-                            Action.Builder().setTitle("Routes")
-                                .setOnClickListener {
-                                    etaActionTapped(CarEtaAction.ALTERNATE_ROUTES)
-                                }.build()
-                        )
-                        .addAction(
-                            Action.Builder().setTitle("End")
-                                .setOnClickListener { stopNavigation() }
-                                .build()
-                        )
                         .build()
                 )
                 journalHostActions(
-                    "nav compact=$compact actions=AppIcon/Routes/End routingInfo=" +
+                    "nav compact=$compact actions=" +
+                        (if (compact) "AppIcon/End" else "AppIcon") +
+                        " routingInfo=" +
                         "${routingInfo != null} eta=${estimate != null} (NF-2)")
             }
             .build()

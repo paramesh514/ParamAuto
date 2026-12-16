@@ -11,9 +11,11 @@ package com.parampilot.auto
  * makes it taller still), so the sign was half-buried and the live
  * speed box was completely hidden behind it.
  *
- * Rule (Param, 2026-12-12): cluster bottom-right, sitting above
- * the AA bottom bar — the only elements on the right, while every
- * control and status pill lives on the left rail ([CarControlRail]).
+ * Rule (Param, 2026-12-15 approved diagram): cluster bottom-right
+ * above the AA bottom bar, immediately LEFT of the extreme-right
+ * status column ([CarControlRail.RIGHT_BUTTONS]) so the two never
+ * overlap. Compact has no status column, so the cluster keeps the
+ * extreme right there.
  */
 object SpeedHudPlacement {
 
@@ -35,9 +37,18 @@ object SpeedHudPlacement {
      * HUD area — right edge at the HUD right (not under the
      * split-screen music panel), bottom above the AA bar.
      */
-    fun anchor(area: CarVisibleArea): Anchor {
-        val startX = (area.right - EDGE - CLUSTER_W)
-            .coerceAtLeast(area.left + CarControlRail.RESERVED)
+    /** Left edge of the cluster; single source for ribbon /
+     *  watermark width caps (review r1 shotgun-surgery). No left
+     *  clamp: on a narrow inset area it pushed the cluster into
+     *  the status column. */
+    fun clusterLeft(area: CarVisibleArea, compact: Boolean = false): Float {
+        val statusReserve = if (compact) 0f
+            else CarControlRail.EDGE + CarControlRail.BUTTON + CarControlRail.GAP
+        return area.right - statusReserve - EDGE - CLUSTER_W
+    }
+
+    fun anchor(area: CarVisibleArea, compact: Boolean = false): Anchor {
+        val startX = clusterLeft(area, compact)
         // Bottom-right above the AA bar: area.bottom is the HUD
         // area bottom (visible bottom / bar reserve), so the
         // cluster never hangs mid-right nor behind the bar.

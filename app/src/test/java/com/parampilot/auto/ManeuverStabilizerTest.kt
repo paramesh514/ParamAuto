@@ -122,8 +122,8 @@ class ManeuverStabilizerTest {
             CarCompactMode.hudArea(wide, 1920f, 720f, compact = false).right, 0.01f)
         // Full HUD top anchors to surface top; left anchors
         // inside the visible area when host cards inset it
-        // >=15% (2026-12-15 v91: rail at x=12 drew behind host
-        // maneuver/ETA cards). Rail rects must lie in visible.
+        // >=15% (2026-12-15: gap column at x=12 sits between
+        // host maneuver/ETA cards, per approved diagram).
         val docked = CarCompactMode.hudArea(
             CarVisibleArea(520f, 200f, 1280f, 620f, true), 1280f, 720f,
             compact = false,
@@ -137,7 +137,11 @@ class ManeuverStabilizerTest {
             520f + CarControlRail.RESERVED,
             CarCompactMode.maneuverLeft(docked, compact = false), 0.01f
         )
-        assertTrue(CarControlRail.rects(docked).all { it.left >= 520f })
+        // Gap column in host-card gap at surface edge; status
+        // column extreme right inside visible area.
+        val rail = CarControlRail.rects(docked, 1280f, navigating = true)
+        assertTrue(rail.take(4).all { it.left == CarControlRail.EDGE })
+        assertTrue(rail.drop(4).all { it.left >= 520f })
     }
 
     @Test fun compactContractHidesControlsKeepsEtaAndSpeeds() {
@@ -174,10 +178,13 @@ class ManeuverStabilizerTest {
             CarCompactMode.hostActions(compact = false, hasNav = false))
         assertEquals(CarCompactMode.navHostActions(),
             CarCompactMode.hostActions(compact = false, hasNav = true))
-        assertEquals(CarCompactMode.navHostActions(),
-            CarCompactMode.hostActions(compact = true, hasNav = false))
-        assertEquals(CarCompactMode.navHostActions(),
+        // Compact navigating: APP_ICON + host End (no surface
+        // controls in compact); full navigating APP_ICON only.
+        assertEquals(
+            listOf(CarHostAction.APP_ICON, CarHostAction.END),
             CarCompactMode.hostActions(compact = true, hasNav = true))
+        assertEquals(listOf(CarHostAction.APP_ICON),
+            CarCompactMode.hostActions(compact = true, hasNav = false))
         assertTrue(CarCompactMode.hostEtaCardVisible(false)) // NF-2
         assertTrue(CarCompactMode.surfaceEtaAlwaysDrawn(false))
         assertTrue(CarCompactMode.etaCloseVisible(false))

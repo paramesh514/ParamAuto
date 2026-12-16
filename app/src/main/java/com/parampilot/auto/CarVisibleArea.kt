@@ -61,14 +61,17 @@ data class CarVisibleArea(
     }
 }
 
-/** The fixed left control rail (locked layout, Param 2026-12-13):
- *  circular icons down the extreme left — Home, Globe (comma
- *  internet), Satellite (phone-to-comma GPS), Mute, North/compass —
- *  then the Zoom +/- pill. No Settings. The only elements on the
- *  right are the speed-limit sign + current speed
- *  ([SpeedHudPlacement]); turn banner and ETA card sit right of
- *  [CarControlRail.RESERVED] in the left half. */
-enum class CarRailButton { HOME, GLOBE, SATELLITE, MUTE, COMPASS, RECENTER, ZOOM_IN, ZOOM_OUT }
+/** Split control columns (Param, 2026-12-15, approved diagram
+ *  paramauto-layout-v93d): host NavigationTemplate cards own the
+ *  left, so map controls sit in the gap between the direction and
+ *  ETA cards as a vertical column at the extreme left — North,
+ *  recenter, Zoom +/− pill (plus/minus last) — and status icons
+ *  (transport, Globe comma internet, Satellite phone-to-comma GPS,
+ *  Mute) form a vertical column at the extreme right, starting
+ *  below the host car icon at the top-right. Same button
+ *  size/style as the previous single rail. Speed cluster sits
+ *  bottom-right left of the status column (SpeedHudPlacement). */
+enum class CarRailButton { HOME, GLOBE, SATELLITE, MUTE, COMPASS, RECENTER, ZOOM_IN, ZOOM_OUT, ALTERNATE_ROUTES, SEARCH, PIN, MORE, ETA_X }
 
 data class CarRailRect(
     val button: CarRailButton,
@@ -86,37 +89,96 @@ object CarControlRail {
     const val GAP = 8f
     const val EDGE = 12f
 
-    /** Width the rail reserves at the left of the HUD area;
-     *  banner/ETA cards start right of this. */
+    /** Width reserved at the left of the HUD area for cards that
+     *  must clear the gap column when it sits inside the area
+     *  (idle / no host cards); navigating, the column is in the
+     *  host-card gap left of the HUD area. */
     const val RESERVED = EDGE + BUTTON + 8f
 
-    /** One column: six circles, then zoom +/- as one pill (two
-     *  adjacent rects, no gap). Top-anchored at the HUD top;
-     *  scales down on short areas so it never overflows. Before
-     *  the host reports an area, cardTop clears its button band. */
-    fun rects(area: CarVisibleArea): List<CarRailRect> {
-        val buttons = CarRailButton.values()
-        val circles = buttons.size - 2
+    /** Gap column top-to-bottom: North first, zoom pill last. */
+    val LEFT_BUTTONS = listOf(
+        CarRailButton.COMPASS, CarRailButton.RECENTER,
+        CarRailButton.ZOOM_IN, CarRailButton.ZOOM_OUT
+    )
+    /** Extreme-right status column top-to-bottom. */
+    val RIGHT_BUTTONS = listOf(
+        CarRailButton.HOME, CarRailButton.GLOBE,
+        CarRailButton.SATELLITE, CarRailButton.MUTE
+    )
+    /** Former ETA-card bottom buttons (Param, 2026-12-15),
+     *  below the status group on the right while navigating:
+     *  alternate routes, search, pin/bookmark, more, ETA X
+     *  (cancel next destination). */
+    val ETA_BUTTONS = listOf(
+        CarRailButton.ALTERNATE_ROUTES, CarRailButton.SEARCH,
+        CarRailButton.PIN, CarRailButton.MORE, CarRailButton.ETA_X
+    )
+
+    /**
+     * Both columns for [area] (the HUD area). When the host cards
+     * inset the HUD area far left (>=15% of [surfaceW], same
+     * threshold hudArea uses), the gap column anchors at the
+     * surface edge inside the card gap; otherwise at the area
+     * edge. Gap column is vertically centred (between the host
+     * direction/ETA cards); status column starts one button below
+     * the top at the extreme right, clear of the host car icon.
+     * Scales down on short areas. Before the host
+     * reports an area, cardTop clears its button band.
+     */
+    fun rects(area: CarVisibleArea, surfaceW: Float = area.right, navigating: Boolean = false, gapTop: Float = area.top): List<CarRailRect> {
         val startMin = if (area.reported) area.top + 8f else area.cardTop
-        val avail = (area.bottom - startMin - 8f).coerceAtLeast(120f)
-        // natural: circles + zoom pill (2 buttons) + gaps between
-        // the 6 groups (5 circles + pill).
-        val naturalH = buttons.size * BUTTON + circles * GAP
+        val avail = (area.bottom - startMin - 8f).coerceAtLeast(1f)
+        // Tallest column: host car-icon reserve + 4 status
+        // buttons (+ 5 ETA buttons and a double group gap while
+        // navigating); gap column has 2 gaps (zoom pill halves
+        // adjacent).
+        val naturalH = if (navigating) 10 * BUTTON + 10 * GAP
+            else 5 * BUTTON + 4 * GAP
         val scale = minOf(1f, avail / naturalH)
         val btn = BUTTON * scale
         val gap = GAP * scale
-        val totalH = buttons.size * btn + circles * gap
-        val maxTop = (area.bottom - totalH - 8f).coerceAtLeast(area.top + 8f)
-        val startTop = startMin.coerceAtMost(maxTop)
-        var top = startTop
-        return buttons.mapIndexed { i, button ->
-            if (i > 0 && button != CarRailButton.ZOOM_OUT) top += gap
-            val rect = CarRailRect(
-                button, area.left + EDGE, top, area.left + EDGE + btn, top + btn
-            )
-            top += btn
-            rect
+        val gapMinPre = if (navigating && area.reported && surfaceW > 0f &&
+            area.left >= surfaceW * CarCompactMode.HOST_CARD_LEFT_FRACTION)
+            maxOf(startMin, (gapTop + GAP).coerceAtMost(area.bottom - 8f))
+            else startMin
+        val leftAvail = (area.bottom - gapMinPre - 8f).coerceAtLeast(1f)
+        val leftScale = minOf(1f, leftAvail / (4 * BUTTON + 2 * GAP))
+        val leftBtn = BUTTON * leftScale
+        val leftGap = GAP * leftScale
+        val hostCardInset = navigating && area.reported && surfaceW > 0f &&
+            area.left >= surfaceW * CarCompactMode.HOST_CARD_LEFT_FRACTION
+        val leftX = if (hostCardInset) EDGE else area.left + EDGE
+        val rightX = (area.right - EDGE - btn).coerceAtLeast(leftX + leftBtn + gap)
+        // Gap column centred in the HUD height, clamped on-area.
+        val leftH = 4 * leftBtn + 2 * leftGap
+        // Clear the host direction card: hudArea.top is forced
+        // 0, visible-area top is the card bottom (review r2).
+        val gapMin = if (hostCardInset) maxOf(startMin, gapTop + GAP) else startMin
+        val leftTop = (area.centerY - leftH / 2f)
+            .coerceIn(gapMin, (area.bottom - leftH - 8f).coerceAtLeast(gapMin))
+        val rightButtons = if (navigating) RIGHT_BUTTONS + ETA_BUTTONS
+            else RIGHT_BUTTONS
+        val rightH = rightButtons.size * btn +
+            (rightButtons.size - 1) * gap + if (navigating) gap else 0f
+        // Below the host car icon (top-right, Param 2026-12-15).
+        val rightTop = (startMin + btn + gap)
+            .coerceAtMost((area.bottom - rightH - 8f).coerceAtLeast(startMin))
+        val out = mutableListOf<CarRailRect>()
+        var top = leftTop
+        for ((i, button) in LEFT_BUTTONS.withIndex()) {
+            if (i > 0 && button != CarRailButton.ZOOM_OUT) top += leftGap
+            out += CarRailRect(button, leftX, top, leftX + leftBtn, top + leftBtn)
+            top += leftBtn
         }
+        top = rightTop
+        for ((i, button) in rightButtons.withIndex()) {
+            if (i > 0) top += gap
+            // Extra gap separates status group from ETA group.
+            if (button == CarRailButton.ALTERNATE_ROUTES) top += gap
+            out += CarRailRect(button, rightX, top, rightX + btn, top + btn)
+            top += btn
+        }
+        return out
     }
 }
 
@@ -303,12 +365,13 @@ object CarCompactMode {
     /** Navigating/compact strip: APP_ICON placeholder only —
      *  template build() throws without a strip, and any real
      *  button would hang over the map on button presses. */
-    fun navHostActions(): List<CarHostAction> =
-        listOf(CarHostAction.APP_ICON)
+    fun navHostActions(compact: Boolean = false, hasNav: Boolean = true): List<CarHostAction> =
+        if (compact && hasNav) listOf(CarHostAction.APP_ICON, CarHostAction.END)
+        else listOf(CarHostAction.APP_ICON)
     /** Single source for host strip in every state. */
     fun hostActions(compact: Boolean, hasNav: Boolean): List<CarHostAction> =
         if (hostControlsVisible(compact, hasNav)) idleHostActions()
-        else navHostActions()
+        else navHostActions(compact, hasNav)
     fun hostEtaCardVisible(compact: Boolean): Boolean = true // NF-2 template ETA, both modes
     fun surfaceEtaAlwaysDrawn(compact: Boolean): Boolean = true
     fun etaCloseVisible(compact: Boolean): Boolean = true
@@ -333,7 +396,7 @@ data class CarEtaRect(
 }
 
 enum class CarHostAction(val title: String) {
-    SEARCH("Search"), HOME("Home"), WORK("Work"), APP_ICON("AppIcon")
+    SEARCH("Search"), HOME("Home"), WORK("Work"), APP_ICON("AppIcon"), END("End")
 }
 
 // No SEARCH: hanging search button on car while navigating
