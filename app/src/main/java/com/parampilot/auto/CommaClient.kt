@@ -4440,6 +4440,7 @@ class CommaClient(private val context: Context) {
     private var lastRouteLimitKey: String? = null
     private data class RouteLimitFailure(val key: String, val atMs: Long)
     @Volatile private var lastRouteLimitFailure: RouteLimitFailure? = null
+    @Volatile private var lastSpeedLimitGateJournal: String? = null
 
     /**
      * "Use phone speed limit" data fetch: the comma's payload carries
@@ -4528,15 +4529,29 @@ class CommaClient(private val context: Context) {
         }, "google-budget-switch").start()
     }
 
+    @Synchronized
+    private fun journalSpeedLimitGate(reason: String) {
+        if (lastSpeedLimitGateJournal == reason) return
+        lastSpeedLimitGateJournal = reason
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "speed limits: phone fetch skipped ($reason)")
+    }
+
     internal fun maybeFetchRouteLimits(route: RouteOption) {
-        if (!NavStateManager.usePhoneSpeedLimit) return
+        if (!NavStateManager.usePhoneSpeedLimit) {
+            journalSpeedLimitGate("toggle off")
+            return
+        }
         // No transport gate (Addendum 176): the phone speed limit
         // is the phone's own display data — the Cloud rule gates
         // only what is sent TO the comma.
         // Matrix gate (Addendum 143, scenarios 2 and 4): with no
         // phone internet there are no phone data fetches — the
         // comma's own limit (or none) is what shows.
-        if (!NavStateManager.phoneInternet) return
+        if (!NavStateManager.phoneInternet) {
+            journalSpeedLimitGate("phone internet off")
+            return
+        }
         // The source order is the maps order (Addendum 161, Param
         // 2026-11-28): Google, then Mapbox, then OpenStreetMap —
         // decided in layer 2 (PhoneSourceOrder) from each source's
@@ -4558,6 +4573,8 @@ class CommaClient(private val context: Context) {
         )
         val dest = NavStateManager.activeDestination ?: NavStateManager.queuedDestination ?: return
         if (!dest.hasCoordinates || route.points.size < 2) return
+        lastSpeedLimitGateJournal = null
+        if (routeLimitsInFlight.get()) return
         val origin = route.points.first()
         // The key carries the route GEOMETRY fingerprint too (same
         // fix as the feature markers, 2026-11-10): alternatives

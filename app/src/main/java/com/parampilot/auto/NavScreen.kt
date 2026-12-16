@@ -2174,6 +2174,12 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 totalDistance, ZonedDateTime.now().plusSeconds(totalEtaSeconds)
             )
                 .setRemainingTimeSeconds(totalEtaSeconds)
+                // Host ETA card background is not colorable:
+                // setBackgroundColor covers RoutingInfo only
+                // (v92 photo: green turn card, white ETA card).
+                // TravelEstimate's compliant coloring is its
+                // remaining-time text color (green, as locked layout).
+                .setRemainingTimeColor(CarColor.GREEN)
                 .setTripText(CarText.create(dest?.name ?: ""))
                 .build()
         } else {

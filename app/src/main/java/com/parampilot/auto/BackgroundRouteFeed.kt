@@ -169,6 +169,17 @@ object BackgroundRouteFeed {
             inFlight = inFlight.get(),
             offRoute = offRoute
         )
+        // Speed-limit series fetch must not depend on the phone
+        // Activity ticker: car-entered navigation with phone app
+        // closed showed "--" (v92 photo). Self-gated/backoff inside.
+        if (NavStateManager.usePhoneSpeedLimit &&
+            NavStateManager.routeLimitSeries == null
+        ) {
+            (NavStateManager.commaSelectedRouteForActiveTrip()
+                ?: NavStateManager.phoneGuidanceRoute())?.let {
+                CommaClient.getInstance(ctx).maybeFetchRouteLimits(it)
+            }
+        }
         if (action == BackgroundRouteFeedPolicy.Action.NONE) return
         if (!inFlight.compareAndSet(false, true)) return
         lastAttemptAtMs = now
