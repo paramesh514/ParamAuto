@@ -795,6 +795,31 @@ class SgGalaxyClient(
     }
 
     /**
+     * POST /api/cameras/white-balance — read or set
+     * the comma's CabinWhiteBalance param (contract in [CommaCameras]).
+     * Returns (httpCode, reportedEnabled?, serverError?): the state
+     * the comma itself reports after the call, never the requested
+     * value assumed. Rides [postJson], so session re-login and the
+     * BLE bridge work the same as every other small Galaxy call.
+     */
+    fun readCabinWhiteBalance(): Triple<Int, Boolean?, String?> =
+        cabinWhiteBalance(CommaCameras.whiteBalanceReadBody())
+
+    fun setCabinWhiteBalance(enabled: Boolean): Triple<Int, Boolean?, String?> =
+        cabinWhiteBalance(CommaCameras.whiteBalanceWriteBody(enabled))
+
+    private fun cabinWhiteBalance(body: JSONObject): Triple<Int, Boolean?, String?> {
+        val (code, json) = postJson(PATH_CAMERAS_WHITE_BALANCE, body)
+        if (code in 200..299) {
+            return Triple(code, CommaCameras.parseWhiteBalance(json), null)
+        }
+        // opt("error") as? String: {"error": null} must not become
+        // the literal text "null" shown to the user.
+        val err = (json?.opt("error") as? String)?.trim()?.ifEmpty { null }
+        return Triple(code, null, err)
+    }
+
+    /**
      * General POST method supporting BLE bridge, local/cloud session cookies,
      * and automatic 401 re-authentication retry.
      */
@@ -1080,7 +1105,7 @@ class SgGalaxyClient(
     }
 
     /** Journal phrasing for a transport result code. */
-    private fun describeCode(code: Int): String = when (code) {
+    internal fun describeCode(code: Int): String = when (code) {
         -1 -> "no answer"
         CODE_AMBIGUOUS -> "outcome unknown (no answer; may have executed)"
         else -> "HTTP $code"
@@ -1260,6 +1285,7 @@ class SgGalaxyClient(
         private const val PATH_NAV_STATUS = "/api/navigation/status"
         private const val PATH_NAV_ACTION = "/api/navigation/action"
         private const val PATH_CAMERAS_SNAPSHOT = "/api/cameras/snapshot"
+        private const val PATH_CAMERAS_WHITE_BALANCE = "/api/cameras/white-balance"
         private const val PATH_PLOTS_LIVE = "/api/plots/live"
         private const val PATH_DEVICE_STATE = "/api/device/state"
         private const val PATH_SYSTEM_MONITOR = "/api/system/monitor"

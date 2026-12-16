@@ -51,4 +51,53 @@ object CommaCameras {
         code == -1 -> "Couldn't reach the comma"
         else -> "Camera request failed (HTTP $code)"
     }
+
+    // --- Cabin white balance (tracker idea #12, 2026-12-16) --------
+    // POST /api/cameras/white-balance on the comma (Dom 2026-11-10,
+    // commit 5ea75564b): an empty body {} reads the current state,
+    // {"enabled": bool} sets the CabinWhiteBalance param; both answer
+    // {"enabled": bool}. A Galaxy session is required. Unlike a
+    // snapshot this is a tiny JSON call, so it may ride any transport
+    // postJson already supports (local, cloud session, BLE bridge).
+
+    /** Read body: exactly {} — no keys, so the server only reports. */
+    fun whiteBalanceReadBody(): JSONObject = JSONObject()
+
+    /** Write body: exactly {"enabled": <bool>}, nothing else. */
+    fun whiteBalanceWriteBody(enabled: Boolean): JSONObject =
+        JSONObject().put("enabled", enabled)
+
+    /**
+     * The reported state, or null when the answer does not carry a
+     * real boolean — a missing/stringly "enabled" is never guessed
+     * into a switch position (never invent data).
+     */
+    fun parseWhiteBalance(json: JSONObject?): Boolean? =
+        json?.opt("enabled") as? Boolean
+
+    /**
+     * A write whose outcome is not proven unexecuted must be
+     * reconciled with a read before showing any state: ambiguous
+     * (-3), 5xx, or a 2xx that carried no parseable state may all
+     * have flipped the param. Definite rejections (400/401/403/
+     * 404/405) and never-sent (-1) prove it did not execute.
+     */
+    fun whiteBalanceNeedsReconcile(code: Int, isWrite: Boolean): Boolean =
+        isWrite && code !in DEFINITE_NON_EXECUTION_CODES
+
+    private val DEFINITE_NON_EXECUTION_CODES = setOf(400, 401, 403, 404, 405, -1)
+
+    /** "on"/"off" phrasing shared by status text and journal lines. */
+    fun whiteBalanceLabel(enabled: Boolean): String = if (enabled) "on" else "off"
+
+    /** Server's own words first, plain fallback per status otherwise. */
+    fun whiteBalanceErrorMessage(code: Int, serverError: String?): String = when {
+        !serverError.isNullOrBlank() -> serverError
+        code == 401 -> "Sign in to Galaxy first"
+        code == 404 -> "This comma build has no cabin white-balance switch"
+        // SgGalaxyClient.CODE_AMBIGUOUS: no answer, outcome unknown.
+        code == -3 -> "No answer from the comma — outcome unknown"
+        code == -1 -> "Couldn't reach the comma"
+        else -> "White-balance request failed (HTTP $code)"
+    }
 }
