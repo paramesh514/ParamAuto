@@ -88,6 +88,8 @@ object BackgroundRouteFeed {
     @Volatile private var lastAttemptAtMs = 0L
     @Volatile private var lastAttemptDestKey: String? = null
     @Volatile private var lastTickAtMs = 0L
+    @Volatile private var lastLimitTriggerFp: String? = null
+    @Volatile private var lastLimitRouteRef: RouteOption? = null
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
@@ -127,6 +129,8 @@ object BackgroundRouteFeed {
         val dest = NavStateManager.activeDestination
             ?: NavStateManager.queuedDestination
         if (dest == null) {
+            lastLimitTriggerFp = null
+            lastLimitRouteRef = null
             return
         }
         val key = destKey(dest)
@@ -136,6 +140,31 @@ object BackgroundRouteFeed {
         }
         val now = System.currentTimeMillis()
         val existingRoute = NavStateManager.phoneRouteForActiveTrip()
+        // Speed limits (Param, 2026-12-15 "--" on car): the fetch
+        // trigger lived only in MainActivity's ticker, paused when
+        // the phone app is not foreground — car-entered navigation
+        // never fetched. Trigger from this app-scoped tick for the
+        // displayed route (comma-selected, else phone route);
+        // maybeFetchRouteLimits self-gates (toggle/internet/
+        // backoff/in-flight/same-route).
+        val limitRoute = if (NavStateManager.usePhoneSpeedLimit &&
+            NavStateManager.phoneInternet)
+            NavStateManager.displayedRouteForLimits() else null
+        if (limitRoute != null && limitRoute.points.size >= 2 &&
+            !(limitRoute === lastLimitRouteRef &&
+                NavStateManager.routeLimitSeries != null)) {
+            val sameRef = limitRoute === lastLimitRouteRef
+            lastLimitRouteRef = limitRoute
+            val fp = if (sameRef) lastLimitTriggerFp
+                else RouteFeatures.fingerprint(limitRoute.points)
+            if (fp != null && fp != lastLimitTriggerFp) {
+                lastLimitTriggerFp = fp
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "speed limits: bg trigger route=" +
+                        if (limitRoute === existingRoute) "phone" else "comma")
+            }
+            CommaClient.getInstance(ctx).maybeFetchRouteLimits(limitRoute)
+        }
         val loc = lastKnownLocation(ctx)
         val offRoute = if (existingRoute != null && loc != null &&
             NavStateManager.phoneTripDestination?.isSameAs(dest) == true

@@ -1850,6 +1850,16 @@ object NavStateManager {
         return routes.firstOrNull { it.id == selectedRouteId } ?: routes.firstOrNull()
     }
 
+    /** Single displayed-route source for speed limits / route
+     *  features (review r2): route-sync out of sync displays the
+     *  phone route, otherwise comma-selected, else phone
+     *  guidance. Fetch trigger and publish check must agree or
+     *  they ping-pong the series to "--". */
+    fun displayedRouteForLimits(): RouteOption? =
+        if (routeSyncOutOfSync) phoneRouteForActiveTrip()
+            ?: commaSelectedRouteForActiveTrip()
+        else commaSelectedRouteForActiveTrip() ?: phoneGuidanceRoute()
+
     private val listeners = mutableListOf<() -> Unit>()
 
     fun addListener(l: () -> Unit) {

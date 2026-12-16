@@ -4537,6 +4537,14 @@ class CommaClient(private val context: Context) {
         // phone internet there are no phone data fetches — the
         // comma's own limit (or none) is what shows.
         if (!NavStateManager.phoneInternet) return
+        if (routeLimitsInFlight.get()) return
+        // Only the displayed route's limits may fetch/clear the
+        // series (review r3): other callers passing comma/phone
+        // route while out of sync ping-ponged "--".
+        val displayed = NavStateManager.displayedRouteForLimits()
+        if (displayed != null && displayed !== route &&
+            RouteFeatures.fingerprint(displayed.points) !=
+                RouteFeatures.fingerprint(route.points)) return
         // The source order is the maps order (Addendum 161, Param
         // 2026-11-28): Google, then Mapbox, then OpenStreetMap —
         // decided in layer 2 (PhoneSourceOrder) from each source's
@@ -4771,11 +4779,20 @@ class CommaClient(private val context: Context) {
     private fun isStillSelectedRoute(routeKey: String): Boolean {
         // Phone-only guidance has no comma route; its route is the
         // selected one for limit purposes (review r1 critical).
-        val sel = NavStateManager.commaSelectedRouteForActiveTrip()
-            ?: NavStateManager.phoneGuidanceRoute()
-            ?: return false
-        if (sel.points.size < 2) return false
-        return RouteFeatures.fingerprint(sel.points) == routeKey
+        // Candidates: comma-selected, phone guidance, and the
+        // active-trip phone route (2026-12-15): a series fetched
+        // for the phone route before the comma supplied its own
+        // (different-geometry) route was discarded here, leaving
+        // "--" despite a successful fetch. phoneRouteForActiveTrip
+        // is destination-checked, so a stale trip cannot publish.
+        // Review r1: phone route only while route-sync is out
+        // of sync (phone route is what's displayed); otherwise
+        // a stale phone-route fetch could publish signals/limits
+        // for a route the comma has superseded. BackgroundRouteFeed
+        // fetches limits for the comma route when it arrives.
+        val sel = NavStateManager.displayedRouteForLimits() ?: return false
+        return sel.points.size >= 2 &&
+            RouteFeatures.fingerprint(sel.points) == routeKey
     }
 
     internal fun maybeFetchRouteFeatures(route: RouteOption) {
