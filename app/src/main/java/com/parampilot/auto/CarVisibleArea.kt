@@ -137,23 +137,22 @@ object CarControlRail {
         val scale = minOf(1f, avail / naturalH)
         val btn = BUTTON * scale
         val gap = GAP * scale
-        val gapMinPre = if (navigating && area.reported && surfaceW > 0f &&
-            area.left >= surfaceW * CarCompactMode.HOST_CARD_LEFT_FRACTION)
-            maxOf(startMin, (gapTop + GAP).coerceAtMost(area.bottom - 8f))
+        val hostCardInset = navigating && area.reported && surfaceW > 0f &&
+            area.left >= surfaceW * CarCompactMode.HOST_CARD_LEFT_FRACTION
+        val gapMin = if (hostCardInset)
+            maxOf(startMin, gapTop + GAP)
+                .coerceAtMost((area.bottom - 8f).coerceAtLeast(startMin))
             else startMin
-        val leftAvail = (area.bottom - gapMinPre - 8f).coerceAtLeast(1f)
+        val leftAvail = (area.bottom - gapMin - 8f).coerceAtLeast(1f)
         val leftScale = minOf(1f, leftAvail / (4 * BUTTON + 2 * GAP))
         val leftBtn = BUTTON * leftScale
         val leftGap = GAP * leftScale
-        val hostCardInset = navigating && area.reported && surfaceW > 0f &&
-            area.left >= surfaceW * CarCompactMode.HOST_CARD_LEFT_FRACTION
         val leftX = if (hostCardInset) EDGE else area.left + EDGE
         val rightX = (area.right - EDGE - btn).coerceAtLeast(leftX + leftBtn + gap)
         // Gap column centred in the HUD height, clamped on-area.
         val leftH = 4 * leftBtn + 2 * leftGap
         // Clear the host direction card: hudArea.top is forced
         // 0, visible-area top is the card bottom (review r2).
-        val gapMin = if (hostCardInset) maxOf(startMin, gapTop + GAP) else startMin
         val leftTop = (area.centerY - leftH / 2f)
             .coerceIn(gapMin, (area.bottom - leftH - 8f).coerceAtLeast(gapMin))
         val rightButtons = if (navigating) RIGHT_BUTTONS + ETA_BUTTONS

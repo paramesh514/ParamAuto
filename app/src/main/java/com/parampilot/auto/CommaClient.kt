@@ -4541,8 +4541,8 @@ class CommaClient(private val context: Context) {
         // Only the displayed route's limits may fetch/clear the
         // series (review r3): other callers passing comma/phone
         // route while out of sync ping-ponged "--".
-        val displayed = NavStateManager.displayedRouteForLimits()
-        if (displayed != null && displayed !== route &&
+        val displayed = NavStateManager.displayedRouteForLimits() ?: return
+        if (displayed !== route &&
             RouteFeatures.fingerprint(displayed.points) !=
                 RouteFeatures.fingerprint(route.points)) return
         // The source order is the maps order (Addendum 161, Param
