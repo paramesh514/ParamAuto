@@ -1799,7 +1799,7 @@ class SettingsDialogs(private val activity: Activity) {
         driveCard.addView(createSettingsRow(
             iconKind = SettingsIconView.Kind.CAMERA,
             title = "Comma cameras",
-            subtitle = "Road and cabin snapshots — parked only",
+            subtitle = "Parked snapshots & cabin white balance",
             iconTint = pal.accentAmber,
             iconTileBg = pal.accentAmberTonalBg,
             pal = pal
@@ -2057,7 +2057,170 @@ class SettingsDialogs(private val activity: Activity) {
         body.addView(chipRow)
         body.addView(imageView)
         body.addView(statusTv)
+
+        // Cabin white balance (tracker idea #12, 2026-12-16): the
+        // comma's CabinWhiteBalance switch, read on open and set on
+        // tap via POST /api/cameras/white-balance — no Galaxy web UI
+        // trip. The switch only ever shows a state the comma itself
+        // reported (no optimistic flip); until a read lands it stays
+        // disabled, and tapping the row retries the read. An
+        // ambiguous write (no answer; may have executed) is
+        // reconciled with one read instead of showing stale state.
+        val wbStatusTv = TextView(activity).apply {
+            text = "Reading cabin white balance from the comma…"
+            dpText(12.5f)
+            setTextColor(pal.textSecondary)
+            setPadding(0, dp(2), 0, 0)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        var wbKnown: Boolean? = null
+        var wbBusy = false
+        val wbSwitch = Switch(activity).apply {
+            isChecked = false
+            isEnabled = false
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            alpha = 0.45f
+            trackTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(pal.accentBlue, pal.divider)
+            )
+            thumbTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(android.graphics.Color.WHITE, pal.textSecondary)
+            )
+        }
+        lateinit var wbRow: LinearLayout
+        fun wbShow(note: String) {
+            val known = wbKnown
+            // Unknown shows unchecked+dimmed, never a stale position.
+            wbSwitch.isChecked = known == true
+            wbSwitch.isEnabled = known != null && !wbBusy
+            wbSwitch.alpha = if (wbSwitch.isEnabled) 1f else 0.45f
+            wbStatusTv.text = note
+            wbRow.contentDescription = when {
+                wbBusy -> "Cabin white balance, waiting for the comma"
+                known == null -> "Cabin white balance, state unknown, tap to retry"
+                else -> "Cabin white balance ${CommaCameras.whiteBalanceLabel(known)}, " +
+                    "tap to turn ${CommaCameras.whiteBalanceLabel(!known)}"
+            }
+        }
+        fun wbRequest(
+            target: Boolean?,
+            pendingNote: String? = null,
+            pendingTarget: Boolean? = null,
+            userInitiated: Boolean = false
+        ) {
+            if (wbBusy) return
+            wbBusy = true
+            wbShow(
+                pendingNote ?: if (target == null) {
+                    "Reading cabin white balance from the comma…"
+                } else {
+                    "Setting cabin white balance ${CommaCameras.whiteBalanceLabel(target)}…"
+                }
+            )
+            Thread {
+                val (code, reported, serverErr) = if (target == null) {
+                    camClient.readCabinWhiteBalance()
+                } else {
+                    camClient.setCabinWhiteBalance(target)
+                }
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_APP,
+                    "cabin white balance " +
+                        (if (target == null) "read" else "set ${CommaCameras.whiteBalanceLabel(target)}") +
+                        " -> " + camClient.describeCode(code) +
+                        (reported?.let { ", comma reports ${CommaCameras.whiteBalanceLabel(it)}" } ?: "")
+                )
+                activity.runOnUiThread {
+                    if (activity.isFinishing || activity.isDestroyed || !dialog.isShowing) {
+                        wbBusy = false
+                        return@runOnUiThread
+                    }
+                    wbBusy = false
+                    when {
+                        code in 200..299 && reported != null -> {
+                            wbKnown = reported
+                            val expected = pendingTarget ?: target
+                            wbShow(
+                                when {
+                                    expected == null ->
+                                        "Comma reports cabin white balance: ${CommaCameras.whiteBalanceLabel(reported)}"
+                                    reported == expected ->
+                                        "Applied — comma reports cabin white balance: ${CommaCameras.whiteBalanceLabel(reported)}"
+                                    else ->
+                                        "Change didn't apply — comma reports cabin white balance: " +
+                                            "${CommaCameras.whiteBalanceLabel(reported)}. Tap to retry"
+                                }
+                            )
+                        }
+                        CommaCameras.whiteBalanceNeedsReconcile(code, target != null) -> {
+                            // May have executed (ambiguous, 5xx, or a
+                            // 2xx with no state): never show the stale
+                            // pre-write state — reconcile with a read.
+                            wbKnown = null
+                            wbRequest(
+                                null,
+                                pendingNote = "Not sure the change applied — checking the comma's current state…",
+                                pendingTarget = target
+                            )
+                        }
+                        else -> {
+                            val msg = if (code in 200..299) {
+                                "Comma answered without a white-balance state"
+                            } else {
+                                CommaCameras.whiteBalanceErrorMessage(code, serverErr)
+                            }
+                            if (target == null) wbKnown = null
+                            val shown = if (pendingTarget != null) {
+                                "Change outcome unknown. $msg"
+                            } else {
+                                msg
+                            }
+                            wbShow(if (wbKnown == null) "$shown — tap to retry" else shown)
+                            // No toast for the automatic open/reconcile
+                            // read; the status line already says it.
+                            if (userInitiated) {
+                                Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                }
+            }.start()
+        }
+        wbRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(2))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                wbRequest(wbKnown?.let { !it }, userInitiated = true)
+            }
+            val textCol = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+            }
+            textCol.addView(TextView(activity).apply {
+                text = "Cabin white balance"
+                dpText(15f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(pal.textPrimary)
+            })
+            textCol.addView(wbStatusTv)
+            addView(textCol)
+            addView(wbSwitch)
+        }
+        body.addView(wbRow)
+        wbShow("Reading cabin white balance from the comma…")
         showDialogSafely(dialog)
+        // Only read once the dialog actually shows (lockout/finishing
+        // must not fire a network request for a dialog nobody sees).
+        if (dialog.isShowing) wbRequest(null)
     }
 
     fun showConnectionModeDialog(client: CommaClient?, onUpdated: () -> Unit) {
