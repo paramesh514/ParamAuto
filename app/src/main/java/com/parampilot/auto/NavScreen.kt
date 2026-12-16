@@ -138,6 +138,12 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     // Pre-cached CarIcon instances to prevent allocation and binding dropouts under IPC load
     private val searchIcon by lazy { CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_search)).build() }
     private val appIconStrip by lazy { ActionStrip.Builder().addAction(Action.APP_ICON).build() }
+    /** Whether the last returned host template carries a
+     *  TravelEstimate; gates the surface fallback ETA pill so
+     *  host + surface ETA never both show/vanish (NF-2 merge).
+     *  Default true: no fallback flash before first template. */
+    @Volatile private var lastHostEstimatePresent: Boolean = true
+    private var lastLaneJournalText: String? = null
     private val NAV_CARD_BG: CarColor = CarColor.createCustom(
         GoogleMapsLook.NAV_GREEN, GoogleMapsLook.NAV_GREEN_DEEP
     )
@@ -984,23 +990,14 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             drawMapOnSurface()
             return
         }
-        // X on the ETA pill (full mode only, Param 2026-12-12):
-        // hit-test the exact rect CarMapRenderer drew; tap ends
-        // the route through the same stopNavigation flow as the
-        // host strip's End action.
+        // X on the compact fallback ETA pill: hit-test the exact
+        // rect CarMapRenderer drew; same cancel-next semantics
+        // as full ETA_X / compact host End.
         if (NavStateManager.activeDestination != null &&
             mapRenderer.etaCloseRect()?.contains(x, y) == true
         ) {
             etaCloseTapped()
             return
-        }
-        if (!compact && NavStateManager.activeDestination != null) {
-            val actionHit = mapRenderer.etaActionRects().entries
-                .firstOrNull { it.value.contains(x, y) }?.key
-            if (actionHit != null) {
-                etaActionTapped(actionHit)
-                return
-            }
         }
         val railHit = if (compact) null else mapRenderer.railRects()
             .firstOrNull { it.contains(x, y) &&
@@ -1275,13 +1272,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     // Addendum 162: on phone guidance the rendered
                     // route is the phone-fetched one (shared layer-2
                     // state), not a straight line to the destination.
-                    val route = if (NavStateManager.routeSyncOutOfSync) {
-                        NavStateManager.phoneRouteForActiveTrip()
-                            ?: NavStateManager.commaSelectedRouteForActiveTrip()
-                    } else {
-                        NavStateManager.commaSelectedRouteForActiveTrip()
-                            ?: NavStateManager.phoneGuidanceRoute()
-                    }
+                    val route = NavStateManager.displayedRoute()
                     val speedMs = if (NavStateManager.speedMs > 0.0) NavStateManager.speedMs else (latest?.speedMs ?: 0.0)
                     val speedLimitMph = if (NavStateManager.speedLimitMph > 0) NavStateManager.speedLimitMph else (latest?.let { (it.speedLimit.limitMs * MS_TO_MPH).roundToInt() } ?: 0)
                     val power = NavStateManager.latestPower ?: latest?.power
@@ -1306,6 +1297,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                         zoom = currentZoom,
                         isNorthUp = isNorthUp,
                         noticeText = currentNoticeText()?.takeIf { it != dismissedNoticeText },
+                        // Suppress fallback when only telemetry
+                        // destination exists (no active trip):
+                        // its X would be unresponsive (r2).
+                        hostEstimatePresent = lastHostEstimatePresent ||
+                            NavStateManager.activeDestination == null,
                         onNeedRedraw = { drawMapOnSurface() }
                     )
 
@@ -2039,9 +2035,13 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 UsageCounters.init(carContext)
             } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
         }
-        return try {
+        val prevHostEstimate = lastHostEstimatePresent
+        val template = try {
             buildNavTemplate()
         } catch (e: Exception) {
+            // No host ETA card in the fallback template: surface
+            // fallback pill must show instead of vanishing.
+            lastHostEstimatePresent = false
             Log.e("NavScreen", "Failed to build navigation template: ${e.message}", e)
             // PAN only, like the main template (20c): zoom /
             // re-centre / compass live on the surface's left rail,
@@ -2058,6 +2058,12 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 .setMapActionStrip(fallbackMapStrip)
                 .build()
         }
+        // Flip must redraw surface now, else double ETA (host +
+        // fallback) or no ETA until next tick (review r2).
+        if (lastHostEstimatePresent != prevHostEstimate) {
+            drawMapOnSurface()
+        }
+        return template
     }
 
     /** The current car-screen notice text (Addendum 142/143),
@@ -2084,7 +2090,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val dest = NavStateManager.activeDestination
         // Addendum 162: phone guidance shows the phone route's
         // progress/ETA on the car screen too (same shared state).
-        val route = NavStateManager.commaSelectedRouteForActiveTrip() ?: NavStateManager.phoneGuidanceRoute()
+        // Same displayed route as surface (single source):
+        // template ETA and surface must agree (review r1).
+        val route = NavStateManager.displayedRoute()
         val nav = pkt?.nav ?: NavManeuver()
 
         val hasNav = dest != null
@@ -2133,6 +2141,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 })
                 b.build()
             }
+            // Keep true while idle: fallback not drawn without
+            // destination, and trip start must not flash it
+            // before first nav template builds (review r2).
+            lastHostEstimatePresent = true
             return templateBuilder
                 .apply {
                     setActionStrip(actionStrip)
@@ -2257,6 +2269,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             NavigationNotification.cancel(carContext)
         }
 
+        lastHostEstimatePresent = estimate != null &&
+            AaQualityPolicy.hostEtaVisible(dest != null, true)
         return templateBuilder
             .apply {
                 // Host cards own maneuver/ETA (NF-2); without a
@@ -2270,26 +2284,31 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 ) {
                     setDestinationTravelEstimate(estimate)
                 }
+                // Single source: CarCompactMode.hostActions.
+                // Full APP_ICON only (alt/ETA X are right-column
+                // surface buttons); compact APP_ICON + End, with
+                // ETA-X cancel-next semantics — title says
+                // "Skip stop" when stops remain so it never
+                // surprises as end-all (review r1).
+                val endTitle = if (compact && WaypointQueue.hasRemaining(
+                        carContext.applicationContext)) "Skip stop" else "End"
                 setActionStrip(
-                    if (compact) ActionStrip.Builder()
-                        .addAction(Action.APP_ICON)
-                        .addAction(
-                            Action.Builder().setTitle("End")
-                                .setOnClickListener { stopNavigation() }
-                                .build()
-                        ).build()
-                    // Full: APP_ICON only — alternate routes and
-                    // ETA X are surface right-column buttons now
-                    // (2026-12-15); host Routes/End duplicated
-                    // them and collided top-right. Compact keeps
-                    // End (no surface rail in compact).
-                    else ActionStrip.Builder()
-                        .addAction(Action.APP_ICON)
-                        .build()
+                    ActionStrip.Builder().apply {
+                        for (a in CarCompactMode.hostActions(
+                            compact, hasNav = true)) {
+                            addAction(when (a) {
+                                CarHostAction.END -> Action.Builder()
+                                    .setTitle(endTitle)
+                                    .setOnClickListener { etaCloseTapped() }
+                                    .build()
+                                else -> Action.APP_ICON
+                            })
+                        }
+                    }.build()
                 )
                 journalHostActions(
                     "nav compact=$compact actions=" +
-                        (if (compact) "AppIcon/End" else "AppIcon") +
+                        (if (compact) "AppIcon/$endTitle" else "AppIcon") +
                         " routingInfo=" +
                         "${routingInfo != null} eta=${estimate != null} (NF-2)")
             }
@@ -2400,6 +2419,15 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                         )
                     ) emptyList()
                     else LaneGuidance.lanesToShow(effectiveNav)
+                // Journal lanes actually sent to host, on change.
+                val laneText = if (lanesToDraw.isEmpty())
+                    "lanes: hidden (outside guidance window/no data)"
+                    else LaneGuidance.journalLine(effectiveNav)
+                if (laneText != lastLaneJournalText) {
+                    lastLaneJournalText = laneText
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV, laneText)
+                }
                 if (lanesToDraw.isNotEmpty()) {
                     // RoutingInfo requires lanes image with lanes.
                     setLanesImage(lanesImage(lanesToDraw))

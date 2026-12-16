@@ -4542,7 +4542,12 @@ class CommaClient(private val context: Context) {
         // series (review r3): other callers passing comma/phone
         // route while out of sync ping-ponged "--".
         val displayed = NavStateManager.displayedRouteForLimits()
-        if (displayed != null && displayed !== route &&
+        // PR #100 edge fix: no displayed route -> a stale caller
+        // route must not fetch and clear/replace the series (the
+        // "--" ping-pong class). BackgroundRouteFeed re-ticks and
+        // triggers once a route is displayed, so nothing is lost.
+        if (displayed == null) return
+        if (displayed !== route &&
             RouteFeatures.fingerprint(displayed.points) !=
                 RouteFeatures.fingerprint(route.points)) return
         // The source order is the maps order (Addendum 161, Param

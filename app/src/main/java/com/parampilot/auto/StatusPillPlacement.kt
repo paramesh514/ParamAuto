@@ -1,68 +1,54 @@
 package com.parampilot.auto
 
 /**
- * Layer-2 placement for the transient car-surface status pills
- * ("Rerouting…", "Ending route…").
+ * Layer-2 placement for transient car-surface status pills
+ * ("Rerouting…", "Ending route…") and warning ribbons.
  *
- * Persistent status lives in the locked left rail icons (Globe =
- * comma internet, Satellite = phone-to-comma GPS, 2026-12-13);
- * only speed limit + current speed stay on the right.
- * These transient text pills are wider than the rail, so they hang
- * off its right edge, left-aligned under the maneuver card (which
- * itself starts right of the rail), instead of floating top-centre.
- * Slot 0 is the rerouting pill, slot 1 the ending-route pill, so
- * the two never overlap when both show.
+ * Host NavigationTemplate cards own the left; the HUD area starts
+ * right of them, so pills/ribbons anchor at the HUD top (right of
+ * the gap column reserve), stacked in slots — no phantom offset
+ * for the deleted surface maneuver card (review 2026-12-15: that
+ * offset pushed ribbons into the fallback ETA pill on 800x480).
+ * Slot 0 rerouting, slot 1 ending, slots 2+ ribbons, so nothing
+ * overlaps. Compact ribbons keep the compact host-bar offset.
  */
 object StatusPillPlacement {
 
     const val PILL_H: Float = 34f
     const val SLOT_GAP: Float = 4f
-
-    /** Maneuver card height for a nav state: taller with lanes.
-     *  Single source in [CarCompactMode.maneuverHeight]. */
-    fun maneuverCardHeight(hasLanes: Boolean): Float =
-        CarCompactMode.maneuverHeight(compact = false, hasLanes = hasLanes)
-
-    /** Left edge of a transient pill: right of the control rail,
-     *  aligned with the maneuver card. */
-    fun transientLeft(area: CarVisibleArea): Float =
-        area.left + CarControlRail.RESERVED
-
-    /** Top of the transient pill in [slot], below the maneuver card. */
-    fun transientTop(area: CarVisibleArea, maneuverCardHeight: Float, slot: Int): Float {
-        val maneuverTop = CarCompactMode.maneuverTop(area)
-        return maneuverTop + maneuverCardHeight + 10f +
-            slot * (PILL_H + SLOT_GAP)
-    }
-
-    /** Warning ribbons (stale data, route-sync) ride below the
-     *  maneuver card AND both transient slots, right of the rail,
-     *  so they never paint over the card, the rail column, or the
-     *  rerouting/ending pills. Sized against the tallest (lane)
-     *  card so the band is stable whether lanes show or not.
-     *  Index 0 = stale, 1 = route-sync. */
     const val RIBBON_H: Float = 34f
+    const val COMPACT_HOST_BANNER_H: Float = 68f
 
-    fun ribbonLeft(area: CarVisibleArea, compact: Boolean = false): Float =
-        CarCompactMode.maneuverLeft(area, compact)
+    /** Left edge inside HUD, clear of gap column. */
+    fun transientLeft(
+        area: CarVisibleArea,
+        leftReserve: Float = CarControlRail.RESERVED
+    ): Float = area.left + leftReserve
 
-    /** Compact: ribbons are safety/state alerts, not controls, so
-     *  they still draw (r4 high) — directly below the smaller
-     *  compact maneuver bar (no lane strip, no transient pills
-     *  in compact), aligned with it. Full: below card + pills. */
+    fun transientTop(area: CarVisibleArea, slot: Int): Float =
+        area.top + 8f + slot * (PILL_H + SLOT_GAP)
+
+    fun ribbonLeft(
+        area: CarVisibleArea, compact: Boolean = false,
+        leftReserve: Float? = null
+    ): Float = area.left + (leftReserve ?: if (compact)
+        CarCompactMode.MANEUVER_LEFT_COMPACT else CarControlRail.RESERVED)
+
+    /** Full: below both transient slots. Compact: below the
+     *  compact host bar band (no transient pills in compact). */
     fun ribbonTop(area: CarVisibleArea, index: Int, compact: Boolean = false): Float =
         if (compact) {
-            CarCompactMode.maneuverTop(area) +
-                CarCompactMode.maneuverHeight(compact = true, hasLanes = false) +
+            CarCompactMode.maneuverTop(area) + COMPACT_HOST_BANNER_H +
                 10f + index * (RIBBON_H + SLOT_GAP)
         } else {
-            transientTop(area, maneuverCardHeight(hasLanes = true), slot = 2 + index)
+            transientTop(area, slot = 2 + index)
         }
 
-    /** Ribbon width cap: right of the rail (full) / panel edge
-     *  (compact), clear of the speed cluster on the right and
-     *  the HUD right edge. */
-    fun ribbonMaxWidth(area: CarVisibleArea, compact: Boolean = false): Float =
-        (SpeedHudPlacement.clusterLeft(area, compact) -
-            12f - ribbonLeft(area, compact)).coerceAtLeast(0f)
+    /** Ribbon width cap: clear of the speed cluster + right
+     *  column and the HUD right edge. */
+    fun ribbonMaxWidth(
+        area: CarVisibleArea, compact: Boolean = false,
+        leftReserve: Float? = null
+    ): Float = (SpeedHudPlacement.clusterLeft(area, compact) -
+            12f - ribbonLeft(area, compact, leftReserve)).coerceAtLeast(0f)
 }

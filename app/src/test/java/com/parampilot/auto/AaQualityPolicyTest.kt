@@ -42,8 +42,9 @@ class AaQualityPolicyTest {
         assertFalse(AaQualityPolicy.hostRoutingInfoVisible(false, true))
         assertTrue(AaQualityPolicy.hostEtaVisible(true, true))
         assertFalse(AaQualityPolicy.hostEtaVisible(true, false))
-        assertTrue(CarCompactMode.hostEtaCardVisible(false))
-        assertTrue(CarCompactMode.hostEtaCardVisible(true))
+        // Surface fallback only when host estimate absent.
+        assertTrue(CarCompactMode.surfaceEtaFallbackVisible(false))
+        assertFalse(CarCompactMode.surfaceEtaFallbackVisible(true))
     }
 
     @Test fun nf3NotificationOnlyWhileWeGuide() {
