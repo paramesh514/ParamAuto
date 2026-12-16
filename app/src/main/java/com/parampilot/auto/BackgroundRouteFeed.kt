@@ -90,6 +90,7 @@ object BackgroundRouteFeed {
     @Volatile private var lastTickAtMs = 0L
     @Volatile private var lastLimitTriggerFp: String? = null
     @Volatile private var lastLimitRouteRef: RouteOption? = null
+    @Volatile private var lastLimitGateJournaled: String? = null
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
@@ -131,6 +132,7 @@ object BackgroundRouteFeed {
         if (dest == null) {
             lastLimitTriggerFp = null
             lastLimitRouteRef = null
+            lastLimitGateJournaled = null
             return
         }
         val key = destKey(dest)
@@ -150,6 +152,21 @@ object BackgroundRouteFeed {
         val limitRoute = if (NavStateManager.usePhoneSpeedLimit &&
             NavStateManager.phoneInternet)
             NavStateManager.displayedRouteForLimits() else null
+        // Journal the gate when no fetch can trigger: "--" with
+        // no journal line was undiagnosable (2026-12-16 v95).
+        val limitGate = when {
+            !NavStateManager.usePhoneSpeedLimit -> "toggle-off"
+            !NavStateManager.phoneInternet -> "no-phone-internet"
+            limitRoute == null -> "no-displayed-route"
+            limitRoute.points.size < 2 -> "route-too-short"
+            else -> null
+        }
+        if (limitGate != lastLimitGateJournaled) {
+            lastLimitGateJournaled = limitGate
+            if (limitGate != null) ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "speed limits: bg fetch gated ($limitGate)")
+        }
         if (limitRoute != null && limitRoute.points.size >= 2 &&
             !(limitRoute === lastLimitRouteRef &&
                 NavStateManager.routeLimitSeries != null)) {

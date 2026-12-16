@@ -2303,7 +2303,7 @@ class CarMapRenderer {
                 route = route,
                 dest = dest,
                 gps = guidanceGps,
-                rawSpeedMs = pkt?.speedMs ?: NavStateManager.speedMs.takeIf { it > 0.0 } ?: speedMs,
+                rawSpeedMs = pkt?.speedMs?.takeIf { it.isFinite() && it > 0.0 } ?: NavStateManager.speedMs.takeIf { it.isFinite() && it > 0.0 } ?: speedMs.takeIf { it.isFinite() && it > 0.0 } ?: 0.0,
                 progress = progress
             )
         )
