@@ -82,8 +82,10 @@ object NavStateManager {
 
     /** Simulation stop: simulated speed must not keep lock. */
     fun resetPhoneLockoutSpeeds() {
-        packetLockoutSpeed = null
-        phoneLockoutSpeed = null
+        synchronized(phoneLockoutLock) {
+            packetLockoutSpeed = null
+            phoneLockoutSpeed = null
+        }
         refreshPhoneLockout()
     }
     private val phoneLockoutLock = Any()
@@ -112,12 +114,24 @@ object NavStateManager {
 
     fun phoneLockoutActive(): Boolean = refreshPhoneLockout()
 
-    /** Fresh real comma speed exists (AA phone-GPS gating). */
+    /**
+     * Fresh real comma speed exists (AA phone-GPS gating).
+     * Own 6 s window, NOT the 3 s lockout window: parked SG
+     * polls every 5 s, and reusing 3 s churned phone-GPS
+     * subscribe/unsubscribe every cycle (review r1).
+     */
     fun hasFreshCommaSpeed(): Boolean {
         val reading = packetLockoutSpeed ?: return false
         val age = android.os.SystemClock.elapsedRealtime() -
             reading.monoAtMs
-        return age in 0 until PhoneLockoutCoordinator.SPEED_FRESH_MS
+        // Parked polls are 5 s (6 s window, no churn); driving
+        // polls ~1 s, so use the 3 s lockout window there or
+        // phone GPS stays unsubscribed through a stall (r2).
+        val windowMs = if (reading.speedMs >
+            AaQualityPolicy.LOCKOUT_SPEED_MS) {
+            PhoneLockoutCoordinator.SPEED_FRESH_MS
+        } else 6_000L
+        return age in 0 until windowMs
     }
 
     @Volatile
@@ -1979,12 +1993,33 @@ object NavStateManager {
             val commaSpeed = pkt.commaSpeedMs
             if (commaSpeed != null && commaSpeed.isFinite() &&
                 commaSpeed >= 0.0) {
-                packetLockoutSpeed = SpeedReading(
-                    commaSpeed,
-                    android.os.SystemClock.elapsedRealtime())
+                synchronized(phoneLockoutLock) {
+                    packetLockoutSpeed = SpeedReading(
+                        commaSpeed,
+                        android.os.SystemClock.elapsedRealtime())
+                }
+            } else if (pkt.commaSpeedTransientMissing) {
+                // Plots fetch skipped/failed this poll only:
+                // keep the last reading; the 3 s freshness
+                // window bridges one hiccup, then unlocks.
+            } else {
+                // Found comma but no real speed in this packet
+                // (plots stale/unavailable, legacy params): the
+                // previous >5 mph reading is NOT fresh anymore.
+                // Clear it so it cannot hold the phone lockout
+                // at speed 0; phone GPS speed still applies.
+                synchronized(phoneLockoutLock) {
+                    packetLockoutSpeed = null
+                }
             }
             // Presence is heartbeat-only (Paramesh): telemetry
             // alone never stamps contact.
+        } else {
+            // Comma not found: its last speed is stale by
+            // definition; never let it hold the lockout.
+            synchronized(phoneLockoutLock) {
+                packetLockoutSpeed = null
+            }
         }
         pkt.plotsLive?.let { latestPlots = it }
         controlsActive = pkt.cruiseActive || pkt.plotsLive?.controlsActive == true
