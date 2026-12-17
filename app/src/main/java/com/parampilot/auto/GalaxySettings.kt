@@ -114,11 +114,19 @@ object GalaxySettings {
      * same way. Page ids are the server's own PAGES registry
      * (galaxy/settings.py) — [GALAXY_PAGES] pins the full set and a
      * test keeps the two from drifting apart. Pages NOT in the menu: slc (the
-     * Speed limit assist sheet), hub (the portal home, not a
-     * settings page) and starport_options (StarPort management, its
-     * own parity item). The four profile pages (traffic, aggressive,
-     * standard, relaxed) open through drill-in rows on the
-     * personalities page, and their twelve
+     * Speed limit assist sheet) and hub (the portal home, not a
+     * settings page). Tracker idea #13 (2026-12-17): the
+     * starport_options page joins the menu — its rows carry
+     * StarPort's car-specific fix suggestions ("Try experimental
+     * fixes" plus the per-rule experiment switches), and the
+     * generic page editor already renders switch/action/confirm
+     * rows with the comma's own question, so no new protocol is
+     * invented here. The guided-ladder control actions
+     * (continue_ladder / dismiss_fix_suggestion) are not settings
+     * rows and stay unclaimed until their endpoint contract is
+     * verified against Dom source. The four profile pages
+     * (traffic, aggressive, standard, relaxed) open through
+     * drill-in rows on the personalities page, and their twelve
      * acceleration/braking/following sub-pages render inline on the
      * parent profile page, exactly as the portal shows them.
      * Other sub-pages (torque/developer, profiles/developer, tuning,
@@ -146,6 +154,17 @@ object GalaxySettings {
             PageEntry("data", "Data", "Data & uploads"),
             PageEntry("localization", "Localization", "Language, units & formats"),
             PageEntry("vehicle", "Vehicle", "Vehicle selection & configuration")
+        ),
+        // Own single-page section (agy review 2026-12-17): the
+        // menu row reads "StarPort" directly instead of burying
+        // it as the 8th page of CONTROLS & COMMA, opening it
+        // fetches only its page, and the classic editor stays
+        // reachable as the single-page footer.
+        "STARPORT" to listOf(
+            PageEntry(
+                "starport_options", "StarPort",
+                "StarPort head-unit options"
+            )
         ),
         "DEVICE" to listOf(
             PageEntry("sounds", "Sounds", "Alert sounds & sound packs"),
@@ -330,6 +349,120 @@ object GalaxySettings {
     /** Whether a page shows under [mode], from its server-sent levels. */
     fun pageVisible(levels: List<String>, mode: String): Boolean =
         mode != "simple" || levels.isEmpty() || levels.contains("simple")
+
+    /**
+     * Tracker idea #13 verification: how many StarPort fix rows a
+     * starport_options page carries — the "Try experimental fixes"
+     * master switch and the per-rule experiment switches (server
+     * row ids StarPortHeadUnitExperiments / StarPortExperiment:*,
+     * labels mentioning experiments). Journaled on page load so a
+     * live check can tell "page served, no fix rows on this comma"
+     * from "fix rows present" without guessing.
+     */
+    fun starportFixRowCount(page: Page): Int = page.rows.count { row ->
+        val control = control(row)
+        (control == Control.SWITCH || control == Control.ACTION) && (
+            row.id.startsWith("StarPortExperiment") ||
+                row.id == "StarPortHeadUnitExperiments" ||
+                (control == Control.SWITCH &&
+                    row.label.contains(
+                        "experimental fix", ignoreCase = true
+                    ))
+            )
+    }
+
+    /**
+     * Whether the StarPort menu entry shows. When the hub served
+     * a pageLevels map that omits starport_options, this comma
+     * build has no such page — hide the entry instead of opening
+     * onto an HTTP 404 (agy review 2026-12-17). No map at all
+     * (older hub) keeps the entry; the page load then journals
+     * its outcome. Simple/Advanced follows [pageVisible].
+     */
+    fun starportEntryVisible(
+        pageLevels: Map<String, List<String>>,
+        mode: String
+    ): Boolean {
+        if (pageLevels.isNotEmpty() &&
+            "starport_options" !in pageLevels
+        ) {
+            return false
+        }
+        return pageVisible(
+            pageLevels["starport_options"] ?: emptyList(), mode
+        )
+    }
+
+    /**
+     * True when Simple mode hides some (not all) rows of [page] —
+     * the mixed page where experimental-fix rows would otherwise
+     * vanish with no hint (agy review 2026-12-17).
+     */
+    fun simpleHidesSome(page: Page): Boolean =
+        page.settingsMode == "simple" && !simpleHidesAll(page) &&
+            page.rows.any {
+                !it.heading && !rowVisible(it.level, page.settingsMode)
+            }
+
+    /**
+     * The one journal line for a starport_options load attempt,
+     * success or failure, or null for any other page. Shared by
+     * both page dialogs so the verification log cannot end up in
+     * a loader the menu never reaches (agy review 2026-12-17).
+     */
+    fun starportJournalLine(
+        pageId: String,
+        code: Int,
+        page: Page?
+    ): String? {
+        if (pageId != "starport_options") return null
+        return when {
+            code == 200 && page != null ->
+                "starport_options loaded: ${page.rows.size} rows, " +
+                    "${starportFixRowCount(page)} " +
+                    "experimental-fix rows"
+            code == 200 ->
+                "starport_options unparseable response: HTTP 200"
+            code <= 0 -> "starport_options unavailable: no response"
+            else -> "starport_options unavailable: HTTP $code"
+        }
+    }
+
+    /** Menu visibility for any page entry (StarPort special-cased). */
+    fun entryVisible(
+        pageId: String,
+        pageLevels: Map<String, List<String>>,
+        mode: String
+    ): Boolean =
+        if (pageId == "starport_options") {
+            starportEntryVisible(pageLevels, mode)
+        } else {
+            pageVisible(pageLevels[pageId] ?: emptyList(), mode)
+        }
+
+    /**
+     * The note under a settings page for its Simple/Advanced
+     * state, or null. [includeMixedHint] is false in multi-page
+     * sections, where the mixed hint would repeat under every
+     * page (agy review 2026-12-17).
+     */
+    fun visibilityNote(
+        page: Page,
+        visibleIndices: List<Int>,
+        includeMixedHint: Boolean
+    ): String? = when {
+        showEmptyPageNote(page, visibleIndices) ->
+            "This page has no settings to show."
+        simpleHidesAll(page) ->
+            "Everything here is an Advanced setting. " +
+                "Switch Settings mode to Advanced in " +
+                "Comma settings to see it."
+        includeMixedHint && simpleHidesSome(page) ->
+            "Some Advanced settings are hidden in " +
+                "Simple mode. Switch Settings mode " +
+                "to Advanced in Comma settings to see them."
+        else -> null
+    }
 
     /** The hub page's pageLevels map: page id -> levels present on it. */
     fun parsePageLevels(json: JSONObject?): Map<String, List<String>> {

@@ -36,15 +36,19 @@ This batch only made these findable: settings search now
 matches vehicle/pip/vasm/blind spot/sentry sensitivity/branch/
 rollback/schedule and lands on the existing generic pages.
 
-## I-41 — Native StarPort/Spotify: NOT DONE
+## I-41 — Native StarPort/Spotify: PARTIAL (StarPort settings rows reachable; ladder and Spotify not done)
 
-No `/api/starport*` or `/api/spotify*` calls in the app;
-`starport_options` remains excluded from the settings menu as
-its own parity item. Settings search for "starport"/"spotify"
-now lands on Comma settings (generic pages/WebView) instead of
-finding nothing. Native work needs the StarPort guided-setup
-and Spotify audio-routing contracts pinned from Dom source
-first; do not guess payloads.
+No `/api/starport*` or `/api/spotify*` calls in the app.
+Since 2026-12-17 (tracker idea #13) `starport_options` is in
+the Comma settings menu as its own StarPort section, so the
+experimental-fix switches the comma serves as settings rows
+are reachable natively; the guided-ladder control actions
+(continue_ladder / dismiss_fix_suggestion) are still not
+consumed. Settings search for "starport"/"spotify" lands on
+Comma settings instead of finding nothing. Remaining native
+work needs the StarPort guided-setup and Spotify
+audio-routing contracts pinned from Dom source first; do not
+guess payloads.
 
 ## I-42 — Native tmux live console: NOT DONE
 

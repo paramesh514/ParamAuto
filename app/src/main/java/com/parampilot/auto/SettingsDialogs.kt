@@ -4796,8 +4796,8 @@ class SettingsDialogs(private val activity: Activity) {
             val mode = currentMode ?: ""
             for ((section, entries) in GalaxySettings.SECTIONS) {
                 val visible = entries.filter {
-                    GalaxySettings.pageVisible(
-                        pageLevels[it.id] ?: emptyList(), mode
+                    GalaxySettings.entryVisible(
+                        it.id, pageLevels, mode
                     )
                 }
                 if (visible.isEmpty()) continue
@@ -4889,6 +4889,18 @@ class SettingsDialogs(private val activity: Activity) {
 
         lateinit var render: (GalaxySettings.Page) -> Unit
 
+        fun journalStarport(code: Int, page: GalaxySettings.Page?) {
+            // Tracker idea #13 verification log: one line per
+            // StarPort page open, success or failure, so the
+            // journal proves whether this comma serves the
+            // fix-suggestion rows.
+            val line = GalaxySettings.starportJournalLine(
+                pageId, code, page
+            ) ?: return
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_APP, line
+            )
+        }
         fun refresh(clearStatus: Boolean) {
             Thread {
                 val (code, resp) = sgClient.fetchSettingsPage(pageId)
@@ -4897,8 +4909,10 @@ class SettingsDialogs(private val activity: Activity) {
                     if (!dialog.isShowing) return@runOnUiThread
                     if (code == 200 && page != null) {
                         if (clearStatus) statusLine.text = ""
+                        journalStarport(code, page)
                         render(page)
                     } else if (currentPage == null) {
+                        journalStarport(code, page)
                         content.removeAllViews()
                         content.addView(
                             noteView(
@@ -5516,19 +5530,9 @@ class SettingsDialogs(private val activity: Activity) {
                     )
                 }
             }
-            if (GalaxySettings.showEmptyPageNote(page, visibleIndices)) {
-                content.addView(
-                    noteView("This page has no settings to show.")
-                )
-            } else if (GalaxySettings.simpleHidesAll(page)) {
-                content.addView(
-                    noteView(
-                        "Everything here is an Advanced setting. " +
-                            "Switch Settings mode to Advanced in " +
-                            "Comma settings to see it."
-                    )
-                )
-            }
+            GalaxySettings.visibilityNote(
+                page, visibleIndices, includeMixedHint = true
+            )?.let { content.addView(noteView(it)) }
         }
 
         content.addView(noteView("Loading settings…"))
@@ -5706,6 +5710,15 @@ class SettingsDialogs(private val activity: Activity) {
                 for (entry in entries) {
                     val (code, resp) = sgClient.fetchSettingsPage(entry.id)
                     val page = GalaxySettings.parsePage(resp)
+                    // Tracker idea #13 verification log, in the
+                    // loader the menu actually reaches.
+                    GalaxySettings.starportJournalLine(
+                        entry.id, code, page
+                    )?.let { line ->
+                        ConnectionJournal.record(
+                            ConnectionJournal.CAT_APP, line
+                        )
+                    }
                     if (code == 200 && page != null) {
                         loaded[entry.id] = page
                     } else {
@@ -5937,19 +5950,10 @@ class SettingsDialogs(private val activity: Activity) {
                     )
                 )
             }
-            if (GalaxySettings.showEmptyPageNote(page, visibleIndices)) {
-                content.addView(
-                    noteView("This page has no settings to show.")
-                )
-            } else if (GalaxySettings.simpleHidesAll(page)) {
-                content.addView(
-                    noteView(
-                        "Everything here is an Advanced setting. " +
-                            "Switch Settings mode to Advanced in " +
-                            "Comma settings to see it."
-                    )
-                )
-            }
+            GalaxySettings.visibilityNote(
+                page, visibleIndices,
+                includeMixedHint = entries.size == 1
+            )?.let { content.addView(noteView(it)) }
 
             fun addResetRow(index: Int, row: GalaxySettings.Row) {
                 val defaultText = row.defaultValue?.let {
