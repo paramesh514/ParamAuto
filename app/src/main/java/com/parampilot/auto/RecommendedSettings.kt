@@ -6,8 +6,9 @@ import kotlin.math.abs
 /**
  * The three Galaxy setting surfaces Paramesh asked to have in-app
  * (2026-12-12 batch): Force Stop ON + stop distance +15 ft, restore
- * the SLC offsets table (0,3,4,6,7,9,9), and Conditional
- * Experimental Model stop time 9.0 s.
+ * the SLC offsets table (0,3,4,6,7,9,9), and model stop
+ * time 9.0 s (on the Long Planner page since StarPilot retired
+ * the conditional driving-mode pages, 2026-12-16).
  *
  * Nothing here writes on its own: [apply] runs only from an explicit
  * tap + confirmation in [RecommendedSettingsDialog], refuses unless
@@ -30,14 +31,35 @@ object RecommendedSettings {
         MODEL_STOP_TIME("Model stop time", "9.0 s")
     }
 
+    // Retired upstream 2026-12-16; kept only as fallbacks for
+    // older commas (locate skips their 404).
+    private val RETIRED_CONDITIONAL_PAGES =
+        listOf("conditional/cem", "conditional")
+
+    private val FORCE_STOP_PAGES =
+        listOf("profiles", "personalities") + RETIRED_CONDITIONAL_PAGES
+    // Profiles first: current StarPilot serves "Model stop time"
+    // there.
+    private val MODEL_STOP_PAGES =
+        listOf("profiles") + RETIRED_CONDITIONAL_PAGES
+    private val SLC_PAGES = listOf("slc")
+
     /** Galaxy pages that may carry each row, most likely first. */
     fun candidatePages(item: Item): List<String> = when (item) {
-        Item.FORCE_STOP_ON, Item.FORCE_STOP_DISTANCE ->
-            listOf("profiles", "personalities", "conditional", "conditional/cem")
-        Item.MODEL_STOP_TIME ->
-            listOf("conditional/cem", "conditional", "profiles")
-        Item.SLC_OFFSETS -> listOf("slc")
+        Item.FORCE_STOP_ON, Item.FORCE_STOP_DISTANCE -> FORCE_STOP_PAGES
+        Item.MODEL_STOP_TIME -> MODEL_STOP_PAGES
+        Item.SLC_OFFSETS -> SLC_PAGES
     }
+
+    /** Row control [item] edits; guards against label lookalikes. */
+    internal fun expectedControl(item: Item): GalaxySettings.Control? =
+        when (item) {
+            Item.FORCE_STOP_DISTANCE, Item.MODEL_STOP_TIME ->
+                GalaxySettings.Control.SLIDER
+            // Switch choice format varies by server build; the
+            // label match alone has proven reliable for this row.
+            Item.FORCE_STOP_ON, Item.SLC_OFFSETS -> null
+        }
 
     /** True when [label] is the row [item] edits. */
     fun matches(item: Item, label: String): Boolean {
@@ -106,15 +128,48 @@ object RecommendedSettings {
     )
 
     /** Finds [item]'s row across its candidate pages, or null. */
-    fun locate(sg: SgGalaxyClient, item: Item): Located? {
-        for (pageId in candidatePages(item)) {
+    fun locate(sg: SgGalaxyClient, item: Item): Located? =
+        locateWith(item) { pageId ->
             val (code, resp) = sg.fetchSettingsPage(pageId)
-            if (code != 200) continue
-            val page = GalaxySettings.parsePage(resp) ?: continue
+            code to if (code == 200) GalaxySettings.parsePage(resp)
+                    else null
+        }
+
+    /**
+     * [locate] core with the page fetch injected (unit-tested).
+     * Auth/transport failures abort instead of probing fallbacks;
+     * a 404 (retired page on a current comma) skips to the next.
+     * Journaled only when a fallback page carries the row, so
+     * verification can tell old commas from current ones without
+     * flooding the journal on every dialog open.
+     */
+    internal fun locateWith(
+        item: Item,
+        fetch: (String) -> Pair<Int, GalaxySettings.Page?>
+    ): Located? {
+        val candidates = candidatePages(item)
+        for (pageId in candidates) {
+            val (code, page) = fetch(pageId)
+            if (code == 401 || code == 403 || code <= 0) return null
+            if (code != 200 || page == null) continue
+            val expected = expectedControl(item)
             val index = page.rows.indexOfFirst {
-                !it.heading && matches(item, it.label)
+                val control = GalaxySettings.control(it)
+                control != GalaxySettings.Control.HEADING &&
+                    control != GalaxySettings.Control.GROUP &&
+                    matches(item, it.label) &&
+                    (expected == null || control == expected)
             }
-            if (index >= 0) return Located(pageId, page, index, page.rows[index])
+            if (index >= 0) {
+                if (pageId != candidates.first()) {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_APP,
+                        "recommended ${item.name} row on fallback " +
+                            "page $pageId"
+                    )
+                }
+                return Located(pageId, page, index, page.rows[index])
+            }
         }
         return null
     }

@@ -112,9 +112,8 @@ object GalaxySettings {
      * portal offers is missing here, and Addendum 150 (2026-11-27)
      * added the personality family (profiles + personalities) the
      * same way. Page ids are the server's own PAGES registry
-     * (galaxy/settings.py, identical on the testing and stable
-     * branches) — [GALAXY_PAGES] pins the full set and a test keeps
-     * the two from drifting apart. Pages NOT in the menu: slc (the
+     * (galaxy/settings.py) — [GALAXY_PAGES] pins the full set and a
+     * test keeps the two from drifting apart. Pages NOT in the menu: slc (the
      * Speed limit assist sheet), hub (the portal home, not a
      * settings page) and starport_options (StarPort management, its
      * own parity item). The four profile pages (traffic, aggressive,
@@ -133,12 +132,10 @@ object GalaxySettings {
             PageEntry("curve", "Curve Speed", "Slowing for curves"),
             PageEntry("torque", "Torque", "Steering torque tuning"),
             PageEntry("torque/bluepilot", "Torque · BluePilot", "BluePilot torque style"),
-            PageEntry("aol", "Always-On Lateral", "Lateral control while disengaged"),
-            PageEntry("conditional", "Conditional", "Conditional driving modes & triggers"),
-            PageEntry("conditional/cem", "Conditional · CEM", "Conditional engagement modes")
+            PageEntry("aol", "Always-On Lateral", "Lateral control while disengaged")
         ),
         "PERSONALITY" to listOf(
-            PageEntry("profiles", "Long Planner", "Planner, force stops, global presets & saved profiles"),
+            PageEntry("profiles", "Long Planner", "Planner, force stops, stop lights & model stop time"),
             PageEntry("personalities", "Driving Personalities", "Tune Aggressive, Standard, Relaxed & Traffic")
         ),
         "CONTROLS & COMMA" to listOf(
@@ -163,8 +160,10 @@ object GalaxySettings {
 
     /**
      * Every page id in the Galaxy server's PAGES registry
-     * (openpilot/starpilot/galaxy/settings.py), verified identical
-     * on the testing and stable branches on 2026-11-26. The
+     * (openpilot/starpilot/galaxy/settings.py), verified against
+     * StarPilot testing 463bf89 on 2026-12-16 (the conditional /
+     * conditional/cem driving-mode pages were retired upstream;
+     * their stop rows moved to the profiles page). The
      * completeness test classifies each id: in [SECTIONS], served by
      * a dedicated surface, a drill-in sub-page, or not a settings
      * page — so a future upstream page addition fails the suite
@@ -176,7 +175,7 @@ object GalaxySettings {
         "personalities", "traffic", "aggressive", "standard", "relaxed",
         "curve", "torque", "torque/developer", "tuning", "torque/bluepilot",
         "aol", "wheel", "appearance", "display", "data", "power", "sounds",
-        "pip", "sentry", "vasm", "conditional", "conditional/cem"
+        "pip", "sentry", "vasm"
     ) + setOf("traffic", "aggressive", "standard", "relaxed")
         .flatMap { name -> listOf("acceleration", "braking", "following").map { "$name/$it" } }
         .toSet()
