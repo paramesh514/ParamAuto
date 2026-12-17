@@ -1384,6 +1384,13 @@ class CommaClient(private val context: Context) {
             }
             lastRouteLimitKey = null
             lastRouteLimitFailure = null
+            lastRouteLimitPublishedRef = null
+            lastRouteLimitExhaustedRef = null
+            lastRouteLimitExhaustedPlanMask = 0
+            lastRouteLimitAttempt = null
+            lastRouteLimitAttemptRef = null
+            lastRouteLimitSucceeded = emptySet()
+            lastRouteLimitSourceSeries = emptyMap()
         } else {
             val route = NavStateManager.commaSelectedRouteForActiveTrip()
                 ?: NavStateManager.phoneGuidanceRoute()
@@ -4439,8 +4446,33 @@ class CommaClient(private val context: Context) {
     /** Key of the route the limit series was last fetched for (destination + shape). */
     @Volatile
     private var lastRouteLimitKey: String? = null
-    private data class RouteLimitFailure(val key: String, val atMs: Long)
-    @Volatile private var lastRouteLimitFailure: RouteLimitFailure? = null
+    /** Last fetch attempt (key + elapsedRealtime) for the
+     *  incomplete-coverage refill throttle. */
+    @Volatile private var lastRouteLimitAttempt: RouteLimitStamp? = null
+    /** Route ref of the last attempt: cheap main-thread throttle
+     *  gate before any fingerprint work (review r1). */
+    @Volatile private var lastRouteLimitAttemptRef: RouteOption? = null
+    /** Route ref the on-screen series was published for. */
+    @Volatile private var lastRouteLimitPublishedRef: RouteOption? = null
+    /** Sources that already succeeded for [lastRouteLimitKey]:
+     *  static route data must not re-hit billed Google/Mapbox
+     *  APIs on every incomplete-coverage refill (review r1);
+     *  only failed sources retry. */
+    @Volatile private var lastRouteLimitSucceeded:
+        Set<PhoneSourceOrder.Source> = emptySet()
+    /** Route ref whose sources are all exhausted: cheap gate
+     *  so ticks never fingerprint again for it (review r2). */
+    @Volatile private var lastRouteLimitExhaustedRef: RouteOption? = null
+    /** Plan bitmask when exhausted latched: a newly enabled
+     *  Google/Mapbox key grows the plan and unlatches (r3 F4). */
+    @Volatile private var lastRouteLimitExhaustedPlanMask: Int = 0
+    /** Per-source series cache for [lastRouteLimitKey] (max 3):
+     *  refill re-merges in source-priority order instead of
+     *  fresh-over-current inversion (review r3 F2). */
+    @Volatile private var lastRouteLimitSourceSeries:
+        Map<PhoneSourceOrder.Source, MaxspeedAnnotations.Series> = emptyMap()
+    private data class RouteLimitStamp(val key: String, val atMs: Long)
+    @Volatile private var lastRouteLimitFailure: RouteLimitStamp? = null
 
     /**
      * "Use phone speed limit" data fetch: the comma's payload carries
@@ -4546,6 +4578,35 @@ class CommaClient(private val context: Context) {
         // phone internet there are no phone data fetches — the
         // comma's own limit (or none) is what shows.
         if (!NavStateManager.phoneInternet) { journalLimitGate("no-phone-internet"); return }
+        // Cheap ref gates first (review r1): BackgroundRouteFeed
+        // ticks on the main thread; fingerprinting the whole
+        // route every tick while coverage is incomplete is waste.
+        val onScreen = NavStateManager.routeLimitSeries
+        if (route === lastRouteLimitPublishedRef && onScreen?.isComplete == true) return
+        if (route === lastRouteLimitExhaustedRef &&
+            (onScreen != null || lastRouteLimitSourceSeries.isEmpty())) {
+            val mask = (if (PhoneGoogle.keyAndGateReason().first != null) 1 else 0) or
+                (if (MapSourceChoice.effectiveMapboxToken(mapboxToken) != null) 2 else 0) or 4
+            if (mask and lastRouteLimitExhaustedPlanMask.inv() == 0) return
+            lastRouteLimitExhaustedRef = null // plan grew: retry
+            lastRouteLimitAttempt = null
+            lastRouteLimitAttemptRef = null
+        }
+        // No series on screen + recent failure: O(1) backoff
+        // instead of fingerprinting every tick (review r4).
+        val failStamp = lastRouteLimitFailure
+        if (onScreen == null && route === lastRouteLimitAttemptRef &&
+            failStamp != null &&
+            android.os.SystemClock.elapsedRealtime() - failStamp.atMs < 60_000L) return
+        val lastAttempt = lastRouteLimitAttempt
+        if (route === lastRouteLimitAttemptRef && lastAttempt != null &&
+            android.os.SystemClock.elapsedRealtime() - lastAttempt.atMs < 300_000L &&
+            onScreen != null && !onScreen.isComplete) return
+        // Mid-fetch route switch: publish is guarded by
+        // isStillSelectedRoute, and limitAt returns null
+        // off-route, so the old series cannot drive the sign
+        // on the new route; clearing here reopened the "--"
+        // ping-pong (review r2).
         if (routeLimitsInFlight.get()) return
         // Only the displayed route's limits may fetch/clear the
         // series (review r3): other callers passing comma/phone
@@ -4561,6 +4622,22 @@ class CommaClient(private val context: Context) {
                 RouteFeatures.fingerprint(route.points)) {
             journalLimitGate("stale-route"); return
         }
+        val dest = NavStateManager.activeDestination ?: NavStateManager.queuedDestination
+            ?: run { journalLimitGate("no-destination"); return }
+        if (!dest.hasCoordinates || route.points.size < 2) {
+            journalLimitGate("dest-no-coords-or-route-short"); return
+        }
+        lastLimitGateJournaled = null // all gates passed; re-arm
+        val origin = route.points.first()
+        // The key carries the route GEOMETRY fingerprint too (same
+        // fix as the feature markers, 2026-11-10): alternatives
+        // share endpoints + often the point count, and the old key
+        // then kept the previous route's limits.
+        val fp = RouteFeatures.fingerprint(route.points)
+        val key = String.format(
+            java.util.Locale.US, "%.4f,%.4f>%.4f,%.4f#%d",
+            origin.latitude, origin.longitude, dest.latitude, dest.longitude, route.points.size
+        ) + "@" + fp
         // The source order is the maps order (Addendum 161, Param
         // 2026-11-28): Google, then Mapbox, then OpenStreetMap —
         // decided in layer 2 (PhoneSourceOrder) from each source's
@@ -4580,29 +4657,58 @@ class CommaClient(private val context: Context) {
             mapboxUsable = token != null,
             phoneDataAllowed = true
         )
-        val dest = NavStateManager.activeDestination ?: NavStateManager.queuedDestination
-            ?: run { journalLimitGate("no-destination"); return }
-        if (!dest.hasCoordinates || route.points.size < 2) {
-            journalLimitGate("dest-no-coords-or-route-short"); return
-        }
-        lastLimitGateJournaled = null // all gates passed; re-arm
-        val origin = route.points.first()
-        // The key carries the route GEOMETRY fingerprint too (same
-        // fix as the feature markers, 2026-11-10): alternatives
-        // share endpoints + often the point count, and the old key
-        // then kept the previous route's limits.
-        val fp = RouteFeatures.fingerprint(route.points)
-        val key = String.format(
-            java.util.Locale.US, "%.4f,%.4f>%.4f,%.4f#%d",
-            origin.latitude, origin.longitude, dest.latitude, dest.longitude, route.points.size
-        ) + "@" + fp
         // Same staleness rule as the feature markers (2026-11-12): a
         // series fetched for another route's geometry must not drive
         // the limit on this one — drop it; the fetch below replaces it.
         if (key != lastRouteLimitKey && NavStateManager.routeLimitSeries != null) {
             NavStateManager.routeLimitSeries = null
         }
-        if (key == lastRouteLimitKey && NavStateManager.routeLimitSeries != null) return
+        // A complete series for this route needs no refetch. An
+        // INCOMPLETE one (highway stretch unknown, "--" at speed)
+        // refills at most every 5 min — the old unconditional
+        // return pinned the first sparse series for the whole trip.
+        val existing = NavStateManager.routeLimitSeries
+        if (key == lastRouteLimitKey && existing != null) {
+            if (existing.isComplete) return
+            val attempt = lastRouteLimitAttempt
+            if (attempt?.key == key &&
+                android.os.SystemClock.elapsedRealtime() - attempt.atMs < 300_000L
+            ) return
+        }
+        // Refill retries only sources that have not already
+        // succeeded for this route (static data, billed APIs).
+        val succeeded = if (key == lastRouteLimitKey)
+            lastRouteLimitSucceeded else emptySet()
+        // Series cleared (trip restart) but per-source cache for
+        // this exact route survives: republish from cache, no
+        // billed re-query (review r3 F3).
+        if (existing == null && key == lastRouteLimitKey &&
+            lastRouteLimitSourceSeries.isNotEmpty()) {
+            val cached = MaxspeedAnnotations.mergeOntoRoute(
+                route.points,
+                PhoneSourceOrder.ORDER.mapNotNull {
+                    lastRouteLimitSourceSeries[it] })
+            if (cached != null) {
+                NavStateManager.routeLimitSeries = cached
+                NavStateManager.routeLimitSource = PhoneSourceOrder.ORDER
+                    .filter { it in lastRouteLimitSourceSeries }
+                    .joinToString("+") {
+                        PhoneSourceOrder.limitSourceLabel(it) }
+                lastRouteLimitPublishedRef = route
+                applyRouteLimitSeries()
+                NavStateManager.notifyChanged()
+                if (cached.isComplete) return
+            }
+        }
+        val fetchPlan = plan.filter { it !in succeeded }
+        if (fetchPlan.isEmpty()) {
+            lastRouteLimitExhaustedRef = route
+            lastRouteLimitExhaustedPlanMask =
+                (if (googleKey != null) 1 else 0) or
+                    (if (token != null) 2 else 0) or 4
+            journalLimitGate("all-sources-exhausted")
+            return
+        }
         // Failure backoff: all sources failing must not refetch on
         // every 1s poll / notify (Overpass 429 + journal flood).
         val failure = lastRouteLimitFailure
@@ -4610,17 +4716,28 @@ class CommaClient(private val context: Context) {
             android.os.SystemClock.elapsedRealtime() - failure.atMs < 60_000L
         ) return
         if (!routeLimitsInFlight.compareAndSet(false, true)) return
-        Thread({
+        lastRouteLimitAttempt = RouteLimitStamp(
+            key, android.os.SystemClock.elapsedRealtime())
+        lastRouteLimitAttemptRef = route
+        lastRouteLimitExhaustedRef = null
+        Thread(Runnable {
             try {
-                // Try the planned sources in the maps order; the
-                // first that produces a series wins and a failure
-                // falls through to the next (Addendum 161). Every
-                // source failing leaves no series — the sign shows
-                // no limit, never an invented one.
+                // Try the planned sources in the maps order
+                // (Addendum 161), MERGING onto the displayed route:
+                // earlier sources win per segment, later sources
+                // fill unknown segments. First-non-null-wins
+                // stopped at a sparse Mapbox series and never
+                // asked OSM for the highway stretch ("--" at
+                // 71 mph, 2026-12-17). Stop early only when the
+                // merged coverage is complete. Every source
+                // failing leaves no series — never invented.
                 var series: MaxspeedAnnotations.Series? = null
-                var seriesSource = PhoneSourceOrder.limitSourceLabel(PhoneSourceOrder.Source.OSM)
-                for (source in plan) {
-                    val fetched = when (source) {
+                val contributing = LinkedHashSet<String>()
+                val newlyDefinitive = HashSet<PhoneSourceOrder.Source>()
+                val freshBySource =
+                    HashMap<PhoneSourceOrder.Source, MaxspeedAnnotations.Series>()
+                for (source in fetchPlan) {
+                    val result = when (source) {
                         PhoneSourceOrder.Source.GOOGLE ->
                             NavigationManager().fetchGoogleRouteLimits(route.points, googleKey!!)
                         PhoneSourceOrder.Source.MAPBOX ->
@@ -4631,27 +4748,103 @@ class CommaClient(private val context: Context) {
                         PhoneSourceOrder.Source.OSM ->
                             NavigationManager().fetchOsmRouteLimits(route.points)
                     }
+                    val fetched = result.series
+                    // Definitive = answered (data or no-data):
+                    // committed to the succeeded set only at
+                    // publish, so a discarded fetch cannot poison
+                    // another route's refill plan (review r2).
+                    if (result.definitive) newlyDefinitive.add(source)
+                    val label = PhoneSourceOrder.limitSourceLabel(source)
+                    ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                        if (fetched != null)
+                            "speed limits: $label ${fetched.knownCount}/" +
+                                "${fetched.limitsMph.size} segments coverage=" +
+                                "${(fetched.knownCoverage * 100).toInt()}%"
+                        else "speed limits: $label produced no series" +
+                            if (result.definitive) " (definitive)" else " (error)")
                     if (fetched != null) {
-                        series = fetched
-                        seriesSource = PhoneSourceOrder.limitSourceLabel(source)
-                        break
+                        freshBySource[source] = fetched
+                        val merged = MaxspeedAnnotations.mergeOntoRoute(
+                            route.points,
+                            listOfNotNull(series, fetched))
+                        if (merged != null &&
+                            (series == null ||
+                                merged.knownCoverage > series.knownCoverage)) {
+                            series = merged
+                            contributing.add(label)
+                        }
+                        if (series?.isComplete == true) break
                     }
                 }
-                // Journal outcome (2026-12-14): fetch success/failure
-                // was Log-only, stripped in release, so "--" was
-                // undiagnosable from the journal.
+                // Refill preservation (review r1/r2): merge fresh
+                // over the on-screen series so a flaked source
+                // never wipes known segments and a newly filled
+                // stretch is never discarded. Nothing fresh:
+                // keep current untouched, no republish.
+                val currentSeries = NavStateManager.routeLimitSeries
+                val isRefill = key == lastRouteLimitKey && currentSeries != null
+                // Commit definitive sources + per-source cache
+                // keyed to this route even when nothing publishes
+                // (review r3 F3): no-data answers are static and
+                // must never re-bill. Only for the selected route.
+                if (NavStateManager.usePhoneSpeedLimit &&
+                    isStillSelectedRoute(fp)) {
+                    val baseCache = if (key == lastRouteLimitKey)
+                        lastRouteLimitSourceSeries else emptyMap()
+                    lastRouteLimitSourceSeries = baseCache + freshBySource
+                    lastRouteLimitSucceeded =
+                        (if (key == lastRouteLimitKey)
+                            lastRouteLimitSucceeded else emptySet()) +
+                            newlyDefinitive
+                    lastRouteLimitKey = key
+                }
+                if (series == null && isRefill) {
+                    ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                        "speed limits: refill produced nothing, keeping " +
+                            "${NavStateManager.routeLimitSource} series")
+                    lastRouteLimitFailure = RouteLimitStamp(
+                        key, android.os.SystemClock.elapsedRealtime())
+                    return@Runnable
+                }
+                if (isRefill) {
+                    // Priority-ordered re-merge of every cached
+                    // source (review r3 F2): fresh OSM never
+                    // overwrites known Google/Mapbox segments.
+                    val bySource = lastRouteLimitSourceSeries
+                    val withCurrent = MaxspeedAnnotations.mergeOntoRoute(
+                        route.points,
+                        PhoneSourceOrder.ORDER.mapNotNull { bySource[it] })
+                    if (withCurrent != null) {
+                        PhoneSourceOrder.ORDER
+                            .filter { it in bySource }
+                            .forEach {
+                                contributing.add(
+                                    PhoneSourceOrder.limitSourceLabel(it))
+                            }
+                        series = withCurrent
+                    }
+                }
+                // Provenance in source-priority order, computed
+                // AFTER preservation (review r2).
+                val seriesSource = PhoneSourceOrder.ORDER
+                    .map { PhoneSourceOrder.limitSourceLabel(it) }
+                    .filter { it in contributing }
+                    .joinToString("+")
+                    .ifEmpty { PhoneSourceOrder.limitSourceLabel(
+                        PhoneSourceOrder.Source.OSM) }
                 ConnectionJournal.record(
                     ConnectionJournal.CAT_NAV,
                     if (series != null) {
-                        "speed limits: $seriesSource " +
-                            "${series.knownCount}/${series.limitsMph.size} segments"
+                        "speed limits: merged $seriesSource " +
+                            "${series.knownCount}/${series.limitsMph.size} segments " +
+                            "coverage=${(series.knownCoverage * 100).toInt()}%"
                     } else {
                         "speed limits: no source produced limits " +
                             "(plan=${plan.joinToString(",")})"
                     }
                 )
                 if (series == null) {
-                    lastRouteLimitFailure = RouteLimitFailure(
+                    lastRouteLimitFailure = RouteLimitStamp(
                         key, android.os.SystemClock.elapsedRealtime()
                     )
                 }
@@ -4659,15 +4852,12 @@ class CommaClient(private val context: Context) {
                     if (isStillSelectedRoute(fp)) {
                         lastRouteLimitFailure = null
                         lastRouteLimitKey = key
+                        lastRouteLimitPublishedRef = route
                         NavStateManager.routeLimitSeries = series
                         NavStateManager.routeLimitSource = seriesSource
                         applyRouteLimitSeries()
                         NavStateManager.notifyChanged()
                     } else {
-                        // Fetched but discarded (route changed /
-                        // fingerprint mismatch): journal it — silent
-                        // discard left "--" with a success line and
-                        // no explanation.
                         ConnectionJournal.record(
                             ConnectionJournal.CAT_NAV,
                             "speed limits: fetched $seriesSource series discarded, " +
