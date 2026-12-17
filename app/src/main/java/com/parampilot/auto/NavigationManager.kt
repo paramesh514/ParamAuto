@@ -202,9 +202,9 @@ class NavigationManager {
         destLat: Double,
         destLng: Double,
         token: String
-    ): MaxspeedAnnotations.Series? {
+    ): MaxspeedAnnotations.FetchResult {
         val cleanToken = token.trim()
-        if (cleanToken.isEmpty()) return null
+        if (cleanToken.isEmpty()) return MaxspeedAnnotations.FetchResult(null, true)
         var conn: HttpURLConnection? = null
         return try {
             val coordsStr = String.format(java.util.Locale.US, "%.6f,%.6f;%.6f,%.6f", originLng, originLat, destLng, destLat)
@@ -221,18 +221,22 @@ class NavigationManager {
                 val err = conn.errorStream?.let { BoundedIo.readText(it, BoundedIo.MAX_ERROR_BYTES) }
                 Log.w(TAG, "Mapbox route limits fetch failed HTTP ${conn.responseCode}: $err")
                 ConnectionJournal.record(ConnectionJournal.CAT_NAV, "speed limits: mapbox HTTP ${conn.responseCode}")
-                return null
+                return MaxspeedAnnotations.FetchResult(null, false)
             }
             val body = BoundedIo.readText(conn.inputStream)
-            val routes = JSONObject(body).optJSONArray("routes") ?: return null
-            if (routes.length() == 0) return null
+            val routes = JSONObject(body).optJSONArray("routes") ?: return MaxspeedAnnotations.FetchResult(null, true)
+            if (routes.length() == 0) return MaxspeedAnnotations.FetchResult(null, true)
             val parsed = MaxspeedAnnotations.parseDirectionsRoute(routes.optJSONObject(0))
+            if (parsed == null) {
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "speed limits: mapbox no known maxspeed annotations")
+            }
             Log.i(TAG, "Mapbox route limits loaded: ${parsed?.limitsMph?.count { it != null }} limits for ${parsed?.points?.size} points")
-            parsed
+            MaxspeedAnnotations.FetchResult(parsed, true)
         } catch (e: Exception) {
             Log.w(TAG, "Mapbox route limits fetch failed: ${e.message}")
             ConnectionJournal.record(ConnectionJournal.CAT_NAV, "speed limits: mapbox ${e.javaClass.simpleName}")
-            null
+            MaxspeedAnnotations.FetchResult(null, false)
         } finally {
             conn?.disconnect()
         }
@@ -368,24 +372,24 @@ class NavigationManager {
     fun fetchGoogleRouteLimits(
         points: List<LatLng>,
         key: String
-    ): MaxspeedAnnotations.Series? {
-        if (points.size < 2) return null
+    ): MaxspeedAnnotations.FetchResult {
+        if (points.size < 2) return MaxspeedAnnotations.FetchResult(null, true)
         val sampled = GoogleRoads.sample(points)
         val path = sampled.joinToString("|") {
             String.format(java.util.Locale.US, "%.6f,%.6f", it.latitude, it.longitude)
         }
         val snapUrl = "https://roads.googleapis.com/v1/snapToRoads" +
             "?path=${URLEncoder.encode(path, "UTF-8")}&interpolate=false&key=$key"
-        val snappedJson = googleRoadsGet(snapUrl) ?: return null
+        val snappedJson = googleRoadsGet(snapUrl) ?: return MaxspeedAnnotations.FetchResult(null, false)
         val snapped = GoogleRoads.parseSnapped(snappedJson)
-        if (snapped.size < 2) return null
+        if (snapped.size < 2) return MaxspeedAnnotations.FetchResult(null, true)
         val placeIds = snapped.map { it.placeId }.distinct()
         val limitsQuery = placeIds.joinToString("&") {
             "placeId=${URLEncoder.encode(it, "UTF-8")}"
         }
         val limitsUrl = "https://roads.googleapis.com/v1/speedLimits" +
             "?$limitsQuery&units=MPH&key=$key"
-        val limitsJson = googleRoadsGet(limitsUrl) ?: return null
+        val limitsJson = googleRoadsGet(limitsUrl) ?: return MaxspeedAnnotations.FetchResult(null, false)
         val series = GoogleRoads.buildSeries(
             snapped, GoogleRoads.parseSpeedLimits(limitsJson)
         )
@@ -394,7 +398,7 @@ class NavigationManager {
             "Google route limits loaded: ${series?.limitsMph?.count { it != null }} " +
                 "limits for ${series?.points?.size} points"
         )
-        return series
+        return MaxspeedAnnotations.FetchResult(series, true)
     }
 
     /** One Roads API GET; that API takes its key as a query parameter. Counts the call. */
@@ -543,8 +547,8 @@ class NavigationManager {
      * or null on any failure or when OSM has no tagged limit along
      * the route — no limit is shown then, never an invented one.
      */
-    fun fetchOsmRouteLimits(routePoints: List<LatLng>): MaxspeedAnnotations.Series? {
-        if (routePoints.size < 2) return null
+    fun fetchOsmRouteLimits(routePoints: List<LatLng>): MaxspeedAnnotations.FetchResult {
+        if (routePoints.size < 2) return MaxspeedAnnotations.FetchResult(null, true)
         val samples = RouteFeatures.samplePoints(routePoints, spacingM = 200.0)
         val coords = samples.joinToString(",") {
             String.format(java.util.Locale.US, "%.6f,%.6f", it.latitude, it.longitude)
@@ -568,18 +572,38 @@ class NavigationManager {
                 val err = conn.errorStream?.let { BoundedIo.readText(it, BoundedIo.MAX_ERROR_BYTES) }
                 Log.w(TAG, "Overpass maxspeed fetch failed HTTP ${conn.responseCode}: $err")
                 ConnectionJournal.record(ConnectionJournal.CAT_NAV, "speed limits: osm HTTP ${conn.responseCode}")
-                return null
+                return MaxspeedAnnotations.FetchResult(null, false)
             }
             val body = BoundedIo.readText(conn.inputStream)
-            val series = OsmMaxspeed.buildSeries(
-                routePoints, OsmMaxspeed.parseWays(JSONObject(body))
-            )
+            val json = JSONObject(body)
+            // HTTP 200 can carry an Overpass "remark" runtime
+            // error (timeout/overload) with empty elements: that
+            // is a failure, not "OSM has no limits here" — journal
+            // it as such (route-features fetch already does).
+            val remark = json.optString("remark", "")
+            if (remark.contains("error", ignoreCase = true)) {
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "speed limits: osm remark error: " +
+                        remark.take(80).replace(Regex("[^A-Za-z0-9 _.:/-]"), " "))
+                return MaxspeedAnnotations.FetchResult(null, false)
+            }
+            if (json.optJSONArray("elements") == null) {
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "speed limits: osm malformed response, no elements")
+                return MaxspeedAnnotations.FetchResult(null, false)
+            }
+            val ways = OsmMaxspeed.parseWays(json)
+            val series = OsmMaxspeed.buildSeries(routePoints, ways)
+            if (series == null) {
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "speed limits: osm ways=${ways.size} no corridor match")
+            }
             Log.i(TAG, "OSM route limits loaded: ${series?.limitsMph?.count { it != null }} limits for ${series?.points?.size} points")
-            series
+            MaxspeedAnnotations.FetchResult(series, true)
         } catch (e: Exception) {
             Log.w(TAG, "Overpass maxspeed fetch failed: ${e.message}")
             ConnectionJournal.record(ConnectionJournal.CAT_NAV, "speed limits: osm ${e.javaClass.simpleName}")
-            null
+            MaxspeedAnnotations.FetchResult(null, false)
         } finally {
             conn?.disconnect()
         }

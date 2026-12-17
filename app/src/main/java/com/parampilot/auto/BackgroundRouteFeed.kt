@@ -169,7 +169,7 @@ object BackgroundRouteFeed {
         }
         if (limitRoute != null && limitRoute.points.size >= 2 &&
             !(limitRoute === lastLimitRouteRef &&
-                NavStateManager.routeLimitSeries != null)) {
+                NavStateManager.routeLimitSeries?.isComplete == true)) {
             val sameRef = limitRoute === lastLimitRouteRef
             lastLimitRouteRef = limitRoute
             val fp = if (sameRef) lastLimitTriggerFp

@@ -134,14 +134,14 @@ class ManeuverStabilizerTest {
         assertEquals(620f, docked.bottom, 0.01f)
         assertEquals(8f, CarCompactMode.maneuverTop(docked), 0.01f)
         assertEquals(
-            520f + CarControlRail.EDGE,
-            docked.left + CarCompactMode.leftReserve(docked, 1280f, false), 0.01f
+            520f + CarControlRail.RESERVED,
+            docked.left + CarCompactMode.leftReserve(false), 0.01f
         )
-        // Gap column in host-card gap at surface edge; status
-        // column extreme right inside visible area.
-        val rail = CarControlRail.rects(docked, 1280f, navigating = true)
-        assertTrue(rail.take(4).all { it.left == CarControlRail.EDGE })
-        assertTrue(rail.drop(4).all { it.left >= 520f })
+        // Gap column right of the host-card visible inset (never
+        // behind the cards); status column extreme right.
+        val rail = CarControlRail.rects(docked, navigating = true)
+        assertTrue(rail.take(4).all { it.left == 520f + CarControlRail.EDGE })
+        assertTrue(rail.all { it.left >= 520f })
     }
 
     @Test fun compactContractHidesControlsKeepsEtaAndSpeeds() {
@@ -215,10 +215,10 @@ class ManeuverStabilizerTest {
         val fallback = CarEtaPill.layout(
             CarVisibleArea(520f, 0f, 1280f, 620f, true),
             compact = false, clusterW = 180f, clusterEdge = 20f,
-            leftReserve = CarControlRail.EDGE)!!
+            leftReserve = CarCompactMode.leftReserve(false))!!
         assertTrue(fallback.close == null)
         assertEquals(CarEtaPill.FULL_FALLBACK_H, fallback.pill.height, 0.01f)
-        assertEquals(520f + CarControlRail.EDGE, fallback.pill.left, 0.01f)
+        assertEquals(520f + CarControlRail.RESERVED, fallback.pill.left, 0.01f)
         assertTrue(fallback.pill.right <= 1280f - 180f)
     }
 
