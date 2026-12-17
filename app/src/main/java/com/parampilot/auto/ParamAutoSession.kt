@@ -25,6 +25,9 @@ class ParamAutoSession : Session() {
      *  resume is a reopen, not the initial create. */
     private var wasBackgrounded = false
 
+    /** onCreateScreen may repeat for one session; count once. */
+    private var countedCarSession = false
+
     init {
         lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStop(owner: LifecycleOwner) {
@@ -57,7 +60,10 @@ class ParamAutoSession : Session() {
 
             override fun onDestroy(owner: LifecycleOwner) {
                 NavigationNotification.cancel(carContext)
-                NavStateManager.carSessionEnded()
+                if (countedCarSession) {
+                    countedCarSession = false
+                    NavStateManager.carSessionEnded()
+                }
                 stopFeederLocation()
                 client?.detach()
                 client = null
@@ -67,9 +73,14 @@ class ParamAutoSession : Session() {
     }
 
     override fun onCreateScreen(intent: Intent): Screen {
-        NavStateManager.carSessionStarted()
-        val c = CommaClient.getInstance(carContext).attach()
-        client = c
+        if (!countedCarSession) {
+            countedCarSession = true
+            NavStateManager.carSessionStarted()
+        }
+        // Repeat onCreateScreen must not attach again: detach
+        // runs once on destroy (review r1 leak).
+        val c = client ?: CommaClient.getInstance(carContext)
+            .attach().also { client = it }
         val mode = c.getConnectionMode()
         if (mode == CommaClient.MODE_AUTO || mode == CommaClient.MODE_BLUETOOTH) {
             BleBridgeClient.startIfPaired(carContext)

@@ -89,12 +89,17 @@ class AaQualityPolicyTest {
         assertEquals(0.0, PhoneLockoutCoordinator.selectSpeedMs(
             sample(SpeedReading(0.0, now - 100),
                 SpeedReading(70.0 * mph, now - 100)), now), 0.001)
-        // Freshness boundary: 9_999 ms counts, 10_000 does not;
+        // Freshness boundary: 2_999 ms counts, 3_000 does not
+        // (stale >5 unlocks within 3 s at speed 0, 2026-12-17);
         // future timestamps never count.
         assertEquals(6.0 * mph, PhoneLockoutCoordinator.selectSpeedMs(
-            sample(SpeedReading(6.0 * mph, now - 9_999), null), now), 0.001)
+            sample(SpeedReading(6.0 * mph, now - 2_999), null), now), 0.001)
         assertEquals(0.0, PhoneLockoutCoordinator.selectSpeedMs(
-            sample(SpeedReading(6.0 * mph, now - 10_000), null), now), 0.001)
+            sample(SpeedReading(6.0 * mph, now - 3_000), null), now), 0.001)
+        // Stale packet >5 + fresh phone 0: immediate unlock source.
+        assertEquals(0.0, PhoneLockoutCoordinator.selectSpeedMs(
+            sample(SpeedReading(6.0 * mph, now - 5_000),
+                SpeedReading(0.0, now - 100)), now), 0.001)
         assertEquals(0.0, PhoneLockoutCoordinator.selectSpeedMs(
             sample(SpeedReading(6.0 * mph, now + 1), null), now), 0.001)
         // Invalid fresh reading falls back to older valid one.
@@ -116,6 +121,29 @@ class AaQualityPolicyTest {
         assertFalse(off.locked)
         assertTrue(off.journalLine!!.contains("lockout: off"))
         assertTrue(off.journalLine!!.contains("aa=false"))
+        assertTrue(off.journalLine!!.contains("reason=aa-off"))
+        assertTrue(on.journalLine!!.contains("source=packet"))
+        assertTrue(on.journalLine!!.contains("reason=aa+speed>5"))
+        assertTrue(on.journalLine!!.contains("packetAgeMs=0"))
+        assertTrue(on.journalLine!!.contains("phoneAgeMs=none"))
+        // Fresh zero unlocks immediately, journaled with reason.
+        val coord2 = PhoneLockoutCoordinator(PhoneLockoutGate(0))
+        assertTrue(coord2.update(
+            sample(SpeedReading(6.0 * mph, now), null), now).locked)
+        val zero = coord2.update(
+            sample(null, SpeedReading(0.0, now + 100)), now + 100)
+        assertFalse(zero.locked)
+        assertTrue(zero.journalLine!!.contains("reason=speed<=5"))
+        assertTrue(zero.journalLine!!.contains("source=phone"))
+        // No fresh speed at all unlocks, journaled as such.
+        val coord3 = PhoneLockoutCoordinator(PhoneLockoutGate(0))
+        assertTrue(coord3.update(
+            sample(SpeedReading(6.0 * mph, now), null), now).locked)
+        val stale = coord3.update(
+            sample(SpeedReading(6.0 * mph, now), null), now + 3_000)
+        assertFalse(stale.locked)
+        assertTrue(stale.journalLine!!.contains("reason=no-fresh-speed"))
+        assertTrue(stale.journalLine!!.contains("source=none"))
         // Real 1s gate: brief spike emits no journal line.
         val held = PhoneLockoutCoordinator()
         assertNull(held.update(

@@ -187,30 +187,56 @@ class PhoneLockoutCoordinator(
 
     @Synchronized
     fun update(sample: Sample, nowMonoMs: Long): Result {
-        val speedMs = selectSpeedMs(sample, nowMonoMs)
+        val picked = pick(sample, nowMonoMs)
+        val speedMs = picked?.first?.speedMs ?: 0.0
         val locked = gate.update(
             sample.carSessionActive, speedMs, nowMonoMs)
         val line = if (locked != lastLocked) {
             lastLocked = locked
+            val reason = when {
+                locked -> "aa+speed>5"
+                !sample.carSessionActive -> "aa-off"
+                picked == null -> "no-fresh-speed"
+                else -> "speed<=5"
+            }
+            fun age(r: SpeedReading?) =
+                r?.let { nowMonoMs - it.monoAtMs }?.toString() ?: "none"
             "driving-mode phone lockout: " +
                 "${if (locked) "on" else "off"} " +
                 "(aa=${sample.carSessionActive} speedMph=" +
                 "${"%.3f".format(java.util.Locale.US,
                     speedMs * Units.MS_TO_MPH)} " +
-                "thresholdMph=${AaQualityPolicy.LOCKOUT_SPEED_MPH})"
+                "thresholdMph=${AaQualityPolicy.LOCKOUT_SPEED_MPH} " +
+                "source=${picked?.second ?: "none"} " +
+                "packetAgeMs=${age(sample.packet)} " +
+                "phoneAgeMs=${age(sample.phone)} reason=$reason)"
         } else null
         return Result(locked, speedMs, line)
     }
 
     companion object {
-        const val SPEED_FRESH_MS = 10_000L
+        /**
+         * A reading older than this is stale and cannot lock.
+         * 3 s (was 10 s): sources report ~1 Hz, so when speed
+         * stops arriving (comma off, GPS stationary with no
+         * speed fix) a stale >5 mph reading unlocks within
+         * 3 s instead of holding the lockout at speed 0 for
+         * 10 s (Paramesh photo, 2026-12-17).
+         */
+        const val SPEED_FRESH_MS = 3_000L
 
         /** Freshest fresh reading wins; packet wins ties. */
-        fun selectSpeedMs(sample: Sample, nowMonoMs: Long): Double {
-            val best = pickFresher(
-                pickFresher(null, sample.phone, nowMonoMs),
-                sample.packet, nowMonoMs)
-            return best?.speedMs ?: 0.0
+        fun selectSpeedMs(sample: Sample, nowMonoMs: Long): Double =
+            pick(sample, nowMonoMs)?.first?.speedMs ?: 0.0
+
+        /** Winning reading + its source name, for the journal. */
+        fun pick(
+            sample: Sample, nowMonoMs: Long
+        ): Pair<SpeedReading, String>? {
+            val phone = pickFresher(null, sample.phone, nowMonoMs)
+            val best = pickFresher(phone, sample.packet, nowMonoMs)
+                ?: return null
+            return best to if (best === sample.packet) "packet" else "phone"
         }
 
         private fun pickFresher(

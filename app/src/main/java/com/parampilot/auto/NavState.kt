@@ -259,6 +259,14 @@ data class TelemetryPacket(
      * so stale/zero fallback never locks or unlocks it.
      */
     val commaSpeedMs: Double? = null,
+    /**
+     * True when comma speed is absent only because the plots
+     * fetch was skipped/failed this poll (transient), vs the
+     * comma explicitly publishing no/stale speed. Lockout
+     * bridges transient misses via its 3 s freshness window
+     * instead of unlocking on one dropped fetch (review r2).
+     */
+    val commaSpeedTransientMissing: Boolean = false,
     val cruiseActive: Boolean = false,
     val lateralControlActive: Boolean = false,
     val longitudinalControlActive: Boolean = false,
@@ -573,6 +581,7 @@ data class TelemetryPacket(
                 timestamp = System.currentTimeMillis() / 1000.0,
                 speedMs = speedMs,
                 commaSpeedMs = plotsSpeed,
+                commaSpeedTransientMissing = plots == null,
                 cruiseActive = cruiseActive,
                 lateralControlActive = lateralActive,
                 longitudinalControlActive = longitudinalActive,
