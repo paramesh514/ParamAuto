@@ -36,6 +36,9 @@ import java.util.concurrent.Executors
  */
 class StarPilotBleBridge(
     private val client: BleBridgeClient,
+    private val onRequestError: (String) -> Unit = {},
+    private val onRequestSuccess: () -> Unit = {},
+    var isEnabled: () -> Boolean = { true },
     private val deliverScript: (String) -> Unit
 ) {
     private val executor = Executors.newSingleThreadExecutor { r ->
@@ -55,6 +58,11 @@ class StarPilotBleBridge(
         }
         executor.execute {
             if (cancelledIds.remove(id)) return@execute
+            if (!isEnabled()) {
+                val err = JSONObject().put("error", "Bluetooth bridge disabled")
+                deliverScript("window.__galaxyBleReply(${JSONObject.quote(id)}, $err)")
+                return@execute
+            }
             val payload: JSONObject = try {
                 val req = JSONObject(json)
                 val method = req.optString("method", "GET").ifEmpty { "GET" }
@@ -76,12 +84,21 @@ class StarPilotBleBridge(
                     Base64.decode(bodyBase64, Base64.DEFAULT)
                 }
                 val response = client.request(method, path, body, headers)
+                try { onRequestSuccess() } catch (_: Exception) {}
                 JSONObject().apply {
                     put("status", response.status)
                     put("headers", response.headers)
                     put("body", Base64.encodeToString(response.body, Base64.NO_WRAP))
                 }
             } catch (e: Exception) {
+                ConnectionJournal.recordError(
+                    ConnectionJournal.CAT_BLE, "galaxy BLE fetch bridge request", e
+                )
+                // Cancelled fetch (SPA navigation/abort) must not
+                // pop the error UI.
+                if (!cancelledIds.contains(id)) {
+                    try { onRequestError(e.message ?: "Bluetooth request failed") } catch (_: Exception) {}
+                }
                 JSONObject().put("error", e.message ?: "Bluetooth request failed")
             }
             // Cancelled while in flight: drop the reply (see class doc).
