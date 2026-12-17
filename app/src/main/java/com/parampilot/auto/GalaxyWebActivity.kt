@@ -13,6 +13,8 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -121,6 +123,19 @@ class GalaxyWebActivity : Activity() {
     private var pendingBleBaseUrl: String? = null
     @Volatile private var bleConnectThread: Thread? = null
     private var bleConnectStarted = false
+    private var bleWanted = false
+    private var pageFinished = false
+    private var bleReloadDone = false
+    @Volatile private var lastTransport: NavStateManager.TransportType? = null
+    @Volatile private var bleAttemptGen = 0L
+    private var bleErrorStreak = 0
+    private var initialBaseUrl: String? = null
+    private var mainFrameError = false
+    private var bleFailureShown = false
+    private var userChoseLan = false
+    private lateinit var retryBleButton: Button
+    private lateinit var errorPanel: LinearLayout
+    private lateinit var errorText: TextView
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -143,12 +158,65 @@ class GalaxyWebActivity : Activity() {
             setPadding(dp(14), dp(8), dp(14), dp(8))
         }
         webView = WebView(this)
+        // Error/retry panel: Galaxy must never sit black/blank
+        // with no way out (2026-12-17 BT write failure).
+        errorText = TextView(this).apply {
+            textSize = 15f
+            setTextColor(0xFFF1F5F9.toInt())
+            setPadding(dp(16), dp(16), dp(16), dp(8))
+        }
+        errorPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xF20B1220.toInt())
+            isClickable = true
+            isFocusable = true
+            visibility = android.view.View.GONE
+            addView(errorText)
+            retryBleButton = Button(this@GalaxyWebActivity).apply {
+                text = "Retry Bluetooth"
+                setOnClickListener {
+                    hideError()
+                    if (BleBridgeClient.missingPermissions(this@GalaxyWebActivity).isNotEmpty()) {
+                        requestPermissions(
+                            BleBridgeClient.missingPermissions(this@GalaxyWebActivity).toTypedArray(),
+                            REQUEST_BLE_PERMISSIONS
+                        )
+                    } else {
+                        startBluetooth(pendingBleBaseUrl ?: galaxyBaseUrl(), force = true)
+                    }
+                }
+            }
+            addView(retryBleButton)
+            addView(Button(this@GalaxyWebActivity).apply {
+                text = "Reload page (LAN)"
+                setOnClickListener {
+                    hideError()
+                    userChoseLan = true
+                    disableBleBridge()
+                    webView.loadUrl(if (bleWanted) galaxyBaseUrl() else initialBaseUrl ?: galaxyBaseUrl())
+                }
+            })
+            addView(Button(this@GalaxyWebActivity).apply {
+                text = "Dismiss"
+                setOnClickListener {
+                    hideError()
+                    if (!bleActive) webView.loadUrl(initialBaseUrl ?: galaxyBaseUrl())
+                }
+            })
+        }
+        val stack = FrameLayout(this).apply {
+            addView(webView, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(errorPanel, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.CENTER))
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xFF0B1220.toInt())
             addView(statusText, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            addView(webView, LinearLayout.LayoutParams(
+            addView(stack, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         }
         setContentView(root)
@@ -173,16 +241,19 @@ class GalaxyWebActivity : Activity() {
                 PrivateHostPolicy.isGalaxyNavigationAllowed(uri.scheme, uri.host)
             }
         val baseUrl = explicitUrl ?: galaxyBaseUrl()
+        initialBaseUrl = baseUrl
         // An explicit address (Local / Cloud button) honors only the
         // caller's Bluetooth choice; the implicit open keeps the
         // historical "bridge whenever a pairing key exists" behavior.
-        val bleWanted = if (explicitUrl != null) {
+        bleWanted = if (explicitUrl != null) {
             intent.getBooleanExtra(EXTRA_BLE_MODE, false)
         } else {
             intent.getBooleanExtra(EXTRA_BLE_MODE, false) ||
                 BleBridgeClient.hasPairingKey(this)
         }
         setStatus("Galaxy · $baseUrl" + if (bleWanted) " · Bluetooth connecting…" else "")
+        retryBleButton.visibility =
+            if (bleWanted) android.view.View.VISIBLE else android.view.View.GONE
 
         // Bluetooth first, so the bridge object exists before any
         // page load — created eagerly even while permission is
@@ -210,6 +281,7 @@ class GalaxyWebActivity : Activity() {
             cacheMode = WebSettings.LOAD_DEFAULT
         }
         bleBridge?.let { bridge ->
+            bridge.isEnabled = { bleActive }
             bridge.isOriginAllowed = {
                 val curUrl = currentPageUrl
                 if (curUrl == null) false
@@ -240,13 +312,32 @@ class GalaxyWebActivity : Activity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 currentPageUrl = url
+                pageFinished = false
+                mainFrameError = false
                 // The page's fetch-id sequence restarts on each load.
                 bleBridge?.resetCancellations()
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 currentPageUrl = url
+                pageFinished = true
                 if (bleActive) injectFetchBridge()
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: android.webkit.WebResourceRequest?,
+                error: android.webkit.WebResourceError?
+            ) {
+                if (request?.isForMainFrame != true) return
+                mainFrameError = true
+                val msg = "Galaxy page failed to load (${error?.description ?: "network error"}). " +
+                    if (bleWanted) "Bluetooth will be retried; or reload over LAN." else "Check the comma connection and reload."
+                ConnectionJournal.record(ConnectionJournal.CAT_HTTP, "galaxy page error: ${error?.description}")
+                showError(msg)
+                if (bleWanted && !bleActive && !bleFailureShown && !userChoseLan && bleConnectThread?.isAlive != true) {
+                    startBluetooth(pendingBleBaseUrl ?: galaxyBaseUrl(), force = true)
+                }
             }
 
             override fun shouldInterceptRequest(
@@ -580,7 +671,22 @@ class GalaxyWebActivity : Activity() {
         if (bleBridge != null) return
         val client = BleBridgeClient.getSharedClient(this)
         bleClient = client
-        bleBridge = StarPilotBleBridge(client) { script ->
+        bleBridge = StarPilotBleBridge(client, onRequestSuccess = {
+            runOnUiThread { bleErrorStreak = 0 }
+        }, onRequestError = { msg ->
+            runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                bleErrorStreak++
+                setStatus("Galaxy · Bluetooth request failed ($msg) — disconnected")
+                // One failed background poll must not modal-block
+                // the page; surface retry only on repeated failure.
+                if (bleErrorStreak >= 3) {
+                    bleActive = false
+                    bleReloadDone = false
+                    showError("Galaxy over Bluetooth failed: $msg\nTap Retry Bluetooth, or reload over LAN.")
+                }
+            }
+        }) { script ->
             if (!isDestroyed && !isFinishing) webView.post {
                 if (isDestroyed || isFinishing) return@post
                 try {
@@ -590,30 +696,98 @@ class GalaxyWebActivity : Activity() {
         }
     }
 
-    private fun startBluetooth(baseUrl: String) {
-        if (bleConnectStarted) return
-        bleConnectStarted = true
+    private fun showError(msg: String) {
+        if (!this::errorPanel.isInitialized) return
+        errorText.text = msg
+        errorPanel.visibility = android.view.View.VISIBLE
+    }
+
+    private fun hideError() {
+        if (this::errorPanel.isInitialized) {
+            errorPanel.visibility = android.view.View.GONE
+        }
+    }
+
+    private fun disableBleBridge() {
+        bleActive = false
+        bleReloadDone = false
+        bleErrorStreak = 0
+        bleConnectStarted = false
+        bleAttemptGen++
+        bleConnectThread?.interrupt()
+    }
+
+    private fun startBluetooth(baseUrl: String, force: Boolean = false) {
+        if (BleBridgeClient.missingPermissions(this).isNotEmpty()) {
+            setStatus("Galaxy · $baseUrl · Bluetooth permission denied — using LAN")
+            return
+        }
+        bleFailureShown = false
+        userChoseLan = false
+        if (bleConnectStarted && !force) return
+        if (bleConnectThread?.isAlive == true && !force) return
         prepareBluetooth()
         val client = bleClient ?: return
+        bleConnectThread?.interrupt()
+        val gen = ++bleAttemptGen
+        bleConnectStarted = true
+        pendingBleBaseUrl = baseUrl
         bleConnectThread = Thread {
-            try {
-                client.connectAndHealth()
-                bleActive = true
-                runOnUiThread {
-                    if (isDestroyed || isFinishing) return@runOnUiThread
+            var lastError: Exception? = null
+            for (attempt in 0..1) {
+                try {
+                    if (attempt > 0) {
+                        runOnUiThread {
+                            if (!isDestroyed && !isFinishing) {
+                                setStatus("Galaxy · $baseUrl · Bluetooth retry ${attempt + 1}/2…")
+                            }
+                        }
+                        Thread.sleep(BleRecovery.backoffMs(attempt - 1))
+                    }
+                    client.connectAndHealth(timeoutMs = 35000)
+                    lastError = null
+                    break
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return@Thread
+                } catch (e: Exception) {
+                    lastError = e
+                    Log.w(TAG, "Bluetooth attempt ${attempt + 1} failed: ${e.message}")
+                    ConnectionJournal.recordError(
+                        ConnectionJournal.CAT_BLE, "galaxy bluetooth attempt ${attempt + 1}", e
+                    )
+                }
+            }
+            val failure = lastError
+            runOnUiThread {
+                if (gen != bleAttemptGen) return@runOnUiThread
+                bleConnectStarted = false
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                if (failure == null) {
+                    bleActive = true
+                    bleErrorStreak = 0
+                    hideError()
                     setStatus("Galaxy · $baseUrl · Bluetooth connected (API traffic over BLE)")
                     injectFetchBridge()
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Bluetooth bridge unavailable: ${e.message}")
-                runOnUiThread {
-                    if (isDestroyed || isFinishing) return@runOnUiThread
-                    setStatus("Galaxy · $baseUrl · Bluetooth unavailable (${e.message}) — using LAN")
-                    Toast.makeText(
-                        this,
-                        "Bluetooth bridge unavailable — Galaxy is on LAN",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    // Page may have loaded (and failed its API
+                    // calls) before BLE was ready: reload once so
+                    // the fetch bridge is installed from the start.
+                    if ((pageFinished || mainFrameError) && !bleReloadDone) {
+                        bleReloadDone = true
+                        ConnectionJournal.record(
+                            ConnectionJournal.CAT_BLE,
+                            "galaxy reload after Bluetooth connected"
+                        )
+                        webView.reload()
+                    }
+                } else {
+                    bleActive = false
+                    bleFailureShown = true
+                    setStatus("Galaxy · $baseUrl · Bluetooth unavailable (${failure.message}) — using LAN")
+                    showError(
+                        "Galaxy over Bluetooth failed after 2 tries: ${failure.message}\n" +
+                            "The page may still work over LAN. Tap Retry Bluetooth to try again."
+                    )
                 }
             }
         }.apply { isDaemon = true; start() }
@@ -658,8 +832,44 @@ class GalaxyWebActivity : Activity() {
 
     // I-61: forward lifecycle + persist WebView state so config
     // change / process death restores history and SPA route.
+    private val transportListener: () -> Unit = {
+        runOnUiThread {
+            if (isDestroyed || isFinishing) return@runOnUiThread
+            val now = NavStateManager.activeTransport
+            if (now == NavStateManager.TransportType.NONE) return@runOnUiThread
+            val prev = lastTransport
+            lastTransport = now
+            if (prev == null || prev == now) return@runOnUiThread
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_TRANSPORT,
+                "galaxy transport change $prev -> $now (bleActive=$bleActive)"
+            )
+            when {
+                now == NavStateManager.TransportType.BLUETOOTH && bleWanted && !bleActive && !userChoseLan ->
+                    startBluetooth(
+                        pendingBleBaseUrl ?: galaxyBaseUrl(),
+                        force = bleConnectThread?.isAlive != true
+                    )
+                now == NavStateManager.TransportType.IP && bleWanted -> {
+                    disableBleBridge()
+                    hideError()
+                    val target = galaxyBaseUrl()
+                    if (target != currentPageUrl) webView.loadUrl(target) else webView.reload()
+                }
+                now == NavStateManager.TransportType.CLOUD && bleWanted -> {
+                    // Cloud serving: stop BLE routing and reload
+                    // fresh so fetch override is gone (galaxyBaseUrl
+                    // would be hotspot, wrong — use opened URL).
+                    disableBleBridge()
+                    webView.loadUrl(initialBaseUrl ?: galaxyBaseUrl())
+                }
+            }
+        }
+    }
+
     override fun onPause() {
         NavStateManager.removeListener(lockoutListener)
+        NavStateManager.removeListener(transportListener)
         super.onPause()
         if (this::webView.isInitialized) webView.onPause()
     }
@@ -685,6 +895,8 @@ class GalaxyWebActivity : Activity() {
             return
         }
         NavStateManager.addListener(lockoutListener)
+        lastTransport = NavStateManager.activeTransport
+        NavStateManager.addListener(transportListener)
         if (this::webView.isInitialized) webView.onResume()
     }
 
@@ -694,7 +906,7 @@ class GalaxyWebActivity : Activity() {
     }
 
     override fun onDestroy() {
-        bleActive = false
+        disableBleBridge()
         bleConnectThread?.interrupt()
         bleConnectThread = null
         bleBridge?.shutdown()

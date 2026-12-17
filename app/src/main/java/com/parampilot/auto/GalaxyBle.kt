@@ -151,9 +151,16 @@ object GalaxyBle {
 
     /**
      * Splits sealed frame into packets [1][seq 4-bytes][chunk].
+     * [size] is the negotiated ATT MTU: the largest attribute
+     * value is MTU-3 (ATT header), so a packet is at most
+     * MTU-3 bytes — sizing packets at the full MTU made
+     * writeCharacteristic fail to start whenever the negotiated
+     * MTU was below 517 (Galaxy-over-Bluetooth black screen,
+     * 2026-12-17). At the 23-byte default MTU this yields the
+     * classic 20-byte packet (15 payload + 5 header).
      */
     fun packets(frame: ByteArray, size: Int): List<ByteArray> {
-        val payloadSize = (size - 5).coerceIn(15, 507)
+        val payloadSize = (size - 3 - 5).coerceIn(15, 507)
         return (frame.indices step payloadSize).mapIndexed { index, start ->
             val count = minOf(payloadSize, frame.size - start)
             ByteBuffer.allocate(5 + count).put(1).putInt(index).put(frame, start, count).array()

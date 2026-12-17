@@ -360,7 +360,7 @@ class BleBridgeClient(
     fun connectAndHealth(timeoutMs: Long = 30000): JSONObject = synchronized(clientMutex) {
         // I-11: one total deadline (connect budget + health-check
         // budget) instead of each phase stacking a fresh timeout.
-        val deadlineMs = System.currentTimeMillis() + timeoutMs + 15000L
+        val deadlineMs = System.currentTimeMillis() + timeoutMs
         connect(remainingMs(deadlineMs, "Bluetooth connect+health"))
         val health = try {
             request(
@@ -382,9 +382,13 @@ class BleBridgeClient(
             }
         }
         if (health.status != 200) {
+            resetGatt("health HTTP ${health.status}")
             throw IllegalStateException("Bridge health check returned HTTP ${health.status}")
         }
-        val json = health.bodyJson() ?: throw IllegalStateException("Bridge health response was not JSON")
+        val json = health.bodyJson() ?: run {
+            resetGatt("health not JSON")
+            throw IllegalStateException("Bridge health response was not JSON")
+        }
         val streams = buildString {
             append("protocol ").append(json.optInt("protocol", 0))
             if (json.optBoolean("readStream")) append(" · read-stream")
@@ -416,10 +420,36 @@ class BleBridgeClient(
             }
         }
 
-        ensureGattConnection(remainingMs(deadlineMs, "Bluetooth connect"))
-
-        if (!hasPairingKey(context)) {
-            claimAndSaveKey(remainingMs(deadlineMs, "Bluetooth connect"))
+        var attempt = 0
+        while (true) {
+            try {
+                ensureGattConnection(remainingMs(deadlineMs, "Bluetooth connect"))
+                if (!hasPairingKey(context)) {
+                    claimAndSaveKey(remainingMs(deadlineMs, "Bluetooth connect"))
+                }
+                return@synchronized
+            } catch (e: InterruptedException) {
+                resetGatt("interrupted")
+                Thread.currentThread().interrupt()
+                throw e
+            } catch (e: Exception) {
+                // A wedged GATT (failed/timed-out operation still
+                // outstanding) must be torn down, never reused.
+                // Reset FIRST: checking remaining time can throw
+                // and must never skip teardown or mask e.
+                if (BleRecovery.isRecoverable(e.message)) {
+                    resetGatt("connect failed: ${e.message}")
+                }
+                if (attempt >= 1 || !BleRecovery.isRecoverable(e.message) ||
+                    deadlineMs - System.currentTimeMillis() < 5_000L
+                ) throw e
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_BLE,
+                    "BLE connect recoverable failure, resetting GATT and retrying: ${e.message}"
+                )
+                attempt++
+                Thread.sleep(BleRecovery.backoffMs(attempt - 1))
+            }
         }
     }
 
@@ -492,21 +522,21 @@ class BleBridgeClient(
             }
         }
         if (lastErr != null) {
-            disconnect()
+            resetGatt("connect failed: $lastErr")
             throw IllegalStateException(lastErr)
         }
 
         val activeGatt = g ?: run {
-            disconnect()
+            resetGatt("connect failed")
             throw IllegalStateException(lastErr ?: "Connection failed")
         }
         val service = activeGatt.getService(UUID.fromString(GalaxyBle.SERVICE_UUID))
-            ?: run { disconnect(); throw IllegalStateException("Galaxy Bluetooth service was not found") }
+            ?: run { resetGatt("service not found"); throw IllegalStateException("Galaxy Bluetooth service was not found") }
         rxChar = service.getCharacteristic(UUID.fromString(GalaxyBle.RX_UUID))
         txChar = service.getCharacteristic(UUID.fromString(GalaxyBle.TX_UUID))
         infoChar = service.getCharacteristic(UUID.fromString(GalaxyBle.INFO_UUID))
         if (rxChar == null || txChar == null || infoChar == null) {
-            disconnect()
+            resetGatt("incompatible characteristics")
             throw IllegalStateException("The comma bridge has incompatible Bluetooth characteristics")
         }
 
@@ -546,7 +576,7 @@ class BleBridgeClient(
         // Session handshake: read INFO characteristic [version byte][16-byte session challenge]
         val info = readSync(infoChar ?: throw IllegalStateException("Bluetooth disconnected during handshake"), remainingMs(deadlineMs, "Bluetooth connect"))
         if (info.size < 17 || info[0].toInt() != 1) {
-            disconnect()
+            resetGatt("invalid handshake")
             throw IllegalStateException("Invalid bridge session handshake (size=${info.size})")
         }
         challenge = info.copyOfRange(1, 17)
@@ -570,30 +600,61 @@ class BleBridgeClient(
     ): GalaxyBle.BridgeResponse = synchronized(clientMutex) {
         // I-11: one deadline for connect + claim + writes + read.
         val deadlineMs = System.currentTimeMillis() + timeoutMs
-        if (!isConnected()) {
-            connect(remainingMs(deadlineMs, "Bluetooth request"))
+        var attempt = 0
+        while (true) {
+            var packetsWritten = 0
+            try {
+                if (!isConnected()) {
+                    connect(remainingMs(deadlineMs, "Bluetooth request"))
+                }
+                var key = pairingKey()
+                if (key == null) {
+                    claimAndSaveKey(remainingMs(deadlineMs, "Bluetooth request"))
+                    key = pairingKey() ?: throw IllegalStateException("Pairing key missing after claim")
+                }
+                val id = UUID.randomUUID().toString()
+                counter += 1
+                val myCounter = counter
+                val requestJson = GalaxyBle.buildRequest(id, session, myCounter, path, method, headers, body)
+                val frame = GalaxyBle.sealRequest(requestJson, key)
+                val packets = GalaxyBle.packets(frame, mtu)
+                for (p in packets) {
+                    writeSync(rxChar ?: throw IllegalStateException("Bluetooth disconnected during request"), p, remainingMs(deadlineMs, "Bluetooth request"))
+                    packetsWritten++
+                }
+                val responseFrame = readResponse(remainingMs(deadlineMs, "Bluetooth request"))
+                val responseJson = GalaxyBle.openResponse(responseFrame, key)
+                return@synchronized GalaxyBle.parseResponse(responseJson, id, session, myCounter)
+            } catch (e: InterruptedException) {
+                resetGatt("interrupted")
+                Thread.currentThread().interrupt()
+                throw e
+            } catch (e: Exception) {
+                val recoverable = BleRecovery.isRecoverable(e.message) || packetsWritten > 0
+                if (recoverable) {
+                    // Never leave a wedged GATT marked connected:
+                    // that was the Galaxy-black-forever bug. Reset
+                    // so the maintainer/next request reconnects.
+                    ConnectionJournal.recordError(
+                        ConnectionJournal.CAT_BLE,
+                        "BLE request $method ${path.substringBefore('?')} (packetsWritten=$packetsWritten, attempt=$attempt)",
+                        e
+                    )
+                    resetGatt("request failed: ${e.message}")
+                }
+                if (!BleRecovery.shouldRetry(method, e.message, packetsWritten, attempt) ||
+                    deadlineMs - System.currentTimeMillis() < 4_000L
+                ) throw e
+                attempt++
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_BLE,
+                    "BLE request retry after reconnect: $method ${path.substringBefore('?')}"
+                )
+                Thread.sleep(BleRecovery.backoffMs(attempt - 1))
+            }
         }
-        var key = pairingKey()
-        if (key == null) {
-            claimAndSaveKey(remainingMs(deadlineMs, "Bluetooth request"))
-            key = pairingKey() ?: throw IllegalStateException("Pairing key missing after claim")
-        }
-
-        val id = UUID.randomUUID().toString()
-        counter += 1
-        val myCounter = counter
-
-        val requestJson = GalaxyBle.buildRequest(id, session, myCounter, path, method, headers, body)
-
-        val frame = GalaxyBle.sealRequest(requestJson, key)
-        val packets = GalaxyBle.packets(frame, mtu)
-
-        for (p in packets) {
-            writeSync(rxChar ?: throw IllegalStateException("Bluetooth disconnected during request"), p, remainingMs(deadlineMs, "Bluetooth request"))
-        }
-        val responseFrame = readResponse(remainingMs(deadlineMs, "Bluetooth request"))
-        val responseJson = GalaxyBle.openResponse(responseFrame, key)
-        return@synchronized GalaxyBle.parseResponse(responseJson, id, session, myCounter)
+        @Suppress("UNREACHABLE_CODE")
+        throw IllegalStateException("unreachable")
     }
 
     /**
@@ -626,6 +687,7 @@ class BleBridgeClient(
                     } catch (e: Exception) {
                         Log.w(TAG, "ACK write failed: ${e.message}")
                         ConnectionJournal.recordError(ConnectionJournal.CAT_BLE, "BLE ACK write", e)
+                        if (BleRecovery.isRecoverable(e.message)) resetGatt("ACK write failed")
                     }
                 }
                 return frame
@@ -634,8 +696,14 @@ class BleBridgeClient(
         throw TimeoutException("Bluetooth response timed out on TX")
     }
 
-    fun disconnect() {
+    fun disconnect() = resetGatt("disconnect", statusOverride = "Off")
+
+    /** Tear the GATT session down so nothing wedged is reused. */
+    @SuppressLint("MissingPermission")
+    private fun resetGatt(reason: String, statusOverride: String? = null) {
+        val wasConnected = connected
         connected = false
+        mtu = 23
         session = ""
         challenge = ByteArray(0)
         val g = gatt
@@ -649,7 +717,10 @@ class BleBridgeClient(
         failAllLatches()
         try { g?.disconnect() } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
         try { g?.close() } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
-        status("Off")
+        if (wasConnected || statusOverride != null) {
+            ConnectionJournal.record(ConnectionJournal.CAT_BLE, "BLE GATT reset: $reason")
+        }
+        status(statusOverride ?: "Disconnected")
     }
 
     @SuppressLint("MissingPermission")
@@ -738,22 +809,43 @@ class BleBridgeClient(
             writeError = null
             val latch = CountDownLatch(1)
             writeLatch = latch
+            val writeType = BleRecovery.writeTypeFor(char.properties)
+            var startCode = -1
             val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                g.writeCharacteristic(char, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
+                startCode = g.writeCharacteristic(char, bytes, writeType)
+                startCode == BluetoothStatusCodes.SUCCESS
             } else {
+                @Suppress("DEPRECATION")
+                char.writeType = writeType
                 @Suppress("DEPRECATION")
                 char.value = bytes
                 @Suppress("DEPRECATION")
                 g.writeCharacteristic(char)
             }
             if (!ok) {
-                throw IllegalStateException("Bluetooth write failed to start")
+                val e = IllegalStateException(
+                    "Bluetooth write failed to start (code=$startCode ${bleStartCodeName(startCode)} size=${bytes.size} " +
+                        "mtu=$mtu properties=${char.properties} writeType=$writeType)"
+                )
+                ConnectionJournal.recordError(ConnectionJournal.CAT_BLE, "BLE write start", e)
+                throw e
             }
             if (!latch.await(minOf(timeoutMs, 8000L).coerceAtLeast(1L), TimeUnit.MILLISECONDS)) {
-                throw TimeoutException("Bluetooth write timed out")
+                val e = TimeoutException("Bluetooth write timed out (size=${bytes.size} mtu=$mtu)")
+                ConnectionJournal.recordError(ConnectionJournal.CAT_BLE, "BLE write", e)
+                throw e
             }
             writeError?.let { throw IllegalStateException(it) }
         }
+    }
+
+    private fun bleStartCodeName(code: Int): String = when (code) {
+        0 -> "SUCCESS"
+        200 -> "ERROR_GATT_WRITE_NOT_ALLOWED"
+        201 -> "ERROR_GATT_WRITE_REQUEST_BUSY"
+        202 -> "ERROR_GATT_WRITE_INVALID_LENGTH"
+        -1 -> "legacy-no-code"
+        else -> "code-$code"
     }
 
     /** Synchronous characteristic read, bounded by [timeoutMs] (I-11). */
@@ -769,7 +861,9 @@ class BleBridgeClient(
             readLatch = latch
             val ok = g.readCharacteristic(char)
             if (!ok) {
-                throw IllegalStateException("Bluetooth read failed to start on ${char.uuid}")
+                val e = IllegalStateException("Bluetooth read failed to start on ${char.uuid}")
+                ConnectionJournal.recordError(ConnectionJournal.CAT_BLE, "BLE read start", e)
+                throw e
             }
             if (!latch.await(minOf(timeoutMs, 6000L).coerceAtLeast(1L), TimeUnit.MILLISECONDS)) {
                 throw TimeoutException("Bluetooth read timed out on ${char.uuid}")
@@ -799,6 +893,7 @@ class BleBridgeClient(
                 readError = gattError
                 writeError = gattError
                 connected = false
+                mtu = 23
                 session = ""
                 challenge = ByteArray(0)
                 // Release the scarce system GATT handle now; leaking
@@ -829,7 +924,7 @@ class BleBridgeClient(
             if (g !== gatt) return
             Log.d(TAG, "onMtuChanged: mtu=$newMtu, status=$status")
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                mtu = newMtu
+                mtu = newMtu.coerceAtLeast(23)
             } else {
                 Log.w(TAG, "MTU negotiation failed (status $status); keeping mtu=$mtu")
             }
