@@ -33,6 +33,8 @@ object SimulationEngine {
         private set
 
     private var simThread: Thread? = null
+    /** Serializes stop() reset vs loop publish (review r4). */
+    private val simLock = Any()
     private var tickCount = 0
 
     // Default simulation destination: a warehouse store in Phoenix
@@ -82,17 +84,22 @@ object SimulationEngine {
     }
 
     fun stop() {
-        val wasSim = isSimulating
-        isSimulating = false
-        simThread?.interrupt()
-        simThread = null
-        if (wasSim) {
-            NavStateManager.clear()
-            NavStateManager.currentGps = null
-            NavStateManager.speedMs = 0.0
-            NavStateManager.speedLimitMph = 0
-            NavStateManager.notifyChanged()
+        val thread: Thread?
+        synchronized(simLock) {
+            val wasSim = isSimulating
+            isSimulating = false
+            thread = simThread
+            simThread = null
+            if (wasSim) {
+                NavStateManager.clear()
+                NavStateManager.currentGps = null
+                NavStateManager.speedMs = 0.0
+                NavStateManager.speedLimitMph = 0
+                NavStateManager.resetPhoneLockoutSpeeds()
+                NavStateManager.notifyChanged()
+            }
         }
+        thread?.interrupt()
     }
 
     fun toggle(customPoints: List<LatLng>? = null, destination: NavDestination? = null): Boolean {
@@ -272,6 +279,7 @@ object SimulationEngine {
                 version = 3,
                 timestamp = System.currentTimeMillis() / 1000.0,
                 speedMs = curSpeedMs,
+                commaSpeedMs = curSpeedMs,
                 cruiseActive = curSpeedMph > 20.0,
                 experimentalMode = false,
                 nav = maneuver,
@@ -288,8 +296,12 @@ object SimulationEngine {
                 destination = activeDest
             )
 
-            NavStateManager.activeDestination = activeDest
-            NavStateManager.updateTelemetry(packet, "SIMULATOR", true, false)
+            synchronized(simLock) {
+                if (!isSimulating) return
+                NavStateManager.activeDestination = activeDest
+                NavStateManager.updateTelemetry(
+                    packet, "SIMULATOR", true, false)
+            }
 
             // Dispatch to listeners on main thread
             mainHandler.post {

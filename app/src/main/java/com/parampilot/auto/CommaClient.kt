@@ -2258,6 +2258,7 @@ class CommaClient(private val context: Context) {
                 power = power,
                 gps = liveGps,
                 speedMs = liveSpeed,
+                commaSpeedMs = null,
                 // agy round-3 F4: the fallback republishes the last
                 // packet while DISCONNECTED — its maneuver is
                 // pre-disconnect data and must not pose as live

@@ -251,6 +251,14 @@ data class TelemetryPacket(
     val version: Int = 1,
     val timestamp: Double = System.currentTimeMillis() / 1000.0,
     val speedMs: Double = 0.0,
+    /**
+     * Actual comma-reported vehicle speed only (SG plots
+     * speedMps / simulation), null when the comma publishes
+     * none (legacy params). [speedMs] may carry phone-GPS
+     * fallback or 0.0; the phone lockout must use this field
+     * so stale/zero fallback never locks or unlocks it.
+     */
+    val commaSpeedMs: Double? = null,
     val cruiseActive: Boolean = false,
     val lateralControlActive: Boolean = false,
     val longitudinalControlActive: Boolean = false,
@@ -564,6 +572,7 @@ data class TelemetryPacket(
                 version = 3,
                 timestamp = System.currentTimeMillis() / 1000.0,
                 speedMs = speedMs,
+                commaSpeedMs = plotsSpeed,
                 cruiseActive = cruiseActive,
                 lateralControlActive = lateralActive,
                 longitudinalControlActive = longitudinalActive,

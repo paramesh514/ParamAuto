@@ -28,36 +28,97 @@ object NavStateManager {
     /** Live Android Auto sessions (VI-1 driving-mode lockout). */
     private val carSessionCount = java.util.concurrent.atomic.AtomicInteger(0)
     val carSessionActive: Boolean get() = carSessionCount.get() > 0
-    fun carSessionStarted() { carSessionCount.incrementAndGet(); notifyChanged() }
+    fun carSessionStarted() {
+        carSessionCount.incrementAndGet()
+        refreshPhoneLockout()
+        notifyChanged()
+    }
     fun carSessionEnded() {
         carSessionCount.updateAndGet { maxOf(0, it - 1) }
+        // AA disconnect unlocks immediately + journals it, even
+        // if the phone UI is not currently polling.
+        refreshPhoneLockout()
         notifyChanged()
     }
 
-    /** VI-1: phone interaction disabled while driving. */
-    @Volatile var lastGpsUpdatedAtMs: Long = 0L
+    /**
+     * Phone Driving-mode lockout: only Android Auto connected
+     * AND fresh speed strictly over 5 mph (Paramesh,
+     * 2026-12-17). Shared coordinator adds lock-side
+     * hysteresis; unlock at <=5 mph / AA disconnect is
+     * immediate. Evaluated from every speed writer and the
+     * AA ticker, so it stays current (and journals AA+speed
+     * transitions once) even with the phone UI stopped.
+     */
+    private val phoneLockoutCoordinator = PhoneLockoutCoordinator()
+    @Volatile private var packetLockoutSpeed: SpeedReading? = null
+    @Volatile private var phoneLockoutSpeed: SpeedReading? = null
 
-    fun phoneLockoutActive(): Boolean {
-        // Stale speed must not lock forever after disconnect;
-        // fresh phone GPS speed counts without a comma (VI-1).
-        val now = System.currentTimeMillis()
-        val packetFresh = lastPacketReceivedAtMs > 0 &&
-            now - lastPacketReceivedAtMs < 10_000
-        val gpsFresh = lastGpsUpdatedAtMs > 0 &&
-            now - lastGpsUpdatedAtMs < 10_000
-        val phoneFresh = lastPhoneLocationAtMs > 0 &&
-            now - lastPhoneLocationAtMs < 10_000
-        val freshSpeed = maxOf(
-            if (packetFresh) maxOf(speedMs, latestPacket?.speedMs ?: 0.0) else 0.0,
-            if (gpsFresh) currentGps?.speed ?: 0.0 else 0.0,
-            if (phoneFresh) lastPhoneLocation?.speed ?: 0.0 else 0.0
-        )
-        return AaQualityPolicy.phoneLockout(
-            carSessionActive, if (packetFresh) deviceState else null, freshSpeed,
-            hasActiveDestination = activeDestination != null
-        )
+    /**
+     * Phone fix that actually carries speed. Network-provider
+     * and coarse fixes are rejected: a cell/Wi-Fi 0 mph must
+     * not unlock at highway speed (review r4). Timestamp is
+     * the fix's own monotonic time, not receipt time.
+     */
+    fun notePhoneSpeed(loc: android.location.Location) {
+        if (!loc.hasSpeed()) return
+        if (loc.provider ==
+            android.location.LocationManager.NETWORK_PROVIDER) return
+        if (loc.hasAccuracy() && loc.accuracy > 100f) return
+        val speedMs = loc.speed.toDouble()
+        if (!speedMs.isFinite() || speedMs < 0.0) return
+        val monoAtMs = (loc.elapsedRealtimeNanos / 1_000_000L)
+            .takeIf { it > 0L }
+            ?: android.os.SystemClock.elapsedRealtime()
+        synchronized(phoneLockoutLock) {
+            // Out-of-order provider callbacks must not regress
+            // the reading to an older fix (review r5).
+            val cur = phoneLockoutSpeed
+            if (cur != null && monoAtMs < cur.monoAtMs) return
+            phoneLockoutSpeed = SpeedReading(speedMs, monoAtMs)
+        }
+        refreshPhoneLockout()
     }
 
+    /** Simulation stop: simulated speed must not keep lock. */
+    fun resetPhoneLockoutSpeeds() {
+        packetLockoutSpeed = null
+        phoneLockoutSpeed = null
+        refreshPhoneLockout()
+    }
+    private val phoneLockoutLock = Any()
+
+    fun refreshPhoneLockout(): Boolean {
+        val result: PhoneLockoutCoordinator.Result
+        synchronized(phoneLockoutLock) {
+            result = phoneLockoutCoordinator.update(
+                PhoneLockoutCoordinator.Sample(
+                    carSessionActive = carSessionActive,
+                    packet = packetLockoutSpeed,
+                    phone = phoneLockoutSpeed
+                ),
+                nowMonoMs = android.os.SystemClock.elapsedRealtime()
+            )
+            // Journal inside the lock: transition lines can
+            // never invert or double-fire across threads.
+            // record() only enqueues; no disk I/O here.
+            result.journalLine?.let {
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV, it)
+            }
+        }
+        if (result.journalLine != null) notifyChanged()
+        return result.locked
+    }
+
+    fun phoneLockoutActive(): Boolean = refreshPhoneLockout()
+
+    /** Fresh real comma speed exists (AA phone-GPS gating). */
+    fun hasFreshCommaSpeed(): Boolean {
+        val reading = packetLockoutSpeed ?: return false
+        val age = android.os.SystemClock.elapsedRealtime() -
+            reading.monoAtMs
+        return age in 0 until PhoneLockoutCoordinator.SPEED_FRESH_MS
+    }
 
     @Volatile
     var appContext: android.content.Context? = null
@@ -1915,6 +1976,13 @@ object NavStateManager {
         // every freshness gate downstream.
         if (found) {
             lastPacketReceivedAtMs = System.currentTimeMillis()
+            val commaSpeed = pkt.commaSpeedMs
+            if (commaSpeed != null && commaSpeed.isFinite() &&
+                commaSpeed >= 0.0) {
+                packetLockoutSpeed = SpeedReading(
+                    commaSpeed,
+                    android.os.SystemClock.elapsedRealtime())
+            }
             // Presence is heartbeat-only (Paramesh): telemetry
             // alone never stamps contact.
         }
@@ -2042,6 +2110,7 @@ object NavStateManager {
         }
         commaFound = found
         isGalaxyCloud = isCloud
+        refreshPhoneLockout()
         val presenceFlipped = refreshCommaPresence(notify = false) != prevPresent
         if (currentGps != prevGps || activeDestination != prevDest || activeTurnCue != prevCue ||
             latestPower != prevPower || speedMs != prevSpeedMs || speedLimitMph != prevLimitMph ||
@@ -2114,7 +2183,6 @@ object NavStateManager {
         if (commaFound && latestPacket?.gps?.hasFix == true) {
             return
         }
-        if (gps.hasFix) lastGpsUpdatedAtMs = System.currentTimeMillis()
         val prevGps = currentGps
         val prevSpeedMs = speedMs
         currentGps = gps
