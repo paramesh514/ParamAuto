@@ -63,8 +63,8 @@ data class CarVisibleArea(
 
 /** Split control columns (Param, 2026-12-15, approved diagram
  *  paramauto-layout-v93d): host NavigationTemplate cards own the
- *  left, so map controls sit in the gap between the direction and
- *  ETA cards as a vertical column at the extreme left — North,
+ *  left, so map controls sit immediately right of the host-card
+ *  inset as a vertical column — North,
  *  recenter, Zoom +/− pill (plus/minus last) — and status icons
  *  (transport, Globe comma internet, Satellite phone-to-comma GPS,
  *  Mute) form a vertical column at the extreme right, starting
@@ -90,9 +90,9 @@ object CarControlRail {
     const val EDGE = 12f
 
     /** Width reserved at the left of the HUD area for cards that
-     *  must clear the gap column when it sits inside the area
-     *  (idle / no host cards); navigating, the column is in the
-     *  host-card gap left of the HUD area. */
+     *  must clear the gap column. The column always sits inside
+     *  the HUD/visible area (right of the host-card inset), so
+     *  this reserve always applies in full mode. */
     const val RESERVED = EDGE + BUTTON + 8f
 
     /** Gap column top-to-bottom: North first, zoom pill last. */
@@ -115,18 +115,36 @@ object CarControlRail {
     )
 
     /**
-     * Both columns for [area] (the HUD area). When the host cards
-     * inset the HUD area far left (>=15% of [surfaceW], same
-     * threshold hudArea uses), the gap column anchors at the
-     * surface edge inside the card gap; otherwise at the area
-     * edge. Gap column is vertically centred (between the host
-     * direction/ETA cards); status column starts one button below
-     * the top at the extreme right, clear of the host car icon.
-     * Scales down on short areas. Before the host
-     * reports an area, cardTop clears its button band.
+     * Both columns for [area] (the HUD area). The gap column
+     * anchors at the HUD area's left edge — which hudArea sets
+     * to the host-reported visible-area left inset when the
+     * NavigationTemplate direction/ETA cards occupy the left —
+     * so every button is inside the area the host guarantees
+     * unoccluded (SurfaceCallback.onVisibleAreaChanged). It
+     * must NOT anchor at the surface edge left of that inset:
+     * the visible rect is one rectangle right of the cards and
+     * carries no vertical gap bounds between them, so a
+     * surface-edge column centred vertically draws behind the
+     * direction card (North hidden) and the ETA card
+     * (recenter/zoom clipped) — v96/97 highway photo,
+     * 2026-12-17. Gap column is vertically centred in the HUD;
+     * status column starts one button below the top at the
+     * extreme right, clear of the host car icon. Scales down
+     * on short areas. Before the host reports an area, cardTop
+     * clears its button band.
      */
-    fun rects(area: CarVisibleArea, surfaceW: Float = area.right, navigating: Boolean = false, gapTop: Float = area.top): List<CarRailRect> {
+    fun rects(area: CarVisibleArea, navigating: Boolean = false, minTop: Float = area.top): List<CarRailRect> {
         val startMin = if (area.reported) area.top + 8f else area.cardTop
+        // hudArea.top is forced 0 in full mode; minTop carries
+        // the raw visible-area top so North never clips under a
+        // genuine host top bar (review r2). Left column only:
+        // applying it to avail/right column shrank all right
+        // buttons on card insets (review r3 F1). Clamped so a
+        // phantom top near the bottom cannot push the column
+        // off-area or crush it below usable size.
+        val leftStartMin = if (area.reported)
+            maxOf(startMin, minOf(minTop + 8f, area.bottom - 112f))
+            else startMin
         val avail = (area.bottom - startMin - 8f).coerceAtLeast(1f)
         // Tallest column: host car-icon reserve + 4 status
         // buttons (+ 5 ETA buttons and a double group gap while
@@ -137,29 +155,17 @@ object CarControlRail {
         val scale = minOf(1f, avail / naturalH)
         val btn = BUTTON * scale
         val gap = GAP * scale
-        val hostCardInset = navigating &&
-            CarCompactMode.isHostCardInset(area, surfaceW)
-        // One clamped gap minimum drives BOTH scaling and
-        // placement (PR #100 edge fix): scaling used the clamped
-        // value while placement used unclamped gapTop + GAP, so
-        // on a short area / large host-card gap the column could
-        // be pushed partly below the visible bottom.
-        val gapMin = if (hostCardInset)
-            maxOf(startMin, (gapTop + GAP).coerceAtMost(area.bottom - 8f))
-            else startMin
-        val leftAvail = (area.bottom - gapMin - 8f).coerceAtLeast(1f)
+        val leftAvail = (area.bottom - leftStartMin - 8f).coerceAtLeast(1f)
         val leftScale = minOf(1f, leftAvail / (4 * BUTTON + 2 * GAP))
         val leftBtn = BUTTON * leftScale
         val leftGap = GAP * leftScale
-        val leftX = if (hostCardInset) EDGE else area.left + EDGE
+        val leftX = area.left + EDGE
         val rightX = (area.right - EDGE - btn).coerceAtLeast(leftX + leftBtn + gap)
         // Gap column centred in the HUD height, clamped on-area.
         val leftH = 4 * leftBtn + 2 * leftGap
-        // Clear the host direction card: hudArea.top is forced
-        // 0, visible-area top is the card bottom (review r2);
-        // gapMin above is that bound, clamped on-area.
         val leftTop = (area.centerY - leftH / 2f)
-            .coerceIn(gapMin, (area.bottom - leftH - 8f).coerceAtLeast(gapMin))
+            .coerceIn(leftStartMin,
+                (area.bottom - leftH - 8f).coerceAtLeast(leftStartMin))
         val rightButtons = if (navigating) RIGHT_BUTTONS + ETA_BUTTONS
             else RIGHT_BUTTONS
         val rightH = rightButtons.size * btn +
@@ -203,19 +209,17 @@ object CarCompactMode {
      *  (widescreen cards ~19% of 1920; dock inset <=10%). */
     const val HOST_CARD_LEFT_FRACTION = 0.15f
     /** Host NavigationTemplate cards inset the HUD area far
-     *  left: gap column sits in the card gap outside the HUD. */
+     *  left: gap column sits right of the inset inside the HUD. */
     fun isHostCardInset(area: CarVisibleArea, surfaceW: Float): Boolean =
         area.reported && surfaceW > 0f &&
             area.left >= surfaceW * HOST_CARD_LEFT_FRACTION
     /** Left reserve inside HUD area for surface cards/pills:
-     *  compact panel edge; host-card inset needs only EDGE
-     *  (gap column is outside HUD); otherwise rail reserve. */
-    fun leftReserve(area: CarVisibleArea, surfaceW: Float, compact: Boolean): Float =
-        when {
-            compact -> MANEUVER_LEFT_COMPACT
-            isHostCardInset(area, surfaceW) -> CarControlRail.EDGE
-            else -> CarControlRail.RESERVED
-        }
+     *  compact panel edge (no surface controls); full always
+     *  the rail reserve — the gap column sits inside the HUD
+     *  area right of the host-card inset (2026-12-17), so
+     *  cards/pills must clear it there too. */
+    fun leftReserve(compact: Boolean): Float =
+        if (compact) MANEUVER_LEFT_COMPACT else CarControlRail.RESERVED
     /** Height at/below this = true top/bottom split, not host bars. */
     const val HEIGHT_FRACTION = 0.50f
     // NOTE: a left inset is NOT a compact trigger (2026-12-15

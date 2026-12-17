@@ -148,3 +148,77 @@ class SpeedLimitAlways25Test {
         org.junit.Assert.assertEquals(45, s!!.limitsMph[0])
     }
 }
+
+class SpeedLimitMergeTest {
+    // Route: residential start then long highway stretch north.
+    private val route = (0..10).map { LatLng(33.5 + it * 0.01, -112.0) }
+
+    @org.junit.Test fun sparseFirstSourceFilledBySecond() {
+        // Mapbox-like: only first segment known (25), highway unknown.
+        val sparse = MaxspeedAnnotations.Series(route,
+            listOf(25) + List(9) { null })
+        // OSM-like: highway 65 known, start unknown.
+        val osm = MaxspeedAnnotations.Series(route,
+            listOf(null) + List(9) { 65 })
+        val merged = MaxspeedAnnotations.mergeOntoRoute(route, listOf(sparse, osm))!!
+        org.junit.Assert.assertEquals(25, merged.limitsMph[0])
+        org.junit.Assert.assertEquals(65, merged.limitsMph[5])
+        org.junit.Assert.assertTrue(merged.isComplete)
+        // Highway position now resolves instead of "--".
+        org.junit.Assert.assertEquals(65,
+            MaxspeedAnnotations.limitAt(merged, 33.555, -112.0))
+    }
+
+    @org.junit.Test fun earlierSourceWinsPerSegment() {
+        val a = MaxspeedAnnotations.Series(route, List(10) { 45 })
+        val b = MaxspeedAnnotations.Series(route, List(10) { 65 })
+        val merged = MaxspeedAnnotations.mergeOntoRoute(route, listOf(a, b))!!
+        org.junit.Assert.assertTrue(merged.limitsMph.all { it == 45 })
+    }
+
+    @org.junit.Test fun coverageIsDistanceWeighted() {
+        // 1 of 10 equal segments known = 10% coverage, incomplete.
+        val s = MaxspeedAnnotations.Series(route,
+            listOf(25) + List(9) { null })
+        org.junit.Assert.assertEquals(0.1, s.knownCoverage, 0.01)
+        org.junit.Assert.assertFalse(s.isComplete)
+    }
+
+    @org.junit.Test fun mergeNullWhenNoSourceKnowsRoute() {
+        val far = MaxspeedAnnotations.Series(
+            listOf(LatLng(34.5, -111.0), LatLng(34.51, -111.0)), listOf(65))
+        org.junit.Assert.assertNull(
+            MaxspeedAnnotations.mergeOntoRoute(route, listOf(far)))
+    }
+}
+
+class SpeedLimitMergeR1Test {
+    @org.junit.Test fun nonUniformCoverageDistanceWeighted() {
+        // 9 tiny known segments + 1 long unknown highway segment:
+        // count coverage 90% but distance coverage far lower.
+        val pts = ArrayList<LatLng>()
+        for (i in 0..9) pts.add(LatLng(33.5 + i * 0.0001, -112.0))
+        pts.add(LatLng(33.6, -112.0))
+        val s = MaxspeedAnnotations.Series(pts, List(9) { 25 } + listOf(null))
+        org.junit.Assert.assertTrue(s.knownCoverage < 0.1)
+        org.junit.Assert.assertFalse(s.isComplete)
+    }
+    @org.junit.Test fun crossGeometrySparseSourceMerges() {
+        val route = (0..10).map { LatLng(33.5 + it * 0.01, -112.0) }
+        // Sparse source: 2 long chords offset slightly east.
+        val sparse = MaxspeedAnnotations.Series(
+            listOf(LatLng(33.5, -111.9999), LatLng(33.55, -111.9999),
+                LatLng(33.6, -111.9999)),
+            listOf(65, 65))
+        val merged = MaxspeedAnnotations.mergeOntoRoute(route, listOf(sparse))!!
+        org.junit.Assert.assertTrue(merged.limitsMph.all { it == 65 })
+    }
+    @org.junit.Test fun mergedSourceLabel() {
+        org.junit.Assert.assertEquals("route",
+            SpeedLimitSource.label("mapbox+osm", 65))
+        org.junit.Assert.assertEquals("route",
+            SpeedLimitSource.label("google+mapbox+osm", 65))
+        org.junit.Assert.assertNull(SpeedLimitSource.label("err+1", 65))
+        org.junit.Assert.assertNull(SpeedLimitSource.label("+", 65))
+    }
+}

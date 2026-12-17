@@ -12,6 +12,7 @@ package com.parampilot.auto
  * Pure: returns the short label to draw, or null when nothing should show.
  */
 object SpeedLimitSource {
+    private val ROUTE_TOKENS = setOf("route", "google", "mapbox", "osm")
 
     fun label(source: String?, limitMph: Int): String? {
         if (limitMph <= 0) return null
@@ -21,7 +22,13 @@ object SpeedLimitSource {
             // "route" — Google/OSM limits were previously either
             // mislabeled "mapbox" upstream or unlabeled here.
             "route", "google", "mapbox", "osm" -> "route"
-            else -> null
+            // Merged multi-source series ("mapbox+osm").
+            else -> {
+                val tokens = source?.trim()?.lowercase()?.split('+')
+                if (!tokens.isNullOrEmpty() && tokens.all {
+                        it in ROUTE_TOKENS })
+                    "route" else null
+            }
         }
     }
 }

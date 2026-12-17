@@ -29,11 +29,41 @@ import kotlin.math.roundToInt
  */
 object MaxspeedAnnotations {
 
+    /** One source fetch outcome. [definitive] = the source
+     *  answered (series, or authoritatively no data for this
+     *  route): static data, never re-query on refill — billed
+     *  Google/Mapbox APIs must not re-hit every 5 min for a
+     *  route they already answered (review r2). Non-definitive
+     *  = transport/HTTP/remark error: retry on refill. */
+    data class FetchResult(val series: Series?, val definitive: Boolean)
+
     /** The fetched series: geometry points + per-segment limits (mph, null = unknown). */
     data class Series(val points: List<LatLng>, val limitsMph: List<Int?>) {
         /** Cached once: journaling "--" must not rescan per GPS fix. */
-        val knownCount: Int = limitsMph.count { it != null }
+        val knownCount: Int = limitsMph.count { it != null && it > 0 }
+
+        /** Distance-weighted known coverage 0..1. Count alone
+         *  lies: dense residential points can make a series look
+         *  complete while the long highway segments are unknown
+         *  (v96/97 photo: "--" at 71 mph). */
+        val knownCoverage: Double = run {
+            var known = 0.0; var total = 0.0
+            val n = minOf(points.size - 1, limitsMph.size)
+            for (i in 0 until n) {
+                val len = segLenM(points[i], points[i + 1])
+                if (!len.isFinite()) continue
+                total += len
+                if ((limitsMph[i] ?: 0) > 0) known += len
+            }
+            if (total > 0.0) known / total else 0.0
+        }
+
+        /** Complete enough that no other source need fill gaps. */
+        val isComplete: Boolean get() = knownCoverage >= COMPLETE_COVERAGE
     }
+
+    /** Coverage at/above which a series needs no gap filling. */
+    const val COMPLETE_COVERAGE = 0.90
 
     /** Parses one leg's `annotation.maxspeed` array into per-segment mph values. */
     fun parseMaxspeed(annotation: JSONArray?): List<Int?> {
@@ -103,6 +133,124 @@ object MaxspeedAnnotations {
 
     fun limitAt(series: Series, lat: Double, lng: Double): Int? =
         limitHitAt(series, lat, lng)?.mph
+
+    /**
+     * Merge source series onto the displayed route's own
+     * segments, earlier sources winning per segment. The old
+     * first-non-null-wins chain stopped at a sparse Google/
+     * Mapbox series (some known segments) and never asked OSM
+     * to fill the unknown highway stretch, so the sign stayed
+     * "--" at highway speed. Canonicalising on the displayed
+     * route also means limitAt projects on the geometry the
+     * driver actually sees. Null when no source knows any
+     * segment of this route.
+     */
+    fun mergeOntoRoute(
+        routePoints: List<LatLng>,
+        sources: List<Series>
+    ): Series? {
+        if (routePoints.size < 2 || sources.isEmpty()) return null
+        // Grid-index each non-canonical source's segments by
+        // stepping ALONG the segment (not filling its bounding
+        // box: a long diagonal chord would allocate O(area)
+        // cells). Canonical sources (points === routePoints,
+        // e.g. OSM series and the already-merged series) take
+        // the 1:1 fast path in the loop below, no grid at all.
+        val indexes = sources.map { src ->
+            if (src.points === routePoints) return@map null
+            val grid = HashMap<Long, MutableList<Int>>()
+            val n = minOf(src.points.size - 1, src.limitsMph.size)
+            for (i in 0 until n) {
+                val a = src.points[i]; val b = src.points[i + 1]
+                if (a.latitude !in -90.0..90.0 || a.longitude !in -180.0..180.0 ||
+                    b.latitude !in -90.0..90.0 || b.longitude !in -180.0..180.0) continue
+                val dLat = b.latitude - a.latitude
+                val dLng = b.longitude - a.longitude
+                // Impossible single road segment (corrupt data):
+                // skip rather than step across a continent.
+                if (maxOf(kotlin.math.abs(dLat),
+                        kotlin.math.abs(dLng)) > 0.5) continue
+                val steps = maxOf(1, kotlin.math.ceil(
+                    maxOf(kotlin.math.abs(dLat), kotlin.math.abs(dLng)) /
+                        (CELL_DEG / 2)).toInt())
+                var lastKey = Long.MIN_VALUE
+                for (step in 0..steps) {
+                    val lat = a.latitude + dLat * step / steps
+                    val lng = a.longitude + dLng * step / steps
+                    val la = kotlin.math.floor(lat / CELL_DEG).toInt()
+                    val ln = kotlin.math.floor(lng / CELL_DEG).toInt()
+                    // 75 m match radius < one cell: neighbour ring.
+                    for (dla in -1..1) for (dln in -1..1) {
+                        val key = ((la + dla).toLong() shl 32) or
+                            ((ln + dln).toLong() and 0xffffffffL)
+                        if (key == lastKey) continue
+                        val cell = grid.getOrPut(key) { ArrayList(2) }
+                        if (cell.lastOrNull() != i) cell.add(i)
+                    }
+                    lastKey = (la.toLong() shl 32) or
+                        (ln.toLong() and 0xffffffffL)
+                }
+            }
+            grid
+        }
+        val limits = ArrayList<Int?>(routePoints.size - 1)
+        var any = false
+        for (i in 0 until routePoints.size - 1) {
+            if (routePoints[i].latitude !in -90.0..90.0 ||
+                routePoints[i].longitude !in -180.0..180.0 ||
+                routePoints[i + 1].latitude !in -90.0..90.0 ||
+                routePoints[i + 1].longitude !in -180.0..180.0) {
+                limits.add(null); continue
+            }
+            val midLat = (routePoints[i].latitude + routePoints[i + 1].latitude) / 2
+            val midLng = (routePoints[i].longitude + routePoints[i + 1].longitude) / 2
+            var limit: Int? = null
+            for ((si, src) in sources.withIndex()) {
+                val grid = indexes[si]
+                limit = if (grid == null) {
+                    // Canonical geometry: segment i is segment i.
+                    src.limitsMph.getOrNull(i)?.takeIf { it > 0 }
+                } else directLimitIndexed(src, grid, midLat, midLng)
+                if (limit != null) break
+            }
+            if (limit != null) any = true
+            limits.add(limit)
+        }
+        return if (any) Series(routePoints, limits) else null
+    }
+
+    private const val CELL_DEG = 0.002
+
+    /** Nearest-segment direct limit via the merge grid index;
+     *  same semantics as [directLimitAt] (nearest segment wins,
+     *  unknown nearest = null, >75 m = null). */
+    private fun directLimitIndexed(
+        series: Series, grid: Map<Long, List<Int>>,
+        lat: Double, lng: Double
+    ): Int? {
+        val la = kotlin.math.floor(lat / CELL_DEG).toInt()
+        val ln = kotlin.math.floor(lng / CELL_DEG).toInt()
+        val candidates = grid[(la.toLong() shl 32) or
+            (ln.toLong() and 0xffffffffL)] ?: return null
+        val kx = 111139.0 * kotlin.math.cos(Math.toRadians(lat))
+        var nearest = -1
+        var best = Double.MAX_VALUE
+        for (i in candidates) {
+            val ax = (series.points[i].longitude - lng) * kx
+            val ay = (series.points[i].latitude - lat) * 111139.0
+            val bx = (series.points[i + 1].longitude - lng) * kx
+            val by = (series.points[i + 1].latitude - lat) * 111139.0
+            val dx = bx - ax; val dy = by - ay
+            val len2 = dx * dx + dy * dy
+            val t = if (len2 <= 0.0) 0.0 else
+                (-(ax * dx + ay * dy) / len2).coerceIn(0.0, 1.0)
+            val px = ax + t * dx; val py = ay + t * dy
+            val d = px * px + py * py
+            if (d < best) { best = d; nearest = i }
+        }
+        if (nearest < 0 || best > 75.0 * 75.0) return null
+        return series.limitsMph[nearest]?.takeIf { it > 0 }
+    }
 
     /**
      * Limit for the segment the car is on, by projection onto route

@@ -178,6 +178,7 @@ class CarMapRenderer {
     @Volatile private var lastJournaledCompact: Boolean? = null
 
     @Volatile private var lastJournaledEtaFallback: String? = null
+    @Volatile private var lastJournaledRailKey: String? = null
 
     fun vehicleAnchor(w: Float, h: Float): Pair<Float, Float> =
         CarVehicleAnchor.anchor(hudArea(w, h), isCompact(w, h))
@@ -1485,7 +1486,7 @@ class CarMapRenderer {
         // button tints while the view is off the default instead.
         drawNoticePill(canvas, hudArea, compact, if (dest == null) noticeText else null)
         if (!compact) drawControlRail(
-            canvas, hudArea, w, isNorthUp, navigating = dest != null, gapTop = area.top, internet = commaInternet,
+            canvas, hudArea, isNorthUp, navigating = dest != null, minTop = area.top, internet = commaInternet,
             recenterActive = kotlin.math.abs(zoom - 16.0) > 0.1 || isNorthUp
         ) else railRects = emptyList()
 
@@ -1499,7 +1500,7 @@ class CarMapRenderer {
         // partial ETA/destination (drawFallbackEtaPill self-gates
         // on exactly that). Full-mode X/actions live in the right
         // column; compact fallback keeps its X.
-        val leftReserve = CarCompactMode.leftReserve(hudArea, w, compact)
+        val leftReserve = CarCompactMode.leftReserve(compact)
         val fallbackEtaTop = if (dest != null) {
             drawFallbackEtaPill(canvas, hudArea, dest, route, gps,
                 speedMs, compact, surfaceW = w,
@@ -2014,10 +2015,9 @@ class CarMapRenderer {
     private fun drawControlRail(
         canvas: Canvas,
         area: CarVisibleArea,
-        surfaceW: Float,
         isNorthUp: Boolean,
         navigating: Boolean = false,
-        gapTop: Float = area.top,
+        minTop: Float = area.top,
         recenterActive: Boolean = false,
         internet: CommaInternetState.State = CommaInternetState.State.UNKNOWN
     ) {
@@ -2035,7 +2035,23 @@ class CarMapRenderer {
             color = Color.WHITE; style = Paint.Style.STROKE
             strokeWidth = 3f; strokeCap = Paint.Cap.ROUND
         }
-        val rects = CarControlRail.rects(area, surfaceW, navigating, gapTop)
+        val rects = CarControlRail.rects(area, navigating, minTop)
+        // Verification journal (2026-12-17): gap column must sit
+        // right of the host-card visible inset, never behind the
+        // direction/ETA cards. Deduped on geometry change.
+        val compass = rects.firstOrNull { it.button == CarRailButton.COMPASS }
+        val zoomOutRect = rects.firstOrNull { it.button == CarRailButton.ZOOM_OUT }
+        if (compass != null && zoomOutRect != null) {
+            val key = "${area.left.toInt()}/${compass.left.toInt()}/" +
+                "${compass.top.toInt()}/${zoomOutRect.bottom.toInt()}/$navigating"
+            if (key != lastJournaledRailKey) {
+                lastJournaledRailKey = key
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "car gap column x=${compass.left.toInt()} " +
+                        "top=${compass.top.toInt()} bottom=${zoomOutRect.bottom.toInt()} " +
+                        "hudLeft=${area.left.toInt()} navigating=$navigating")
+            }
+        }
         railRects = rects
         // Zoom +/- as one pill behind both halves.
         val zoomIn = rects.first { it.button == CarRailButton.ZOOM_IN }
@@ -2337,7 +2353,7 @@ class CarMapRenderer {
         // Full: right column carries alt/search/pin/more/X, so
         // the fallback is text-only (no duplicate action row/X)
         // and must clear that column + speed cluster; gap column
-        // sits in the host-card gap left of the HUD area, so no
+        // sits right of the host-card inset inside the HUD area, so
         // rail reserve is needed when host cards inset the area.
         val layout = CarEtaPill.layout(
             area, compact,
@@ -2345,7 +2361,7 @@ class CarMapRenderer {
             clusterW = area.right -
                 SpeedHudPlacement.clusterLeft(area, compact),
             clusterEdge = 0f,
-            leftReserve = CarCompactMode.leftReserve(area, surfaceW, compact)
+            leftReserve = CarCompactMode.leftReserve(compact)
         )
         if (layout == null) {
             etaCloseRect = null
