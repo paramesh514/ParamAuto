@@ -397,6 +397,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             }
             updateDrawingPosition()
             PhoneGpsFeeder.onLocation(loc)
+            NavStateManager.notePhoneSpeed(loc)
             val pktNow = NavStateManager.latestPacket
             val commaFresh = NavStateManager.isConnected && pktNow?.gps?.hasFix == true &&
                 NavStateManager.lastPacketReceivedAtMs > 0 &&
@@ -627,6 +628,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             // Presence expiry must tick on AA even when MainActivity
             // is stopped; flip notifies listeners -> redraw.
             NavStateManager.refreshCommaPresence()
+            // Lockout gate advances on AA even with phone UI
+            // stopped; transition notifies phone listeners.
+            NavStateManager.refreshPhoneLockout()
+            // Re-subscribe phone GPS if comma speed expired.
+            updatePhoneLocationSubscription()
             advanceWaypointQueueCar()
             drawMapOnSurface()
             saveLastCarFrame()
@@ -775,18 +781,18 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
      * used, because phone GPS writes also land there.
      */
     private fun updatePhoneLocationSubscription() {
-        val needPhoneGps = NavStateManager.usePhoneLocation || NavStateManager.usePhoneSpeed ||
-            NavStateManager.usePhoneLocationToComma || NavStateManager.currentGps == null
-        if (!needPhoneGps) {
-            removePhoneLocationUpdates()
-            return
-        }
+        // AA session live: phone speed is a lockout source
+        // whenever real comma speed is absent/stale, so the
+        // subscription stays available regardless of toggles;
+        // it only unsubscribes below while comma GPS + real
+        // comma speed are both fresh.
         val pkt = NavStateManager.latestPacket
         val gps = pkt?.gps
         val commaGpsFresh = pkt != null && gps != null && gps.hasFix && pkt.timestamp > 0.0 &&
             (System.currentTimeMillis() - (pkt.timestamp * 1000.0).toLong()) < STALE_MS
         if (commaGpsFresh && NavStateManager.currentGps != null && !NavStateManager.usePhoneLocationToComma &&
-            !NavStateManager.usePhoneLocation
+            !NavStateManager.usePhoneLocation &&
+            NavStateManager.hasFreshCommaSpeed()
         ) {
             removePhoneLocationUpdates()
         } else {
@@ -796,12 +802,19 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
     private fun requestPhoneLocationUpdates() {
         if (phoneLocationSubscribed) return
+        // Ticker retries this every 1s; without permission it
+        // would throw/log per provider per second (review r5).
+        if (androidx.core.content.ContextCompat.checkSelfPermission(
+                carContext,
+                android.Manifest.permission.ACCESS_FINE_LOCATION
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) return
         val lm = locationManager ?: return
         var anySubscribed = false
         for (p in locationProviders()) {
             try {
                 if (lm.isProviderEnabled(p)) {
-                    lm.requestLocationUpdates(p, 1000L, 1f, locationListener, Looper.getMainLooper())
+                    lm.requestLocationUpdates(p, 1000L, 0f, locationListener, Looper.getMainLooper())
                     anySubscribed = true
                 }
             } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }

@@ -356,13 +356,8 @@ class MainActivity : Activity() {
                 } catch (_: Exception) {}
                 currentFocus?.clearFocus()
             }
-            ConnectionJournal.record(
-                ConnectionJournal.CAT_NAV,
-                "driving-mode phone lockout: ${if (locked) "on" else "off"} " +
-                    "(aa=${NavStateManager.carSessionActive} " +
-                    "state=${NavStateManager.deviceState} " +
-                    "speed=${NavStateManager.speedMs})"
-            )
+            // Transition journaled once in NavStateManager
+            // (shared layer) with AA + speed.
         }
         drivingLockoutOverlay?.visibility =
             if (locked) View.VISIBLE else View.GONE
@@ -790,6 +785,7 @@ class MainActivity : Activity() {
             // including when the comma's own GPS makes the rest of this
             // listener a no-op below. It self-gates on isFeeding.
             PhoneGpsFeeder.onLocation(loc)
+            NavStateManager.notePhoneSpeed(loc)
             if (!loc.hasAccuracy() || loc.accuracy <= 100f) {
                 NavStateManager.notePhoneLocation(GpsPosition(
                 loc.latitude, loc.longitude,

@@ -64,29 +64,19 @@ object AaQualityPolicy {
         ).joinToString(" · ").ifBlank { "Turn-by-turn navigation" }
 
     /**
-     * VI-1 driving-mode phone lockout (Play vc66, notified
-     * 2026-12-09): features requiring phone interaction are
-     * disabled while driving. Driving = an Android Auto session
-     * is live or the comma reports driving/engaged, AND the
-     * vehicle is moving (>5 mph), or comma state alone says
-     * driving/engaged. Parked/idle phone use is untouched.
+     * Phone Driving-mode lockout (Paramesh, 2026-12-17):
+     * ONLY while Android Auto is connected AND speed is
+     * strictly more than 5 mph. At or below 5 mph, or with
+     * Android Auto disconnected, phone controls stay usable —
+     * comma driving/engaged state and an active destination
+     * alone never lock the phone.
      */
-    fun phoneLockout(
-        carSessionActive: Boolean,
-        deviceState: String?,
-        speedMs: Double,
-        hasActiveDestination: Boolean = false
-    ): Boolean {
-        val state = deviceState?.lowercase()?.trim()
-        val moving = speedMs.isFinite() && speedMs > 2.2
-        if (state == "parked" && !moving) return false
-        val commaDriving = state == "driving" || state == "engaged"
-        if (commaDriving) return true
-        // AA session guiding a trip is driving mode even without
-        // comma speed (Play reviewer / no-comma case).
-        if (carSessionActive && hasActiveDestination) return true
-        return moving && (carSessionActive || state == "started")
-    }
+    const val LOCKOUT_SPEED_MPH = 5.0
+    const val LOCKOUT_SPEED_MS = LOCKOUT_SPEED_MPH * Units.MPH_TO_MS
+
+    fun phoneLockout(carSessionActive: Boolean, speedMs: Double): Boolean =
+        carSessionActive && speedMs.isFinite() &&
+            speedMs > LOCKOUT_SPEED_MS
 
     const val LOCKOUT_TITLE = "Driving mode"
     const val LOCKOUT_MESSAGE =
@@ -99,5 +89,141 @@ object AaQualityPolicy {
         meters < 200 -> (meters / 10).toLong() * 10
         meters < 1000 -> (meters / 50).toLong() * 50
         else -> (meters / 100).toLong() * 100
+    }
+}
+
+/**
+ * Anti-flicker gate around [AaQualityPolicy.phoneLockout]
+ * (shared phone/car business layer; clock-injected for tests).
+ *
+ * Locking requires the AA-connected + >5 mph condition to
+ * persist for [lockHoldMs], so a brief speed spike across the
+ * boundary never flashes the lockout. Unlocking is immediate:
+ * the moment Android Auto disconnects or speed falls to
+ * <=5 mph the phone is usable again, exactly as specified —
+ * hysteresis therefore delays only locking, never unlocking.
+ */
+class PhoneLockoutGate(
+    private val lockHoldMs: Long = LOCK_HOLD_MS
+) {
+    init { require(lockHoldMs >= 0) }
+    private var locked = false
+    private var pendingSinceMs = 0L
+    private var hasPending = false
+
+    @Synchronized
+    fun update(
+        carSessionActive: Boolean,
+        speedMs: Double,
+        nowMs: Long
+    ): Boolean {
+        if (!AaQualityPolicy.phoneLockout(carSessionActive, speedMs)) {
+            locked = false
+            hasPending = false
+            return false
+        }
+        if (locked) return true
+        if (!hasPending || nowMs < pendingSinceMs) {
+            pendingSinceMs = nowMs
+            hasPending = true
+            if (lockHoldMs == 0L) {
+                locked = true
+                hasPending = false
+            }
+            return locked
+        }
+        if (nowMs - pendingSinceMs >= lockHoldMs) {
+            locked = true
+            hasPending = false
+            return true
+        }
+        return false
+    }
+
+    companion object {
+        /** >5 mph must persist this long before locking. */
+        const val LOCK_HOLD_MS = 1_000L
+    }
+}
+
+/**
+ * One known-speed measurement with a monotonic timestamp.
+ * Unknown speed (e.g. a Location without hasSpeed) is never
+ * recorded as a reading, so it cannot unlock at highway
+ * speed or flicker the overlay (review r2 HIGH).
+ */
+data class SpeedReading(val speedMs: Double, val monoAtMs: Long)
+
+/**
+ * Shared-layer coordinator: freshest-source speed selection +
+ * [PhoneLockoutGate] + once-per-transition journal line.
+ * Pure and clock-injected; [NavStateManager] only supplies
+ * live readings and records the returned line.
+ *
+ * Speed arbitration is by freshest monotonic timestamp,
+ * never maxOf: a live source reporting <=5 mph unlocks
+ * immediately even if another source holds an older >5
+ * reading inside the freshness window (review r1 HIGH).
+ * Sources are only the comma packet speed and phone fixes
+ * that actually carry speed — derived/display GPS state
+ * (speedless network fixes, usePhoneSpeed-off zeroing,
+ * cached last-known locations) never feeds the lockout.
+ */
+class PhoneLockoutCoordinator(
+    private val gate: PhoneLockoutGate = PhoneLockoutGate()
+) {
+    data class Sample(
+        val carSessionActive: Boolean,
+        val packet: SpeedReading?,
+        val phone: SpeedReading?
+    )
+    data class Result(
+        val locked: Boolean,
+        val speedMs: Double,
+        val journalLine: String?
+    )
+
+    private var lastLocked = false
+
+    @Synchronized
+    fun update(sample: Sample, nowMonoMs: Long): Result {
+        val speedMs = selectSpeedMs(sample, nowMonoMs)
+        val locked = gate.update(
+            sample.carSessionActive, speedMs, nowMonoMs)
+        val line = if (locked != lastLocked) {
+            lastLocked = locked
+            "driving-mode phone lockout: " +
+                "${if (locked) "on" else "off"} " +
+                "(aa=${sample.carSessionActive} speedMph=" +
+                "${"%.3f".format(java.util.Locale.US,
+                    speedMs * Units.MS_TO_MPH)} " +
+                "thresholdMph=${AaQualityPolicy.LOCKOUT_SPEED_MPH})"
+        } else null
+        return Result(locked, speedMs, line)
+    }
+
+    companion object {
+        const val SPEED_FRESH_MS = 10_000L
+
+        /** Freshest fresh reading wins; packet wins ties. */
+        fun selectSpeedMs(sample: Sample, nowMonoMs: Long): Double {
+            val best = pickFresher(
+                pickFresher(null, sample.phone, nowMonoMs),
+                sample.packet, nowMonoMs)
+            return best?.speedMs ?: 0.0
+        }
+
+        private fun pickFresher(
+            best: SpeedReading?, candidate: SpeedReading?,
+            nowMonoMs: Long
+        ): SpeedReading? {
+            if (candidate == null) return best
+            val speed = candidate.speedMs
+            if (!speed.isFinite() || speed < 0.0) return best
+            val age = nowMonoMs - candidate.monoAtMs
+            if (age < 0L || age >= SPEED_FRESH_MS) return best
+            return if (best == null ||
+                candidate.monoAtMs >= best.monoAtMs) candidate else best
+        }
     }
 }

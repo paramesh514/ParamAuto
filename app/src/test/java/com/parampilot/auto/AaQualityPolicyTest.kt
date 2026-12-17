@@ -16,24 +16,133 @@ class AaQualityPolicyTest {
             .endsWith("Pick it once parked."))
     }
 
-    @Test fun vi1DrivingModePhoneLockout() {
-        // AA live + moving: locked. AA parked: free.
-        assertTrue(AaQualityPolicy.phoneLockout(true, null, 10.0))
-        assertFalse(AaQualityPolicy.phoneLockout(true, null, 0.0))
-        assertFalse(AaQualityPolicy.phoneLockout(true, "parked", 0.0))
-        // Comma driving/engaged locks even at a stop.
-        assertTrue(AaQualityPolicy.phoneLockout(false, "driving", 0.0))
-        assertTrue(AaQualityPolicy.phoneLockout(false, "engaged", 0.0))
-        assertTrue(AaQualityPolicy.phoneLockout(false, "started", 10.0))
-        assertFalse(AaQualityPolicy.phoneLockout(false, "started", 0.0))
-        // Phone alone moving (passenger/no AA) is not driving mode.
-        assertFalse(AaQualityPolicy.phoneLockout(false, null, 20.0))
-        assertFalse(AaQualityPolicy.phoneLockout(true, null, Double.NaN))
-        // AA guiding without comma speed still locks (reviewer).
-        assertTrue(AaQualityPolicy.phoneLockout(
-            true, null, 0.0, hasActiveDestination = true))
+    @Test fun phoneLockoutOnlyAaAndOver5Mph() {
+        val mph = Units.MPH_TO_MS
+        // Boundary: exactly 5 mph usable, just over locks.
+        assertFalse(AaQualityPolicy.phoneLockout(true, 5.0 * mph))
+        assertFalse(AaQualityPolicy.phoneLockout(true, 4.9 * mph))
+        assertTrue(AaQualityPolicy.phoneLockout(true, 5.1 * mph))
+        assertTrue(AaQualityPolicy.phoneLockout(true, 10.0 * mph))
+        // AA disconnected: usable at any speed.
+        assertFalse(AaQualityPolicy.phoneLockout(false, 5.1 * mph))
+        assertFalse(AaQualityPolicy.phoneLockout(false, 70.0 * mph))
+        // AA connected stopped/slow: usable (no destination or
+        // comma-state lock anymore).
+        assertFalse(AaQualityPolicy.phoneLockout(true, 0.0))
+        assertFalse(AaQualityPolicy.phoneLockout(true, Double.NaN))
         assertFalse(AaQualityPolicy.phoneLockout(
-            true, "parked", 0.0, hasActiveDestination = true))
+            true, Double.POSITIVE_INFINITY))
+        assertFalse(AaQualityPolicy.phoneLockout(true, -10.0 * mph))
+        assertFalse(AaQualityPolicy.phoneLockout(
+            true, Double.NEGATIVE_INFINITY))
+    }
+
+    @Test fun phoneLockoutGateHysteresisNoFlicker() {
+        val mph = Units.MPH_TO_MS
+        val gate = PhoneLockoutGate(lockHoldMs = 1_000)
+        // Brief >5 spike never locks.
+        assertFalse(gate.update(true, 6.0 * mph, 0))
+        assertFalse(gate.update(true, 6.0 * mph, 500))
+        assertFalse(gate.update(true, 5.0 * mph, 600))
+        // Sustained >5 locks after the hold.
+        assertFalse(gate.update(true, 6.0 * mph, 1_000))
+        assertFalse(gate.update(true, 6.0 * mph, 1_999))
+        assertTrue(gate.update(true, 6.0 * mph, 2_000))
+        assertTrue(gate.update(true, 70.0 * mph, 2_100))
+        // Unlock is immediate at exactly 5 mph...
+        assertFalse(gate.update(true, 5.0 * mph, 2_200))
+        // ...and re-locking needs a fresh sustained >5, so
+        // oscillating around 5 cannot flicker the overlay.
+        assertFalse(gate.update(true, 5.1 * mph, 2_300))
+        assertFalse(gate.update(true, 4.9 * mph, 2_400))
+        assertFalse(gate.update(true, 5.1 * mph, 2_500))
+        assertFalse(gate.update(true, 5.1 * mph, 3_499))
+        assertTrue(gate.update(true, 5.1 * mph, 3_500))
+        // AA disconnect unlocks immediately at any speed.
+        assertFalse(gate.update(false, 70.0 * mph, 3_600))
+        // Zero hold locks at once; backward clock restarts hold.
+        val instant = PhoneLockoutGate(lockHoldMs = 0)
+        assertTrue(instant.update(true, 6.0 * mph, 0))
+        val back = PhoneLockoutGate(lockHoldMs = 1_000)
+        assertFalse(back.update(true, 6.0 * mph, 5_000))
+        assertFalse(back.update(true, 6.0 * mph, 4_000))
+        assertFalse(back.update(true, 6.0 * mph, 4_999))
+        assertTrue(back.update(true, 6.0 * mph, 5_000))
+    }
+
+    @Test fun phoneLockoutCoordinatorFreshestSourceWins() {
+        val mph = Units.MPH_TO_MS
+        fun sample(
+            packet: SpeedReading?, phone: SpeedReading?,
+            aa: Boolean = true
+        ) = PhoneLockoutCoordinator.Sample(aa, packet, phone)
+        val now = 100_000L
+        // Live packet 0 mph beats older phone 70 mph: unlock.
+        assertEquals(0.0, PhoneLockoutCoordinator.selectSpeedMs(
+            sample(SpeedReading(0.0, now - 100),
+                SpeedReading(70.0 * mph, now - 5_000)), now), 0.001)
+        // Fresher phone speed wins when packet is older.
+        assertEquals(70.0 * mph, PhoneLockoutCoordinator.selectSpeedMs(
+            sample(SpeedReading(0.0, now - 5_000),
+                SpeedReading(70.0 * mph, now - 100)), now), 0.001)
+        // Tie: packet wins.
+        assertEquals(0.0, PhoneLockoutCoordinator.selectSpeedMs(
+            sample(SpeedReading(0.0, now - 100),
+                SpeedReading(70.0 * mph, now - 100)), now), 0.001)
+        // Freshness boundary: 9_999 ms counts, 10_000 does not;
+        // future timestamps never count.
+        assertEquals(6.0 * mph, PhoneLockoutCoordinator.selectSpeedMs(
+            sample(SpeedReading(6.0 * mph, now - 9_999), null), now), 0.001)
+        assertEquals(0.0, PhoneLockoutCoordinator.selectSpeedMs(
+            sample(SpeedReading(6.0 * mph, now - 10_000), null), now), 0.001)
+        assertEquals(0.0, PhoneLockoutCoordinator.selectSpeedMs(
+            sample(SpeedReading(6.0 * mph, now + 1), null), now), 0.001)
+        // Invalid fresh reading falls back to older valid one.
+        assertEquals(6.0 * mph, PhoneLockoutCoordinator.selectSpeedMs(
+            sample(SpeedReading(Double.NaN, now - 100),
+                SpeedReading(6.0 * mph, now - 200)), now), 0.001)
+        // Transition journal fires once, with AA + speed.
+        val coord = PhoneLockoutCoordinator(PhoneLockoutGate(0))
+        val on = coord.update(
+            sample(SpeedReading(6.0 * mph, now), null), now)
+        assertTrue(on.locked)
+        assertTrue(on.journalLine!!.contains("lockout: on"))
+        assertTrue(on.journalLine!!.contains("aa=true"))
+        assertTrue(on.journalLine!!.contains("speedMph=6.000"))
+        assertNull(coord.update(
+            sample(SpeedReading(6.0 * mph, now), null), now + 1).journalLine)
+        val off = coord.update(
+            sample(SpeedReading(6.0 * mph, now), null, aa = false), now + 2)
+        assertFalse(off.locked)
+        assertTrue(off.journalLine!!.contains("lockout: off"))
+        assertTrue(off.journalLine!!.contains("aa=false"))
+        // Real 1s gate: brief spike emits no journal line.
+        val held = PhoneLockoutCoordinator()
+        assertNull(held.update(
+            sample(SpeedReading(6.0 * mph, now), null), now).journalLine)
+        assertNull(held.update(
+            sample(SpeedReading(0.0, now + 500), null), now + 500)
+            .journalLine)
+    }
+
+    @Test fun commaSpeedMsOnlyFromRealCommaSpeed() {
+        // Legacy params publish no vehicle speed: phone GPS
+        // fallback in speedMs must not pose as comma speed.
+        val params = TelemetryPacket.fromParams("{}", 20.0)
+        assertEquals(20.0, params!!.speedMs, 0.001)
+        assertNull(params.commaSpeedMs)
+        // SG plots speed is real comma speed.
+        val sg = TelemetryPacket.fromSg(
+            org.json.JSONObject("{}"),
+            org.json.JSONObject(
+                "{\"values\":{\"speedMps\":12.5}}"),
+            null, 20.0)
+        assertEquals(12.5, sg.commaSpeedMs!!, 0.001)
+        // SG without plots speed: null, not phone fallback.
+        val sgNoSpeed = TelemetryPacket.fromSg(
+            org.json.JSONObject("{}"), null, null, 20.0)
+        assertEquals(20.0, sgNoSpeed.speedMs, 0.001)
+        assertNull(sgNoSpeed.commaSpeedMs)
     }
 
     @Test fun nf2TemplateOwnsRoutingAndEta() {
