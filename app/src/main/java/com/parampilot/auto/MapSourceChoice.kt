@@ -27,7 +27,7 @@ object MapSourceChoice {
         return plan
     }
 
-    enum class PhoneStyle { COMMA_RASTER, MAPBOX, GOOGLE_RASTER, OPEN_FREE_MAP, CARTO_RASTER }
+    enum class PhoneStyle { COMMA_RASTER, MAPBOX, GOOGLE_RASTER, OPEN_FREE_MAP, OSM_RASTER, CARTO_RASTER }
 
     /**
      * Which style family the phone map loads. [hasUsableToken] is
@@ -51,19 +51,47 @@ object MapSourceChoice {
         phoneMapSource: String = PhoneGoogle.SOURCE_MAPBOX,
         hasGoogleSession: Boolean = false
     ): PhoneStyle {
+        // No usable key/session: free OSM is the default. The old
+        // CARTO raster fallback now serves "API KEY REQUIRED"
+        // watermark tiles without a key (KnownBadTiles), so a
+        // keyless phone showed a blank/watermark map instead of
+        // OSM (Paramesh, 2026-12-17). Comma-local tiles still win
+        // on the comma network (zero-cellular). [useVectorMap]
+        // only chooses the OSM flavour: vector OpenFreeMap when
+        // on, plain OSM raster when off — both key-free.
+        fun osm(): PhoneStyle =
+            if (useVectorMap) PhoneStyle.OPEN_FREE_MAP else PhoneStyle.OSM_RASTER
         fun fallback(): PhoneStyle = when {
             hasUsableToken -> PhoneStyle.MAPBOX
             isLocalIpConnected -> PhoneStyle.COMMA_RASTER
-            useVectorMap -> PhoneStyle.OPEN_FREE_MAP
-            else -> PhoneStyle.CARTO_RASTER
+            else -> osm()
         }
         return when (PhoneGoogle.sanitizeMapSource(phoneMapSource)) {
             PhoneGoogle.SOURCE_GOOGLE ->
                 if (hasGoogleSession) PhoneStyle.GOOGLE_RASTER else fallback()
-            PhoneGoogle.SOURCE_OSM -> PhoneStyle.OPEN_FREE_MAP
+            PhoneGoogle.SOURCE_OSM -> osm()
             else -> if (hasUsableToken) PhoneStyle.MAPBOX else fallback()
         }
     }
+
+    /**
+     * Journal line naming the resolved phone tile source and why,
+     * so a blank map is diagnosable from the journal (release
+     * Log.i is stripped). No key/token/IP values, only presence.
+     */
+    fun tileSourceJournalLine(
+        style: PhoneStyle,
+        phoneMapSource: String,
+        hasUsableToken: Boolean,
+        hasGoogleSession: Boolean,
+        isLocalIpConnected: Boolean,
+        useVectorMap: Boolean
+    ): String =
+        "phone map tile source=$style pref=" +
+            "${PhoneGoogle.sanitizeMapSource(phoneMapSource)} " +
+            "mapboxKeyUsable=$hasUsableToken " +
+            "googleSessionUsable=$hasGoogleSession " +
+            "commaLocal=$isLocalIpConnected vectorToggle=$useVectorMap"
 
     /**
      * Single source of truth for resolving the effective Mapbox access token.
@@ -106,6 +134,7 @@ object MapSourceChoice {
         // every tile URL, so its arrival must reload the style once.
         PhoneStyle.GOOGLE_RASTER -> "GOOGLE_RASTER|night=$isNight|session=${googleSession ?: "none"}"
         PhoneStyle.OPEN_FREE_MAP -> "OPEN_FREE_MAP|night=$isNight"
+        PhoneStyle.OSM_RASTER -> "OSM_RASTER|night=$isNight"
         PhoneStyle.CARTO_RASTER -> "CARTO_RASTER|night=$isNight"
     }
 

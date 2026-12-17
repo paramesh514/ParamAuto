@@ -89,6 +89,9 @@ object ThemeManager {
     @Volatile
     var isMapboxTokenValid: Boolean = true
 
+    private val lastTileSourceJournalLine =
+        java.util.concurrent.atomic.AtomicReference<String?>(null)
+
     @Volatile
     private var cachedDarkJson: String? = null
     @Volatile
@@ -147,6 +150,19 @@ object ThemeManager {
             hasGoogleSession = googleSessionUsable && googleKey != null
         )
         android.util.Log.i("ThemeManager", "getMapStyleJson: activeTransport=${NavStateManager.activeTransport}, commaFound=${NavStateManager.commaFound}, commaIp=$commaIp, isGalaxyCloud=${NavStateManager.isGalaxyCloud}, isLocalIpConnected=$isLocalIpConnected, usePhoneMapboxKey=${NavStateManager.usePhoneMapboxKey}, rawToken=$tokenPreview, tokenIsNull=${token == null}, isMapboxTokenValid=$isMapboxTokenValid, useVectorMap=${NavStateManager.usePhoneVectorMap} => resolved PhoneStyle=$style")
+        // Journal (not just Log.i, stripped in release) on change
+        // only: getMapStyleJson runs on every style refresh.
+        val journalLine = MapSourceChoice.tileSourceJournalLine(
+            style = style,
+            phoneMapSource = NavStateManager.phoneMapSource,
+            hasUsableToken = !token.isNullOrEmpty() && isMapboxTokenValid,
+            hasGoogleSession = googleSessionUsable && googleKey != null,
+            isLocalIpConnected = isLocalIpConnected,
+            useVectorMap = NavStateManager.usePhoneVectorMap
+        )
+        if (lastTileSourceJournalLine.getAndSet(journalLine) != journalLine) {
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV, journalLine)
+        }
         return when (style) {
             MapSourceChoice.PhoneStyle.COMMA_RASTER -> {
                 android.util.Log.i("ThemeManager", "Building COMMA_RASTER style JSON (ip=$commaIp)")
@@ -157,27 +173,37 @@ object ThemeManager {
                 getMapboxStyleJson(context, token)
             } catch (e: Exception) {
                 android.util.Log.e("ThemeManager", "Failed to build Mapbox style: ${e.message}", e)
-                if (NavStateManager.usePhoneVectorMap) getOpenFreeMapStyleJson(context) else getCartoBasemapStyleJson(isNight)
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "phone map tile source fallback=OSM (mapbox style build failed)")
+                if (NavStateManager.usePhoneVectorMap) getOpenFreeMapStyleJson(context) else getOsmRasterStyleJson(isNight)
             }
             MapSourceChoice.PhoneStyle.GOOGLE_RASTER -> {
                 android.util.Log.i("ThemeManager", "Building GOOGLE_RASTER style JSON")
-                val session = NavStateManager.googleTilesSession
-                val key = PhoneGoogle.effectiveGoogleKey()
-                if (session != null && key != null) {
-                    GoogleTiles.styleJson(session, key, isNight)
-                } else if (NavStateManager.usePhoneVectorMap) {
-                    getOpenFreeMapStyleJson(context)
+                val session = googleSession?.token
+                if (session != null && googleKey != null) {
+                    GoogleTiles.styleJson(session, googleKey, isNight)
                 } else {
-                    getCartoBasemapStyleJson(isNight)
+                    ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                        "phone map tile source fallback=OSM (google session/key gone)")
+                    if (NavStateManager.usePhoneVectorMap) getOpenFreeMapStyleJson(context)
+                    else getOsmRasterStyleJson(isNight)
                 }
             }
             MapSourceChoice.PhoneStyle.OPEN_FREE_MAP -> {
                 android.util.Log.i("ThemeManager", "Building OPEN_FREE_MAP style JSON")
                 getOpenFreeMapStyleJson(context)
             }
+            MapSourceChoice.PhoneStyle.OSM_RASTER -> {
+                android.util.Log.i("ThemeManager", "Building OSM_RASTER style JSON")
+                getOsmRasterStyleJson(isNight)
+            }
             MapSourceChoice.PhoneStyle.CARTO_RASTER -> {
-                android.util.Log.i("ThemeManager", "Building CARTO_RASTER fallback style JSON")
-                getCartoBasemapStyleJson(isNight)
+                // Unreachable from phoneStyle (keyless CARTO serves
+                // API-KEY-REQUIRED watermark tiles); keep the enum
+                // for compatibility but render free OSM instead.
+                android.util.Log.i("ThemeManager", "CARTO_RASTER requested; building OSM instead")
+                if (NavStateManager.usePhoneVectorMap) getOpenFreeMapStyleJson(context)
+                else getOsmRasterStyleJson(isNight)
             }
         }
     }
@@ -394,6 +420,38 @@ object ThemeManager {
               },
               "layout": { "line-cap": "round", "line-join": "round" }
             }$trafficLayer
+          ]
+        }
+        """.trimIndent()
+    }
+
+    /**
+     * Key-free OpenStreetMap standard raster style (vector toggle
+     * off). Same tile host the Auto stitch fallback uses; the
+     * OkHttp interceptor sets an identifying User-Agent per the
+     * OSM tile usage policy.
+     */
+    fun getOsmRasterStyleJson(isNight: Boolean): String {
+        val bg = if (isNight) "#131314" else "#F2EFE9"
+        val brightnessMax = if (isNight) 0.65 else 1.0
+        return """
+        {
+          "version": 8,
+          "sources": {
+            "osm": {
+              "type": "raster",
+              "tiles": ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
+              "tileSize": 256,
+              "maxzoom": 19,
+              "attribution": "© OpenStreetMap contributors"
+            }
+          },
+          "layers": [
+            { "id": "background", "type": "background",
+              "paint": { "background-color": "$bg" } },
+            { "id": "osm-layer", "type": "raster", "source": "osm",
+              "minzoom": 0, "maxzoom": 19,
+              "paint": { "raster-opacity": 1.0, "raster-brightness-max": $brightnessMax } }
           ]
         }
         """.trimIndent()

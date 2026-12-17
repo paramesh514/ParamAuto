@@ -109,14 +109,42 @@ class MapSourceAndRenderingTest {
     }
 
     @Test
-    fun testFallbackToCartoRasterWhenOfflineAndNoKey() {
-        // When over Bluetooth/cellular and no key and no vector toggle: use CARTO_RASTER
-        val style = MapSourceChoice.phoneStyle(
-            isLocalIpConnected = false,
-            hasUsableToken = false,
-            useVectorMap = false
+    fun testFallbackToOsmWhenOfflineAndNoKey() {
+        // No API key + vector toggle off: free OSM must render.
+        // CARTO without a key serves API-KEY-REQUIRED watermark
+        // tiles (blank map), so it is never the keyless fallback.
+        for (pref in listOf(
+            PhoneGoogle.SOURCE_MAPBOX, PhoneGoogle.SOURCE_GOOGLE, PhoneGoogle.SOURCE_OSM
+        )) {
+            val style = MapSourceChoice.phoneStyle(
+                isLocalIpConnected = false,
+                hasUsableToken = false,
+                useVectorMap = false,
+                phoneMapSource = pref,
+                hasGoogleSession = false
+            )
+            assertEquals("pref=$pref", MapSourceChoice.PhoneStyle.OSM_RASTER, style)
+        }
+        // Vector toggle on: same keyless default, vector flavour.
+        assertEquals(
+            MapSourceChoice.PhoneStyle.OPEN_FREE_MAP,
+            MapSourceChoice.phoneStyle(false, false, useVectorMap = true)
         )
-        assertEquals(MapSourceChoice.PhoneStyle.CARTO_RASTER, style)
+        // Comma-local still wins keyless on its network.
+        assertEquals(
+            MapSourceChoice.PhoneStyle.COMMA_RASTER,
+            MapSourceChoice.phoneStyle(true, false, useVectorMap = false)
+        )
+        assertTrue(ThemeManager.getOsmRasterStyleJson(false)
+            .contains("tile.openstreetmap.org"))
+        assertFalse(ThemeManager.getOsmRasterStyleJson(true)
+            .contains("cartocdn"))
+        val line = MapSourceChoice.tileSourceJournalLine(
+            MapSourceChoice.PhoneStyle.OSM_RASTER,
+            PhoneGoogle.SOURCE_MAPBOX, false, false, false, false
+        )
+        assertTrue(line.contains("source=OSM_RASTER"))
+        assertTrue(line.contains("mapboxKeyUsable=false"))
     }
 
     // =========================================================================

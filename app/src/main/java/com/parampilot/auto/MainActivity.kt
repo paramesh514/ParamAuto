@@ -596,6 +596,13 @@ class MainActivity : Activity() {
                         }
                         return@addInterceptor response
                     }
+                    if (url.host == "tile.openstreetmap.org") {
+                        return@addInterceptor chain.proceed(
+                            req.newBuilder()
+                                .header("User-Agent", "ParamAuto/1.0 (Android; bogala.in)")
+                                .build()
+                        )
+                    }
                     val isCommaTile = urlStr.contains("/api/navigation/map/tiles/")
                     val isCartoTile = urlStr.contains("basemaps.cartocdn.com")
                     val isTileRequest = isCommaTile || isCartoTile
@@ -1509,6 +1516,7 @@ class MainActivity : Activity() {
     }
 
     private var lastAppliedStyleKey: String? = null
+    private var mapStyleFallbackAttempted: Boolean = false
     private var pendingStyleKey: String? = null
     private var pendingStyleSinceMs: Long = 0L
 
@@ -4103,6 +4111,7 @@ class MainActivity : Activity() {
 
     private fun applyCurrentTheme() {
         val isNight = ThemeManager.isNightMode(this)
+        mapStyleFallbackAttempted = false
         lastAppliedStyleKey = currentStyleKey()
         isRealMapStyleLoaded = true
         // Style reapplied: chevron bitmaps belong to the previous
@@ -5020,12 +5029,27 @@ class MainActivity : Activity() {
                 activeDestination?.let { dest -> updateDestinationMarker(dest); drawRoutesOnMap(activeRoutes, selectedRouteId) }
             }
             mv.addOnDidFailLoadingMapListener { errorMsg ->
-                Log.e("ParamAutoMap", "MapLibre addOnDidFailLoadingMapListener: errorMsg=$errorMsg")
-                val fallbackStyleJson = if (NavStateManager.usePhoneVectorMap) {
-                    ThemeManager.getOpenFreeMapStyleJson(this)
+                if (isDestroyed || isFinishing) return@addOnDidFailLoadingMapListener
+                val safeErr = GoogleApiIdentity.sanitize(errorMsg.orEmpty()).take(300)
+                Log.e("ParamAutoMap", "MapLibre addOnDidFailLoadingMapListener: errorMsg=$safeErr")
+                // One fallback attempt only: reloading the same
+                // failing style loops forever offline. Fall to the
+                // other key-free OSM flavour; CARTO without a key
+                // serves API-KEY-REQUIRED watermark tiles, not a map.
+                if (mapStyleFallbackAttempted) return@addOnDidFailLoadingMapListener
+                mapStyleFallbackAttempted = true
+                val wasVector = lastAppliedStyleKey?.contains("OPEN_FREE_MAP") == true
+                val fallbackName = if (wasVector) "OSM_RASTER" else "OPEN_FREE_MAP"
+                val fallbackStyleJson = if (wasVector) {
+                    ThemeManager.getOsmRasterStyleJson(ThemeManager.isNightMode(this))
                 } else {
-                    ThemeManager.getCartoBasemapStyleJson(ThemeManager.isNightMode(this))
+                    ThemeManager.getOpenFreeMapStyleJson(this)
                 }
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "phone map style failed, fallback tile source=$fallbackName (OSM, no key): $safeErr"
+                )
+                chevronBitmapCache.clear(); lastRenderedBearingDeg = -1
                 Log.w("ParamAutoMap", "Applying fallback style (len=${fallbackStyleJson.length})")
                 val fallbackStyle = Style.Builder().fromJson(fallbackStyleJson)
                 map.setStyle(fallbackStyle) {

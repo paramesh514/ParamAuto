@@ -7032,10 +7032,10 @@ class SettingsDialogs(private val activity: Activity) {
             createSwitchRow(
                 iconKind = SettingsIconView.Kind.MAP,
                 title = "Use phone vector map (OpenFreeMap)",
-                subtitle = "Why: runs MapLibre GL Native GPU engine streaming PBF vector tiles from OpenFreeMap. Off uses Comma & CARTO raster tiles matching Android Auto.",
+                subtitle = "Why: when OSM is used (selected, or no Mapbox/Google key active), on streams OpenFreeMap vector tiles and off uses plain OpenStreetMap raster tiles. Both free, no API key.",
                 initialChecked = NavStateManager.usePhoneVectorMap,
                 pal = pal,
-                subtitleMaxLines = 4
+                subtitleMaxLines = 6
             ) { enabled ->
                 client?.setUsePhoneVectorMap(enabled)
                 onThemeChanged()
