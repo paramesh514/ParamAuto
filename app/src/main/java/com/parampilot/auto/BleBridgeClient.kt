@@ -603,6 +603,8 @@ class BleBridgeClient(
         var attempt = 0
         while (true) {
             var packetsWritten = 0
+            var lastFrameBytes = 0
+            var lastFramePackets = 0
             try {
                 if (!isConnected()) {
                     connect(remainingMs(deadlineMs, "Bluetooth request"))
@@ -618,9 +620,24 @@ class BleBridgeClient(
                 val requestJson = GalaxyBle.buildRequest(id, session, myCounter, path, method, headers, body)
                 val frame = GalaxyBle.sealRequest(requestJson, key)
                 val packets = GalaxyBle.packets(frame, mtu)
+                lastFrameBytes = frame.size
+                lastFramePackets = packets.size
+                // StarPort disconnect evidence (2026-12-18): a nav
+                // push is the one moment a huge frame crosses the
+                // comma's shared radio; journal its size and radio
+                // time so the next report can prove or clear it.
+                val frameStartedMs = System.currentTimeMillis()
                 for (p in packets) {
                     writeSync(rxChar ?: throw IllegalStateException("Bluetooth disconnected during request"), p, remainingMs(deadlineMs, "Bluetooth request"))
                     packetsWritten++
+                }
+                if (packets.size > 8 || frame.size > 4096) {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_BLE,
+                        "BLE large frame $method ${path.substringBefore('?')}: " +
+                            "frameBytes=${frame.size} packets=${packets.size} mtu=$mtu " +
+                            "writeMs=${System.currentTimeMillis() - frameStartedMs}"
+                    )
                 }
                 val responseFrame = readResponse(remainingMs(deadlineMs, "Bluetooth request"))
                 val responseJson = GalaxyBle.openResponse(responseFrame, key)
@@ -637,7 +654,9 @@ class BleBridgeClient(
                     // so the maintainer/next request reconnects.
                     ConnectionJournal.recordError(
                         ConnectionJournal.CAT_BLE,
-                        "BLE request $method ${path.substringBefore('?')} (packetsWritten=$packetsWritten, attempt=$attempt)",
+                        "BLE request $method ${path.substringBefore('?')} " +
+                            "(packetsWritten=$packetsWritten, attempt=$attempt, " +
+                            "frameBytes=${lastFrameBytes}, packets=${lastFramePackets}, mtu=$mtu)",
                         e
                     )
                     resetGatt("request failed: ${e.message}")
