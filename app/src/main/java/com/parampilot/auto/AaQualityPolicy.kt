@@ -78,6 +78,17 @@ object AaQualityPolicy {
         carSessionActive && speedMs.isFinite() &&
             speedMs > LOCKOUT_SPEED_MS
 
+    /** Pure phone-fix gate: GPS only, tight accuracy. */
+    fun isAcceptablePhoneSpeedFix(
+        provider: String?, hasSpeed: Boolean, speedMs: Double,
+        hasAccuracy: Boolean, accuracyM: Float,
+        hasSpeedAccuracy: Boolean, speedAccuracyMs: Float
+    ): Boolean =
+        provider == "gps" && hasSpeed &&
+            speedMs.isFinite() && speedMs >= 0.0 &&
+            hasAccuracy && accuracyM in 0f..30f &&
+            (!hasSpeedAccuracy || speedAccuracyMs in 0f..1.5f)
+
     const val LOCKOUT_TITLE = "Driving mode"
     const val LOCKOUT_MESSAGE =
         "Phone controls are disabled while driving. " +
@@ -109,13 +120,15 @@ class PhoneLockoutGate(
     init { require(lockHoldMs >= 0) }
     private var locked = false
     private var pendingSinceMs = 0L
+    private var pendingFirstReadingMs = 0L
     private var hasPending = false
 
     @Synchronized
     fun update(
         carSessionActive: Boolean,
         speedMs: Double,
-        nowMs: Long
+        nowMs: Long,
+        readingMonoAtMs: Long = nowMs
     ): Boolean {
         if (!AaQualityPolicy.phoneLockout(carSessionActive, speedMs)) {
             locked = false
@@ -123,8 +136,10 @@ class PhoneLockoutGate(
             return false
         }
         if (locked) return true
-        if (!hasPending || nowMs < pendingSinceMs) {
+        if (!hasPending || nowMs < pendingSinceMs ||
+            readingMonoAtMs < pendingFirstReadingMs) {
             pendingSinceMs = nowMs
+            pendingFirstReadingMs = readingMonoAtMs
             hasPending = true
             if (lockHoldMs == 0L) {
                 locked = true
@@ -132,7 +147,12 @@ class PhoneLockoutGate(
             }
             return locked
         }
-        if (nowMs - pendingSinceMs >= lockHoldMs) {
+        // Both wall time AND reading timestamps must span the
+        // hold: one spike then silence stays "fresh" 3 s and
+        // the 1 Hz ticker would otherwise lock at 2 s from
+        // that single reading (review r2 HIGH).
+        if (nowMs - pendingSinceMs >= lockHoldMs &&
+            readingMonoAtMs - pendingFirstReadingMs >= lockHoldMs) {
             locked = true
             hasPending = false
             return true
@@ -140,9 +160,20 @@ class PhoneLockoutGate(
         return false
     }
 
+    @Synchronized
+    fun reset() {
+        locked = false
+        hasPending = false
+    }
+
     companion object {
-        /** >5 mph must persist this long before locking. */
-        const val LOCK_HOLD_MS = 1_000L
+        /**
+         * >5 mph must persist this long before locking. 2 s
+         * (was 1 s): a Bluetooth/AA connect at speed 0 must
+         * never flash lockout from a brief GPS speed spike
+         * (Paramesh, 2026-12-17).
+         */
+        const val LOCK_HOLD_MS = 2_000L
     }
 }
 
@@ -175,7 +206,11 @@ class PhoneLockoutCoordinator(
     data class Sample(
         val carSessionActive: Boolean,
         val packet: SpeedReading?,
-        val phone: SpeedReading?
+        val phone: SpeedReading?,
+        // Journal only, NEVER a lockout input: comma state
+        // "driving" at speed 0 must not lock (Paramesh,
+        // 2026-12-17). Only AA + fresh speed >5 mph locks.
+        val commaState: String? = null
     )
     data class Result(
         val locked: Boolean,
@@ -185,12 +220,28 @@ class PhoneLockoutCoordinator(
 
     private var lastLocked = false
 
+    /** AA (re)connect: pre-connect speed can never lock. */
+    @Synchronized
+    fun reset(): String? {
+        val wasLocked = lastLocked
+        gate.reset()
+        lastLocked = false
+        return if (wasLocked)
+            "driving-mode phone lockout: off " +
+                "(aa=true speedMph=0.000 " +
+                "thresholdMph=${AaQualityPolicy.LOCKOUT_SPEED_MPH} " +
+                "source=none packetAgeMs=none phoneAgeMs=none " +
+                "commaState=none reason=aa-reset)"
+        else null
+    }
+
     @Synchronized
     fun update(sample: Sample, nowMonoMs: Long): Result {
         val picked = pick(sample, nowMonoMs)
         val speedMs = picked?.first?.speedMs ?: 0.0
         val locked = gate.update(
-            sample.carSessionActive, speedMs, nowMonoMs)
+            sample.carSessionActive, speedMs, nowMonoMs,
+            readingMonoAtMs = picked?.first?.monoAtMs ?: nowMonoMs)
         val line = if (locked != lastLocked) {
             lastLocked = locked
             val reason = when {
@@ -209,7 +260,10 @@ class PhoneLockoutCoordinator(
                 "thresholdMph=${AaQualityPolicy.LOCKOUT_SPEED_MPH} " +
                 "source=${picked?.second ?: "none"} " +
                 "packetAgeMs=${age(sample.packet)} " +
-                "phoneAgeMs=${age(sample.phone)} reason=$reason)"
+                "phoneAgeMs=${age(sample.phone)} " +
+                "commaState=${sample.commaState?.trim()
+                    ?.takeIf { it.isNotEmpty() } ?: "none"} " +
+                "reason=$reason)"
         } else null
         return Result(locked, speedMs, line)
     }

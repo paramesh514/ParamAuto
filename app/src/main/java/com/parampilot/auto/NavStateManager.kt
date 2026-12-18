@@ -29,12 +29,39 @@ object NavStateManager {
     private val carSessionCount = java.util.concurrent.atomic.AtomicInteger(0)
     val carSessionActive: Boolean get() = carSessionCount.get() > 0
     fun carSessionStarted() {
-        carSessionCount.incrementAndGet()
+        val count: Int
+        // Bluetooth/AA connect alone must NEVER lock the
+        // phone (Paramesh, 2026-12-17: lockout appeared on
+        // Bluetooth connect at speed 0). On the FIRST session
+        // drop every speed reading taken before it: lockout
+        // requires a FRESH >5 mph reading after AA connect.
+        // Overlapping sessions (count>1) keep live speeds so
+        // a mid-drive reconnect cannot drop an active lock.
+        synchronized(phoneLockoutLock) {
+            count = carSessionCount.incrementAndGet()
+            if (count == 1) {
+                packetLockoutSpeed = null
+                phoneLockoutSpeed = null
+                phoneLockoutCoordinator.reset()?.let {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV, it)
+                }
+            }
+        }
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "AA session started count=$count " +
+                "lockoutSpeedsCleared=${count == 1}")
         refreshPhoneLockout()
         notifyChanged()
     }
     fun carSessionEnded() {
-        carSessionCount.updateAndGet { maxOf(0, it - 1) }
+        val count = synchronized(phoneLockoutLock) {
+            carSessionCount.updateAndGet { maxOf(0, it - 1) }
+        }
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "AA session ended count=$count")
         // AA disconnect unlocks immediately + journals it, even
         // if the phone UI is not currently polling.
         refreshPhoneLockout()
@@ -61,18 +88,21 @@ object NavStateManager {
      * the fix's own monotonic time, not receipt time.
      */
     fun notePhoneSpeed(loc: android.location.Location) {
-        if (!loc.hasSpeed()) return
-        if (loc.provider ==
-            android.location.LocationManager.NETWORK_PROVIDER) return
-        if (loc.hasAccuracy() && loc.accuracy > 100f) return
-        val speedMs = loc.speed.toDouble()
-        if (!speedMs.isFinite() || speedMs < 0.0) return
+        val speedMs = if (loc.hasSpeed()) loc.speed.toDouble() else 0.0
+        val hasSpeedAcc = android.os.Build.VERSION.SDK_INT >= 26 &&
+            loc.hasSpeedAccuracy()
+        if (!AaQualityPolicy.isAcceptablePhoneSpeedFix(
+                provider = loc.provider,
+                hasSpeed = loc.hasSpeed(), speedMs = speedMs,
+                hasAccuracy = loc.hasAccuracy(),
+                accuracyM = if (loc.hasAccuracy()) loc.accuracy else 0f,
+                hasSpeedAccuracy = hasSpeedAcc,
+                speedAccuracyMs = if (hasSpeedAcc)
+                    loc.speedAccuracyMetersPerSecond else 0f)) return
         val monoAtMs = (loc.elapsedRealtimeNanos / 1_000_000L)
             .takeIf { it > 0L }
             ?: android.os.SystemClock.elapsedRealtime()
         synchronized(phoneLockoutLock) {
-            // Out-of-order provider callbacks must not regress
-            // the reading to an older fix (review r5).
             val cur = phoneLockoutSpeed
             if (cur != null && monoAtMs < cur.monoAtMs) return
             phoneLockoutSpeed = SpeedReading(speedMs, monoAtMs)
@@ -97,7 +127,8 @@ object NavStateManager {
                 PhoneLockoutCoordinator.Sample(
                     carSessionActive = carSessionActive,
                     packet = packetLockoutSpeed,
-                    phone = phoneLockoutSpeed
+                    phone = phoneLockoutSpeed,
+                    commaState = deviceState
                 ),
                 nowMonoMs = android.os.SystemClock.elapsedRealtime()
             )

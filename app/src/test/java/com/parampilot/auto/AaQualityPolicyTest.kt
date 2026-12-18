@@ -144,13 +144,88 @@ class AaQualityPolicyTest {
         assertFalse(stale.locked)
         assertTrue(stale.journalLine!!.contains("reason=no-fresh-speed"))
         assertTrue(stale.journalLine!!.contains("source=none"))
-        // Real 1s gate: brief spike emits no journal line.
+        // Real 2s gate: brief spike emits no journal line.
         val held = PhoneLockoutCoordinator()
         assertNull(held.update(
             sample(SpeedReading(6.0 * mph, now), null), now).journalLine)
         assertNull(held.update(
             sample(SpeedReading(0.0, now + 500), null), now + 500)
             .journalLine)
+    }
+
+    @Test fun bluetoothAaConnectAtSpeedZeroNeverLocks() {
+        val mph = Units.MPH_TO_MS
+        val now = 200_000L
+        fun sample(packet: SpeedReading?, phone: SpeedReading?) =
+            PhoneLockoutCoordinator.Sample(true, packet, phone)
+        // AA just connected, no speed source yet: usable.
+        val coord = PhoneLockoutCoordinator(PhoneLockoutGate(0))
+        assertFalse(coord.update(sample(null, null), now).locked)
+        // Fresh packet 0 beats phone spike: usable.
+        assertFalse(coord.update(
+            sample(SpeedReading(0.0, now - 100),
+                SpeedReading(8.0 * mph, now - 200)), now).locked)
+        // Default 2 s hold: spike <2 s never locks, sustained
+        // fresh >5 locks at exactly 2 s, journal names state.
+        val held = PhoneLockoutCoordinator()
+        assertFalse(held.update(
+            PhoneLockoutCoordinator.Sample(true,
+                SpeedReading(8.0 * mph, now), null, "driving"),
+            now).locked)
+        assertFalse(held.update(
+            PhoneLockoutCoordinator.Sample(true,
+                SpeedReading(8.0 * mph, now + 1_999), null, "driving"),
+            now + 1_999).locked)
+        val on = held.update(
+            PhoneLockoutCoordinator.Sample(true,
+                SpeedReading(8.0 * mph, now + 2_000), null, "driving"),
+            now + 2_000)
+        assertTrue(on.locked)
+        assertTrue(on.journalLine!!.contains("commaState=driving"))
+        assertTrue(on.journalLine!!.contains("source=packet"))
+        assertTrue(on.journalLine!!.contains("reason=aa+speed>5"))
+        // Comma state "driving" alone never locks: speed 0
+        // with AA on, and any speed with AA off, stay usable.
+        val driving = PhoneLockoutCoordinator(PhoneLockoutGate(0))
+        assertFalse(driving.update(
+            PhoneLockoutCoordinator.Sample(true,
+                SpeedReading(0.0, now), null, "driving"), now).locked)
+        assertFalse(driving.update(
+            PhoneLockoutCoordinator.Sample(false,
+                SpeedReading(30.0 * mph, now), null, "driving"),
+            now).locked)
+        // Single spike then silence: same reading re-evaluated
+        // by the 1 Hz ticker at +2 s must NOT lock.
+        val spike = PhoneLockoutCoordinator()
+        assertFalse(spike.update(
+            sample(SpeedReading(8.0 * mph, now), null), now).locked)
+        assertFalse(spike.update(
+            sample(SpeedReading(8.0 * mph, now), null),
+            now + 2_000).locked)
+        // Reset (AA reconnect) clears a held lock immediately.
+        val coord2 = PhoneLockoutCoordinator(PhoneLockoutGate(0))
+        assertTrue(coord2.update(
+            sample(SpeedReading(30.0 * mph, now), null), now).locked)
+        coord2.reset()
+        assertFalse(coord2.update(sample(null, null), now + 100).locked)
+    }
+
+    @Test fun phoneSpeedFixGateGpsOnlyTightAccuracy() {
+        fun ok(provider: String? = "gps", acc: Float = 10f,
+               sacc: Float = 0.5f, hasAcc: Boolean = true,
+               hasSacc: Boolean = true) =
+            AaQualityPolicy.isAcceptablePhoneSpeedFix(
+                provider, true, 10.0, hasAcc, acc, hasSacc, sacc)
+        assertTrue(ok())
+        assertFalse(ok(provider = "fused"))
+        assertFalse(ok(provider = "network"))
+        assertFalse(ok(provider = null))
+        assertFalse(ok(acc = 31f))
+        assertFalse(ok(acc = Float.NaN))
+        assertFalse(ok(hasAcc = false))
+        assertFalse(ok(sacc = 1.6f))
+        assertFalse(ok(sacc = Float.NaN))
+        assertTrue(ok(hasSacc = false, sacc = Float.NaN))
     }
 
     @Test fun commaSpeedMsOnlyFromRealCommaSpeed() {
