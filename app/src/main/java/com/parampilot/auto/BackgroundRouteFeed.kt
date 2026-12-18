@@ -232,6 +232,7 @@ object BackgroundRouteFeed {
         dest: NavDestination,
         action: BackgroundRouteFeedPolicy.Action
     ) {
+        var handedOff = false
         try {
             val route = if (action == BackgroundRouteFeedPolicy.Action.FETCH_AND_FEED) {
                 fetchRoute(ctx, dest) ?: return
@@ -247,27 +248,23 @@ object BackgroundRouteFeed {
                     "bg route feed: destination changed, not feeding ${dest.name}")
                 return
             }
-            val ip = NavStateManager.commaIp ?: return
-            val revision = NavStateManager.sgRevision
-            val (code, resp) = SgGalaxyClient(
-                SgGalaxyClient.baseUrlFor(ip)
-            ).postPhoneTrip(PhoneTrip.payload(route, dest, revision))
-            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-                "bg route feed phone-trip to comma: HTTP $code" +
-                    (resp?.optString("error")?.takeIf { it.isNotBlank() }
-                        ?.let { " $it" } ?: ""))
-            val stillCurrent = (NavStateManager.activeDestination
-                ?: NavStateManager.queuedDestination)?.isSameAs(dest) == true
-            if (code in 200..299 && stillCurrent) {
-                NavStateManager.phoneTripDestination = dest
-                NavStateManager.isPhoneOnlyNav = false
-                NavStateManager.notifyChanged()
+            if (NavStateManager.commaIp.isNullOrBlank()) return
+            // StarPort nav-push (2026-12-18): post through the
+            // shared serialized phone-trip executor, never directly
+            // on this thread — a direct post raced MainActivity's
+            // enqueue and sent the full route twice back-to-back
+            // over the comma's shared radio. enqueuePhoneTrip
+            // journals the HTTP result and sets phoneTripDestination
+            // on success; inFlight clears when it completes.
+            NavStateManager.enqueuePhoneTrip(route, dest, "bg-route") {
+                inFlight.set(false)
             }
+            handedOff = true
         } catch (e: Exception) {
             ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                 "bg route feed failed: ${e.message}")
         } finally {
-            inFlight.set(false)
+            if (!handedOff) inFlight.set(false)
         }
     }
 

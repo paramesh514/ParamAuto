@@ -4,6 +4,7 @@ import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.zip.Deflater
 import java.util.zip.Inflater
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -68,9 +69,47 @@ object GalaxyBle {
         return hexToBytes(keyHex.lowercase())
     }
 
+    /** Raw-deflate [plain] (no zlib wrapper), matching the bridge. */
+    private fun deflateRaw(plain: ByteArray): ByteArray {
+        val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, true)
+        try {
+            deflater.setInput(plain)
+            deflater.finish()
+            val out = java.io.ByteArrayOutputStream(plain.size / 2 + 64)
+            val buf = ByteArray(8192)
+            while (!deflater.finished()) {
+                val n = deflater.deflate(buf)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+            }
+            check(deflater.finished()) { "deflate did not finish" }
+            return out.toByteArray()
+        } finally {
+            deflater.end()
+        }
+    }
+
+    private fun envelope(codec: Int, plain: ByteArray, payload: ByteArray): ByteArray =
+        ByteBuffer.allocate(5 + payload.size)
+            .put(codec.toByte())
+            .putInt(plain.size)
+            .put(payload)
+            .array()
+
     /**
      * Seals request JSON into length-prefixed frame: [4-byte frame len][12-byte nonce][ciphertext + tag].
-     * Uses Codec 0 (uncompressed envelope) matching BleWire.kt.
+     *
+     * StarPort disconnect on navigation push (2026-12-18): this used
+     * codec 0 (uncompressed) with the HTTP body base64-inflated
+     * inside, so a phone-trip route crossed BLE as ~130 KB of
+     * acked 507-byte writes, saturating the comma's shared
+     * Bluetooth/Wi-Fi radio while StarPort streamed video to the
+     * car (its ack timeout is 2.5 s). The bridge
+     * (galaxy_bluetooth/protocol.py open_message) already accepts
+     * codec 1 (raw-deflated JSON) and codec 2 (metadata + raw body
+     * bytes, deflated) — the same envelopes its own seal() emits
+     * for responses. Emit whichever envelope is smallest; small
+     * requests stay codec 0, byte-identical to before.
      */
     fun sealRequest(
         requestJson: JSONObject,
@@ -81,20 +120,62 @@ object GalaxyBle {
         val json = requestJson.toString().toByteArray(Charsets.UTF_8)
         require(json.size in 1..MAX_FRAME && key.size == 32 && nonce.size == 12)
 
+        // Pick the winning (codec, plain, payload) first; allocate
+        // the envelope once. Codec 2 (raw body) first: it strictly
+        // beats deflating base64 text, so codec 1 runs only when
+        // there is no decodable body. Any compression failure
+        // falls back to codec 0 — never abort the request.
+        var codec = 0
+        var plain = json
+        var payload = json
+        if (json.size > COMPRESS_MIN_BYTES) {
+            try {
+                val bodyB64 = requestJson.opt("body") as? String
+                var codec2Done = false
+                if (!bodyB64.isNullOrEmpty()) {
+                    try {
+                        val body = Base64.getDecoder().decode(bodyB64)
+                        val metadata = JSONObject()
+                        for (k in requestJson.keys()) {
+                            if (k != "body") metadata.put(k, requestJson.get(k))
+                        }
+                        val metaBytes = metadata.toString().toByteArray(Charsets.UTF_8)
+                        val compactPlain = ByteBuffer.allocate(4 + metaBytes.size + body.size)
+                            .putInt(metaBytes.size).put(metaBytes).put(body).array()
+                        if (compactPlain.size in 1..MAX_FRAME) {
+                            val compactPayload = deflateRaw(compactPlain)
+                            if (compactPayload.size < payload.size) {
+                                codec = 2; plain = compactPlain; payload = compactPayload
+                                codec2Done = true
+                            }
+                        }
+                    } catch (_: IllegalArgumentException) {
+                        // Body was not base64: codec 1 below applies.
+                    }
+                }
+                if (!codec2Done) {
+                    val deflated = deflateRaw(json)
+                    if (deflated.size < json.size) {
+                        codec = 1; plain = json; payload = deflated
+                    }
+                }
+            } catch (_: Exception) {
+                codec = 0; plain = json; payload = json
+            }
+        }
+        val encoded = envelope(codec, plain, payload)
+
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
         cipher.updateAAD("galaxy-ble-v1/$direction".toByteArray(Charsets.UTF_8))
-
-        val encoded = ByteBuffer.allocate(5 + json.size)
-            .put(0) // codec 0
-            .putInt(json.size)
-            .put(json)
-            .array()
 
         val data = nonce + cipher.doFinal(encoded)
         require(data.size <= MAX_FRAME)
         return ByteBuffer.allocate(4 + data.size).putInt(data.size).put(data).array()
     }
+
+    /** Below this, deflate cannot pay for its own CPU on the radio path. */
+    private const val COMPRESS_MIN_BYTES = 512
 
     /**
      * Opens sealed response frame (supports Codec 0, 1, and 2 with raw inflate).
