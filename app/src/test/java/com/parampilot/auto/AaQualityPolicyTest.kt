@@ -75,7 +75,10 @@ class AaQualityPolicyTest {
         fun sample(
             packet: SpeedReading?, phone: SpeedReading?,
             aa: Boolean = true
-        ) = PhoneLockoutCoordinator.Sample(aa, packet, phone)
+        ) = PhoneLockoutCoordinator.Sample(aa, packet, phone,
+            aaConnectionType = if (aa)
+                AaQualityPolicy.AA_TYPE_PROJECTION
+            else AaQualityPolicy.AA_TYPE_NOT_CONNECTED)
         val now = 100_000L
         // Live packet 0 mph beats older phone 70 mph: unlock.
         assertEquals(0.0, PhoneLockoutCoordinator.selectSpeedMs(
@@ -157,7 +160,8 @@ class AaQualityPolicyTest {
         val mph = Units.MPH_TO_MS
         val now = 200_000L
         fun sample(packet: SpeedReading?, phone: SpeedReading?) =
-            PhoneLockoutCoordinator.Sample(true, packet, phone)
+            PhoneLockoutCoordinator.Sample(true, packet, phone,
+                aaConnectionType = AaQualityPolicy.AA_TYPE_PROJECTION)
         // AA just connected, no speed source yet: usable.
         val coord = PhoneLockoutCoordinator(PhoneLockoutGate(0))
         assertFalse(coord.update(sample(null, null), now).locked)
@@ -170,15 +174,18 @@ class AaQualityPolicyTest {
         val held = PhoneLockoutCoordinator()
         assertFalse(held.update(
             PhoneLockoutCoordinator.Sample(true,
-                SpeedReading(8.0 * mph, now), null, "driving"),
+                SpeedReading(8.0 * mph, now), null, "driving",
+                AaQualityPolicy.AA_TYPE_PROJECTION),
             now).locked)
         assertFalse(held.update(
             PhoneLockoutCoordinator.Sample(true,
-                SpeedReading(8.0 * mph, now + 1_999), null, "driving"),
+                SpeedReading(8.0 * mph, now + 1_999), null, "driving",
+                AaQualityPolicy.AA_TYPE_PROJECTION),
             now + 1_999).locked)
         val on = held.update(
             PhoneLockoutCoordinator.Sample(true,
-                SpeedReading(8.0 * mph, now + 2_000), null, "driving"),
+                SpeedReading(8.0 * mph, now + 2_000), null, "driving",
+                AaQualityPolicy.AA_TYPE_PROJECTION),
             now + 2_000)
         assertTrue(on.locked)
         assertTrue(on.journalLine!!.contains("commaState=driving"))
@@ -189,10 +196,12 @@ class AaQualityPolicyTest {
         val driving = PhoneLockoutCoordinator(PhoneLockoutGate(0))
         assertFalse(driving.update(
             PhoneLockoutCoordinator.Sample(true,
-                SpeedReading(0.0, now), null, "driving"), now).locked)
+                SpeedReading(0.0, now), null, "driving",
+                AaQualityPolicy.AA_TYPE_PROJECTION), now).locked)
         assertFalse(driving.update(
             PhoneLockoutCoordinator.Sample(false,
-                SpeedReading(30.0 * mph, now), null, "driving"),
+                SpeedReading(30.0 * mph, now), null, "driving",
+                AaQualityPolicy.AA_TYPE_NOT_CONNECTED),
             now).locked)
         // Single spike then silence: same reading re-evaluated
         // by the 1 Hz ticker at +2 s must NOT lock.
@@ -207,7 +216,72 @@ class AaQualityPolicyTest {
         assertTrue(coord2.update(
             sample(SpeedReading(30.0 * mph, now), null), now).locked)
         coord2.reset()
-        assertFalse(coord2.update(sample(null, null), now + 100).locked)
+        val resetOff = coord2.update(sample(null, null), now + 100)
+        assertFalse(resetOff.locked)
+        assertTrue(resetOff.journalLine!!.contains("lockout: off"))
+    }
+
+    @Test fun noAaUnlocksDespiteLeakedSessionBluetoothStateSpeed() {
+        val mph = Units.MPH_TO_MS
+        val now = 200_000L
+        // v104 live fail: no Android Auto, speed 0, lockout.
+        // Leaked session count + Bluetooth + comma "driving"
+        // + even 70 mph must unlock when CarConnection says
+        // not-connected or unknown (process restart).
+        for (type in listOf(
+            AaQualityPolicy.AA_TYPE_NOT_CONNECTED,
+            AaQualityPolicy.AA_TYPE_UNKNOWN, 99)) {
+            val c = PhoneLockoutCoordinator(PhoneLockoutGate(0))
+            val r = c.update(
+                PhoneLockoutCoordinator.Sample(
+                    carSessionActive = true,
+                    packet = SpeedReading(70.0 * mph, now),
+                    phone = SpeedReading(70.0 * mph, now),
+                    commaState = "driving",
+                    aaConnectionType = type,
+                    sessionCount = 3,
+                    bluetoothConnected = true), now)
+            assertFalse("type=$type", r.locked)
+        }
+        // Locked on projection, then AA disconnect unlocks
+        // immediately even though session count stays leaked.
+        val c = PhoneLockoutCoordinator(PhoneLockoutGate(0))
+        fun sample(type: Int, at: Long) =
+            PhoneLockoutCoordinator.Sample(
+                carSessionActive = true,
+                packet = SpeedReading(30.0 * mph, at),
+                phone = null, commaState = "driving",
+                aaConnectionType = type, sessionCount = 3,
+                bluetoothConnected = true)
+        assertTrue(c.update(
+            sample(AaQualityPolicy.AA_TYPE_PROJECTION, now), now).locked)
+        val off = c.update(
+            sample(AaQualityPolicy.AA_TYPE_NOT_CONNECTED, now + 1),
+            now + 1)
+        assertFalse(off.locked)
+        assertTrue(off.journalLine!!.contains("aa=false"))
+        assertTrue(off.journalLine!!.contains("aaType=0"))
+        assertTrue(off.journalLine!!.contains("sessionCount=3"))
+        assertTrue(off.journalLine!!.contains("bluetooth=true"))
+        assertTrue(off.journalLine!!.contains("reason=aa-off"))
+        // Native head unit is a real AA connection too.
+        assertTrue(AaQualityPolicy.aaConnected(
+            AaQualityPolicy.AA_TYPE_NATIVE))
+        assertFalse(AaQualityPolicy.aaConnected(
+            AaQualityPolicy.AA_TYPE_UNKNOWN))
+        // Default Sample type is unknown/unlocked even with
+        // carSessionActive=true (review r1 dangerous default).
+        assertFalse(PhoneLockoutCoordinator(PhoneLockoutGate(0))
+            .update(PhoneLockoutCoordinator.Sample(
+                true, SpeedReading(70.0 * mph, now), null), now)
+            .locked)
+        // Native locks; projection -> unknown unlocks.
+        val n = PhoneLockoutCoordinator(PhoneLockoutGate(0))
+        assertTrue(n.update(sample(
+            AaQualityPolicy.AA_TYPE_NATIVE, now), now).locked)
+        assertFalse(n.update(sample(
+            AaQualityPolicy.AA_TYPE_UNKNOWN, now + 1), now + 1)
+            .locked)
     }
 
     @Test fun phoneSpeedFixGateGpsOnlyTightAccuracy() {

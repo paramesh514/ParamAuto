@@ -74,9 +74,24 @@ object AaQualityPolicy {
     const val LOCKOUT_SPEED_MPH = 5.0
     const val LOCKOUT_SPEED_MS = LOCKOUT_SPEED_MPH * Units.MPH_TO_MS
 
-    fun phoneLockout(carSessionActive: Boolean, speedMs: Double): Boolean =
-        carSessionActive && speedMs.isFinite() &&
+    fun phoneLockout(aaConnected: Boolean, speedMs: Double): Boolean =
+        aaConnected && speedMs.isFinite() &&
             speedMs > LOCKOUT_SPEED_MS
+
+    // Mirrors androidx.car.app.connection.CarConnection types.
+    // This is the ONLY Android Auto input to the lockout: a
+    // leaked/retained ParamAuto Session count, Bluetooth, or
+    // comma state can never substitute for a real head-unit
+    // connection (live fail v104, 2026-12-18: no AA, speed 0,
+    // lockout shown). Unknown (-1, before first query) and
+    // NOT_CONNECTED (0) both unlock.
+    const val AA_TYPE_UNKNOWN = -1
+    const val AA_TYPE_NOT_CONNECTED = 0
+    const val AA_TYPE_NATIVE = 1
+    const val AA_TYPE_PROJECTION = 2
+    fun aaConnected(connectionType: Int): Boolean =
+        connectionType == AA_TYPE_NATIVE ||
+            connectionType == AA_TYPE_PROJECTION
 
     /** Pure phone-fix gate: GPS only, tight accuracy. */
     fun isAcceptablePhoneSpeedFix(
@@ -210,7 +225,15 @@ class PhoneLockoutCoordinator(
         // Journal only, NEVER a lockout input: comma state
         // "driving" at speed 0 must not lock (Paramesh,
         // 2026-12-17). Only AA + fresh speed >5 mph locks.
-        val commaState: String? = null
+        val commaState: String? = null,
+        // Authoritative AA connection type (CarConnection).
+        // carSessionActive/sessionCount/bluetooth are journal
+        // diagnostics only and NEVER lock by themselves.
+        // Default unknown/unlocked: omitting the type can
+        // never resurrect a leaked session as AA (review r1).
+        val aaConnectionType: Int = AaQualityPolicy.AA_TYPE_UNKNOWN,
+        val sessionCount: Int = if (carSessionActive) 1 else 0,
+        val bluetoothConnected: Boolean = false
     )
     data class Result(
         val locked: Boolean,
@@ -220,33 +243,27 @@ class PhoneLockoutCoordinator(
 
     private var lastLocked = false
 
-    /** AA (re)connect: pre-connect speed can never lock. */
+    /** AA transition: clear gate only. lastLocked is kept so
+     *  the next update() journals the real transition with
+     *  actual aa/aaType/session/bluetooth/speed inputs. */
     @Synchronized
-    fun reset(): String? {
-        val wasLocked = lastLocked
+    fun reset() {
         gate.reset()
-        lastLocked = false
-        return if (wasLocked)
-            "driving-mode phone lockout: off " +
-                "(aa=true speedMph=0.000 " +
-                "thresholdMph=${AaQualityPolicy.LOCKOUT_SPEED_MPH} " +
-                "source=none packetAgeMs=none phoneAgeMs=none " +
-                "commaState=none reason=aa-reset)"
-        else null
     }
 
     @Synchronized
     fun update(sample: Sample, nowMonoMs: Long): Result {
         val picked = pick(sample, nowMonoMs)
         val speedMs = picked?.first?.speedMs ?: 0.0
+        val aa = AaQualityPolicy.aaConnected(sample.aaConnectionType)
         val locked = gate.update(
-            sample.carSessionActive, speedMs, nowMonoMs,
+            aa, speedMs, nowMonoMs,
             readingMonoAtMs = picked?.first?.monoAtMs ?: nowMonoMs)
         val line = if (locked != lastLocked) {
             lastLocked = locked
             val reason = when {
                 locked -> "aa+speed>5"
-                !sample.carSessionActive -> "aa-off"
+                !aa -> "aa-off"
                 picked == null -> "no-fresh-speed"
                 else -> "speed<=5"
             }
@@ -254,7 +271,10 @@ class PhoneLockoutCoordinator(
                 r?.let { nowMonoMs - it.monoAtMs }?.toString() ?: "none"
             "driving-mode phone lockout: " +
                 "${if (locked) "on" else "off"} " +
-                "(aa=${sample.carSessionActive} speedMph=" +
+                "(aa=$aa aaType=${sample.aaConnectionType} " +
+                "sessionCount=${sample.sessionCount} " +
+                "sessionActive=${sample.carSessionActive} " +
+                "bluetooth=${sample.bluetoothConnected} speedMph=" +
                 "${"%.3f".format(java.util.Locale.US,
                     speedMs * Units.MS_TO_MPH)} " +
                 "thresholdMph=${AaQualityPolicy.LOCKOUT_SPEED_MPH} " +
