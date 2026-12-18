@@ -14,6 +14,9 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
@@ -38,6 +41,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import org.json.JSONObject
+import java.util.concurrent.Executors
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -4813,9 +4817,18 @@ class SettingsDialogs(private val activity: Activity) {
                         pal = pal
                     ) {
                         dialog.dismiss()
-                        showVisualSettingsSectionDialog(
-                            client, section, visible, onUpdated
-                        )
+                        if (only?.id == StarPortGuided.PAGE_ID) {
+                            // Tracker #157: the guided ladder card
+                            // lives in the classic page editor,
+                            // above the starport_options rows.
+                            showSettingsPageDialog(
+                                client, only.id, only.title, onUpdated
+                            )
+                        } else {
+                            showVisualSettingsSectionDialog(
+                                client, section, visible, onUpdated
+                            )
+                        }
                     }
                 )
                 sectionsBox.addView(card)
@@ -4884,6 +4897,309 @@ class SettingsDialogs(private val activity: Activity) {
                 code == -1 || code == 0 ->
                     "The comma didn't answer — check the connection"
                 else -> "Comma answered HTTP $code"
+            }
+        }
+
+        // Tracker idea #157: StarPort guided setup ladder card
+        // above the starport_options rows — handshake steps,
+        // round, exhausted/restart notices, Continue
+        // (continue_ladder) and the car-specific fix suggestion
+        // with Not now (dismiss_fix_suggestion). Polls the
+        // runtime every 5 s like the Galaxy portal while the
+        // sheet is open; older commas without the runtime
+        // simply show no card.
+        val guidedBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            accessibilityLiveRegion =
+                View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        if (pageId == StarPortGuided.PAGE_ID) {
+            body.addView(guidedBox, 1)
+        }
+        var guidedRuntime: StarPortGuided.Runtime? = null
+        var guidedBusy = false
+        var guidedInFlight = false
+        var guidedEpoch = 0
+        var guidedJournaled = ""
+        var guidedStatusText = ""
+        var guidedStatusAtMs = 0L
+        var guidedRendered: Pair<StarPortGuided.Runtime?, Boolean>? =
+            null
+        var startGuided: (() -> Unit)? = null
+        val guidedHandler = Handler(Looper.getMainLooper())
+        val guidedExecutor =
+            if (pageId == StarPortGuided.PAGE_ID) {
+                Executors.newSingleThreadExecutor()
+            } else null
+
+        fun journalGuided(event: String, runtime: StarPortGuided.Runtime?) {
+            val line = StarPortGuided.journalLine(event, runtime)
+            if (line == guidedJournaled) return
+            guidedJournaled = line
+            ConnectionJournal.record(ConnectionJournal.CAT_APP, line)
+        }
+
+        lateinit var fetchGuided: () -> Unit
+        lateinit var renderGuided: () -> Unit
+
+        fun guidedAction(
+            payload: JSONObject, event: String, busyText: String
+        ) {
+            if (guidedBusy) return
+            guidedBusy = true
+            guidedEpoch++
+            guidedStatusText = busyText
+            guidedStatusAtMs = SystemClock.elapsedRealtime()
+            statusLine.text = busyText
+            renderGuided()
+            try { guidedExecutor?.execute {
+                val (code, resp) = try {
+                    sgClient.postStarPortControl(payload)
+                } catch (_: Exception) {
+                    -1 to null
+                }
+                val fresh = StarPortGuided.parseControlResponse(resp)
+                activity.runOnUiThread {
+                    guidedBusy = false
+                    guidedEpoch++
+                    if (!dialog.isShowing || activity.isFinishing ||
+                        activity.isDestroyed
+                    ) return@runOnUiThread
+                    if (code == 200 && fresh == null) {
+                        // Action landed, status shape unexpected:
+                        // refresh instead of erroring on HTTP 200.
+                        guidedStatusText = ""
+                        statusLine.text = ""
+                        renderGuided()
+                        fetchGuided()
+                    } else if (code == 200 && fresh != null) {
+                        guidedRuntime = fresh
+                        guidedStatusText = ""
+                        statusLine.text = ""
+                        journalGuided(event, fresh)
+                        renderGuided()
+                    } else {
+                        guidedStatusText =
+                            StarPortGuided.errorMessage(code, resp)
+                        guidedStatusAtMs =
+                            SystemClock.elapsedRealtime()
+                        statusLine.text = guidedStatusText
+                        ConnectionJournal.record(
+                            ConnectionJournal.CAT_APP,
+                            "starport guided $event failed: " +
+                                sgClient.describeCode(code)
+                        )
+                        renderGuided()
+                        fetchGuided()
+                    }
+                }
+            } } catch (_: Exception) {
+                guidedBusy = false
+                guidedEpoch++
+            }
+        }
+
+        renderGuided = {
+            val snapshot = guidedRuntime to guidedBusy
+            if (snapshot != guidedRendered) {
+            guidedRendered = snapshot
+            guidedBox.removeAllViews()
+            val runtime = guidedRuntime
+            if (runtime != null && runtime.hasGuidance) {
+                val card = createGroupCard(pal)
+                card.setPadding(dp(16), dp(12), dp(16), dp(12))
+                fun guidedText(
+                    text: String, size: Float, primary: Boolean,
+                    topPad: Int = 0, description: String? = null
+                ) {
+                    card.addView(TextView(activity).apply {
+                        this.text = text
+                        contentDescription = description ?: text
+                        dpText(size)
+                        setTextColor(
+                            if (primary) pal.textPrimary
+                            else pal.textSecondary
+                        )
+                        setPadding(0, dp(topPad), 0, 0)
+                    })
+                }
+                fun guidedButton(label: String, onClick: () -> Unit) {
+                    val row = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(0, dp(10), 0, 0)
+                        addView(
+                            createTonalButton(
+                                label, pal, enabled = !guidedBusy
+                            ) { onClick() }
+                        )
+                    }
+                    card.addView(row)
+                }
+                val ladder = runtime.ladder
+                guidedText(
+                    StarPortGuided.cardTitle(runtime),
+                    15f, primary = true
+                )
+                if (!runtime.canContinue &&
+                    runtime.detail.isNotBlank()
+                ) {
+                    guidedText(
+                        runtime.detail, 13f,
+                        primary = false, topPad = 4
+                    )
+                }
+                if (runtime.canContinue) {
+                    guidedText(
+                        StarPortGuided.RESTART_DETAIL, 13f,
+                        primary = false, topPad = 4
+                    )
+                    guidedButton("Continue") {
+                        guidedAction(
+                            StarPortGuided.continuePayload(),
+                            "continue_ladder", "Continuing…"
+                        )
+                    }
+                }
+                val steps = ladder?.visibleSteps.orEmpty()
+                if (steps.isNotEmpty()) {
+                    guidedText(
+                        "What we are trying", 13f,
+                        primary = false, topPad = 10
+                    )
+                    for (step in steps) {
+                        guidedText(
+                            StarPortGuided.stepTitle(step),
+                            14f, primary = true, topPad = 6,
+                            description =
+                                if (step.state.isNotBlank()) {
+                                    "${step.label}: ${step.state}"
+                                } else step.label
+                        )
+                        val detail = StarPortGuided.stepDetail(step)
+                        if (detail.isNotEmpty()) {
+                            guidedText(
+                                detail, 12.5f,
+                                primary = false, topPad = 1
+                            )
+                        }
+                    }
+                }
+                if (ladder?.exhausted == true) {
+                    guidedText(
+                        StarPortGuided.EXHAUSTED_NOTICE, 13f,
+                        primary = false, topPad = 10
+                    )
+                }
+                runtime.suggestion?.let { suggestion ->
+                    guidedText(
+                        suggestion.detail, 13.5f,
+                        primary = true, topPad = 10
+                    )
+                    guidedButton("Not now") {
+                        guidedAction(
+                            StarPortGuided.dismissPayload(
+                                suggestion.rule
+                            ),
+                            "dismiss_fix_suggestion", "Dismissing…"
+                        )
+                    }
+                }
+                (card.layoutParams as? LinearLayout.LayoutParams)
+                    ?.setMargins(0, dp(8), 0, dp(10))
+                guidedBox.addView(card)
+            }
+            }
+        }
+
+        fetchGuided = {
+            if (pageId == StarPortGuided.PAGE_ID &&
+                dialog.isShowing && !guidedInFlight && !guidedBusy
+            ) {
+                guidedInFlight = true
+                val epoch = guidedEpoch
+                try { guidedExecutor?.execute {
+                    val (code, resp) = try {
+                        sgClient.fetchStarPortStatus()
+                    } catch (_: Exception) {
+                        -1 to null
+                    }
+                    val runtime =
+                        StarPortGuided.parseStatusResponse(resp)
+                    activity.runOnUiThread {
+                        guidedInFlight = false
+                        if (!dialog.isShowing ||
+                            activity.isFinishing ||
+                            activity.isDestroyed
+                        ) return@runOnUiThread
+                        // A control action landed while this GET
+                        // was in flight: its snapshot is stale.
+                        if (epoch != guidedEpoch || guidedBusy) {
+                            return@runOnUiThread
+                        }
+                        when {
+                            code == 200 && runtime != null -> {
+                                // Clear a stale guided error on
+                                // poll recovery, but never the
+                                // immediate post-failure refresh
+                                // (error must stay readable).
+                                if (guidedStatusText.isNotEmpty() &&
+                                    statusLine.text.toString() ==
+                                    guidedStatusText &&
+                                    SystemClock.elapsedRealtime() -
+                                    guidedStatusAtMs > 4_000
+                                ) {
+                                    guidedStatusText = ""
+                                    statusLine.text = ""
+                                }
+                                guidedRuntime = runtime
+                                journalGuided("status", runtime)
+                                renderGuided()
+                            }
+                            code == 200 || code in 400..499 ||
+                                code == 503 -> {
+                                // Comma explicitly has no runtime
+                                // (or no session/service): clear
+                                // any stale actionable card.
+                                if (guidedRuntime != null) {
+                                    guidedRuntime = null
+                                    renderGuided()
+                                }
+                                journalGuided(
+                                    "status-unavailable", null
+                                )
+                            }
+                            else -> {
+                                // Transient no-answer: keep the
+                                // last card, journal once.
+                                journalGuided(
+                                    "status-unreachable", null
+                                )
+                            }
+                        }
+                    }
+                } } catch (_: Exception) {
+                    guidedInFlight = false
+                }
+            }
+        }
+
+        if (pageId == StarPortGuided.PAGE_ID) {
+            val poll = object : Runnable {
+                override fun run() {
+                    if (!dialog.isShowing) return
+                    fetchGuided()
+                    guidedHandler.postDelayed(this, 5_000)
+                }
+            }
+            dialog.setOnDismissListener {
+                guidedHandler.removeCallbacks(poll)
+                guidedExecutor?.shutdownNow()
+            }
+            // Started after showDialogSafely below, so the first
+            // fetch callback sees a showing dialog.
+            startGuided = {
+                fetchGuided()
+                guidedHandler.postDelayed(poll, 5_000)
             }
         }
 
@@ -5538,6 +5854,11 @@ class SettingsDialogs(private val activity: Activity) {
         content.addView(noteView("Loading settings…"))
         refresh(clearStatus = true)
         showDialogSafely(dialog)
+        if (dialog.isShowing) {
+            startGuided?.invoke()
+        } else {
+            guidedExecutor?.shutdownNow()
+        }
     }
 
     /**

@@ -595,6 +595,27 @@ class SgGalaxyClient(
         postJson(BluetoothDevices.ACTION_PATH, body, timeoutOverrideMs = TIMEOUT_BLUETOOTH_MS)
 
     /**
+     * GET /api/starport/pairing/status (see [StarPortGuided]).
+     * The answer's runtime carries the guided setup ladder and
+     * any car-specific fix suggestion. Needs a Galaxy settings
+     * session (401 otherwise); small JSON, any transport.
+     */
+    fun fetchStarPortStatus(): Pair<Int, JSONObject?> {
+        val (code, body) = getRaw(StarPortGuided.STATUS_PATH)
+        val json = body?.let { try { JSONObject(it) } catch (_: Exception) { null } }
+        return code to json
+    }
+
+    /**
+     * POST /api/starport/control with one exact body built by
+     * [StarPortGuided] (continue_ladder / dismiss_fix_suggestion).
+     * 200 carries {"status": fresh runtime}; refusals carry the
+     * comma's own error text.
+     */
+    fun postStarPortControl(body: JSONObject): Pair<Int, JSONObject?> =
+        postJson(StarPortGuided.CONTROL_PATH, body)
+
+    /**
      * POST /api/bluetooth/uniden with one exact operation body built by
      * [UnidenDetector] (status, configure, mute, lock, locks, unlock).
      */
@@ -1127,7 +1148,13 @@ class SgGalaxyClient(
         val result = withReloginRetry { doGetRaw(path, timeoutOverrideMs) }
         // The device-state GET is the heartbeat — it keeps its own
         // lost/recovered journal lines, so it is excluded here.
-        if (result.first != 200 && path != PATH_DEVICE_STATE) {
+        // The StarPort guided status poll (5 s) journals its own
+        // deduplicated outcome in SettingsDialogs, so it is
+        // excluded too — otherwise an older comma floods the
+        // journal with one line per poll.
+        if (result.first != 200 && path != PATH_DEVICE_STATE &&
+            path != StarPortGuided.STATUS_PATH
+        ) {
             ConnectionJournal.record(
                 ConnectionJournal.CAT_HTTP,
                 "GET $path -> ${describeCode(result.first)}"
