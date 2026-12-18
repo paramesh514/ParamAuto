@@ -126,7 +126,7 @@ class AaQualityPolicyTest {
         assertTrue(off.journalLine!!.contains("aa=false"))
         assertTrue(off.journalLine!!.contains("reason=aa-off"))
         assertTrue(on.journalLine!!.contains("source=packet"))
-        assertTrue(on.journalLine!!.contains("reason=aa+speed>5"))
+        assertTrue(on.journalLine!!.contains("reason=aa+session+speed>5"))
         assertTrue(on.journalLine!!.contains("packetAgeMs=0"))
         assertTrue(on.journalLine!!.contains("phoneAgeMs=none"))
         // Fresh zero unlocks immediately, journaled with reason.
@@ -190,7 +190,7 @@ class AaQualityPolicyTest {
         assertTrue(on.locked)
         assertTrue(on.journalLine!!.contains("commaState=driving"))
         assertTrue(on.journalLine!!.contains("source=packet"))
-        assertTrue(on.journalLine!!.contains("reason=aa+speed>5"))
+        assertTrue(on.journalLine!!.contains("reason=aa+session+speed>5"))
         // Comma state "driving" alone never locks: speed 0
         // with AA on, and any speed with AA off, stay usable.
         val driving = PhoneLockoutCoordinator(PhoneLockoutGate(0))
@@ -282,6 +282,60 @@ class AaQualityPolicyTest {
         assertFalse(n.update(sample(
             AaQualityPolicy.AA_TYPE_UNKNOWN, now + 1), now + 1)
             .locked)
+    }
+
+    @Test fun staleProjectionWithoutSessionNeverLocksDebugShown() {
+        val mph = Units.MPH_TO_MS
+        val now = 300_000L
+        // v106 live fail: AA not connected, speed 0, lockout.
+        // CarConnection stale/background projection (aaType=2)
+        // with NO live ParamAuto session must fail open even
+        // AT SPEED (30 mph packet, no phone zero to save it).
+        val c = PhoneLockoutCoordinator(PhoneLockoutGate(0))
+        fun sample(active: Boolean, count: Int, at: Long,
+                   packetMph: Double = 30.0) =
+            PhoneLockoutCoordinator.Sample(
+                carSessionActive = active,
+                packet = SpeedReading(packetMph * mph, at),
+                phone = null, commaState = "driving",
+                aaConnectionType =
+                    AaQualityPolicy.AA_TYPE_PROJECTION,
+                sessionCount = count, bluetoothConnected = true,
+                aaTypeAgeMs = 3_600_000L,
+                appVersion = "0.1.0(106)")
+        val r = c.update(sample(false, 0, now), now)
+        assertFalse(r.locked)
+        assertEquals("aa-no-session", r.reason)
+        assertEquals(30.0 * mph, r.speedMs, 0.001)
+        // Inconsistent session signals also fail open.
+        for ((active, count) in listOf(
+            true to 0, false to 1, true to -1))
+            assertFalse("$active/$count",
+                c.update(sample(active, count, now), now).locked)
+        // Session live + projection + fresh >5: locks; screen
+        // display + journal carry same prominent reason/debug.
+        val on = c.update(sample(true, 1, now + 1), now + 1)
+        assertTrue(on.locked)
+        assertEquals("aa+session+speed>5", on.reason)
+        for (part in listOf(
+            "version=0.1.0(106)", "aaType=2",
+            "aaTypeAgeMs=3600000", "sessionCount=1",
+            "sessionActive=true", "speedMph=30.000",
+            "source=packet", "packetAgeMs=0", "phoneAgeMs=none",
+            "locked=true", "reason=aa+session+speed>5"))
+            assertTrue(part, on.debugLine.contains(part))
+        assertTrue(on.journalLine!!.contains(on.debugLine))
+        assertTrue(on.displayLine.startsWith(
+            "REASON aa+session+speed>5\nAA type=2 session=1/true " +
+                "speed=30.000 mph"))
+        // Session ends, CarConnection still projection, speed
+        // 0: immediate unlock, debug names session-off + 0.
+        val off = c.update(
+            sample(false, 0, now + 2, packetMph = 0.0), now + 2)
+        assertFalse(off.locked)
+        assertTrue(off.journalLine!!.contains("reason=session-off"))
+        assertTrue(off.debugLine.contains("speedMph=0.000"))
+        assertTrue(off.displayLine.contains("REASON session-off"))
     }
 
     @Test fun phoneSpeedFixGateGpsOnlyTightAccuracy() {

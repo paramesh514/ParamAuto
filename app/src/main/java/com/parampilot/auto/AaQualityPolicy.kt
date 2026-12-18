@@ -227,21 +227,37 @@ class PhoneLockoutCoordinator(
         // 2026-12-17). Only AA + fresh speed >5 mph locks.
         val commaState: String? = null,
         // Authoritative AA connection type (CarConnection).
-        // carSessionActive/sessionCount/bluetooth are journal
-        // diagnostics only and NEVER lock by themselves.
+        // Lock requires this AND a live session (fail open if
+        // either is stale/absent); bluetooth never locks.
         // Default unknown/unlocked: omitting the type can
         // never resurrect a leaked session as AA (review r1).
         val aaConnectionType: Int = AaQualityPolicy.AA_TYPE_UNKNOWN,
         val sessionCount: Int = if (carSessionActive) 1 else 0,
-        val bluetoothConnected: Boolean = false
+        val bluetoothConnected: Boolean = false,
+        // Debug provenance (Paramesh, 2026-12-18: show both
+        // AA and speed on the Driving screen). aaTypeAgeMs is
+        // time since last observed type change in THIS
+        // process (-1 = never observed); it does not prove
+        // the OS connection itself is fresh.
+        val aaTypeAgeMs: Long = -1L,
+        val appVersion: String = "unknown"
     )
     data class Result(
         val locked: Boolean,
         val speedMs: Double,
-        val journalLine: String?
+        val journalLine: String?,
+        // One-line deciding inputs, journaled on every
+        // transition and overlay show/hide.
+        val debugLine: String,
+        val reason: String,
+        // Structured multi-line form for the Driving screen:
+        // REASON + AA/speed header first, then every input.
+        val displayLine: String = debugLine
     )
 
     private var lastLocked = false
+    private var lastDebugLine = ""
+    private var lastDisplayLine = ""
 
     /** AA transition: clear gate only. lastLocked is kept so
      *  the next update() journals the real transition with
@@ -256,36 +272,69 @@ class PhoneLockoutCoordinator(
         val picked = pick(sample, nowMonoMs)
         val speedMs = picked?.first?.speedMs ?: 0.0
         val aa = AaQualityPolicy.aaConnected(sample.aaConnectionType)
+        // Fail open (v106 live fail, 2026-12-18: no AA, speed
+        // 0, lockout): lock ONLY when CarConnection reports a
+        // head unit AND a ParamAuto car session is live. Either
+        // signal alone can be stale — CarConnection can report
+        // background/stale projection with no ParamAuto session,
+        // and a session count can leak after AA is gone — so
+        // neither alone locks. Bluetooth/comma state never lock.
+        val sessionLive = sample.carSessionActive &&
+            sample.sessionCount > 0
         val locked = gate.update(
-            aa, speedMs, nowMonoMs,
+            aa && sessionLive, speedMs, nowMonoMs,
             readingMonoAtMs = picked?.first?.monoAtMs ?: nowMonoMs)
-        val line = if (locked != lastLocked) {
+        val reason = when {
+            locked -> "aa+session+speed>5"
+            !aa -> "aa-off"
+            !sessionLive && speedMs >
+                AaQualityPolicy.LOCKOUT_SPEED_MS -> "aa-no-session"
+            !sessionLive -> "session-off"
+            picked == null -> "no-fresh-speed"
+            speedMs <= AaQualityPolicy.LOCKOUT_SPEED_MS ->
+                "speed<=5"
+            else -> "pending-lock"
+        }
+        val transition = locked != lastLocked
+        // Unlocked steady state: no formatting hot path;
+        // return last transition debug so overlay-hide
+        // journal still names deciding inputs (r4 #2/#3).
+        if (!locked && !transition)
+            return Result(false, speedMs, null,
+                lastDebugLine, reason, lastDisplayLine)
+        fun age(r: SpeedReading?) =
+            r?.let { nowMonoMs - it.monoAtMs }?.toString() ?: "none"
+        val speedMph = "%.3f".format(java.util.Locale.US,
+            speedMs * Units.MS_TO_MPH)
+        val debug = "version=${sample.appVersion.replace(" ", "_")} " +
+            "aa=$aa aaType=${sample.aaConnectionType} " +
+            "aaTypeAgeMs=${sample.aaTypeAgeMs} " +
+            "sessionCount=${sample.sessionCount} " +
+            "sessionActive=${sample.carSessionActive} " +
+            "bluetooth=${sample.bluetoothConnected} " +
+            "speedMph=$speedMph " +
+            "thresholdMph=${AaQualityPolicy.LOCKOUT_SPEED_MPH} " +
+            "source=${picked?.second ?: "none"} " +
+            "packetAgeMs=${age(sample.packet)} " +
+            "phoneAgeMs=${age(sample.phone)} " +
+            "commaState=${sample.commaState?.trim()
+                ?.replace(" ", "_")
+                ?.takeIf { it.isNotEmpty() } ?: "none"} " +
+            "locked=$locked reason=$reason"
+        val display = "REASON $reason\n" +
+            "AA type=${sample.aaConnectionType} " +
+            "session=${sample.sessionCount}/${sample.carSessionActive} " +
+            "speed=$speedMph mph\n" +
+            debug.replace(" ", "\n")
+        lastDebugLine = debug
+        lastDisplayLine = display
+        val line = if (transition) {
             lastLocked = locked
-            val reason = when {
-                locked -> "aa+speed>5"
-                !aa -> "aa-off"
-                picked == null -> "no-fresh-speed"
-                else -> "speed<=5"
-            }
-            fun age(r: SpeedReading?) =
-                r?.let { nowMonoMs - it.monoAtMs }?.toString() ?: "none"
             "driving-mode phone lockout: " +
-                "${if (locked) "on" else "off"} " +
-                "(aa=$aa aaType=${sample.aaConnectionType} " +
-                "sessionCount=${sample.sessionCount} " +
-                "sessionActive=${sample.carSessionActive} " +
-                "bluetooth=${sample.bluetoothConnected} speedMph=" +
-                "${"%.3f".format(java.util.Locale.US,
-                    speedMs * Units.MS_TO_MPH)} " +
-                "thresholdMph=${AaQualityPolicy.LOCKOUT_SPEED_MPH} " +
-                "source=${picked?.second ?: "none"} " +
-                "packetAgeMs=${age(sample.packet)} " +
-                "phoneAgeMs=${age(sample.phone)} " +
-                "commaState=${sample.commaState?.trim()
-                    ?.takeIf { it.isNotEmpty() } ?: "none"} " +
-                "reason=$reason)"
+                "${if (locked) "on" else "off"} ($debug)"
         } else null
-        return Result(locked, speedMs, line)
+        return Result(locked, speedMs, line, debug, reason,
+            display)
     }
 
     companion object {
