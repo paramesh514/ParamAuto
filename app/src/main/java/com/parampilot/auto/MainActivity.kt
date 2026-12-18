@@ -243,14 +243,19 @@ class MainActivity : Activity() {
 
     // 1-second ticker that keeps the status pill's data-freshness segment live.
     private val freshnessHandler = android.os.Handler(Looper.getMainLooper())
+    private var lastTickerErrorClass: Class<*>? = null
+    private var lastTickerErrorMs = 0L
     private val freshnessTicker = object : Runnable {
         override fun run() {
+            try {
+            // Lockout first: an exception elsewhere must never
+            // strand overlay (v104 no-AA/speed-0 report).
+            updateDrivingLockout()
             if (::hud.isInitialized) {
                 hud.updateFreshness(NavStateManager.lastPacketReceivedAtMs)
                 hud.setCommaPresent(NavStateManager.refreshCommaPresence())
             }
             updateKeepScreenOn()
-            updateDrivingLockout()
             // Event-driven initial phone route (GeminiClaude F1):
             // destination may restore after startup; retry cheaply
             // until a route exists (backoff/in-flight guards inside).
@@ -270,7 +275,29 @@ class MainActivity : Activity() {
             // notification: offer it once, never auto-navigate.
             maybeOfferExternalMapNav()
             maybeCheckRouteSync()
-            freshnessHandler.postDelayed(this, 1000L)
+            } catch (e: Exception) {
+                // Fail open with no AA; dedupe journal flood.
+                if (!AaQualityPolicy.aaConnected(
+                        NavStateManager.aaConnectionType)) {
+                    drivingLockoutOverlay?.visibility = View.GONE
+                    drivingLockoutShown = false
+                }
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                if (e.javaClass != lastTickerErrorClass ||
+                    nowMs - lastTickerErrorMs > 60_000L) {
+                    lastTickerErrorClass = e.javaClass
+                    lastTickerErrorMs = nowMs
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "freshness ticker failed: " +
+                            e.javaClass.simpleName)
+                }
+            } finally {
+                freshnessHandler.removeCallbacks(this)
+                if (activityResumed && !isFinishing && !isDestroyed) {
+                    freshnessHandler.postDelayed(this, 1000L)
+                }
+            }
         }
     }
 
@@ -357,7 +384,15 @@ class MainActivity : Activity() {
                 currentFocus?.clearFocus()
             }
             // Transition journaled once in NavStateManager
-            // (shared layer) with AA + speed.
+            // (shared layer) with AA + speed; overlay line
+            // distinguishes stale overlay from locked gate.
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "driving lockout overlay " +
+                    "${if (locked) "shown" else "hidden"} " +
+                    "aaType=${NavStateManager.aaConnectionType} " +
+                    "overlay=${if (drivingLockoutOverlay == null)
+                        "missing" else "present"}")
         }
         drivingLockoutOverlay?.visibility =
             if (locked) View.VISIBLE else View.GONE
@@ -1272,6 +1307,8 @@ class MainActivity : Activity() {
             }
         }; mapView?.onResume()
         activityResumed = true
+        NavStateManager.startCarConnectionMonitor(applicationContext)
+        NavStateManager.reprobeCarConnection("phone-resume")
         updateDrivingLockout()
         // The freshness ticker pauses with the activity (audit
         // finding 51: it used to run 1 Hz for the activity's whole

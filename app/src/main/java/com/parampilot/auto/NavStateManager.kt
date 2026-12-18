@@ -25,9 +25,157 @@ object NavStateManager {
     @Volatile var sharedZoom: Double = 15.0
     @Volatile var sharedNorthUp: Boolean = false
 
-    /** Live Android Auto sessions (VI-1 driving-mode lockout). */
+    /** Live ParamAuto AA sessions. Diagnostic only: session
+     *  lifecycle onDestroy is not a reliable disconnect signal
+     *  (a retained/leaked session kept count>0 with no AA in
+     *  v104), so this NEVER gates the lockout by itself. */
     private val carSessionCount = java.util.concurrent.atomic.AtomicInteger(0)
     val carSessionActive: Boolean get() = carSessionCount.get() > 0
+
+    /** Authoritative head-unit connection (CarConnection):
+     *  -1 unknown, 0 not connected, 1 native, 2 projection.
+     *  Lockout requires 1/2; unknown/not-connected unlocks
+     *  regardless of session count, Bluetooth, comma state,
+     *  or speed. Not persisted: process restart starts
+     *  unknown/unlocked until CarConnection positively
+     *  reports a head unit. */
+    @Volatile private var carConnectionType =
+        AaQualityPolicy.AA_TYPE_UNKNOWN
+    val aaConnectionType: Int get() = carConnectionType
+    @Volatile private var carConnectionMonitorStarted = false
+    @Volatile private var carConnectionRef:
+        androidx.car.app.connection.CarConnection? = null
+    private val carConnectionObserver =
+        androidx.lifecycle.Observer<Int> { type ->
+            noteCarConnectionType(
+                type ?: AaQualityPolicy.AA_TYPE_NOT_CONNECTED)
+        }
+
+    /** Observe CarConnection for the process lifetime.
+     *  observeForever keeps its LiveData active, which is
+     *  what makes it query + receive disconnect broadcasts. */
+    fun startCarConnectionMonitor(context: android.content.Context) {
+        synchronized(phoneLockoutLock) {
+            if (carConnectionMonitorStarted) return
+            try {
+                val cc = androidx.car.app.connection.CarConnection(
+                    context.applicationContext)
+                carConnectionRef = cc
+                if (android.os.Looper.myLooper() ==
+                    android.os.Looper.getMainLooper()) {
+                    cc.type.observeForever(carConnectionObserver)
+                } else {
+                    android.os.Handler(
+                        android.os.Looper.getMainLooper()).post {
+                        try {
+                            cc.type.observeForever(carConnectionObserver)
+                        } catch (e: Exception) {
+                            synchronized(phoneLockoutLock) {
+                                carConnectionMonitorStarted = false
+                                carConnectionRef = null
+                            }
+                            ConnectionJournal.record(
+                                ConnectionJournal.CAT_NAV,
+                                "AA connection monitor failed: " +
+                                    e.javaClass.simpleName)
+                        }
+                    }
+                }
+                carConnectionMonitorStarted = true
+            } catch (e: Exception) {
+                carConnectionMonitorStarted = false
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "AA connection monitor failed: " +
+                        e.javaClass.simpleName)
+                return
+            }
+        }
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "AA connection monitor started type=$carConnectionType " +
+                "sessionCount=${carSessionCount.get()}")
+    }
+
+    private val lastAaReprobeMs =
+        java.util.concurrent.atomic.AtomicLong(-5_000L)
+
+    /** Re-query CarConnection provider (review r1): its
+     *  LiveData queries on becoming active, then relies on
+     *  broadcasts; a missed disconnect broadcast could stick
+     *  at projection. Detach/reattach throttled 5 s. */
+    fun reprobeCarConnection(reason: String) {
+        val cc = carConnectionRef ?: return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val last = lastAaReprobeMs.get()
+        // session-ended is urgent: never dropped by a recent
+        // phone-resume reprobe (review r3).
+        if (reason != "session-ended" && now - last < 5_000L) return
+        if (!lastAaReprobeMs.compareAndSet(last, now) &&
+            reason != "session-ended") return
+        lastAaReprobeMs.set(now)
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "AA connection reprobe reason=$reason " +
+                "type=$carConnectionType " +
+                "sessionCount=${carSessionCount.get()}")
+        val run = Runnable {
+            try {
+                cc.type.removeObserver(carConnectionObserver)
+                cc.type.observeForever(carConnectionObserver)
+            } catch (e: Exception) {
+                synchronized(phoneLockoutLock) {
+                    carConnectionMonitorStarted = false
+                    carConnectionRef = null
+                }
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "AA connection reprobe failed: " +
+                        e.javaClass.simpleName)
+            }
+        }
+        if (android.os.Looper.myLooper() ==
+            android.os.Looper.getMainLooper()) run.run()
+        else android.os.Handler(
+            android.os.Looper.getMainLooper()).post(run)
+    }
+
+    fun noteCarConnectionType(type: Int) {
+        synchronized(phoneLockoutLock) {
+            val prev = carConnectionType
+            carConnectionType = type
+            if (prev == type) return
+            val wasAa = AaQualityPolicy.aaConnected(prev)
+            val isAa = AaQualityPolicy.aaConnected(type)
+            var dropped = "none"
+            if (wasAa != isAa) {
+                // Connect: fresh >5 required after it.
+                // Disconnect: unlock now, leaked session or not.
+                val now = android.os.SystemClock.elapsedRealtime()
+                fun desc(name: String, r: SpeedReading?) =
+                    r?.let { "$name=${"%.3f".format(
+                        java.util.Locale.US,
+                        it.speedMs * Units.MS_TO_MPH)}mph" +
+                        " ageMs=${now - it.monoAtMs}" }
+                dropped = listOfNotNull(
+                    desc("packet", packetLockoutSpeed),
+                    desc("phone", phoneLockoutSpeed))
+                    .joinToString(",").ifEmpty { "none" }
+                packetLockoutSpeed = null
+                phoneLockoutSpeed = null
+                phoneLockoutCoordinator.reset()
+            }
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "AA connection type $prev -> $type aa=$isAa " +
+                    "sessionCount=${carSessionCount.get()} " +
+                    "bluetooth=${BleBridgeClient.isSharedClientConnected()} " +
+                    "commaState=${deviceState ?: "none"} " +
+                    "droppedSpeeds=$dropped")
+        }
+        refreshPhoneLockout()
+        notifyChanged()
+    }
     fun carSessionStarted() {
         val count: Int
         // Bluetooth/AA connect alone must NEVER lock the
@@ -42,10 +190,7 @@ object NavStateManager {
             if (count == 1) {
                 packetLockoutSpeed = null
                 phoneLockoutSpeed = null
-                phoneLockoutCoordinator.reset()?.let {
-                    ConnectionJournal.record(
-                        ConnectionJournal.CAT_NAV, it)
-                }
+                phoneLockoutCoordinator.reset()
             }
         }
         ConnectionJournal.record(
@@ -64,6 +209,10 @@ object NavStateManager {
             "AA session ended count=$count")
         // AA disconnect unlocks immediately + journals it, even
         // if the phone UI is not currently polling.
+        if (count == 0 &&
+            AaQualityPolicy.aaConnected(carConnectionType)) {
+            reprobeCarConnection("session-ended")
+        }
         refreshPhoneLockout()
         notifyChanged()
     }
@@ -128,7 +277,11 @@ object NavStateManager {
                     carSessionActive = carSessionActive,
                     packet = packetLockoutSpeed,
                     phone = phoneLockoutSpeed,
-                    commaState = deviceState
+                    commaState = deviceState,
+                    aaConnectionType = carConnectionType,
+                    sessionCount = carSessionCount.get(),
+                    bluetoothConnected =
+                        BleBridgeClient.isSharedClientConnected()
                 ),
                 nowMonoMs = android.os.SystemClock.elapsedRealtime()
             )

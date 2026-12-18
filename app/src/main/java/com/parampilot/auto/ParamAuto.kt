@@ -46,6 +46,9 @@ class ParamAuto : Application() {
         // Restore a running trip before any surface opens, so
         // phone/car reopen on navigation, not search.
         NavStateManager.appContext = applicationContext
+        // Authoritative AA connection for driving lockout:
+        // no head unit => phone always usable.
+        NavStateManager.startCarConnectionMonitor(this)
         NavStateManager.restoreActiveDestination(this)
 
         // Voice guidance (application-scoped: speaks in Android
