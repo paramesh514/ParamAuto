@@ -276,12 +276,9 @@ class MainActivity : Activity() {
             maybeOfferExternalMapNav()
             maybeCheckRouteSync()
             } catch (e: Exception) {
-                // Fail open with no AA; dedupe journal flood.
-                if (!AaQualityPolicy.aaConnected(
-                        NavStateManager.aaConnectionType)) {
-                    drivingLockoutOverlay?.visibility = View.GONE
-                    drivingLockoutShown = false
-                }
+                // updateDrivingLockout fails open itself; an
+                // exception elsewhere must not unlock a legit
+                // lockout. Dedupe journal flood.
                 val nowMs = android.os.SystemClock.elapsedRealtime()
                 if (e.javaClass != lastTickerErrorClass ||
                     nowMs - lastTickerErrorMs > 60_000L) {
@@ -355,8 +352,11 @@ class MainActivity : Activity() {
         }
     }
 
-    private var drivingLockoutOverlay: LinearLayout? = null
     private var drivingLockoutDestTv: TextView? = null
+    private var drivingLockoutDebugTv: TextView? = null
+    private var drivingLockoutScroll: android.widget.ScrollView? = null
+    private var lastLockoutErrorClass: Class<*>? = null
+    private var lastLockoutErrorMs = 0L
     @Volatile private var drivingLockoutShown = false
 
     /**
@@ -366,41 +366,79 @@ class MainActivity : Activity() {
      * glanceable destination text. Parked/idle removes it.
      */
     private fun updateDrivingLockout() {
-        val locked = NavStateManager.phoneLockoutActive()
-        if (locked != drivingLockoutShown) {
-            drivingLockoutShown = locked
+        // Fail open: ANY failure deciding/applying lockout
+        // hides the overlay (v106: no AA, speed 0, stranded
+        // Driving screen). Visibility is set FIRST, before
+        // dialog/journal side effects that could throw.
+        try {
+            val snap = NavStateManager.phoneLockoutSnapshot()
+            val locked = snap.locked
+            val debug = snap.debugLine
+            drivingLockoutScroll?.visibility =
+                if (locked) View.VISIBLE else View.GONE
             if (locked) {
-                externalNavDialog?.dismiss(); externalNavDialog = null
-                multiStopDialog?.dismiss(); multiStopDialog = null
-                sharedDestinationDialog?.dismiss(); sharedDestinationDialog = null
-                closePlaceConflictSheetProgrammatically()
-            DialogRegistry.dismissAll()
+                // Re-query CarConnection while locked (5 s
+                // throttle inside): a missed disconnect
+                // broadcast must self-heal, not strand lockout.
                 try {
-                    val imm = getSystemService(
-                        android.view.inputmethod.InputMethodManager::class.java
-                    )
-                    imm?.hideSoftInputFromWindow(window.decorView.windowToken, 0)
+                    NavStateManager.reprobeCarConnection(
+                        "lockout-visible")
                 } catch (_: Exception) {}
-                currentFocus?.clearFocus()
+                val destText = NavStateManager.activeDestination
+                    ?.let { "To ${it.name}" } ?: ""
+                if (drivingLockoutDestTv?.text?.toString() != destText)
+                    drivingLockoutDestTv?.text = destText
+                // Prominent debug (Paramesh, 2026-12-18):
+                // version/aaType/session/speed/source/ages/
+                // reason, live every ticker, same as journal.
+                val debugText = snap.displayLine
+                if (drivingLockoutDebugTv?.text?.toString() != debugText)
+                    drivingLockoutDebugTv?.text = debugText
             }
-            // Transition journaled once in NavStateManager
-            // (shared layer) with AA + speed; overlay line
-            // distinguishes stale overlay from locked gate.
-            ConnectionJournal.record(
-                ConnectionJournal.CAT_NAV,
-                "driving lockout overlay " +
-                    "${if (locked) "shown" else "hidden"} " +
-                    "aaType=${NavStateManager.aaConnectionType} " +
-                    "overlay=${if (drivingLockoutOverlay == null)
-                        "missing" else "present"}")
-        }
-        drivingLockoutOverlay?.visibility =
-            if (locked) View.VISIBLE else View.GONE
-        if (locked) {
-            val destText =
-                NavStateManager.activeDestination?.let { "To ${it.name}" } ?: ""
-            if (drivingLockoutDestTv?.text != destText) {
-                drivingLockoutDestTv?.text = destText
+            if (locked != drivingLockoutShown) {
+                drivingLockoutShown = locked
+                if (locked) {
+                    drivingLockoutScroll?.scrollTo(0, 0)
+                    try {
+                        externalNavDialog?.dismiss()
+                        externalNavDialog = null
+                        multiStopDialog?.dismiss()
+                        multiStopDialog = null
+                        sharedDestinationDialog?.dismiss()
+                        sharedDestinationDialog = null
+                        closePlaceConflictSheetProgrammatically()
+                        DialogRegistry.dismissAll()
+                        val imm = getSystemService(
+                            android.view.inputmethod
+                                .InputMethodManager::class.java)
+                        imm?.hideSoftInputFromWindow(
+                            window.decorView.windowToken, 0)
+                        currentFocus?.clearFocus()
+                    } catch (_: Exception) {}
+                }
+                try { ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "driving lockout overlay " +
+                        "${if (locked) "shown" else "hidden"} " +
+                        "$debug overlay=" +
+                        "${if (drivingLockoutScroll == null)
+                            "missing" else "present"}")
+                } catch (_: Exception) {}
+            }
+        } catch (e: Exception) {
+            drivingLockoutScroll?.visibility = View.GONE
+            drivingLockoutShown = false
+            val nowMs = android.os.SystemClock.elapsedRealtime()
+            if (e.javaClass != lastLockoutErrorClass ||
+                nowMs - lastLockoutErrorMs > 60_000L) {
+                lastLockoutErrorClass = e.javaClass
+                lastLockoutErrorMs = nowMs
+                try {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "driving lockout failed open: " +
+                            e.javaClass.simpleName)
+                } catch (_: Exception) {}
             }
         }
     }
@@ -5300,7 +5338,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-            visibility = View.GONE
+            visibility = View.VISIBLE // scroll wrapper gates
             isClickable = true
             isFocusable = true
         }
@@ -5324,9 +5362,32 @@ class MainActivity : Activity() {
             setPadding(0, lockDp(24), 0, 0)
         }
         lockout.addView(lockDest)
-        drivingLockoutOverlay = lockout
+        val lockDebug = TextView(this).apply {
+            textSize = 17f
+            typeface = android.graphics.Typeface.create(
+                android.graphics.Typeface.MONOSPACE,
+                android.graphics.Typeface.BOLD)
+            setTextColor(0xFFFFD54F.toInt())
+            gravity = Gravity.CENTER
+            setPadding(0, lockDp(28), 0, 0)
+        }
+        lockout.addView(lockDebug)
         drivingLockoutDestTv = lockDest
-        root.addView(lockout)
+        drivingLockoutDebugTv = lockDebug
+        lockDebug.importantForAccessibility =
+            View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        val lockScroll = android.widget.ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(0xFF101418.toInt())
+            visibility = View.GONE
+            addView(lockout, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        drivingLockoutScroll = lockScroll
+        root.addView(lockScroll, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT))
 
         val isNight = ThemeManager.isNightMode(this)
         hud.applyTheme(isNight); topBar.applyTheme(isNight); turnBanner.applyTheme(isNight); tripInfoBar.applyTheme(isNight); arrivalCard.applyTheme(isNight); driveSummaryCard.applyTheme(isNight); lastDriveCard.applyTheme(isNight)

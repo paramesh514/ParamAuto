@@ -42,6 +42,22 @@ object NavStateManager {
     @Volatile private var carConnectionType =
         AaQualityPolicy.AA_TYPE_UNKNOWN
     val aaConnectionType: Int get() = carConnectionType
+    @Volatile private var carConnectionTypeSinceMs = -1L
+    @Volatile private var cachedAppVersion: String? = null
+    fun appVersion(): String {
+        cachedAppVersion?.let { return it }
+        val ctx = appContext ?: return "unknown"
+        val v = try {
+            val pkg = ctx.packageManager.getPackageInfo(
+                ctx.packageName, 0)
+            val code = if (android.os.Build.VERSION.SDK_INT >= 28)
+                pkg.longVersionCode else
+                @Suppress("DEPRECATION") pkg.versionCode.toLong()
+            "${pkg.versionName ?: "?"}($code)"
+        } catch (_: Exception) { "unknown" }
+        if (v != "unknown") cachedAppVersion = v
+        return v
+    }
     @Volatile private var carConnectionMonitorStarted = false
     @Volatile private var carConnectionRef:
         androidx.car.app.connection.CarConnection? = null
@@ -144,7 +160,14 @@ object NavStateManager {
         synchronized(phoneLockoutLock) {
             val prev = carConnectionType
             carConnectionType = type
-            if (prev == type) return
+            if (prev == type) {
+                if (carConnectionTypeSinceMs < 0L)
+                    carConnectionTypeSinceMs =
+                        android.os.SystemClock.elapsedRealtime()
+                return
+            }
+            carConnectionTypeSinceMs =
+                android.os.SystemClock.elapsedRealtime()
             val wasAa = AaQualityPolicy.aaConnected(prev)
             val isAa = AaQualityPolicy.aaConnected(type)
             var dropped = "none"
@@ -209,10 +232,7 @@ object NavStateManager {
             "AA session ended count=$count")
         // AA disconnect unlocks immediately + journals it, even
         // if the phone UI is not currently polling.
-        if (count == 0 &&
-            AaQualityPolicy.aaConnected(carConnectionType)) {
-            reprobeCarConnection("session-ended")
-        }
+        if (count <= 0) reprobeCarConnection("session-ended")
         refreshPhoneLockout()
         notifyChanged()
     }
@@ -269,9 +289,17 @@ object NavStateManager {
     }
     private val phoneLockoutLock = Any()
 
-    fun refreshPhoneLockout(): Boolean {
+    fun refreshPhoneLockout(): Boolean =
+        phoneLockoutSnapshot().locked
+
+    /** Atomic deciding-input snapshot for overlay + journal:
+     *  locked/reason/debug always from the same evaluation. */
+    fun phoneLockoutSnapshot(): PhoneLockoutCoordinator.Result {
+        val version = appVersion() // IPC outside the lock
         val result: PhoneLockoutCoordinator.Result
         synchronized(phoneLockoutLock) {
+            val nowMonoMs =
+                android.os.SystemClock.elapsedRealtime()
             result = phoneLockoutCoordinator.update(
                 PhoneLockoutCoordinator.Sample(
                     carSessionActive = carSessionActive,
@@ -281,19 +309,26 @@ object NavStateManager {
                     aaConnectionType = carConnectionType,
                     sessionCount = carSessionCount.get(),
                     bluetoothConnected =
-                        BleBridgeClient.isSharedClientConnected()
+                        BleBridgeClient.isSharedClientConnected(),
+                    aaTypeAgeMs = carConnectionTypeSinceMs
+                        .takeIf { it >= 0L }
+                        ?.let { nowMonoMs - it } ?: -1L,
+                    appVersion = version
                 ),
-                nowMonoMs = android.os.SystemClock.elapsedRealtime()
+                nowMonoMs = nowMonoMs
             )
-            // Journal inside the lock: transition lines can
-            // never invert or double-fire across threads.
-            // record() only enqueues; no disk I/O here.
-            result.journalLine?.let {
-                ConnectionJournal.record(ConnectionJournal.CAT_NAV, it)
-            }
+            // Journal inside lock: transition lines never
+            // invert/double-fire. Guarded: a journal failure
+            // must not strand gate vs overlay (review r3 F2).
+            try {
+                result.journalLine?.let {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV, it)
+                }
+            } catch (_: Exception) {}
         }
         if (result.journalLine != null) notifyChanged()
-        return result.locked
+        return result
     }
 
     fun phoneLockoutActive(): Boolean = refreshPhoneLockout()
