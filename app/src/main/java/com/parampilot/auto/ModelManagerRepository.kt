@@ -306,6 +306,234 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
     }
 
     /**
+     * The Model Laboratory pair snapshot from
+     * GET /api/models/laboratory (tracker idea #18); null when the
+     * comma build has no laboratory endpoint or cannot be read —
+     * the sheet then simply omits the pair section.
+     */
+    fun getLaboratory(): ModelLaboratory.Snapshot? = runCatching {
+        ModelLaboratory.parse(client.getJson(SgGalaxyClient.PATH_MODELS_LABORATORY))
+    }.getOrNull()
+
+    /**
+     * Fresh parked gate for laboratory mutations: remote device
+     * state first (like activateModel), so a stale "parked" in
+     * NavStateManager cannot authorize a change once moving.
+     * Returns the refusal message, or null when parked.
+     */
+    private fun laboratoryParkedBlocker(
+        action: String,
+        currentDeviceState: String?
+    ): String? {
+        val state = (
+            currentDeviceState?.trim()?.ifEmpty { null }
+                ?: fetchRemoteDeviceState()
+                ?: NavStateManager.deviceState
+            )?.lowercase()?.trim()
+        return if (state == "parked") null
+        else "Vehicle must be parked to $action."
+    }
+
+    /**
+     * Parked gate + fresh snapshot + onroad rejection, shared by
+     * both laboratory mutations.
+     */
+    private fun requireParkedLaboratory(
+        action: String,
+        currentDeviceState: String?
+    ): Result<ModelLaboratory.Snapshot> {
+        laboratoryParkedBlocker(action, currentDeviceState)?.let {
+            return Result.failure(IllegalStateException(it))
+        }
+        val fresh = getLaboratory() ?: return Result.failure(
+            Exception("Couldn't read the Model Laboratory from the comma")
+        )
+        if (fresh.isOnroad) {
+            return Result.failure(
+                IllegalStateException("Vehicle must be parked to $action.")
+            )
+        }
+        return Result.success(fresh)
+    }
+
+    /** Fresh snapshot when it already holds exactly this pair. */
+    private fun reconciledLaboratory(
+        enabled: Boolean,
+        lateralModel: String,
+        longitudinalModel: String
+    ): ModelLaboratory.Snapshot? = getLaboratory()?.takeIf {
+        ModelLaboratory.matches(it, enabled, lateralModel, longitudinalModel)
+    }
+
+    /**
+     * Saves the Model Laboratory pair via
+     * POST /api/models/laboratory. Parked-only in the app, like
+     * every other driving-model mutation, even though the server
+     * accepts configure onroad. The pair rules are checked
+     * against a FRESH snapshot first (a stale sheet must not
+     * enable a pair whose artifact was deleted or whose Chestnut
+     * dropped), the server stays authoritative, and a 2xx is
+     * verified against the returned snapshot's configuration —
+     * an unproven write (ambiguous transport, 5xx, unparseable
+     * reply) is reconciled with a fresh read before claiming
+     * success. Journal-logged on confirmation.
+     */
+    fun configureLaboratory(
+        enabled: Boolean,
+        lateralModel: String,
+        longitudinalModel: String,
+        currentDeviceState: String? = null
+    ): Result<ModelLaboratory.Snapshot> {
+        val fresh = requireParkedLaboratory(
+            "change the model pair", currentDeviceState
+        ).getOrElse { return Result.failure(it) }
+        ModelLaboratory.configureBlocker(
+            fresh, enabled, lateralModel, longitudinalModel
+        )?.let { return Result.failure(IllegalStateException(it)) }
+        return try {
+            val (code, response) = client.postJson(
+                SgGalaxyClient.PATH_MODELS_LABORATORY,
+                ModelLaboratory.configureBody(enabled, lateralModel, longitudinalModel)
+            )
+            val serverError = ModelLaboratory.serverError(response)
+            if (code in 200..299 && serverError == null) {
+                val confirmed = ModelLaboratory.parse(response)
+                    ?.takeIf {
+                        ModelLaboratory.matches(it, enabled, lateralModel, longitudinalModel)
+                    }
+                    ?: reconciledLaboratory(enabled, lateralModel, longitudinalModel)
+                if (confirmed != null) {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_APP,
+                        ModelLaboratory.journalLine(enabled, lateralModel, longitudinalModel)
+                    )
+                    Result.success(confirmed)
+                } else {
+                    Result.failure(
+                        Exception("The comma didn't confirm the pair change")
+                    )
+                }
+            } else if (code == SgGalaxyClient.CODE_AMBIGUOUS || code >= 500) {
+                // May have executed: reconcile before reporting.
+                val reconciled =
+                    reconciledLaboratory(enabled, lateralModel, longitudinalModel)
+                if (reconciled != null) {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_APP,
+                        ModelLaboratory.journalLine(enabled, lateralModel, longitudinalModel) +
+                            " (confirmed by re-read)"
+                    )
+                    Result.success(reconciled)
+                } else {
+                    Result.failure(
+                        Exception(
+                            serverError ?: when (code) {
+                                SgGalaxyClient.CODE_AMBIGUOUS ->
+                                    "No answer from the comma — pair change unconfirmed"
+                                else -> "Comma answered HTTP $code"
+                            }
+                        )
+                    )
+                }
+            } else {
+                Log.w(TAG, "Laboratory configure rejected: code=$code, error=$serverError")
+                Result.failure(
+                    Exception(
+                        serverError ?: when (code) {
+                            404 -> "This comma build has no Model Laboratory"
+                            else -> "Comma answered HTTP $code"
+                        }
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "configureLaboratory error: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Downloads one model's laboratory artifact via
+     * POST /api/models/laboratory/download. Parked-only (the
+     * server enforces it too); refused while any model download
+     * is already running, per the fresh snapshot.
+     */
+    fun downloadLaboratoryModel(
+        modelId: String,
+        currentDeviceState: String? = null
+    ): Result<Boolean> {
+        val fresh = requireParkedLaboratory(
+            "download models", currentDeviceState
+        ).getOrElse { return Result.failure(it) }
+        if (fresh.downloading) return downloadInProgressFailure("download")
+        val model = fresh.model(modelId.trim())
+        if (model == null || !model.eligible) {
+            return Result.failure(
+                IllegalStateException(
+                    "This model is not supported for the laboratory pair"
+                )
+            )
+        }
+        if (!model.artifactAvailable) {
+            return Result.failure(
+                IllegalStateException("No laboratory artifact is published for this model")
+            )
+        }
+        if (model.checking) {
+            return Result.failure(
+                IllegalStateException(
+                    "Still checking the downloaded ${model.label} artifact — " +
+                        "try again in a moment"
+                )
+            )
+        }
+        if (model.artifactInstalled) {
+            return Result.failure(
+                IllegalStateException("${model.label} is already downloaded and verified")
+            )
+        }
+        return try {
+            val (code, response) = client.postJson(
+                SgGalaxyClient.PATH_MODELS_LABORATORY_DOWNLOAD,
+                ModelLaboratory.downloadBody(modelId)
+            )
+            val serverError = ModelLaboratory.serverError(response)
+            if (code in 200..299 && serverError == null) {
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_APP,
+                    "model laboratory artifact download started: ${model.value}"
+                )
+                Result.success(true)
+            } else if (
+                (code == SgGalaxyClient.CODE_AMBIGUOUS || code >= 500) &&
+                ModelLaboratory.downloadReconciled(getLaboratory(), model.value)
+            ) {
+                // The reply was lost but the download is running.
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_APP,
+                    "model laboratory artifact download started: ${model.value}" +
+                        " (confirmed by re-read)"
+                )
+                Result.success(true)
+            } else {
+                Result.failure(
+                    Exception(
+                        serverError ?: when (code) {
+                            SgGalaxyClient.CODE_AMBIGUOUS ->
+                                "No answer from the comma — download unconfirmed"
+                            404 -> "This comma build has no Model Laboratory"
+                            else -> "Comma answered HTTP $code"
+                        }
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "downloadLaboratoryModel error: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
      * Returns available audio sound packs from GET /api/sounds.
      */
     fun getSoundPacks(): List<GalaxySoundPack> {
