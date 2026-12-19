@@ -7507,6 +7507,15 @@ class SettingsDialogs(private val activity: Activity) {
 
         Toast.makeText(activity, "Loading models...", Toast.LENGTH_SHORT).show()
         Thread {
+            // Model Laboratory pair (tracker idea #18) loads in
+            // parallel on its own client, so a slow/older comma
+            // without the endpoint never delays the existing sheet.
+            var laboratory: ModelLaboratory.Snapshot? = null
+            val labThread = Thread {
+                laboratory = ModelManagerRepository(
+                    SgGalaxyClient(baseUrl)
+                ).getLaboratory()
+            }.apply { start() }
             val isParked = repo.isVehicleParked(devState)
             val models = repo.getInstalledModels()
             val latestModels = repo.getLatestModels(5)
@@ -7515,6 +7524,10 @@ class SettingsDialogs(private val activity: Activity) {
             val actives = repo.getManagerActives()
             val downloadState = repo.getDownloadState()
             val soundPacks = repo.getSoundPacks()
+            // Null on a comma build without the endpoint — the pair
+            // card is then omitted, everything else unchanged.
+            labThread.join()
+            val laboratorySnapshot = laboratory
             // The Active badge needs a row to land on: if an active pick
             // (e.g. the built-in default) is filtered out of the installed
             // list, add its entry from the full catalog.
@@ -7772,6 +7785,34 @@ class SettingsDialogs(private val activity: Activity) {
                     body.addView(latestCard)
                 }
 
+                if (laboratorySnapshot != null) {
+                    val labCard = createGroupCard(pal).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { setMargins(0, dp(10), 0, 0) }
+                    }
+                    labCard.addView(
+                        createSettingsRow(
+                            iconKind = SettingsIconView.Kind.SPARK,
+                            title = "Model Laboratory pair",
+                            subtitle = ModelLaboratory.summaryLine(laboratorySnapshot) +
+                                if (laboratorySnapshot.chestnutReady) " · Chestnut ready"
+                                else " · Chestnut not ready",
+                            badgeText = if (laboratorySnapshot.enabled) "On" else "Off",
+                            badgeActive = laboratorySnapshot.enabled,
+                            pal = pal
+                        ) {
+                            dialog.dismiss()
+                            showModelLabPairDialog(
+                                repo, client, laboratorySnapshot,
+                                isParked && !laboratorySnapshot.isOnroad
+                            )
+                        }
+                    )
+                    body.addView(labCard)
+                }
+
                 val deletableModels = allModels.filter { it.installed && !it.builtin }
                 if (deletableModels.isNotEmpty()) {
                     val deleteBtn = createTonalButton(
@@ -7829,6 +7870,433 @@ class SettingsDialogs(private val activity: Activity) {
                 }
             }
         }.start()
+    }
+
+    /**
+     * Model Laboratory pair sheet (tracker idea #18): pick the
+     * lateral (steering) and longitudinal (speed) models, download
+     * any missing laboratory artifact, save the pair off, enable
+     * it, update an enabled pair, or turn it off. Enable blockers
+     * mirror the comma's own rules
+     * ([ModelLaboratory.configureBlocker]), are shown inline above
+     * the action, and the comma re-checks every rule on the write.
+     * Mutations are parked-only, like every other driving-model
+     * change in this sheet.
+     */
+    private fun showModelLabPairDialog(
+        repo: ModelManagerRepository,
+        client: CommaClient?,
+        snapshot: ModelLaboratory.Snapshot,
+        isParked: Boolean,
+        chosenLateral: String = snapshot.lateralModel,
+        chosenLongitudinal: String = snapshot.longitudinalModel
+    ) {
+        val (dialog, body, pal) = createM3Dialog(
+            "Model Laboratory pair",
+            "One model for steering (lateral), one for speed (longitudinal)" +
+                if (isParked) "" else " · Shift into Park to change the pair"
+        )
+        var busy = false
+        // Double-tap guard: a second tap while a picker/confirm is
+        // opening must not stack a duplicate modal.
+        var lastModalAtMs = 0L
+        fun modalTapAllowed(): Boolean {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastModalAtMs < 700L) return false
+            lastModalAtMs = now
+            return true
+        }
+        // Download poll: cancelled when a child modal opens (the
+        // poll must never replace the sheet under a picker/confirm)
+        // and on dismiss.
+        var pollHandler: Handler? = null
+        fun cancelPoll() {
+            pollHandler?.removeCallbacksAndMessages(null)
+            pollHandler = null
+        }
+        fun spaced(view: View): View = view.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(10), 0, 0) }
+        }
+        fun parkedToast(action: String): Boolean {
+            if (isParked) return false
+            Toast.makeText(
+                activity, "Shift into Park to $action", Toast.LENGTH_SHORT
+            ).show()
+            return true
+        }
+
+        fun reopenFresh(lat: String, lon: String) {
+            Thread {
+                val fresh = repo.getLaboratory()
+                val parkedNow = repo.isVehicleParked(null) &&
+                    fresh?.isOnroad != true
+                activity.runOnUiThread {
+                    if (activity.isFinishing || activity.isDestroyed) {
+                        return@runOnUiThread
+                    }
+                    if (fresh != null) {
+                        dialog.dismiss()
+                        showModelLabPairDialog(repo, client, fresh, parkedNow, lat, lon)
+                    } else {
+                        // Stay on this sheet; Refresh can retry. A
+                        // running download keeps polling through a
+                        // transient read failure.
+                        busy = false
+                        Toast.makeText(
+                            activity,
+                            "Couldn't read the Model Laboratory from the comma",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        if (snapshot.downloading && dialog.isShowing) {
+                            val handler = Handler(Looper.getMainLooper())
+                            pollHandler = handler
+                            handler.postDelayed({
+                                if (dialog.isShowing && !busy &&
+                                    !activity.isFinishing &&
+                                    !activity.isDestroyed
+                                ) {
+                                    busy = true
+                                    reopenFresh(lat, lon)
+                                }
+                            }, 4000L)
+                        }
+                    }
+                }
+            }.start()
+        }
+
+        fun configure(
+            enabled: Boolean,
+            lat: String = chosenLateral,
+            lon: String = chosenLongitudinal
+        ) {
+            if (busy) return
+            if (parkedToast("change the model pair")) return
+            ModelLaboratory.configureBlocker(snapshot, enabled, lat, lon)?.let {
+                Toast.makeText(activity, it, Toast.LENGTH_LONG).show()
+                return
+            }
+            busy = true
+            Toast.makeText(
+                activity,
+                if (enabled) "Enabling model pair…" else "Saving model pair…",
+                Toast.LENGTH_SHORT
+            ).show()
+            // Sheet stays open (busy-guarded) until the comma
+            // answers; it never vanishes mid-request.
+            Thread {
+                val res = repo.configureLaboratory(enabled, lat, lon, null)
+                val parkedNow = res.getOrNull()?.let {
+                    repo.isVehicleParked(null) && !it.isOnroad
+                } ?: isParked
+                activity.runOnUiThread {
+                    if (activity.isFinishing || activity.isDestroyed) {
+                        return@runOnUiThread
+                    }
+                    res.onSuccess { confirmed ->
+                        Toast.makeText(
+                            activity,
+                            if (enabled) "Model pair on" else "Model pair saved (off)",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        dialog.dismiss()
+                        showModelLabPairDialog(
+                            repo, client, confirmed, parkedNow,
+                            confirmed.lateralModel, confirmed.longitudinalModel
+                        )
+                    }.onFailure { e ->
+                        busy = false
+                        Toast.makeText(
+                            activity, "Failed: ${e.message}", Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }.start()
+        }
+
+        fun confirmEnable(label: String) {
+            if (busy || !modalTapAllowed()) return
+            if (parkedToast("change the model pair")) return
+            ModelLaboratory.configureBlocker(
+                snapshot, true, chosenLateral, chosenLongitudinal
+            )?.let {
+                Toast.makeText(activity, it, Toast.LENGTH_LONG).show()
+                return
+            }
+            cancelPoll()
+            showSheetConfirm(
+                title = "$label model pair",
+                message = "Run ${snapshot.labelFor(chosenLateral)} " +
+                    "for steering and " +
+                    "${snapshot.labelFor(chosenLongitudinal)} for " +
+                    "speed as a Model Laboratory pair?",
+                positiveLabel = "$label pair",
+                onPositive = {
+                    if (dialog.isShowing) configure(enabled = true)
+                }
+            )
+        }
+
+        val statusCard = createGroupCard(pal)
+        statusCard.addView(
+            createKeyValueRow(
+                "Pair",
+                when {
+                    snapshot.enabled && snapshot.runtimeActive -> "On · running"
+                    snapshot.enabled -> "On"
+                    else -> "Off"
+                },
+                pal
+            )
+        )
+        statusCard.addView(createDivider(pal))
+        statusCard.addView(
+            createKeyValueRow(
+                "Chestnut",
+                if (snapshot.chestnutReady) "Ready" else "Not ready",
+                pal
+            )
+        )
+        statusCard.addView(createDivider(pal))
+        statusCard.addView(
+            createKeyValueRow(
+                "Pair runtime",
+                if (snapshot.runtimeSupported) "Supported"
+                else snapshot.runtimeUnavailableReason.ifEmpty { "Unavailable" },
+                pal
+            )
+        )
+        val statusNote = listOf(
+            snapshot.configurationError, snapshot.runtimeError
+        ).firstOrNull { it.isNotEmpty() }
+        if (statusNote != null) {
+            statusCard.addView(createDivider(pal))
+            statusCard.addView(createKeyValueRow("Comma says", statusNote, pal))
+        }
+        if (snapshot.downloading) {
+            statusCard.addView(createDivider(pal))
+            statusCard.addView(
+                createKeyValueRow(
+                    "Downloading",
+                    listOf(
+                        snapshot.labelFor(snapshot.downloadModel),
+                        snapshot.downloadProgress
+                    ).filter { it.isNotEmpty() }.joinToString(" · "),
+                    pal
+                )
+            )
+        }
+        body.addView(statusCard)
+
+        fun pickRole(isLateral: Boolean) {
+            if (busy || !modalTapAllowed()) return
+            val pickable = snapshot.pickable()
+            val current = if (isLateral) chosenLateral else chosenLongitudinal
+            if (pickable.isEmpty() && current.isEmpty()) {
+                Toast.makeText(
+                    activity,
+                    "No combinable models in this comma's catalog",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+            cancelPoll()
+            showSheetListPicker(
+                title = if (isLateral) "Lateral (steering) model"
+                else "Longitudinal (speed) model",
+                // "" clears the slot — also the escape hatch when a
+                // saved model left the catalog.
+                options = listOf("") + pickable.map { it.value },
+                current = if (isLateral) chosenLateral else chosenLongitudinal,
+                label = { value ->
+                    if (value.isEmpty()) "None (clear)"
+                    else snapshot.model(value)?.let { m ->
+                        val base = "${m.label} (${m.stateLabel()})"
+                        if (!m.ready && m.reason.isNotEmpty()) {
+                            "$base — ${m.reason}"
+                        } else base
+                    } ?: value
+                },
+                onPick = { value ->
+                    if (!dialog.isShowing || activity.isFinishing ||
+                        activity.isDestroyed
+                    ) {
+                        return@showSheetListPicker
+                    }
+                    dialog.dismiss()
+                    showModelLabPairDialog(
+                        repo, client, snapshot, isParked,
+                        chosenLateral = if (isLateral) value else chosenLateral,
+                        chosenLongitudinal =
+                            if (isLateral) chosenLongitudinal else value
+                    )
+                }
+            )
+        }
+
+        val pickCard = createGroupCard(pal)
+        fun roleRow(title: String, chosen: String, isLateral: Boolean): View {
+            val model = snapshot.model(chosen)
+            return createSettingsRow(
+                iconKind = SettingsIconView.Kind.SPARK,
+                title = title,
+                subtitle = when {
+                    model != null && model.eligible ->
+                        "${model.label} · ${model.stateLabel()}"
+                    chosen.isNotEmpty() ->
+                        "$chosen · not available — choose another"
+                    else -> "Tap to choose"
+                },
+                badgeText = model?.takeIf { it.ready }?.let { "Ready" },
+                badgeActive = model?.ready == true,
+                pal = pal
+            ) { pickRole(isLateral) }
+        }
+        pickCard.addView(roleRow("Lateral (steering)", chosenLateral, true))
+        pickCard.addView(createDivider(pal))
+        pickCard.addView(roleRow("Longitudinal (speed)", chosenLongitudinal, false))
+        body.addView(spaced(pickCard))
+
+        for (model in ModelLaboratory.downloadable(
+            snapshot, chosenLateral, chosenLongitudinal
+        )) {
+            val size = model.sizeLabel()
+            val sizeText = if (size.isEmpty()) "" else " ($size)"
+            body.addView(spaced(createTonalButton(
+                "Download ${model.label} artifact$sizeText", pal
+            ) {
+                if (busy || !modalTapAllowed()) return@createTonalButton
+                if (parkedToast("download models")) return@createTonalButton
+                cancelPoll()
+                showSheetConfirm(
+                    title = "Download laboratory artifact",
+                    message = "Download the ${model.label} laboratory " +
+                        "artifact$sizeText to the comma now?",
+                    positiveLabel = "Download",
+                    onPositive = {
+                        if (busy || !dialog.isShowing) return@showSheetConfirm
+                        busy = true
+                        Toast.makeText(
+                            activity, "Starting download…", Toast.LENGTH_SHORT
+                        ).show()
+                        Thread {
+                            val res = repo.downloadLaboratoryModel(model.value, null)
+                            activity.runOnUiThread {
+                                if (activity.isFinishing || activity.isDestroyed) {
+                                    return@runOnUiThread
+                                }
+                                res.onSuccess {
+                                    Toast.makeText(
+                                        activity,
+                                        "Download started: ${model.label}",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    reopenFresh(chosenLateral, chosenLongitudinal)
+                                }.onFailure { e ->
+                                    busy = false
+                                    Toast.makeText(
+                                        activity, "Failed: ${e.message}",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
+                        }.start()
+                    }
+                )
+            }))
+        }
+
+        body.addView(spaced(createTonalButton("Refresh", pal) {
+            if (busy || !modalTapAllowed()) return@createTonalButton
+            busy = true
+            reopenFresh(chosenLateral, chosenLongitudinal)
+        }))
+
+        val changed = chosenLateral != snapshot.lateralModel ||
+            chosenLongitudinal != snapshot.longitudinalModel
+        if (!snapshot.enabled && changed) {
+            body.addView(spaced(createTonalButton("Save pair (off)", pal) {
+                if (!busy && modalTapAllowed()) configure(enabled = false)
+            }))
+        }
+        // Inline enable blocker: the reason is readable on the
+        // sheet, not only in a transient toast after a tap.
+        val enableBlocker = ModelLaboratory.configureBlocker(
+            snapshot, true, chosenLateral, chosenLongitudinal
+        )
+        if (!snapshot.enabled || changed) {
+            enableBlocker?.let { blocker ->
+                body.addView(TextView(activity).apply {
+                    text = blocker
+                    dpText(13f)
+                    setTextColor(pal.textSecondary)
+                    setPadding(dp(4), dp(10), dp(4), 0)
+                    accessibilityLiveRegion =
+                        View.ACCESSIBILITY_LIVE_REGION_POLITE
+                })
+            }
+        }
+        if (snapshot.enabled && changed) {
+            body.addView(spaced(createPrimaryButton("Update pair", pal) {
+                confirmEnable("Update")
+            }.apply {
+                if (enableBlocker != null) {
+                    alpha = 0.45f
+                    isEnabled = false
+                }
+            }))
+        }
+        if (snapshot.enabled && snapshot.downloading) {
+            body.addView(TextView(activity).apply {
+                text = "Wait for the model download to finish, then tap Refresh"
+                dpText(13f)
+                setTextColor(pal.textSecondary)
+                setPadding(dp(4), dp(10), dp(4), 0)
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            })
+        }
+        if (snapshot.enabled) {
+            body.addView(spaced(createTonalButton("Turn pair off", pal) {
+                if (busy || !modalTapAllowed()) return@createTonalButton
+                // Turning off preserves the SAVED pair (unsaved pick
+                // edits are not silently saved); a saved pick that
+                // left the catalog is cleared so disabling can never
+                // be trapped by an ineligible model.
+                val (lat, lon) = ModelLaboratory.turnOffSelection(
+                    snapshot, snapshot.lateralModel, snapshot.longitudinalModel
+                )
+                configure(enabled = false, lat = lat, lon = lon)
+            }))
+        } else {
+            body.addView(spaced(createPrimaryButton("Enable pair", pal) {
+                confirmEnable("Enable")
+            }.apply {
+                if (enableBlocker != null) {
+                    alpha = 0.45f
+                    isEnabled = false
+                }
+            }))
+        }
+        showDialogSafely(dialog)
+        dialog.setOnDismissListener { cancelPoll() }
+        if (snapshot.downloading) {
+            // Poll while a download runs so progress/completion
+            // lands without a manual Refresh; cancelled on dismiss
+            // and when a child modal opens.
+            val handler = Handler(Looper.getMainLooper())
+            pollHandler = handler
+            handler.postDelayed({
+                if (dialog.isShowing && !busy &&
+                    !activity.isFinishing && !activity.isDestroyed
+                ) {
+                    busy = true
+                    reopenFresh(chosenLateral, chosenLongitudinal)
+                }
+            }, 4000L)
+        }
     }
 
     private fun showDeleteModelsDialog(

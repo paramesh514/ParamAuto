@@ -1320,6 +1320,8 @@ class SgGalaxyClient(
         const val PATH_MODELS_MANAGER = "/api/models/manager"
         const val PATH_MODELS_STATUS = "/api/models/status"
         const val PATH_MODELS_ACTIVE = "/api/models/active"
+        const val PATH_MODELS_LABORATORY = "/api/models/laboratory"
+        const val PATH_MODELS_LABORATORY_DOWNLOAD = "/api/models/laboratory/download"
         const val PATH_SOUNDS = "/api/sounds"
         const val PATH_SOUNDS_DOWNLOAD = "/api/sounds/download"
         const val PATH_FLM = "/api/flm/training-results"
