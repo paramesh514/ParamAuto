@@ -6,10 +6,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Car layout (2026-12-15 approved diagram): gap column vertical
- * North, recenter, Zoom +/- at extreme left; status column
- * transport, Globe, Satellite, Mute at extreme right; speed
- * cluster bottom-right left of the status column.
+ * Simplified car layout (2026-12-19, Param): NO controls on
+ * the right side — gap/left column Recenter/Mute/More,
+ * status pill dots above it, everything else behind More,
+ * right half route + speed cluster extreme bottom-right
+ * only. Our duplicate close X removed; host X only.
  */
 class IssueBatch20cCarUiTest {
 
@@ -25,123 +26,115 @@ class IssueBatch20cCarUiTest {
         reported(0f, 0f, 800f, 180f)                         // shortest trusted area
     )
 
-    @Test fun railColumnOrderAndAlignment() {
+    @Test fun primaryColumnOnlyRecenterMuteMore() {
         for (area in areas) {
-            val buttons = CarControlRail.rects(area)
-            assertEquals(
-                CarControlRail.LEFT_BUTTONS + CarControlRail.RIGHT_BUTTONS,
-                buttons.map { it.button }
-            )
-            val left = buttons.take(4); val right = buttons.drop(4)
-            // Gap column extreme left, one x; status extreme right.
-            assertTrue(left.all { it.left == left.first().left })
-            assertTrue(left.all { it.right <= area.left + CarControlRail.RESERVED })
-            assertTrue(right.all { it.right == area.right - CarControlRail.EDGE })
-            for (col in listOf(left, right)) {
-                for (i in 1 until col.size) {
-                    assertTrue(col[i].top >= col[i - 1].bottom)
+            for (nav in listOf(false, true)) {
+                val buttons = CarControlRail.rects(area, navigating = nav)
+                assertEquals(CarControlRail.PRIMARY_BUTTONS,
+                    buttons.map { it.button })
+                // Left gap, one x, stacked, inside area; never
+                // on the right side.
+                assertTrue(buttons.all {
+                    it.left == area.left + CarControlRail.EDGE })
+                assertTrue(buttons.all {
+                    it.right <= area.left + area.width / 2f })
+                for (i in 1 until buttons.size) {
+                    assertTrue(buttons[i].top >= buttons[i - 1].bottom)
                 }
+                assertTrue(buttons.all {
+                    it.top >= area.top && it.bottom <= area.bottom })
+                // Gap column clears the surface-card reserve.
+                assertTrue(buttons.all {
+                    it.right <= area.left + CarControlRail.RESERVED })
             }
-            // North top of gap column, zoom pill last + adjacent.
-            assertEquals(CarRailButton.COMPASS, left.first().button)
-            val zoomIn = buttons.first { it.button == CarRailButton.ZOOM_IN }
-            val zoomOut = buttons.first { it.button == CarRailButton.ZOOM_OUT }
-            assertEquals(zoomIn.bottom, zoomOut.top, 0.01f)
-            assertTrue(buttons.all { it.top >= area.top && it.bottom <= area.bottom })
         }
     }
 
-    @Test fun gapColumnRightOfHostCardInsetWhenCardsInsetHud() {
-        // Navigating: host cards inset HUD left 520/1280; gap
-        // column immediately right of that actual visible inset
-        // (never at the surface edge behind the direction/ETA
-        // cards — v96/97 photo), vertically centred; status
-        // column extreme right. Every rect inside the HUD area.
+    @Test fun morePanelHiddenUntilExpandedAndPreservesAll() {
         val hud = CarCompactMode.hudArea(
             reported(520f, 200f, 1280f, 620f), 1280f, 720f, compact = false)
-        val rects = CarControlRail.rects(hud, navigating = true)
-        val left = rects.take(4); val right = rects.drop(4).take(4)
-        assertTrue(left.all { it.left == hud.left + CarControlRail.EDGE })
-        assertTrue(rects.all { it.left >= hud.left && it.right <= hud.right })
-        val mid = (left.first().top + left.last().bottom) / 2f
-        assertEquals(hud.centerY, mid, 1f)
-        assertTrue(right.all { it.right == 1280f - CarControlRail.EDGE })
-        // Status column starts below the host car icon.
-        assertTrue(right.first().top >= hud.top + CarControlRail.BUTTON)
-        assertEquals(
-            listOf(CarRailButton.HOME, CarRailButton.GLOBE,
-                CarRailButton.SATELLITE, CarRailButton.MUTE),
-            right.map { it.button })
+        // Collapsed: only the primary column, even navigating.
+        assertEquals(CarControlRail.PRIMARY_BUTTONS,
+            CarControlRail.rects(hud, navigating = true).map { it.button })
+        // Expanded navigating: preserved actions (no our-X;
+        // host X only), all inside the panel + HUD, panel on
+        // the left/gap side, never the right half.
+        val expanded = CarControlRail.rects(
+            hud, navigating = true, moreExpanded = true)
+        assertEquals(CarControlRail.PRIMARY_BUTTONS +
+            CarControlRail.MORE_BUTTONS_NAV, expanded.map { it.button })
+        val panel = CarControlRail.morePanelRect(hud, navigating = true)
+        val panelButtons = expanded.drop(3)
+        assertTrue(panelButtons.all {
+            it.left >= panel.left && it.right <= panel.right &&
+                it.top >= panel.top && it.bottom <= panel.bottom })
+        assertTrue(panel.left >= hud.left && panel.right <= hud.right)
+        assertTrue(panel.right <= hud.left + hud.width / 2f)
+        assertTrue(expanded.all {
+            it.right <= hud.left + hud.width / 2f })
+        // Panel clears the bottom-right speed cluster.
+        assertTrue(panel.bottom <= hud.bottom -
+            SpeedHudPlacement.CLUSTER_H - SpeedHudPlacement.BOTTOM_MARGIN)
+        // Idle expanded: no nav-only actions.
+        val idle = CarControlRail.rects(hud, moreExpanded = true)
+        assertEquals(CarControlRail.PRIMARY_BUTTONS +
+            CarControlRail.MORE_BUTTONS_IDLE, idle.map { it.button })
+        assertTrue(idle.none {
+            it.button in CarControlRail.NAV_ONLY_BUTTONS })
     }
 
-    @Test fun etaButtonsBelowStatusOnRightWhileNavigating() {
+    @Test fun statusPillTopLeftGapDotsNotButtons() {
         val hud = CarCompactMode.hudArea(
             reported(520f, 200f, 1280f, 620f), 1280f, 720f, compact = false)
-        val rects = CarControlRail.rects(hud, navigating = true)
-        val right = rects.drop(4)
-        assertEquals(
-            CarControlRail.RIGHT_BUTTONS + CarControlRail.ETA_BUTTONS,
-            right.map { it.button })
-        assertTrue(right.all { it.right == 1280f - CarControlRail.EDGE })
-        assertTrue(right.all { it.top >= hud.top && it.bottom <= hud.bottom })
-        for (i in 1 until right.size) {
-            assertTrue(right[i].top >= right[i - 1].bottom)
-        }
-        // Group gap between mute (status) and alternate routes.
-        val mute = right.first { it.button == CarRailButton.MUTE }
-        val alt = right.first { it.button == CarRailButton.ALTERNATE_ROUTES }
-        assertTrue(alt.top - mute.bottom > CarControlRail.GAP)
-        // Idle: no ETA buttons.
-        assertTrue(CarControlRail.rects(hud)
-            .none { it.button in CarControlRail.ETA_BUTTONS })
+        val pill = CarControlRail.statusPillRect(hud)
+        assertEquals(listOf(CarRailButton.HOME, CarRailButton.GLOBE,
+            CarRailButton.SATELLITE), CarControlRail.STATUS_BUTTONS)
+        // Top of the left gap, above Recenter, not right side.
+        assertEquals(hud.left + CarControlRail.EDGE, pill.left, 0.01f)
+        assertTrue(pill.right <= hud.left + hud.width / 2f)
+        assertTrue(pill.top <= hud.top + 12f)
+        val recenter = CarControlRail.rects(hud, navigating = true).first()
+        assertTrue(pill.bottom <= recenter.top)
+        // Status buttons are not in the tappable rects collapsed.
+        assertTrue(CarControlRail.rects(hud, navigating = true)
+            .none { it.button in CarControlRail.STATUS_BUTTONS })
     }
 
     @Test fun railScalesDownOnShortAreas() {
         val tall = CarControlRail.rects(reported(0f, 0f, 800f, 620f)).first()
         assertEquals(CarControlRail.BUTTON, tall.right - tall.left, 0.01f)
-        // Right column scales; gap column scales independently
-        // and stays full-size when it fits (review r1).
-        val shortRects = CarControlRail.rects(reported(0f, 0f, 800f, 240f))
-        val shortRight = shortRects[4]
-        assertTrue(shortRight.right - shortRight.left < CarControlRail.BUTTON)
-    }
-
-    @Test fun gapColumnStaysOnAreaOnShortHud() {
-        // Short HUD area: gap column scales and stays inside,
-        // right of the host-card inset.
-        val hud = CarCompactMode.hudArea(
-            reported(520f, 560f, 1280f, 620f), 1280f, 720f, compact = false)
-        val rects = CarControlRail.rects(hud, navigating = true)
-        assertTrue(rects.take(4).all { it.left == hud.left + CarControlRail.EDGE })
-        assertTrue(rects.all { it.bottom <= hud.bottom + 0.01f })
+        val short = CarControlRail.rects(reported(0f, 0f, 800f, 240f))
+        assertTrue(short.first().right - short.first().left <
+            CarControlRail.BUTTON)
+        assertTrue(short.all { it.bottom <= 240f + 0.01f })
     }
 
     @Test fun unreportedColumnClearsHostButtonBand() {
         val area = CarVisibleArea.effective(null, 800f, 480f)
         assertTrue(CarControlRail.rects(area).all { it.top >= area.cardTop })
+        assertTrue(CarControlRail.statusPillRect(area).top >= area.cardTop)
     }
 
     @Test fun hitTestingMatchesRailRects() {
         val area = reported(0f, 0f, 800f, 620f)
-        for (rect in CarControlRail.rects(area)) {
+        for (rect in CarControlRail.rects(area, navigating = true,
+            moreExpanded = true)) {
             assertTrue(rect.contains((rect.left + rect.right) / 2f, (rect.top + rect.bottom) / 2f))
         }
         assertFalse(CarControlRail.rects(area).any { it.contains(400f, 240f) })
     }
 
-    @Test fun speedClusterLeftOfStatusColumn() {
+    @Test fun speedClusterExtremeBottomRight() {
         for (area in areas) {
             for (nav in listOf(false, true)) { // nav state no longer moves cluster
                 val anchor = SpeedHudPlacement.anchor(area)
-                // Bottom-right, left of extreme-right status column.
+                // Extreme bottom-right in full and compact.
                 assertEquals(
-                    area.right - CarControlRail.EDGE - CarControlRail.BUTTON -
-                        CarControlRail.GAP - SpeedHudPlacement.EDGE,
+                    area.right - CarControlRail.EDGE,
                     anchor.startX + SpeedHudPlacement.CLUSTER_W, 0.01f
                 )
-                // Compact: no status column, cluster extreme right.
                 assertEquals(
-                    area.right - SpeedHudPlacement.EDGE,
+                    area.right - CarControlRail.EDGE,
                     SpeedHudPlacement.anchor(area, compact = true).startX +
                         SpeedHudPlacement.CLUSTER_W, 0.01f
                 )
@@ -222,7 +215,9 @@ class IssueBatch20cCarUiTest {
         assertEquals(8f, CarCompactMode.maneuverTop(hud), 0.01f)
         val bannerLeft = hud.left + CarCompactMode.leftReserve(false)
         assertEquals(520f + CarControlRail.RESERVED, bannerLeft, 0.01f)
-        assertTrue(CarControlRail.rects(hud, navigating = true).take(4).all { it.right < bannerLeft })
+        // Gap column sits left of the banner reserve.
+        assertTrue(CarControlRail.rects(hud, navigating = true)
+            .all { it.right <= bannerLeft })
         // Unreported (before first host callback): same extreme top.
         val un = CarCompactMode.hudArea(
             CarVisibleArea.effective(null, 1280f, 720f), 1280f, 720f, false
@@ -331,17 +326,16 @@ class IssueBatch20cCarUiTest {
     }
 }
 
-class GapColumnMinTopTest {
+class SimplifiedLayoutMinTopTest {
     private fun reported(l: Float, t: Float, r: Float, b: Float) =
         CarVisibleArea(l, t, r, b, reported = true)
-    @org.junit.Test fun minTopClampsLeftOnlyNotRight() {
+    @org.junit.Test fun minTopPushesPillAndColumnBelowHostBar() {
         val hud = CarCompactMode.hudArea(
             reported(520f, 200f, 1280f, 620f), 1280f, 720f, compact = false)
         val rects = CarControlRail.rects(hud, navigating = true, minTop = 200f)
-        val left = rects.take(4); val right = rects.drop(4)
-        org.junit.Assert.assertTrue(left.all { it.top >= 208f })
-        // Right column unshrunk, starts near top below car icon.
-        org.junit.Assert.assertTrue(right.first().top < 120f)
+        org.junit.Assert.assertTrue(
+            CarControlRail.statusPillRect(hud, minTop = 200f).top >= 208f)
+        org.junit.Assert.assertTrue(rects.all { it.top >= 208f })
         org.junit.Assert.assertTrue(rects.all { it.bottom <= hud.bottom + 0.01f })
     }
     @org.junit.Test fun phantomMinTopNearBottomStaysOnArea() {
@@ -349,7 +343,7 @@ class GapColumnMinTopTest {
             reported(520f, 560f, 1280f, 620f), 1280f, 720f, compact = false)
         val rects = CarControlRail.rects(hud, navigating = true, minTop = 560f)
         org.junit.Assert.assertTrue(rects.all { it.bottom <= hud.bottom + 0.01f })
-        org.junit.Assert.assertTrue(rects.take(4).all {
-            it.right - it.left >= 20f })
+        org.junit.Assert.assertTrue(rects.all {
+            it.right - it.left >= 10f })
     }
 }

@@ -49,11 +49,9 @@ class ChipRecenterPolicyTest {
     @Test fun carRailHasRecenter() {
         val area = CarVisibleArea(0f, 0f, 1280f, 720f, true)
         val buttons = CarControlRail.rects(area).map { it.button }
-        assertTrue(CarRailButton.RECENTER in buttons)
-        // Above zoom pill, below compass.
-        assertTrue(
-            buttons.indexOf(CarRailButton.RECENTER) <
-                buttons.indexOf(CarRailButton.ZOOM_IN)
-        )
+        // Simplified layout: Recenter is first in the only
+        // always-visible column; zoom is behind More.
+        assertEquals(CarRailButton.RECENTER, buttons.first())
+        assertFalse(CarRailButton.ZOOM_IN in buttons)
     }
 }

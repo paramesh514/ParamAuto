@@ -45,3 +45,25 @@ object EtaClosePolicy {
     fun decide(remainingStops: Int): Action =
         if (remainingStops > 0) Action.ADVANCE_TO_NEXT_STOP else Action.END_ROUTE
 }
+
+/** Smaller host cards (Param, 2026-12-19): the host direction
+ *  card carries ONE cue line (the road) and no extra road/
+ *  place line; the host ETA card carries no destination/Home
+ *  title line. Both are optional Step/TravelEstimate fields,
+ *  so omitting them shrinks the host cards without dropping
+ *  guidance: destination/stops stay behind More + fallback. */
+object HostCardContent {
+    private val WHITESPACE = Regex("\\s+")
+    /** One line only: collapse any embedded newlines/runs of
+     *  whitespace so the cue can never wrap to a second line
+     *  of our making; blank falls back to a neutral cue. */
+    fun cue(raw: String?, fallback: String = "Route"): String {
+        val oneLine = raw?.replace(WHITESPACE, " ")?.trim()
+        return if (oneLine.isNullOrEmpty()) fallback else oneLine
+    }
+    /** Extra Step road line: never sent (smaller turn card). */
+    fun roadLine(): String? = null
+    /** TravelEstimate trip/destination title: never sent
+     *  (smaller ETA card, no "Home" title line). */
+    fun tripText(): String? = null
+}

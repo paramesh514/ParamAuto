@@ -11,11 +11,10 @@ package com.parampilot.auto
  * makes it taller still), so the sign was half-buried and the live
  * speed box was completely hidden behind it.
  *
- * Rule (Param, 2026-12-15 approved diagram): cluster bottom-right
- * above the AA bottom bar, immediately LEFT of the extreme-right
- * status column ([CarControlRail.RIGHT_BUTTONS]) so the two never
- * overlap. Compact has no status column, so the cluster keeps the
- * extreme right there.
+ * Rule (Param, 2026-12-19): cluster at the extreme
+ * bottom-right above the AA bottom bar, in both full and
+ * compact; it is the only thing on the right side besides
+ * the route (all controls moved to the left gap).
  */
 object SpeedHudPlacement {
 
@@ -41,11 +40,8 @@ object SpeedHudPlacement {
      *  watermark width caps (review r1 shotgun-surgery). No left
      *  clamp: on a narrow inset area it pushed the cluster into
      *  the status column. */
-    fun clusterLeft(area: CarVisibleArea, compact: Boolean = false): Float {
-        val statusReserve = if (compact) 0f
-            else CarControlRail.EDGE + CarControlRail.BUTTON + CarControlRail.GAP
-        return area.right - statusReserve - EDGE - CLUSTER_W
-    }
+    fun clusterLeft(area: CarVisibleArea, compact: Boolean = false): Float =
+        area.right - CarControlRail.EDGE - CLUSTER_W
 
     fun anchor(area: CarVisibleArea, compact: Boolean = false): Anchor {
         val startX = clusterLeft(area, compact)

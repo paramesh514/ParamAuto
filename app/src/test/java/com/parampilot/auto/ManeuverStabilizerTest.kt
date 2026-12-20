@@ -137,11 +137,14 @@ class ManeuverStabilizerTest {
             520f + CarControlRail.RESERVED,
             docked.left + CarCompactMode.leftReserve(false), 0.01f
         )
-        // Gap column right of the host-card visible inset (never
-        // behind the cards); status column extreme right.
+        // Simplified layout: primary column in the left gap
+        // right of the host-card inset; nothing on the right.
         val rail = CarControlRail.rects(docked, navigating = true)
-        assertTrue(rail.take(4).all { it.left == 520f + CarControlRail.EDGE })
-        assertTrue(rail.all { it.left >= 520f })
+        assertEquals(CarControlRail.PRIMARY_BUTTONS, rail.map { it.button })
+        assertTrue(rail.all {
+            it.left == 520f + CarControlRail.EDGE })
+        assertTrue(rail.all {
+            it.right <= 520f + CarControlRail.RESERVED })
     }
 
     @Test fun compactContractHidesControlsKeepsEtaAndSpeeds() {
@@ -193,30 +196,26 @@ class ManeuverStabilizerTest {
 
     @Test fun etaCardLockedLayout() {
         val area = CarVisibleArea(0f, 0f, 1280f, 620f, true)
-        // Full fallback: text-only (right column has X/actions).
+        // Full fallback: smaller card, NO our-X (host X only).
         val full = CarEtaPill.layout(area, compact = false,
             clusterW = 132f, clusterEdge = 14f)!!
-        assertTrue(full.close == null)
         assertEquals(CarControlRail.RESERVED, full.pill.left, 0.01f)
         assertEquals(620f - CarEtaPill.BOTTOM_MARGIN, full.pill.bottom, 0.01f)
         assertEquals(16f, CarEtaPill.textLeftInset(full), 0.01f)
-        // Compact: reduced-height card, X kept.
+        assertEquals(88f, full.pill.height, 0.01f)
+        // Compact: reduced-height card, still no our-X.
         val compact = CarEtaPill.layout(area, compact = true,
             clusterW = 132f, clusterEdge = 14f)!!
-        assertTrue(compact.close != null)
-        assertEquals(compact.pill.left, compact.close!!.left, 0.01f)
         assertTrue(compact.pill.height < full.pill.height)
         assertTrue(CarEtaPill.layout(
             CarVisibleArea(0f, 0f, 200f, 620f, true), compact = false,
             clusterW = 132f, clusterEdge = 14f) == null)
-        // Full fallback (host estimate absent): text-only, no
-        // duplicate action row, shorter card, host-card-gap
-        // reserve instead of rail reserve.
+        // Full fallback (host estimate absent): rows only,
+        // shorter card, clears the gap column.
         val fallback = CarEtaPill.layout(
             CarVisibleArea(520f, 0f, 1280f, 620f, true),
             compact = false, clusterW = 180f, clusterEdge = 20f,
             leftReserve = CarCompactMode.leftReserve(false))!!
-        assertTrue(fallback.close == null)
         assertEquals(CarEtaPill.FULL_FALLBACK_H, fallback.pill.height, 0.01f)
         assertEquals(520f + CarControlRail.RESERVED, fallback.pill.left, 0.01f)
         assertTrue(fallback.pill.right <= 1280f - 180f)
