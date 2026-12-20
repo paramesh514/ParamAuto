@@ -573,6 +573,7 @@ class SearchScreen(
                     PhoneOnlyNav.shouldNavigateStandalone(
                         commaConnected = NavStateManager.isConnected,
                         commaNetwork = NavStateManager.commaNetwork,
+                        commaLink = NavStateManager.commaNetworks?.link,
                         phoneInternet = NavStateManager.phoneInternet,
                         simulating = SimulationEngine.isSimulating
                     )

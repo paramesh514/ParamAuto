@@ -8,8 +8,12 @@ package com.parampilot.auto
  * guidance + phone-fetched route/ETA carry the trip.
  */
 object PhoneOnlyNav {
-    fun shouldUsePhoneOnly(commaNetwork: String?, phoneInternet: Boolean): Boolean =
-        phoneInternet && commaNetwork?.lowercase() == "offline"
+    fun shouldUsePhoneOnly(
+        commaNetwork: String?,
+        phoneInternet: Boolean,
+        commaLink: String?
+    ): Boolean = phoneInternet &&
+        ConnectivityMatrix.isCommaOffline(commaLink, commaNetwork)
 
     /**
      * Standalone (Param, 2026-12-12): the app works fully without
@@ -22,10 +26,12 @@ object PhoneOnlyNav {
     fun shouldNavigateStandalone(
         commaConnected: Boolean,
         commaNetwork: String?,
+        commaLink: String?,
         phoneInternet: Boolean,
         simulating: Boolean = false
     ): Boolean = !simulating && phoneInternet &&
-        (!commaConnected || commaNetwork?.lowercase() == "offline")
+        (!commaConnected ||
+            ConnectivityMatrix.isCommaOffline(commaLink, commaNetwork))
 
     /**
      * Comma-specific settings sections show only while a comma

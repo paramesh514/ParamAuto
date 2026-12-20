@@ -103,10 +103,11 @@ class RouteSyncStandaloneTest {
             last: Long = 0L,
             connected: Boolean = true,
             network: String? = "offline",
+            link: String? = null,
             phoneOnly: Boolean = false,
             fed: Boolean = false
         ) = RouteSync.shouldCheck(
-            now, last, connected, network, phoneOnly, fed,
+            now, last, connected, network, link, phoneOnly, fed,
             hasPhoneRoute = true, hasDestination = true
         )
         assertTrue(check())
@@ -116,35 +117,43 @@ class RouteSyncStandaloneTest {
         assertFalse(check(network = "online")) // comma can route itself
         assertTrue(check(network = "online", fed = true))
         assertTrue(check(network = null, phoneOnly = true))
+        assertTrue(check(network = "unknown", link = "none"))
+        assertFalse(check(network = "unknown", link = "wifi"))
     }
 
     @Test fun standaloneWithoutComma() {
         assertTrue(
             PhoneOnlyNav.shouldNavigateStandalone(
-                commaConnected = false, commaNetwork = null, phoneInternet = true
+                commaConnected = false, commaNetwork = null, phoneInternet = true, commaLink = null
             )
         )
         // No comma AND no phone internet: keep the queue path,
         // a standalone destination would silently get no route.
         assertFalse(
             PhoneOnlyNav.shouldNavigateStandalone(
-                commaConnected = false, commaNetwork = null, phoneInternet = false
+                commaConnected = false, commaNetwork = null, phoneInternet = false, commaLink = null
             )
         )
         assertTrue(
             PhoneOnlyNav.shouldNavigateStandalone(
-                commaConnected = true, commaNetwork = "offline", phoneInternet = true
+                commaConnected = true, commaNetwork = "offline", phoneInternet = true, commaLink = null
             )
         )
         assertFalse(
             PhoneOnlyNav.shouldNavigateStandalone(
-                commaConnected = true, commaNetwork = "online", phoneInternet = true
+                commaConnected = true, commaNetwork = "online", phoneInternet = true, commaLink = null
+            )
+        )
+        assertTrue(
+            PhoneOnlyNav.shouldNavigateStandalone(
+                commaConnected = true, commaNetwork = "unknown",
+                phoneInternet = true, commaLink = "none"
             )
         )
         assertFalse(
             PhoneOnlyNav.shouldNavigateStandalone(
                 commaConnected = false, commaNetwork = null,
-                phoneInternet = true, simulating = true
+                phoneInternet = true, simulating = true, commaLink = null
             )
         )
     }

@@ -2115,6 +2115,7 @@ class MainActivity : Activity() {
                 lastCheckAtMs = NavStateManager.lastRouteSyncCheckAtMs,
                 commaConnected = NavStateManager.isConnected,
                 commaNetwork = NavStateManager.commaNetwork,
+                commaLink = NavStateManager.commaNetworks?.link,
                 isPhoneOnlyNav = NavStateManager.isPhoneOnlyNav,
                 phoneTripFed = NavStateManager.phoneTripDestination
                     ?.isSameAs(dest) == true,
@@ -3092,6 +3093,7 @@ class MainActivity : Activity() {
         if (PhoneOnlyNav.shouldNavigateStandalone(
                 commaConnected = NavStateManager.isConnected,
                 commaNetwork = NavStateManager.commaNetwork,
+                commaLink = NavStateManager.commaNetworks?.link,
                 phoneInternet = NavStateManager.phoneInternet,
                 simulating = SimulationEngine.isSimulating
             )

@@ -1092,9 +1092,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                             "${NavStateManager.activeTransport} (no action)")
                 }
                 CarRailButton.GLOBE -> {
-                    val state = CommaInternetState.resolve(
-                        NavStateManager.isConnected, NavStateManager.commaNetwork
-                    )
+                    val state = mapRenderer.commaInternetState()
                     ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                         "rail Globe tapped (car): comma internet=${state.name.lowercase()}")
                     CarToast.makeText(
@@ -2089,6 +2087,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         if (!dest.hasCoordinates || !PhoneOnlyNav.shouldNavigateStandalone(
                 commaConnected = NavStateManager.isConnected,
                 commaNetwork = NavStateManager.commaNetwork,
+                commaLink = NavStateManager.commaNetworks?.link,
                 phoneInternet = NavStateManager.phoneInternet,
                 simulating = SimulationEngine.isSimulating
             )

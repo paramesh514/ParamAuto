@@ -1955,15 +1955,50 @@ object NavStateManager {
     /** Endpoint changed / explicit disconnect: prior contact proves
      *  nothing about the new endpoint. */
     fun clearCommaContact() {
-        synchronized(presenceLock) { lastCommaContactAtMs.clear() }
+        synchronized(presenceLock) {
+            lastCommaContactAtMs.clear()
+            clearCommaInternetReportsLocked()
+        }
     }
+
+    /** Monotonic connection epoch: bumped whenever internet
+     *  reports are cleared (disconnect / endpoint switch), so an
+     *  async networks fetch started for the old connection can
+     *  never resurrect its link on the new one. */
+    @Volatile
+    var commaConnectionEpoch: Long = 0L
+        private set
+
+    /** Drop both comma-internet reports: a stale wifi/none link
+     *  or online/offline snapshot word must not paint Net for
+     *  the next connection before fresh reports arrive. */
+    fun clearCommaInternetReports() {
+        synchronized(presenceLock) { clearCommaInternetReportsLocked() }
+    }
+
+    private fun clearCommaInternetReportsLocked() {
+        commaConnectionEpoch++
+        commaNetwork = null
+        commaNetworks = null
+    }
+
+    /** Atomically store a networks snapshot iff no disconnect /
+     *  endpoint switch happened since [epoch] was captured. */
+    fun storeCommaNetworks(state: GalaxyNetworks, epoch: Long): Boolean =
+        synchronized(presenceLock) {
+            if (epoch != commaConnectionEpoch) false
+            else { commaNetworks = state; true }
+        }
 
     /** Journals presence flips (called on contact + 1s ticker). */
     fun refreshCommaPresence(notify: Boolean = true): Boolean {
         val (present, flipped) = synchronized(presenceLock) {
             val p = isConnected
             val f = p != lastCommaPresent
-            if (f) lastCommaPresent = p
+            if (f) {
+                lastCommaPresent = p
+                if (!p) clearCommaInternetReportsLocked()
+            }
             p to f
         }
         if (flipped) {
@@ -2617,7 +2652,6 @@ object NavStateManager {
         if (!found && clearContactOnNotFound) {
             clearCommaContact()
             applyDeviceState(null, notify = false)
-            commaNetwork = null
             // A disconnected comma cannot be out of sync.
             if (routeSyncOutOfSync) setRouteSync(false, null)
         }

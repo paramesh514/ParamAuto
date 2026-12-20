@@ -208,6 +208,10 @@ class CarMapRenderer {
     fun statusSummary(): String = statusSummaryState
 
     @Volatile private var lastJournaledCommaInternet: String? = null
+    @Volatile private var lastCommaInternet: CommaInternetState.State =
+        CommaInternetState.State.UNKNOWN
+    /** Stabilized Net state as last drawn (Globe tap agrees). */
+    fun commaInternetState(): CommaInternetState.State = lastCommaInternet
 
     /** Last journaled heading state (mode + 15° bearing/rotation
      *  buckets + bitmap source), so a photo report like
@@ -1230,15 +1234,18 @@ class CarMapRenderer {
         // of right half at 3/4 height; compact = panel middle,
         // ~2/3 down. Map frames shift so their baked vehicle
         // point lands here.
+        val netConnected = NavStateManager.isConnected
+        val netNetwork = NavStateManager.commaNetwork
+        val netLink = NavStateManager.commaNetworks?.link
         val commaInternet = internetStable.update(
-            CommaInternetState.resolve(
-                NavStateManager.isConnected, NavStateManager.commaNetwork),
+            CommaInternetState.resolve(netConnected, netNetwork, netLink),
             android.os.SystemClock.elapsedRealtime())
+        lastCommaInternet = commaInternet
         if (commaInternet.name != lastJournaledCommaInternet) {
             lastJournaledCommaInternet = commaInternet.name
             ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                 "comma internet=${commaInternet.name.lowercase()} " +
-                "(connected=${NavStateManager.isConnected} network=${NavStateManager.commaNetwork})")
+                "(connected=$netConnected network=$netNetwork link=$netLink)")
         }
         val (carX, carY) = CarVehicleAnchor.anchor(hudArea, compact)
 

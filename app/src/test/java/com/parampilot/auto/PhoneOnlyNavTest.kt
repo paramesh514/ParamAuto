@@ -6,8 +6,8 @@ import org.junit.Test
 
 class PhoneOnlyNavTest {
     @Test fun commaOfflinePhoneOnline() {
-        assertTrue(PhoneOnlyNav.shouldUsePhoneOnly("offline", true))
-        assertTrue(PhoneOnlyNav.shouldUsePhoneOnly("OFFLINE", true))
+        assertTrue(PhoneOnlyNav.shouldUsePhoneOnly("offline", true, null))
+        assertTrue(PhoneOnlyNav.shouldUsePhoneOnly("OFFLINE", true, null))
     }
     @Test fun presenceNeedsFreshContact() {
         val now = 1_000_000L
@@ -62,10 +62,37 @@ class PhoneOnlyNavTest {
                 NavStateManager.TransportType.NONE, TransportArbiter.Source.MANUAL)
         }
     }
+    @Test fun disconnectClearsInternetReports() {
+        val networks = GalaxyNetworks(
+            editable = true, prefer = "wifi", pauseHotspot = true,
+            cellularEnabled = false, cellularConnected = false,
+            cellularType = "", cellularOperator = "", link = "wifi",
+            linkChangedAt = 0.0, networks = emptyList(),
+            available = emptyList(), lastJoin = null)
+        try {
+            NavStateManager.commaNetwork = "unknown"
+            NavStateManager.commaNetworks = networks
+            val epoch = NavStateManager.commaConnectionEpoch
+            NavStateManager.clearCommaContact()
+            org.junit.Assert.assertNull(NavStateManager.commaNetwork)
+            org.junit.Assert.assertNull(NavStateManager.commaNetworks)
+            // Stale-epoch store rejected; current epoch accepted.
+            org.junit.Assert.assertFalse(
+                NavStateManager.storeCommaNetworks(networks, epoch))
+            org.junit.Assert.assertNull(NavStateManager.commaNetworks)
+            org.junit.Assert.assertTrue(NavStateManager.storeCommaNetworks(
+                networks, NavStateManager.commaConnectionEpoch))
+        } finally {
+            NavStateManager.clearCommaInternetReports()
+        }
+    }
     @Test fun otherwiseNormalSend() {
-        assertFalse(PhoneOnlyNav.shouldUsePhoneOnly("online", true))
-        assertFalse(PhoneOnlyNav.shouldUsePhoneOnly("unknown", true))
-        assertFalse(PhoneOnlyNav.shouldUsePhoneOnly(null, true))
-        assertFalse(PhoneOnlyNav.shouldUsePhoneOnly("offline", false))
+        assertFalse(PhoneOnlyNav.shouldUsePhoneOnly("online", true, null))
+        assertFalse(PhoneOnlyNav.shouldUsePhoneOnly("unknown", true, null))
+        assertFalse(PhoneOnlyNav.shouldUsePhoneOnly(null, true, null))
+        assertFalse(PhoneOnlyNav.shouldUsePhoneOnly("offline", false, null))
+        // Link none + snapshot unknown agrees with Net pill: offline.
+        assertTrue(PhoneOnlyNav.shouldUsePhoneOnly("unknown", true, "none"))
+        assertFalse(PhoneOnlyNav.shouldUsePhoneOnly("unknown", true, "wifi"))
     }
 }

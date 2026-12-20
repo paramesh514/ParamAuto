@@ -1696,10 +1696,15 @@ class NavigationManager {
     }
 
     /** Reads the comma's Wi-Fi manager snapshot (GET /api/galaxy/networks). */
-    fun fetchNetworksSg(baseUrl: String): GalaxyNetworks? {
+    fun fetchNetworksSg(
+        baseUrl: String,
+        epoch: Long = NavStateManager.commaConnectionEpoch
+    ): GalaxyNetworks? {
         val state = GalaxyNetworks.parse(SgGalaxyClient(baseUrl).fetchNetworks())
-        if (state != null) NavStateManager.commaNetworks = state
-        return state
+        // Async refresh race: a fetch started before disconnect /
+        // endpoint switch must not resurrect the old comma's link.
+        if (state == null) return null
+        return if (NavStateManager.storeCommaNetworks(state, epoch)) state else null
     }
 
     /**
@@ -1714,9 +1719,14 @@ class NavigationManager {
         baseUrl: String,
         body: JSONObject
     ): GalaxyNetworks.ActionResult {
+        val epoch = NavStateManager.commaConnectionEpoch
         val (code, resp) = SgGalaxyClient(baseUrl).postNetworks(body)
         val state = if (code == 200) GalaxyNetworks.parse(resp) else null
-        if (state != null) NavStateManager.commaNetworks = state
+        if (state != null) {
+            val linkBefore = NavStateManager.commaNetworks?.link
+            if (NavStateManager.storeCommaNetworks(state, epoch) &&
+                state.link != linkBefore) NavStateManager.notifyChanged()
+        }
         val error = when {
             code == 200 -> null
             code == SgGalaxyClient.CODE_AMBIGUOUS ->
