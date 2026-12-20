@@ -202,7 +202,9 @@ class IssueBatch20cCarUiTest {
         // not hardcoded 8 behind the host bar above the panel.
         val panel = reported(0f, 380f, 1280f, 720f)
         assertEquals(388f, CarCompactMode.maneuverTop(panel), 0.01f)
-        assertEquals(388f, StatusPillPlacement.transientTop(panel, slot = 0), 0.01f)
+        // Transient pills are full-mode only, in the gap slot.
+        assertEquals(CarControlRail.noticeTop(panel),
+            StatusPillPlacement.transientTop(panel, slot = 0), 0.01f)
         // Full HUD top is 0: extreme top as before.
         val hud = CarCompactMode.hudArea(
             reported(520f, 200f, 1280f, 620f), 1280f, 720f, compact = false
