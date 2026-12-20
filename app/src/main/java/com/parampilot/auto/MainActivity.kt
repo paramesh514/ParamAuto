@@ -746,8 +746,17 @@ class MainActivity : Activity() {
                         }
                     }
 
+                    // One provider scope for read AND write: a tile
+                    // fetched from CARTO must never be cached as a
+                    // comma tile or vice versa (2026-12-19).
+                    val tileSource = if (isCartoTile) {
+                        CommaTileDiskCache.SOURCE_CARTO
+                    } else {
+                        CommaTileDiskCache.SOURCE_COMMA
+                    }
                     if (isTileRequest && tileZ != null && tileX != null && tileY != null) {
-                        val cachedBytes = CommaTileDiskCache.getTileBytes(tileZ, tileX, tileY, tileTheme)
+                        val cachedBytes = CommaTileDiskCache.getTileBytes(
+                            tileZ, tileX, tileY, tileTheme, tileSource)
                         if (cachedBytes != null) {
                             return@addInterceptor okhttp3.Response.Builder()
                                 .request(req)
@@ -785,7 +794,8 @@ class MainActivity : Activity() {
                                 // MapLibre reads a closed stream.
                                 val bytes = body.bytes()
                                 if (bytes.isNotEmpty()) {
-                                    CommaTileDiskCache.putTileBytes(tileZ, tileX, tileY, tileTheme, bytes)
+                                    CommaTileDiskCache.putTileBytes(
+                                        tileZ, tileX, tileY, tileTheme, bytes, tileSource)
                                 }
                                 return@addInterceptor response.newBuilder()
                                     .header("Cache-Control", "public, max-age=31536000, immutable")
