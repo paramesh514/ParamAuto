@@ -51,6 +51,12 @@ class BleBridgeClient(
         private const val TAG = "BleBridgeClient"
         private const val PREFS = "galaxy_ble"
         private const val KEY_PAIRING_HEX = "pairing_key_hex"
+        // Last bridge address this phone itself discovered or
+        // connected to (runtime-learned, never hard-coded):
+        // auto-connect direct-connects to it before scanning,
+        // because a filtered scan in a radio-contended car
+        // (StarPort + AA) is the unreliable step.
+        private const val KEY_DEVICE_ADDRESS = "bridge_device_address"
         private val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         private val clientMutex = Any()
 
@@ -63,6 +69,16 @@ class BleBridgeClient(
         // 2026-11-11: main thread blocked 5,991 ms in startIfPaired
         // while driving with the comma link down).
         private val isMaintainerRunning = AtomicBoolean(false)
+        // Generation token: a stopping maintainer must never
+        // clear the flag of a newer maintainer that started
+        // while the old thread was still exiting (review r1).
+        private val maintainerGeneration =
+            java.util.concurrent.atomic.AtomicInteger(0)
+        // Tiny lifecycle lock (never clientMutex): makes
+        // flag+generation+thread transitions atomic without
+        // ever parking the main thread (review r2).
+        private val maintainerLifecycleLock = Any()
+        private var maintainerThread: Thread? = null
 
         @Volatile
         var onConnectionStateChanged: ((Boolean) -> Unit)? = null
@@ -95,7 +111,12 @@ class BleBridgeClient(
             // parking there froze the UI (watchdog report
             // 2026-11-11, vc28: main thread blocked 5,009 ms in
             // onStop -> stopMaintainer).
-            isMaintainerRunning.set(false)
+            synchronized(maintainerLifecycleLock) {
+                maintainerGeneration.incrementAndGet()
+                isMaintainerRunning.set(false)
+                maintainerThread?.interrupt()
+                maintainerThread = null
+            }
             Thread({
                 synchronized(clientMutex) {
                     // A restart may have claimed the maintainer while
@@ -119,35 +140,131 @@ class BleBridgeClient(
             if (!hasPairingKey(context)) return
             if (missingPermissions(context).isNotEmpty()) return
             val appContext = context.applicationContext
-            if (!isMaintainerRunning.compareAndSet(false, true)) return
-            Thread({
+            var generation = 0
+            synchronized(maintainerLifecycleLock) {
+                if (!isMaintainerRunning.compareAndSet(false, true)) return
+                generation = maintainerGeneration.incrementAndGet()
+            val thread = Thread({
+              try {
                 Log.i(TAG, "Starting BLE connection maintainer thread")
-                while (isMaintainerRunning.get()) {
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_BLE,
+                    "BLE auto-connect maintainer started " +
+                        "(mode=${NavStateManager.connectionMode} " +
+                        "cachedAddress=${cachedAddress(appContext) != null})"
+                )
+                var consecutiveFailures = 0
+                var waitingLogged = false
+                while (isMaintainerRunning.get() &&
+                    maintainerGeneration.get() == generation
+                ) {
+                    var sleepMs = BleAutoConnect.CONNECTED_POLL_MS
                     try {
-                        if (!hasPairingKey(appContext) || missingPermissions(appContext).isNotEmpty()) {
-                            Thread.sleep(5000)
-                            continue
+                        val mode = NavStateManager.connectionMode
+                        if (mode == CommaClient.MODE_LOCAL ||
+                            mode == CommaClient.MODE_CLOUD
+                        ) {
+                            // Mode pinned away from Bluetooth after
+                            // we started: stop instead of zombie-
+                            // scanning against the user's pin.
+                            ConnectionJournal.record(
+                                ConnectionJournal.CAT_BLE,
+                                "BLE auto-connect maintainer stopped (mode=$mode)"
+                            )
+                            break
                         }
-                        val client = getSharedClient(appContext)
-                        if (!client.isConnected()) {
-                            try {
-                                client.connect(15000)
-                                Log.i(TAG, "BLE maintainer connected: session=${client.session}")
-                            } catch (e: Exception) {
-                                Log.w(TAG, "BLE maintainer connect attempt failed: ${e.message}")
+                        val paired = hasPairingKey(appContext)
+                        val missing = missingPermissions(appContext)
+                        if (!paired || missing.isNotEmpty()) {
+                            // Waiting on the user (pair/grant) is
+                            // not a connect failure: fixed poll,
+                            // no backoff escalation, so pairing
+                            // connects within seconds (review r1).
+                            if (!waitingLogged) {
+                                waitingLogged = true
+                                ConnectionJournal.record(
+                                    ConnectionJournal.CAT_BLE,
+                                    "BLE auto-connect waiting: " +
+                                        "paired=$paired " +
+                                        "missingPermissions=" +
+                                        missing.joinToString()
+                                )
+                            }
+                            consecutiveFailures = 0
+                            sleepMs = BleAutoConnect.WAITING_POLL_MS
+                        } else {
+                            waitingLogged = false
+                            val client = getSharedClient(appContext)
+                            if (!client.isConnected()) {
+                                try {
+                                    client.connect(
+                                        BleAutoConnect.MAINTAINER_CONNECT_TIMEOUT_MS,
+                                        verboseJournal =
+                                            BleAutoConnect.shouldJournalFailure(
+                                                consecutiveFailures + 1
+                                            )
+                                    )
+                                    consecutiveFailures = 0
+                                    ConnectionJournal.record(
+                                        ConnectionJournal.CAT_BLE,
+                                        "BLE auto-connect connected"
+                                    )
+                                } catch (e: InterruptedException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    consecutiveFailures++
+                                    sleepMs = BleAutoConnect
+                                        .maintainerBackoffMs(consecutiveFailures)
+                                    // The reason MUST reach the
+                                    // journal: Log.w is invisible in
+                                    // release, which is how the car
+                                    // showed bt=false with no cause
+                                    // (2026-12-19).
+                                    if (BleAutoConnect.shouldJournalFailure(
+                                            consecutiveFailures
+                                        )
+                                    ) {
+                                        ConnectionJournal.record(
+                                            ConnectionJournal.CAT_BLE,
+                                            "BLE auto-connect attempt " +
+                                                "$consecutiveFailures failed: " +
+                                                "${e.message} " +
+                                                "(next retry in ${sleepMs / 1000}s)"
+                                        )
+                                    }
+                                }
+                            } else {
+                                consecutiveFailures = 0
                             }
                         }
+                    } catch (e: InterruptedException) {
+                        break
                     } catch (e: Exception) {
                         Log.w(TAG, "BLE maintainer error: ${e.message}")
+                        consecutiveFailures++
+                        sleepMs = BleAutoConnect.maintainerBackoffMs(consecutiveFailures)
                     }
                     try {
-                        Thread.sleep(5000)
+                        Thread.sleep(sleepMs)
                     } catch (_: InterruptedException) {
                         break
                     }
                 }
+              } finally {
+                // Never wedge the flag true (interrupt/Error),
+                // and never clear a newer maintainer's flag.
+                synchronized(maintainerLifecycleLock) {
+                    if (maintainerGeneration.get() == generation) {
+                        isMaintainerRunning.set(false)
+                        maintainerThread = null
+                    }
+                }
                 Log.i(TAG, "BLE connection maintainer stopped")
-            }, "ble-background-maintainer").start()
+              }
+            }, "ble-background-maintainer")
+                maintainerThread = thread
+                thread.start()
+            }
         }
 
         fun savedKeyHex(context: Context): String? =
@@ -163,6 +280,35 @@ class BleBridgeClient(
         }
 
         fun hasPairingKey(context: Context): Boolean = !savedKeyHex(context).isNullOrBlank()
+
+        private fun cachedAddress(context: Context): String? =
+            BleAutoConnect.normalizeAddress(
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getString(KEY_DEVICE_ADDRESS, null)
+            )
+
+        private fun saveCachedAddress(context: Context, address: String?) {
+            val normalized = BleAutoConnect.normalizeAddress(address) ?: return
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            if (prefs.getString(KEY_DEVICE_ADDRESS, null) == normalized) return
+            prefs.edit().putString(KEY_DEVICE_ADDRESS, normalized).apply()
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_BLE,
+                "BLE bridge address cached for auto-connect"
+            )
+        }
+
+        private fun clearCachedAddressIfMatches(context: Context, address: String?) {
+            val normalized = BleAutoConnect.normalizeAddress(address) ?: return
+            if (cachedAddress(context) == normalized) {
+                clearCachedAddress(context)
+            }
+        }
+
+        private fun clearCachedAddress(context: Context) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().remove(KEY_DEVICE_ADDRESS).apply()
+        }
 
         /**
          * Attempts to pair and configure the 32-byte AES key from Comma:
@@ -241,6 +387,11 @@ class BleBridgeClient(
     @Volatile private var rxChar: BluetoothGattCharacteristic? = null
     @Volatile private var txChar: BluetoothGattCharacteristic? = null
     @Volatile private var infoChar: BluetoothGattCharacteristic? = null
+
+    // Verbose per-attempt journal lines for the in-flight
+    // connect() call only (review r3): the maintainer samples
+    // it once backoff caps; manual connects journal in full.
+    @Volatile private var attemptVerboseJournal = true
 
     @Volatile private var session: String = ""
     @Volatile private var challenge: ByteArray = ByteArray(0)
@@ -400,7 +551,12 @@ class BleBridgeClient(
 
     /** Blocking connect: scan, GATT, MTU, INFO handshake. Auto-claims if no key is saved. */
     @SuppressLint("MissingPermission")
-    fun connect(timeoutMs: Long = 30000) = synchronized(clientMutex) {
+    fun connect(
+        timeoutMs: Long = 30000,
+        verboseJournal: Boolean = true
+    ): Unit = synchronized(clientMutex) {
+        attemptVerboseJournal = verboseJournal
+        try {
         val deadlineMs = System.currentTimeMillis() + timeoutMs
         if (isConnected() && hasPairingKey(context)) return@synchronized
 
@@ -451,6 +607,9 @@ class BleBridgeClient(
                 Thread.sleep(BleRecovery.backoffMs(attempt - 1))
             }
         }
+        } finally {
+            attemptVerboseJournal = true
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -467,15 +626,74 @@ class BleBridgeClient(
         val adapter = manager.adapter ?: throw IllegalStateException("Bluetooth is not available on this phone")
         if (!adapter.isEnabled) throw IllegalStateException("Bluetooth is off")
 
+        // Auto-connect in the car (2026-12-19): direct-connect
+        // to the last known bridge address first — no scan
+        // against StarPort/AA radio contention. Only when that
+        // fails (comma off, address changed) fall back to a
+        // scan inside the same connect budget.
+        val cached = cachedAddress(context)?.let { address ->
+            try {
+                adapter.getRemoteDevice(address)
+            } catch (e: Exception) {
+                Log.w(TAG, "Cached bridge address unusable: ${e.message}")
+                clearCachedAddress(context)
+                null
+            }
+        }
+        if (cached != null) {
+            try {
+                connectToDevice(
+                    cached,
+                    BleAutoConnect.cachedAttemptDeadlineMs(
+                        System.currentTimeMillis(), deadlineMs
+                    ),
+                    source = ConnectSource.CACHED
+                )
+                return
+            } catch (e: InterruptedException) {
+                throw e
+            } catch (e: Exception) {
+                val remaining = deadlineMs - System.currentTimeMillis()
+                if (attemptVerboseJournal) {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_BLE,
+                        "BLE cached-address connect failed: ${e.message} " +
+                            "(remainingMs=$remaining)"
+                    )
+                }
+                if (!BleAutoConnect.shouldScanAfterCachedFailure(remaining)) throw e
+            }
+        }
+
         status("Scanning for Galaxy bridge…")
         val device = scanForBridge(
-            adapter, minOf(remainingMs(deadlineMs, "Bluetooth connect"), 6000)
+            adapter,
+            minOf(remainingMs(deadlineMs, "Bluetooth connect"), BleAutoConnect.SCAN_WINDOW_MS)
         )
             ?: throw IllegalStateException(
                 "Galaxy Bluetooth bridge not found. The comma must be running the Galaxy Bluetooth " +
                     "build with pairing enabled, in range, and not already connected to another phone."
             )
+        // Cache only after service/handshake verification in
+        // connectToDevice (review r1): a scanned wrong device
+        // must not poison the next attempt.
+        connectToDevice(device, deadlineMs, source = ConnectSource.SCAN)
+    }
 
+    /** GATT connect + discovery + MTU + INFO handshake for one
+     *  resolved [device], bounded by [deadlineMs]. */
+    @SuppressLint("MissingPermission")
+    private fun connectToDevice(
+        device: BluetoothDevice,
+        deadlineMs: Long,
+        source: ConnectSource
+    ) {
+        if (attemptVerboseJournal) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_BLE,
+                "BLE connecting via ${source.label} (bondState=${device.bondState})"
+            )
+        }
         status("Connecting…")
         var g: BluetoothGatt? = null
         var lastErr: String? = null
@@ -492,7 +710,10 @@ class BleBridgeClient(
                 g = device.connectGatt(context, false, gattCallback, transport)
                 gatt = g
                 if (!connectLatch!!.await(
-                        minOf(remainingMs(deadlineMs, "Bluetooth connect"), 10000),
+                        minOf(
+                            remainingMs(deadlineMs, "Bluetooth connect"),
+                            BleAutoConnect.GATT_CONNECT_WAIT_MS
+                        ),
                         TimeUnit.MILLISECONDS
                     )) {
                     throw TimeoutException("Timed out connecting to the Galaxy bridge")
@@ -531,11 +752,18 @@ class BleBridgeClient(
             throw IllegalStateException(lastErr ?: "Connection failed")
         }
         val service = activeGatt.getService(UUID.fromString(GalaxyBle.SERVICE_UUID))
-            ?: run { resetGatt("service not found"); throw IllegalStateException("Galaxy Bluetooth service was not found") }
+            ?: run {
+                // Wrong device at the cached address: forget it
+                // so the next attempt scans instead of looping.
+                clearCachedAddressIfMatches(context, device.address)
+                resetGatt("service not found")
+                throw IllegalStateException("Galaxy Bluetooth service was not found")
+            }
         rxChar = service.getCharacteristic(UUID.fromString(GalaxyBle.RX_UUID))
         txChar = service.getCharacteristic(UUID.fromString(GalaxyBle.TX_UUID))
         infoChar = service.getCharacteristic(UUID.fromString(GalaxyBle.INFO_UUID))
         if (rxChar == null || txChar == null || infoChar == null) {
+            clearCachedAddressIfMatches(context, device.address)
             resetGatt("incompatible characteristics")
             throw IllegalStateException("The comma bridge has incompatible Bluetooth characteristics")
         }
@@ -583,6 +811,11 @@ class BleBridgeClient(
         session = GalaxyBle.bytesToHex(challenge)
         counter = 0
         connected = true
+        saveCachedAddress(context, device.address)
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_BLE,
+            "BLE connected via ${source.label} mtu=$mtu"
+        )
         status("Connected")
         // A bridge connection alone does NOT identify the app
         // transport (Param, 2026-11-04): only a heartbeat served over
@@ -760,8 +993,12 @@ class BleBridgeClient(
                             devName,
                             rec?.serviceUuids?.map { it.uuid.toString() }
                         )) {
-                        Log.i(TAG, "Discovered Comma LE peripheral: ${dev.address} ($devName)")
                         if (foundRef.compareAndSet(null, dev)) {
+                            Log.i(TAG, "Discovered Comma LE peripheral: ${dev.address} ($devName)")
+                            ConnectionJournal.record(
+                                ConnectionJournal.CAT_BLE,
+                                "BLE scan found Galaxy bridge"
+                            )
                             latch.countDown()
                         }
                     }
@@ -784,10 +1021,15 @@ class BleBridgeClient(
             )
             val settings = ScanSettings.Builder()
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+                .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
                 .build()
             try {
                 scanner.startScan(filters, settings, callback)
-                latch.await(minOf(timeoutMs, 6000), TimeUnit.MILLISECONDS)
+                latch.await(
+                    minOf(timeoutMs, BleAutoConnect.SCAN_WINDOW_MS),
+                    TimeUnit.MILLISECONDS
+                )
             } finally {
                 try { scanner.stopScan(callback) } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
             }
@@ -892,6 +1134,10 @@ class BleBridgeClient(
         }
     }
 
+    private enum class ConnectSource(val label: String) {
+        CACHED("cached"), SCAN("scan")
+    }
+
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             Log.d(TAG, "onConnectionStateChange: status=$status, newState=$newState")
@@ -904,6 +1150,20 @@ class BleBridgeClient(
             if (status != BluetoothGatt.GATT_SUCCESS ||
                 newState == BluetoothProfile.STATE_DISCONNECTED
             ) {
+                // Status code (133 etc.) is the diagnosis; it
+                // must reach the journal, not just Log.d.
+                if (attemptVerboseJournal ||
+                    status == BluetoothGatt.GATT_SUCCESS
+                ) {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_BLE,
+                        if (status == BluetoothGatt.GATT_SUCCESS) {
+                            "BLE GATT disconnected"
+                        } else {
+                            "BLE GATT error status=$status state=$newState"
+                        }
+                    )
+                }
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     gattError = "Bluetooth connection failed (status $status)"
                 } else if (gattError == null) {
