@@ -471,7 +471,101 @@ object NavStateManager {
     @Volatile
     var hostParkedNavigation: Boolean = false
 
+    /** Bumped by every destination selection/adoption. A background
+     *  comma clear captured at cancel time is skipped if this moved
+     *  (new trip selected) — ABA guard for end-state settle. */
+    private val destinationGenerationCounter =
+        java.util.concurrent.atomic.AtomicLong(0L)
+    val destinationGeneration: Long
+        get() = destinationGenerationCounter.get()
+
+    private val backgroundClearLock = Any()
+    @Volatile private var backgroundClearLatch:
+        java.util.concurrent.CountDownLatch? = null
+
+    /** Arm the background-clear gate BEFORE local teardown/advance so
+     *  a next-stop/new-destination send waits for (or skips) the
+     *  unscoped comma clear instead of racing it. Returns the
+     *  generation the clear belongs to. */
+    fun beginBackgroundCommaClear():
+        Pair<Long, java.util.concurrent.CountDownLatch> {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        synchronized(backgroundClearLock) {
+            backgroundClearLatch = latch
+        }
+        return destinationGeneration to latch
+    }
+
+    fun finishBackgroundCommaClear(
+        latch: java.util.concurrent.CountDownLatch
+    ) {
+        synchronized(backgroundClearLock) {
+            // Only the owning clear releases its gate; a stale
+            // clear finishing late must not release a newer one.
+            if (backgroundClearLatch === latch) {
+                backgroundClearLatch = null
+            }
+            latch.countDown()
+        }
+    }
+
+    /** Destination sends (already on background threads) wait here
+     *  for an in-flight background clear, bounded so a hung clear
+     *  cannot strand a new trip forever. */
+    fun awaitBackgroundCommaClear() {
+        val latch = backgroundClearLatch ?: return
+        if (Thread.currentThread().name == "comma-background-clear") return
+        val mainLooper = android.os.Looper.getMainLooper()
+        if (mainLooper != null &&
+            android.os.Looper.myLooper() === mainLooper) return
+        val done = try {
+            latch.await(20, java.util.concurrent.TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt(); false
+        }
+        if (!done) {
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "background comma clear still in flight after 20s; " +
+                "destination send proceeding")
+        }
+    }
+
+    /** Single thread serializes background comma clears so two
+     *  cancels cannot overlap on the wire. */
+    private val backgroundClearExecutor =
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "comma-background-clear").apply { isDaemon = true }
+        }
+
+    fun executeBackgroundCommaClear(
+        latch: java.util.concurrent.CountDownLatch,
+        block: () -> Unit
+    ) {
+        backgroundClearExecutor.execute {
+            try { block() } finally { finishBackgroundCommaClear(latch) }
+        }
+    }
+
+    /** ABA-guarded settle of a background clear. Returns true
+     *  when failure toast should show. Adoption of the cancelled
+     *  destination is already blocked by the end-route latch
+     *  armed in clear() (navClearedByUser). */
+    fun settleBackgroundClear(generation: Long, confirmed: Boolean): Boolean {
+        if (destinationGeneration != generation ||
+            activeDestination != null) return false
+        if (confirmed) {
+            noteEndRouteActionConfirmed()
+            return false
+        }
+        if (endRouteState == EndRouteConfidence.State.ENDING) {
+            noteEndRouteFailed()
+            return true
+        }
+        return false
+    }
+
     fun markDestinationSelected(dest: NavDestination) {
+        destinationGenerationCounter.incrementAndGet()
         // Multi-stop queue lifetime (r4 HIGH): every destination
         // start clears a leftover waypoint queue unless it is the
         // multi-stop trip's own armed stop (WaypointQueue gate).
@@ -929,6 +1023,7 @@ object NavStateManager {
 
     /** A destination the app accepts supersedes any end state. */
     fun noteNewDestination() {
+        destinationGenerationCounter.incrementAndGet()
         // Tracker idea #5 (agy review round 2, 2026-12-13): a
         // comma-started trip reaches here without
         // markDestinationSelected, so this is the reset that
@@ -1509,6 +1604,7 @@ object NavStateManager {
     ) {
         if (!isSgGalaxy) { onDone?.invoke(); return }
         phoneTripExecutor.execute {
+            awaitBackgroundCommaClear()
             try {
                 val ip = commaIp
                 val revision = sgRevision

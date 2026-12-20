@@ -1,30 +1,21 @@
 package com.parampilot.auto
 
 /**
- * Device-confirmed End Route discipline (Feature 3).
+ * Instant End Route discipline (Param, 2026-12-19: "Pressing x taking
+ * time. Cancel immediately and canceling in comma do it background").
  *
- * Ending navigation follows the same rule as starting it ("Destination is
- * only accept in app if it is accepted by device"): local state and UI are
- * cleared only after the comma confirms the clear action. On an SG comma the
- * clear is attempted via the typed API first, with the legacy clear as a
- * fallback — mirroring the fallback the old fire-and-forget flow used.
+ * The X cancels local state/UI immediately on phone and car; the comma
+ * clear runs afterwards in the background (SG typed API first, legacy
+ * fallback). A failed background clear surfaces STUCK with tap-to-retry
+ * instead of resurrecting the cancelled route on screen.
  *
  * Pure decision + message helpers shared by the phone UI (MainActivity) and
  * the Android Auto screen (NavScreen).
  */
 object EndRouteFlow {
 
-    /**
-     * Whether ending the route needs the comma's confirmation at
-     * all (Param, 2026-12-05: "Don't throw comma errors if it is
-     * not connected. Consider it as local navigation"). When the
-     * comma is not connected there is nothing to confirm against:
-     * the end is a purely local clear and no comma error is shown.
-     */
-    fun confirmWithComma(commaConnected: Boolean): Boolean = commaConnected
-
     /** How an End Route tap proceeds. */
-    enum class Action { LOCAL, CONFIRM }
+    enum class Action { LOCAL, BACKGROUND }
 
     /**
      * The full End Route decision (agy review, 2026-12-05;
@@ -44,9 +35,9 @@ object EndRouteFlow {
      *   holds it, the STUCK state surfaces and the user can
      *   retry the device clear while connected.
      * Otherwise (some path is connected and the comma holds the
-     * destination) the end goes through the confirmation flow,
-     * which attempts the clear and surfaces a failure instead of
-     * hiding the route.
+     * destination) local state still clears immediately and the
+     * comma clear runs in the background; a failure surfaces as
+     * STUCK instead of resurrecting the route.
      */
     fun decide(
         commaConnected: Boolean,
@@ -64,16 +55,31 @@ object EndRouteFlow {
             // snapshot may simply not have confirmed the start
             // yet (or quiet mode suppressed it); the clear is
             // idempotent, skipping it resurrects the route.
-            else -> Action.CONFIRM
+            else -> Action.BACKGROUND
         }
 
     /** True when any attempted clear path was confirmed by the comma. */
     fun confirmed(attemptedSg: Boolean, sgOk: Boolean, legacyOk: Boolean): Boolean =
         if (attemptedSg) (sgOk || legacyOk) else legacyOk
 
+    /**
+     * Host onStopNavigation fires for BOTH the host ETA X and
+     * another nav app taking turn-by-turn (NF-5). Only treat it
+     * as the user's X when ParamAuto is foreground, actively
+     * navigating and not already host-parked; otherwise park
+     * the claim and leave the comma route alone.
+     */
+    fun hostStopIsUserCancel(
+        foreground: Boolean,
+        hasActiveDestination: Boolean,
+        carNavActive: Boolean,
+        hostParked: Boolean
+    ): Boolean =
+        foreground && hasActiveDestination && carNavActive && !hostParked
+
     /** Toast text when the comma did not confirm the end of navigation. */
     fun failureMessage(lastError: String?): String =
-        "End route NOT confirmed by the comma — ${lastError?.takeIf { it.isNotBlank() } ?: "no confirmation from the device"}"
+        "Comma still has the route — tap to retry (${lastError?.takeIf { it.isNotBlank() } ?: "no confirmation from the device"})"
 
     /**
      * How long the end-route adoption latch may block a comma

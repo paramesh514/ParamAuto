@@ -200,11 +200,27 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
     private val carNavCallback = object : androidx.car.app.navigation.NavigationManagerCallback {
         override fun onStopNavigation() {
-            // Host-initiated (another app took turn-by-turn): NOT
-            // the user's End — the comma route must survive it.
+            // Host ETA X (the only close control; our duplicate X
+            // was removed 2026-12-19): same instant cancel as the
+            // phone X — local teardown now, comma clear in the
+            // background. Previously this parked the claim and
+            // cancelled nothing, so pressing X appeared to hang.
             mainHandler.post {
                 NavigationNotification.cancel(carContext)
-                stopNavigationFromHost()
+                val foreground = lifecycle.currentState
+                    .isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+                if (EndRouteFlow.hostStopIsUserCancel(
+                        foreground,
+                        NavStateManager.activeDestination != null,
+                        isCarNavActive, hostStopped)) {
+                    ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                        "host ETA X: onStopNavigation -> instant cancel")
+                    etaCloseTapped()
+                } else {
+                    // Another app took turn-by-turn (NF-5): park
+                    // claim, comma route survives.
+                    stopNavigationFromHost()
+                }
             }
         }
 
@@ -1736,8 +1752,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         }
     }
 
-    /** Stops to start after an ETA-X cancel teardown completes;
-     *  cleared if the comma refuses the clear (route stays). */
+    /** Stops to start immediately after an ETA-X local cancel. */
     @Volatile private var pendingAdvanceStops: List<WaypointQueue.Stop>? = null
 
     private fun stopNavigation(advanceToNextStop: Boolean = false) {
@@ -1772,55 +1787,58 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             if (!queuedStop) NavStateManager.noteLocalEndAwaitingReconnect()
             return
         }
-        // Device-confirmed End Route (Feature 3): the comma's clear runs
-        // FIRST; local state, the car navigation session and the "ended"
-        // toast happen only when the comma confirms. On failure the route
-        // stays up and the error is surfaced instead.
-        // End Route confidence (backlog #3): the car surface shows
-        // "Ending route…" from the tap until the comma answers.
-        NavStateManager.noteEndRouteStarted(NavStateManager.activeDestination?.name)
+        // Instant cancel (Param, 2026-12-19): local teardown +
+        // next-stop advance NOW, comma clear in the background.
+        // Generation gate skips the unscoped clear if a newer
+        // destination was selected meanwhile; sends wait on it.
+        val destName = NavStateManager.activeDestination?.name
+            ?: NavStateManager.endRouteDestName
+        NavStateManager.noteEndRouteStarted(destName)
+        val (generation, clearLatch) =
+            NavStateManager.beginBackgroundCommaClear()
         val endpoint = client.commaIp ?: GalaxyLinks.HOTSPOT_GATEWAY
         val sg = NavStateManager.isSgGalaxy
-        Thread {
-            var sgOk = false
-            var legacyOk = false
-            if (sg) {
-                sgOk = NavigationManager().clearCommaNavigationSg(
-                    SgGalaxyClient.baseUrlFor(endpoint), NavStateManager.sgRevision
-                )
-                if (!sgOk) {
-                    legacyOk = NavigationManager().clearCommaNavigation(endpoint, client.getGalaxyCookie())
-                }
-            } else {
-                legacyOk = NavigationManager().clearCommaNavigation(endpoint, client.getGalaxyCookie())
+        val cookie = client.getGalaxyCookie()
+        try {
+            teardownNavigationUi()
+        } catch (e: Exception) {
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "cancel immediate (car) teardown error: ${e.message}")
+        }
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "cancel immediate (car): '$destName' cleared locally, " +
+            "comma clear in background gen=$generation")
+        NavStateManager.executeBackgroundCommaClear(clearLatch) {
+            val confirmed = try {
+                NavigationManager().clearCommaNavigationAuto(endpoint, cookie, sg)
+            } catch (e: Exception) {
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "background comma clear (car) error: ${e.message}")
+                false
             }
-            val confirmed = EndRouteFlow.confirmed(sg, sgOk, legacyOk)
-            mainHandler.post {
-                if (confirmed) {
-                    // The comma confirmed the clear: the surface shows
-                    // "Route ended ✓" (a later no-destination snapshot
-                    // re-confirms it; a snapshot still carrying the
-                    // destination flips it to the stuck warning).
-                    NavStateManager.noteEndRouteActionConfirmed()
-                    teardownNavigationUi()
-                } else {
-                    // The clear failed: the route is still live, so the
-                    // surface goes back to normal navigation.
-                    pendingAdvanceStops = null
-                    NavStateManager.noteEndRouteFailed()
-                    CarToast.makeText(
-                        carContext,
-                        EndRouteFlow.failureMessage(NavigationManager.lastSendError),
-                        CarToast.LENGTH_LONG
-                    ).show()
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "background comma clear (car): confirmed=$confirmed sg=$sg")
+            val showToast =
+                NavStateManager.settleBackgroundClear(generation, confirmed)
+            if (NavStateManager.destinationGeneration == generation &&
+                NavStateManager.activeDestination == null) {
+                mainHandler.post {
+                    if (showToast) {
+                        CarToast.makeText(
+                            carContext,
+                            EndRouteFlow.failureMessage(
+                                NavigationManager.lastSendError),
+                            CarToast.LENGTH_LONG
+                        ).show()
+                    }
                     drawMapOnSurface()
                     try { invalidate() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
                 }
             }
-        }.start()
+        }
     }
 
-    /** Local teardown once the comma has confirmed the end of navigation. */
+    /** Immediate local teardown on cancel (comma clear follows in background). */
     private fun teardownNavigationUi() {
         // An ended route must not leave its offline queue entry
         // behind (agy review, 2026-12-05): it would resurrect the
@@ -1853,8 +1871,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         mainHandler.post {
             drawMapOnSurface()
             try { invalidate() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
-            if (!advanceStops.isNullOrEmpty()) startWaypointStop(advanceStops)
         }
+        // Advance synchronously (main thread) before the caller
+        // starts the background clear, matching phone ordering.
+        if (!advanceStops.isNullOrEmpty()) startWaypointStop(advanceStops)
     }
 
     /** Start the first of [stops] (ETA-X cancel advance): arm the
