@@ -2040,13 +2040,12 @@ class CarMapRenderer {
         // Attribution bottom-left too — only speed limit +
         // current speed sit on the right. Above the fallback
         // ETA pill's slot so the two never clash.
-        val left = if (area.hostCardInset && fallbackEtaTop != null)
-            CarControlRail.EDGE
-            else area.left + CarControlRail.EDGE
+        val left = area.left + CarControlRail.EDGE
         val fitted = ellipsizeTo(
             text, paintWatermark, (clusterLeft - 10f - left).coerceAtLeast(0f)
         )
-        val y = fallbackEtaTop?.let { it - 8f } ?: (area.bottom - 20f)
+        val y = if (area.hostCardInset) area.bottom - 20f
+            else fallbackEtaTop?.let { it - 8f } ?: (area.bottom - 20f)
         canvas.drawText(fitted, left, y, paintWatermark)
     }
 
@@ -2063,16 +2062,17 @@ class CarMapRenderer {
         if (text.isNullOrBlank() || compact || frameExpanded) {
             noticeTarget = null; return
         }
-        // Full: left gap, right of the status pill.
-        val left = CarControlRail.noticeLeft(area, minTop)
-        val maxW = CarControlRail.noticeMaxWidth(area, minTop)
+        // Idle notice: full left-gap width below the cluster
+        // (beside the status pill it truncated to ~4 chars).
+        val gap = CarControlRail.gapRect(area, minTop)
+        val left = gap.left
+        val maxW = gap.width
         if (maxW < 80f) { noticeTarget = null; return }
         val label = ellipsizeTo(text, noticeTextPaint, maxW - 64f)
         val pillW = minOf(
             noticeTextPaint.measureText(label) + 64f, maxW)
-        val top = CarControlRail.noticeTop(area, minTop)
-        val pillH = minOf(44f,
-            CarControlRail.statusPillRect(area, minTop).height)
+        val pillH = 34f
+        val top = gap.bottom - pillH
         val rect = RectF(left, top, left + pillW, top + pillH)
         canvas.drawRoundRect(rect, 22f, 22f, noticeBgPaint)
         val fm = noticeTextPaint.fontMetrics
@@ -2080,6 +2080,7 @@ class CarMapRenderer {
         canvas.drawText(label, rect.left + 18f, baseline, noticeTextPaint)
         canvas.drawText("✕", rect.right - 34f, baseline, noticeTextPaint)
         noticeSlotTaken = true
+        ribbonSlot0Taken = true
         noticeTarget = NoticeHitTarget(
             CarEtaRect(rect.left, rect.top, rect.right, rect.bottom), text)
     }
@@ -2267,14 +2268,14 @@ class CarMapRenderer {
             canvas.drawCircle(cx, cy + 2f, r, paintDropShadowSoft)
             canvas.drawCircle(cx, cy, r, btnBg)
             canvas.drawCircle(cx, cy, r, borderPaint)
-            labelPaint.textSize = minOf(13f, box.width() * 0.27f)
+            labelPaint.textSize = minOf(11.5f, box.width() * 0.22f)
             if (!(expanded && rect.button == CarRailButton.MORE))
             canvas.drawText(
                 ellipsizeTo(CarControlRail.label(rect.button),
                     labelPaint,
                     CarControlRail.PANEL_CELL_W *
                         (box.width() / CarControlRail.BUTTON) - 4f),
-                cx, box.bottom + labelPaint.textSize + 1f, labelPaint)
+                cx, box.bottom + labelPaint.textSize, labelPaint)
             glyphPaint.textSize = box.width() * 0.46f
             glyphPaint.color = Color.WHITE
             strokePaint.color = Color.WHITE
@@ -2453,7 +2454,8 @@ class CarMapRenderer {
                     canvas.drawPath(pin, glyphPaint)
                 }
                 CarRailButton.MORE ->
-                    canvas.drawText("···", cx, cy + r * 0.3f, glyphPaint)
+                    canvas.drawText(if (expanded) "✕" else "···",
+                        cx, cy + r * 0.3f, glyphPaint)
             }
         }
     }

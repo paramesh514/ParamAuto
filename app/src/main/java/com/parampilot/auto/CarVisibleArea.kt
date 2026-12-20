@@ -106,7 +106,7 @@ object CarControlRail {
      *  expanded it stays between the host cards. */
     const val PANEL_COLS = 4
     const val PANEL_CELL_W = 80f
-    const val PANEL_CELL_H = 62f
+    const val PANEL_CELL_H = 66f
     const val PANEL_PAD = 8f
     const val PANEL_HEADER_H = 50f
     /** Primary row cell (button + label centred in it). */
@@ -396,7 +396,7 @@ object CarCompactMode {
      *  left: gap column sits right of the inset inside the HUD. */
     fun isHostCardInset(area: CarVisibleArea, surfaceW: Float): Boolean =
         area.reported && surfaceW > 0f &&
-            area.left >= surfaceW * HOST_CARD_LEFT_FRACTION
+            area.left >= maxOf(surfaceW * HOST_CARD_LEFT_FRACTION, 240f)
     /** Left reserve for surface cards/pills: compact panel
      *  edge; full anchors at the surface left edge (controls
      *  are in the left gap, fallback ETA where the host ETA
