@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Looper
@@ -106,6 +107,11 @@ class ParamAutoSession : Session() {
         navScreen?.handleNavigationIntent(intent)
     }
 
+    override fun onCarConfigurationChanged(newConfiguration: Configuration) {
+        super.onCarConfigurationChanged(newConfiguration)
+        navScreen?.onCarConfigurationChanged()
+    }
+
     /**
      * Supplies phone GPS fixes to [PhoneGpsFeeder] for the life of the
      * car session, so a trip started from Android Auto keeps feeding
@@ -139,4 +145,3 @@ class ParamAutoSession : Session() {
         locationManager = null
     }
 }
-

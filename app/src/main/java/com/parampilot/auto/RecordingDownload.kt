@@ -3,8 +3,12 @@ package com.parampilot.auto
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ContentValues
+import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import java.io.File
+import java.io.FileOutputStream
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -46,23 +50,33 @@ object RecordingDownload {
         val den = activity.resources.displayMetrics.density
         fun dp(v: Int) = (v * den).roundToInt()
         val resolver = activity.contentResolver
-        val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-            put(MediaStore.Downloads.MIME_TYPE, mimeType)
-            put(
-                MediaStore.Downloads.RELATIVE_PATH,
-                Environment.DIRECTORY_DOWNLOADS
-            )
-            put(MediaStore.Downloads.IS_PENDING, 1)
+        val useMediaStore = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        var mediaUri: Uri? = null
+        var legacyFile: File? = null
+        if (useMediaStore) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(
+                    MediaStore.Downloads.RELATIVE_PATH,
+                    Environment.DIRECTORY_DOWNLOADS
+                )
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            mediaUri = try {
+                resolver.insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
+                )
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            val dir = activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+            if (dir != null && (dir.exists() || dir.mkdirs())) {
+                legacyFile = File(dir, fileName)
+            }
         }
-        val uri = try {
-            resolver.insert(
-                MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
-            )
-        } catch (_: Exception) {
-            null
-        }
-        if (uri == null) {
+        if (mediaUri == null && legacyFile == null) {
             inFlight.set(false)
             Toast.makeText(
                 activity, "Couldn't open Downloads for saving",
@@ -98,7 +112,11 @@ object RecordingDownload {
         DialogRegistry.show(progressDialog)
         Thread {
             val result = try {
-                val stream = resolver.openOutputStream(uri)
+                val stream = if (mediaUri != null) {
+                    resolver.openOutputStream(mediaUri)
+                } else {
+                    FileOutputStream(legacyFile!!)
+                }
                 if (stream == null) {
                     -1 to "Couldn't open the file"
                 } else {
@@ -137,32 +155,41 @@ object RecordingDownload {
             // "Saved" over a file stuck IS_PENDING.
             var publishError: String? = null
             if (result.first == 200) {
-                try {
-                    val updated = resolver.update(
-                        uri,
-                        ContentValues().apply {
-                            put(MediaStore.Downloads.IS_PENDING, 0)
-                        },
-                        null, null
-                    )
-                    if (updated <= 0) {
-                        publishError = "couldn't publish the file " +
-                            "in Downloads"
-                    }
-                } catch (e: Exception) {
-                    publishError = e.message
-                        ?: "couldn't publish the file in Downloads"
-                }
-                if (publishError != null) {
+                if (mediaUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     try {
-                        resolver.delete(uri, null, null)
-                    } catch (_: Exception) {
+                        val updated = resolver.update(
+                            mediaUri,
+                            ContentValues().apply {
+                                put(MediaStore.Downloads.IS_PENDING, 0)
+                            },
+                            null, null
+                        )
+                        if (updated <= 0) {
+                            publishError = "couldn't publish the file " +
+                                "in Downloads"
+                        }
+                    } catch (e: Exception) {
+                        publishError = e.message
+                            ?: "couldn't publish the file in Downloads"
+                    }
+                    if (publishError != null) {
+                        try {
+                            resolver.delete(mediaUri, null, null)
+                        } catch (_: Exception) {
+                        }
                     }
                 }
             } else {
-                try {
-                    resolver.delete(uri, null, null)
-                } catch (_: Exception) {
+                if (mediaUri != null) {
+                    try {
+                        resolver.delete(mediaUri, null, null)
+                    } catch (_: Exception) {
+                    }
+                } else {
+                    try {
+                        legacyFile?.delete()
+                    } catch (_: Exception) {
+                    }
                 }
             }
             inFlight.set(false)

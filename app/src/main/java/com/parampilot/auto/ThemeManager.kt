@@ -79,7 +79,7 @@ object ThemeManager {
             when (getTheme(carContext)) {
                 AppTheme.DARK -> true
                 AppTheme.LIGHT -> false
-                AppTheme.SYSTEM -> carContext.isDarkMode || isNightMode(carContext)
+                AppTheme.SYSTEM -> carContext.isDarkMode
             }
         } catch (_: Exception) {
             isNightMode(carContext)
