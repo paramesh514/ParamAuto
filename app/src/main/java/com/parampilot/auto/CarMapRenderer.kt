@@ -108,6 +108,15 @@ class CarMapRenderer {
     @Volatile private var lastSurfaceW = 0f
     @Volatile private var lastSurfaceH = 0f
 
+    /** Rotation cover scale of the last frame; NavScreen's
+     *  alt-route tap unprojection divides by it. */
+    @Volatile var lastMapCover: Float = 1f
+        private set
+
+    /** Pan offset of the frame being drawn; screen-space
+     *  culling in marker/label passes adds it back. */
+    @Volatile private var currentPan: CarPanPolicy.Offset = CarPanPolicy.ZERO
+
     /** Seeds the surface size synchronously from the host container
      *  (HIGH, 2026-12-12): [lastSurfaceW]/[lastSurfaceH] used to be
      *  populated only inside render() on the render executor, so a
@@ -1148,6 +1157,10 @@ class CarMapRenderer {
         // TravelEstimate (NavScreen tracks it): single source so
         // surface fallback and host ETA never both show/vanish.
         hostEstimatePresent: Boolean = true,
+        // Drag-pan offset (CarPanPolicy): shifts every map layer
+        // (bitmap, route, markers, chevron) off the vehicle
+        // anchor; HUD/controls/speeds stay put.
+        panOffset: CarPanPolicy.Offset = CarPanPolicy.ZERO,
         onNeedRedraw: () -> Unit
     ) {
         // Position: a real fix, else the destination, else
@@ -1255,10 +1268,17 @@ class CarMapRenderer {
         // void (review r1 high): stitch vehicle sits at
         // (0.5,0.60) of the bitmap, so cover must reach every
         // surface edge from the anchor.
+        // Constant drag-pan margin (CarPanPolicy.MAX_FRACTION)
+        // baked into the overscan target: stitch frames cover
+        // the whole pan range, and because the margin is
+        // constant the target never thrashes during a drag.
+        val panM = CarPanPolicy.MAX_FRACTION
         val anchorCover = if (w > 0f && h > 0f) {
             maxOf(
-                carX / (0.5f * w), (w - carX) / (0.5f * w),
-                carY / (0.60f * h), (h - carY) / (0.40f * h)
+                (carX + panM * w) / (0.5f * w),
+                (w + panM * w - carX) / (0.5f * w),
+                (carY + panM * h) / (0.60f * h),
+                (h + panM * h - carY) / (0.40f * h)
             )
         } else 1f
         // Cold start: predict rotation from bearing so the first
@@ -1270,11 +1290,12 @@ class CarMapRenderer {
             else 0f
         stitchCoverTarget = if (coverRotation != 0f) {
             val baseCover = RotationCover.coverScale(
-                w, h, carX, carY, coverRotation,
-                carX - 0.5f * w, carY - 0.60f * h,
-                carX + 0.5f * w, carY + 0.40f * h
+                w * (1f + 2f * panM), h * (1f + 2f * panM),
+                carX + panM * w, carY + panM * h, coverRotation,
+                carX + panM * w - 0.5f * w, carY + panM * h - 0.60f * h,
+                carX + panM * w + 0.5f * w, carY + panM * h + 0.40f * h
             )
-            maxOf(anchorCover, (baseCover * 1.12f + 0.04f).coerceIn(1f, 2.9f))
+            maxOf(anchorCover, baseCover * 1.12f + 0.04f).coerceIn(1f, 2.9f)
         } else anchorCover.coerceIn(1f, 2.9f)
         if (hasPosition) {
             requestMapUpdate(lat, lng, zoom, bearing, token, isNight,
@@ -1337,12 +1358,28 @@ class CarMapRenderer {
             null
         }
 
+        // Drag-pan: translate the whole map layer stack
+        // (bitmap, route, markers, chevron, street pill) by the
+        // pan offset. Anchor/cover math above stays unpanned,
+        // so panning never triggers stitch refetches or
+        // rotation cover zoom-up; HUD below is outside.
+        currentPan = panOffset
+        val panned = panOffset.x != 0f || panOffset.y != 0f
+        if (panned) {
+            canvas.save()
+            canvas.translate(panOffset.x, panOffset.y)
+        }
         val mapCover = if (mapRotated) {
             val d = bmpDst ?: RectF(0f, 0f, w, h)
+            // Corners in pre-translate space: shift anchor and
+            // dst by the pan offset (rooms cancel, corners move).
             RotationCover.coverScale(
-                w, h, carX, carY, mapRotation, d.left, d.top, d.right, d.bottom
+                w, h, carX + panOffset.x, carY + panOffset.y, mapRotation,
+                d.left + panOffset.x, d.top + panOffset.y,
+                d.right + panOffset.x, d.bottom + panOffset.y
             )
         } else 1f
+        lastMapCover = mapCover
         if (mapRotated) {
             val cover = mapCover
             canvas.save()
@@ -1460,6 +1497,7 @@ class CarMapRenderer {
         if (!compact && dest == null && !street.isNullOrBlank()) {
             drawCurrentStreetPill(canvas, carX, carY + 36f, street)
         }
+        if (panned) canvas.restore()
 
         // ------------------------------------------------------------------------
         // LAYER 5 (Z=5): HUD & Overlay Layer (Always on top, never clipped)
@@ -1501,7 +1539,7 @@ class CarMapRenderer {
         drawNoticePill(canvas, hudArea, compact, if (dest == null) noticeText else null)
         if (!compact) drawControlRail(
             canvas, hudArea, isNorthUp, navigating = dest != null, minTop = area.top, internet = commaInternet,
-            recenterActive = kotlin.math.abs(zoom - 16.0) > 0.1 || isNorthUp,
+            recenterActive = kotlin.math.abs(zoom - 16.0) > 0.1 || isNorthUp || panOffset.isDeviated,
             destName = dest?.name,
             etaFallbackVisible = dest != null &&
                 CarCompactMode.surfaceEtaFallbackVisible(hostEstimatePresent)
@@ -2653,8 +2691,8 @@ class CarMapRenderer {
                 val dy = (y - anchorY) * mapCover
                 val sx = anchorX + (dx * cosR - dy * sinR).toFloat()
                 val sy = anchorY + (dx * sinR + dy * cosR).toFloat()
-                if (sx < -margin || sx > w + margin ||
-                    sy < -margin || sy > h + margin) continue
+                if (sx + currentPan.x < -margin || sx + currentPan.x > w + margin ||
+                    sy + currentPan.y < -margin || sy + currentPan.y > h + margin) continue
                 drawEmojiMarker(canvas, emoji, sx, sy, scaleX.toFloat())
             }
         }
@@ -2756,13 +2794,15 @@ class CarMapRenderer {
             val phX = anchorX + ((projX(phone.longitude) - cx) * scaleX).toFloat()
             val phY = anchorY + ((projY(phone.latitude) - cy) * scaleY).toFloat()
             val (sx, sy) = transform(phX, phY)
-            if (sx > -bound && sx < w + bound && sy > -bound && sy < h + bound) {
+            if (sx + currentPan.x > -bound && sx + currentPan.x < w + bound &&
+                sy + currentPan.y > -bound && sy + currentPan.y < h + bound) {
                 drawGoogleVehicleChevron(canvas, sx, sy,
                     phone.bearing.toFloat() + mapRotation)
             }
         }
         val (carSx, carSy) = transform(carPx, carPy)
-        if (carSx > -bound && carSx < w + bound && carSy > -bound && carSy < h + bound) {
+        if (carSx + currentPan.x > -bound && carSx + currentPan.x < w + bound &&
+            carSy + currentPan.y > -bound && carSy + currentPan.y < h + bound) {
             drawEmojiMarker(canvas, "🚗", carSx, carSy, scaleX.toFloat())
             val stale = CommaLocationStore.freshness(comma.atMs, now) !=
                 CommaLocationStore.Freshness.FRESH ||
@@ -2910,7 +2950,8 @@ class CarMapRenderer {
         val (sx, sy) = CarHeadingRotation.screenPoint(
             anchor.x, anchor.y, vehicleAnchorX, vehicleAnchorY,
             canvasRotation, mapCover)
-        if (sx < 50f || sx > w - 50f || sy < 30f || sy > h - 30f) return
+        if (sx + currentPan.x < 50f || sx + currentPan.x > w - 50f ||
+            sy + currentPan.y < 30f || sy + currentPan.y > h - 30f) return
         val text = RouteChoice.labelText(route)
         val pillW = paintAltLabelText.measureText(text) + 22f
         val pillH = 27f
