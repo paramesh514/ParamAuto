@@ -183,18 +183,30 @@ class CarMapRenderer {
     /** Rail rects as last drawn; NavScreen hit-tests these exact
      *  rects (review r1: recomputing with a possibly different
      *  navigating flag shifted every button). */
-    @Volatile private var railRects: List<CarRailRect> = emptyList()
-    fun railRects(): List<CarRailRect> = railRects
+    /** Immutable hit-test snapshot swapped atomically. */
+    data class ControlHitState(
+        val railRects: List<CarRailRect> = emptyList(),
+        val statusRects: List<CarRailRect> = emptyList(),
+        val statusPillRect: CarEtaRect? = null,
+        val morePanelRect: CarEtaRect? = null,
+        val moreExpanded: Boolean = false
+    )
+    @Volatile private var hitState = ControlHitState()
+    fun railRects(): List<CarRailRect> = hitState.railRects
+    fun hitState(): ControlHitState = hitState
 
     /** Simplified layout (2026-12-19): More panel expanded?
      *  NavScreen toggles it; renderer draws/hit-tests match. */
     @Volatile private var moreExpandedState: Boolean = false
     fun moreExpanded(): Boolean = moreExpandedState
     fun setMoreExpanded(expanded: Boolean) { moreExpandedState = expanded }
-    @Volatile private var statusPillRectState: CarEtaRect? = null
-    fun statusPillRect(): CarEtaRect? = statusPillRectState
-    @Volatile private var morePanelRectState: CarEtaRect? = null
-    fun morePanelRect(): CarEtaRect? = morePanelRectState
+    fun statusPillRect(): CarEtaRect? = hitState.statusPillRect
+    fun statusRects(): List<CarRailRect> = hitState.statusRects
+    fun morePanelRect(): CarEtaRect? = hitState.morePanelRect
+    private var noticeSlotTaken = false
+    private var transientSlotTaken = false
+    private var ribbonSlot0Taken = false
+    private var frameExpanded = false
     @Volatile private var statusSummaryState: String = "unknown"
     fun statusSummary(): String = statusSummaryState
 
@@ -1493,22 +1505,22 @@ class CarMapRenderer {
             speedLimitStale = speedLimitMph <= 0 && NavStateManager.lastKnownSpeedLimitMph > 0
         )
 
-        // Simplified layout (2026-12-19): NO controls on the
-        // right side — gap/left column Recenter/Mute/More +
-        // status pill, the rest behind More; right half is
-        // route + speeds only. Compact: no surface controls, panel
+        // Left-gap layout (2026-12-19): ALL controls between
+        // host turn card and ETA bar; middle/right is route +
+        // speeds only. Compact: no surface controls, panel
         // collapsed so it cannot reappear stale on full flip.
-        drawNoticePill(canvas, hudArea, compact, if (dest == null) noticeText else null)
+        frameExpanded = moreExpandedState
+        noticeSlotTaken = false
+        transientSlotTaken = false
+        ribbonSlot0Taken = false
+        drawNoticePill(canvas, hudArea, compact,
+            if (dest == null) noticeText else null, minTop = area.top)
         if (!compact) drawControlRail(
             canvas, hudArea, isNorthUp, navigating = dest != null, minTop = area.top, internet = commaInternet,
             recenterActive = kotlin.math.abs(zoom - 16.0) > 0.1 || isNorthUp,
-            destName = dest?.name,
-            etaFallbackVisible = dest != null &&
-                CarCompactMode.surfaceEtaFallbackVisible(hostEstimatePresent)
+            destName = dest?.name
         ) else {
-            railRects = emptyList()
-            statusPillRectState = null
-            morePanelRectState = null
+            hitState = ControlHitState()
             moreExpandedState = false
         }
 
@@ -1536,18 +1548,19 @@ class CarMapRenderer {
         // Same transient states the phone shows (Param, 2026-11-03:
         // everything except Settings also belongs on the car screen).
         if (!compact) {
-            drawReroutingPill(canvas, hudArea, isNavRunning,
-                fallbackEtaTop, leftReserve)
+            // Ending outranks rerouting for the one slot.
             drawEndRoutePill(canvas, hudArea, isNavRunning,
-                fallbackEtaTop, leftReserve)
+                fallbackEtaTop, leftReserve, minTop = area.top)
+            drawReroutingPill(canvas, hudArea, isNavRunning,
+                fallbackEtaTop, leftReserve, minTop = area.top)
         }
         // Warning ribbons below transient pills, right of the
         // gap column; skipped when they would overlap the
         // fallback ETA pill on short areas (review 2026-12-15).
         // Ribbons draw in compact too: safety/state alerts.
         if (NavStateManager.isConnected) {
-            drawStaleDataRibbon(canvas, hudArea, compact, fallbackEtaTop, leftReserve)
-            drawRouteSyncRibbon(canvas, hudArea, compact, fallbackEtaTop, leftReserve)
+            drawStaleDataRibbon(canvas, hudArea, compact, fallbackEtaTop, leftReserve, minTop = area.top)
+            drawRouteSyncRibbon(canvas, hudArea, compact, fallbackEtaTop, leftReserve, minTop = area.top)
         }
         if (!compact && dest == null) {
             // Drive summary on the car screen (Day 5, display parity):
@@ -1685,48 +1698,58 @@ class CarMapRenderer {
 
     private fun drawTransientPill(
         canvas: Canvas, area: CarVisibleArea, slot: Int, text: String,
-        fallbackEtaTop: Float?, leftReserve: Float
+        fallbackEtaTop: Float?, leftReserve: Float,
+        minTop: Float = area.top
     ) {
-        val top = StatusPillPlacement.transientTop(area, slot)
+        if (frameExpanded || transientSlotTaken) return
+        val top = StatusPillPlacement.transientTop(area, 0, minTop)
         if (top + StatusPillPlacement.PILL_H > area.bottom) return
         if (fallbackEtaTop != null &&
             top + StatusPillPlacement.PILL_H > fallbackEtaTop - 4f) return
-        val left = StatusPillPlacement.transientLeft(area, leftReserve)
+        val left = StatusPillPlacement.transientLeft(area, leftReserve, minTop)
         val pillW = minOf(
             paintTransientText.measureText(text) + 32f,
-            (SpeedHudPlacement.clusterLeft(area, compact = false) -
-                12f - left).coerceAtLeast(0f))
+            StatusPillPlacement.transientMaxWidth(area, minTop))
         if (pillW < 60f) return
-        val rect = RectF(left, top, left + pillW,
-            top + StatusPillPlacement.PILL_H)
+        val pillH = minOf(StatusPillPlacement.PILL_H,
+            CarControlRail.statusPillRect(area, minTop).height)
+        val rect = RectF(left, top, left + pillW, top + pillH)
         canvas.drawRoundRect(rect, 17f, 17f, paintTransientBg)
-        canvas.drawText(text, rect.left + 16f, top + 23f, paintTransientText)
+        transientSlotTaken = true
+        val tfm = paintTransientText.fontMetrics
+        canvas.drawText(
+            ellipsizeTo(text, paintTransientText, pillW - 32f),
+            rect.left + 16f,
+            rect.centerY() - (tfm.ascent + tfm.descent) / 2f,
+            paintTransientText)
     }
 
     /** "Rerouting…" pill, same 3 s window as phone banner. */
     private fun drawReroutingPill(
         canvas: Canvas, area: CarVisibleArea, isNavRunning: Boolean,
         fallbackEtaTop: Float? = null,
-        leftReserve: Float = CarControlRail.RESERVED
+        leftReserve: Float = CarControlRail.RESERVED,
+        minTop: Float = area.top
     ) {
         if (!isNavRunning) return
         val at = NavStateManager.reroutingAtMs
         if (at <= 0L || System.currentTimeMillis() - at >= 3000L) return
         drawTransientPill(canvas, area, 0, "Rerouting…",
-            fallbackEtaTop, leftReserve)
+            fallbackEtaTop, leftReserve, minTop)
     }
 
     /** "Ending route…" pill while End Route clear in flight. */
     private fun drawEndRoutePill(
         canvas: Canvas, area: CarVisibleArea, isNavRunning: Boolean,
         fallbackEtaTop: Float? = null,
-        leftReserve: Float = CarControlRail.RESERVED
+        leftReserve: Float = CarControlRail.RESERVED,
+        minTop: Float = area.top
     ) {
         if (!isNavRunning) return
         if (NavStateManager.endRouteState !=
             EndRouteConfidence.State.ENDING) return
         drawTransientPill(canvas, area, 1, "Ending route…",
-            fallbackEtaTop, leftReserve)
+            fallbackEtaTop, leftReserve, minTop)
     }
 
     /**
@@ -1736,6 +1759,20 @@ class CarMapRenderer {
      * card; the caller stacks it below the arrival / drive-summary
      * card when one is showing.
      */
+    /** Idle surface cards (arrival/drive/end): left side,
+     *  clear of a small dock inset; with host-card inset the
+     *  cards are gone idle, so anchor at the surface edge
+     *  inside the left gap width. */
+    private fun surfaceCardLeft(area: CarVisibleArea): Float =
+        if (area.hostCardInset) CarControlRail.EDGE
+        else area.left + CarControlRail.EDGE
+    private fun surfaceCardWidth(area: CarVisibleArea): Float {
+        val limit = if (area.hostCardInset)
+            minOf(area.left, area.right / 2f) else area.right / 2f
+        return min(380f, (limit - surfaceCardLeft(area) -
+            CarControlRail.EDGE).coerceAtLeast(0f))
+    }
+
     private fun drawEndRouteCard(canvas: Canvas, area: CarVisibleArea, top: Float) {
         val state = NavStateManager.endRouteState
         val title = EndRouteConfidence.title(state) ?: return
@@ -1745,12 +1782,10 @@ class CarMapRenderer {
         // No width floor beyond a minimal card (HIGH, 2026-12-12):
         // the old coerceAtLeast(200f) pushed the card past the
         // visible right edge (under the speed HUD) on narrow areas.
-        val cardW = min(380f, (area.width - CarControlRail.RESERVED - 24f).coerceAtLeast(80f))
+        val cardW = surfaceCardWidth(area)
+        if (cardW < 80f) return
         val cardH = 96f
-        val left = (area.centerX - cardW / 2f).coerceIn(
-            area.left + CarControlRail.RESERVED,
-            maxOf(area.left + CarControlRail.RESERVED, area.right - cardW - 12f)
-        )
+        val left = surfaceCardLeft(area)
         val rect = RectF(left, top, left + cardW, top + cardH)
         canvas.drawRoundRect(RectF(rect.left, rect.top + 3f, rect.right, rect.bottom + 3f), 20f, 20f, paintDropShadow)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1801,12 +1836,10 @@ class CarMapRenderer {
         // No width floor beyond a minimal card (HIGH, 2026-12-12):
         // the old coerceAtLeast(200f) pushed the card past the
         // visible right edge (under the speed HUD) on narrow areas.
-        val cardW = min(380f, (area.width - CarControlRail.RESERVED - 24f).coerceAtLeast(80f))
+        val cardW = surfaceCardWidth(area)
+        if (cardW < 80f) return
         val cardH = if (driven != null) 118f else 96f
-        val left = (area.centerX - cardW / 2f).coerceIn(
-            area.left + CarControlRail.RESERVED,
-            maxOf(area.left + CarControlRail.RESERVED, area.right - cardW - 12f)
-        )
+        val left = surfaceCardLeft(area)
         val top = area.cardTop
         val rect = RectF(left, top, left + cardW, top + cardH)
         canvas.drawRoundRect(RectF(rect.left, rect.top + 3f, rect.right, rect.bottom + 3f), 20f, 20f, paintDropShadow)
@@ -1858,12 +1891,10 @@ class CarMapRenderer {
         // No width floor beyond a minimal card (HIGH, 2026-12-12):
         // the old coerceAtLeast(200f) pushed the card past the
         // visible right edge (under the speed HUD) on narrow areas.
-        val cardW = min(380f, (area.width - CarControlRail.RESERVED - 24f).coerceAtLeast(80f))
+        val cardW = surfaceCardWidth(area)
+        if (cardW < 80f) return
         val cardH = 96f
-        val left = (area.centerX - cardW / 2f).coerceIn(
-            area.left + CarControlRail.RESERVED,
-            maxOf(area.left + CarControlRail.RESERVED, area.right - cardW - 12f)
-        )
+        val left = surfaceCardLeft(area)
         val top = area.cardTop
         val rect = RectF(left, top, left + cardW, top + cardH)
         canvas.drawRoundRect(RectF(rect.left, rect.top + 3f, rect.right, rect.bottom + 3f), 20f, 20f, paintDropShadow)
@@ -1906,40 +1937,54 @@ class CarMapRenderer {
         canvas: Canvas, area: CarVisibleArea, index: Int, text: String,
         bgPaint: Paint, compact: Boolean = false,
         fallbackEtaTop: Float? = null,
-        leftReserve: Float? = null
+        leftReserve: Float? = null,
+        minTop: Float = area.top
     ) {
-        val top = StatusPillPlacement.ribbonTop(area, index, compact)
+        if (!compact && frameExpanded) return
+        // Dynamic slot: first ribbon full-width slot 0,
+        // second notice slot (yielding to pill/notice).
+        val slot = if (compact) index
+            else if (!ribbonSlot0Taken) 0 else 1
+        if (!compact && slot > 0 &&
+            (noticeSlotTaken || transientSlotTaken)) return
+        val top = StatusPillPlacement.ribbonTop(area, slot, compact, minTop)
         if (top + StatusPillPlacement.RIBBON_H > area.bottom) return
+        if (!compact && top + StatusPillPlacement.RIBBON_H >
+            CarControlRail.gapRect(area, minTop).bottom + 0.01f) return
         if (fallbackEtaTop != null &&
-            top + StatusPillPlacement.RIBBON_H > fallbackEtaTop - 4f) return
-        val maxW = StatusPillPlacement.ribbonMaxWidth(area, compact, leftReserve)
+            top + StatusPillPlacement.RIBBON_H > fallbackEtaTop) return
+        val maxW = StatusPillPlacement.ribbonMaxWidth(area, compact, leftReserve, minTop, slot)
         if (maxW < 80f) return
         val fitted = ellipsizeTo(text, paintStaleText, maxW - 32f)
         val pillW = min(paintStaleText.measureText(fitted) + 32f, maxW)
-        val left = StatusPillPlacement.ribbonLeft(area, compact, leftReserve)
+        val left = StatusPillPlacement.ribbonLeft(area, compact, leftReserve, minTop, slot)
+        if (!compact && slot == 0) ribbonSlot0Taken = true
         val rect = RectF(left, top, left + pillW, top + StatusPillPlacement.RIBBON_H)
         canvas.drawRoundRect(rect, 17f, 17f, bgPaint)
-        canvas.drawText(fitted, rect.centerX(), top + 22f, paintStaleText)
+        canvas.drawText(fitted, rect.centerX(), top + 20f, paintStaleText)
     }
 
     /** RouteSync out-of-sync ribbon (magenta, matching the
      *  comma route), below the stale ribbon's slot. */
     private fun drawRouteSyncRibbon(
         canvas: Canvas, area: CarVisibleArea, compact: Boolean = false,
-        fallbackEtaTop: Float? = null, leftReserve: Float? = null
+        fallbackEtaTop: Float? = null, leftReserve: Float? = null,
+        minTop: Float = area.top
     ) {
         if (!NavStateManager.routeSyncOutOfSync) return
         val text = NavStateManager.routeSyncMessage ?: return
         drawWarningRibbon(
             canvas, area, index = 1, text = text,
             bgPaint = paintRouteSyncBg, compact = compact,
-            fallbackEtaTop = fallbackEtaTop, leftReserve = leftReserve
+            fallbackEtaTop = fallbackEtaTop, leftReserve = leftReserve,
+            minTop = minTop
         )
     }
 
     private fun drawStaleDataRibbon(
         canvas: Canvas, area: CarVisibleArea, compact: Boolean = false,
-        fallbackEtaTop: Float? = null, leftReserve: Float? = null
+        fallbackEtaTop: Float? = null, leftReserve: Float? = null,
+        minTop: Float = area.top
     ) {
         val ageMs = NavStateManager.dataAgeMs() ?: return
         // Staleness is graded per transport (StaleDataPolicy, layer 2):
@@ -1954,7 +1999,8 @@ class CarMapRenderer {
             canvas, area, index = 0,
             text = "⚠ STALE DATA — last update $ageText ago",
             bgPaint = paintStaleBg, compact = compact,
-            fallbackEtaTop = fallbackEtaTop, leftReserve = leftReserve
+            fallbackEtaTop = fallbackEtaTop, leftReserve = leftReserve,
+            minTop = minTop
         )
     }
 
@@ -1991,10 +2037,12 @@ class CarMapRenderer {
             canvas.drawText(fitted, area.left + 10f, y, paintWatermarkCompact)
             return
         }
-        // 20c: attribution on the left too — only speed limit +
-        // current speed sit on the right. Above the fallback ETA
-        // pill's slot (bottom-left, 40 tall) so the two never clash.
-        val left = area.left + leftReserve
+        // Attribution bottom-left too — only speed limit +
+        // current speed sit on the right. Above the fallback
+        // ETA pill's slot so the two never clash.
+        val left = if (area.hostCardInset && fallbackEtaTop != null)
+            CarControlRail.EDGE
+            else area.left + CarControlRail.EDGE
         val fitted = ellipsizeTo(
             text, paintWatermark, (clusterLeft - 10f - left).coerceAtLeast(0f)
         )
@@ -2003,33 +2051,35 @@ class CarMapRenderer {
     }
 
     /**
-     * Locked layout rail (Param, 2026-12-13): circular icons down
-     * the extreme left — Home, Globe (comma internet), Satellite
-     * (phone-to-comma GPS), Mute, North/compass — then the Zoom
-     * +/- pill. No Settings. Surface-drawn; NavScreen hit-tests
-     * the same [CarControlRail.rects].
+     * Left-gap controls (Param, 2026-12-19): status pill
+     * (transport/Net/GPS once) + Recenter/Mute/More row
+     * between host turn card and ETA bar; More panel fills
+     * the same gap. NavScreen hit-tests the same rects.
      */
     private fun drawNoticePill(
-        canvas: Canvas, area: CarVisibleArea, compact: Boolean, text: String?
+        canvas: Canvas, area: CarVisibleArea, compact: Boolean, text: String?,
+        minTop: Float = area.top
     ) {
-        if (text.isNullOrBlank()) { noticeTarget = null; return }
-        // Full: right of the status pill (top band shared).
-        val left = if (compact) area.left + 8f
-            else CarControlRail.noticeLeft(area)
-        val maxW = minOf(area.width * 0.78f, area.right - left - 8f)
+        if (text.isNullOrBlank() || compact || frameExpanded) {
+            noticeTarget = null; return
+        }
+        // Full: left gap, right of the status pill.
+        val left = CarControlRail.noticeLeft(area, minTop)
+        val maxW = CarControlRail.noticeMaxWidth(area, minTop)
         if (maxW < 80f) { noticeTarget = null; return }
-        val avail = maxW - 64f
-        val count = noticeTextPaint.breakText(text, true, avail, null)
-        val label = if (count >= text.length) text
-            else text.take((count - 1).coerceAtLeast(0)).trimEnd() + "…"
-        val pillW = noticeTextPaint.measureText(label) + 64f
-        val top = area.top + 8f
-        val rect = RectF(left, top, left + pillW, top + 44f)
+        val label = ellipsizeTo(text, noticeTextPaint, maxW - 64f)
+        val pillW = minOf(
+            noticeTextPaint.measureText(label) + 64f, maxW)
+        val top = CarControlRail.noticeTop(area, minTop)
+        val pillH = minOf(44f,
+            CarControlRail.statusPillRect(area, minTop).height)
+        val rect = RectF(left, top, left + pillW, top + pillH)
         canvas.drawRoundRect(rect, 22f, 22f, noticeBgPaint)
         val fm = noticeTextPaint.fontMetrics
         val baseline = rect.centerY() - (fm.ascent + fm.descent) / 2f
         canvas.drawText(label, rect.left + 18f, baseline, noticeTextPaint)
         canvas.drawText("✕", rect.right - 34f, baseline, noticeTextPaint)
+        noticeSlotTaken = true
         noticeTarget = NoticeHitTarget(
             CarEtaRect(rect.left, rect.top, rect.right, rect.bottom), text)
     }
@@ -2042,8 +2092,7 @@ class CarMapRenderer {
         minTop: Float = area.top,
         recenterActive: Boolean = false,
         internet: CommaInternetState.State = CommaInternetState.State.UNKNOWN,
-        destName: String? = null,
-        etaFallbackVisible: Boolean = false
+        destName: String? = null
     ) {
         val bgPaint = paintRailBg
         val borderPaint = paintRailBorder
@@ -2056,18 +2105,21 @@ class CarMapRenderer {
         val labelPaint = paintRailLabel.apply {
             textSize = 13f; textAlign = Paint.Align.CENTER
         }
-        val expanded = moreExpandedState
+        val expanded = frameExpanded
         val rects = CarControlRail.rects(area, navigating, minTop,
-            expanded, etaFallbackVisible)
-        railRects = rects
+            expanded)
         val pill = CarControlRail.statusPillRect(area, minTop)
-        statusPillRectState = pill
         val panel = if (expanded) CarControlRail.morePanelRect(
-            area, navigating, minTop, etaFallbackVisible) else null
-        morePanelRectState = panel
+            area, navigating, minTop) else null
+        hitState = ControlHitState(
+            railRects = rects,
+            statusRects = if (expanded) emptyList()
+                else CarControlRail.statusRects(area, minTop),
+            statusPillRect = if (expanded) null else pill,
+            morePanelRect = panel, moreExpanded = expanded)
 
-        // Status pill (dots, not buttons): transport / comma
-        // internet / phone-to-comma GPS, top of left gap.
+        // Status pill: transport / Net / GPS once only;
+        // Net/GPS segments tappable, transport status only.
         val transportLabel = when (NavStateManager.activeTransport) {
             NavStateManager.TransportType.BLUETOOTH -> "BT"
             NavStateManager.TransportType.CLOUD -> "Cloud"
@@ -2077,10 +2129,10 @@ class CarMapRenderer {
         val gpsOk = PhoneGpsFeeder.isSharingNow
         // Primitive journal gate: no per-frame string building
         // unless layout/status actually changed (review r2).
-        var layoutHash = area.left.toInt().toLong()
+        var layoutHash = area.left.toInt().toLong() * 31 + minTop.toInt()
         layoutHash = layoutHash * 31 + area.right.toInt()
         layoutHash = layoutHash * 31 + area.top.toInt()
-        layoutHash = layoutHash * 31 + minTop.toInt()
+        layoutHash = layoutHash * 31 + area.hostCardInset.hashCode()
         layoutHash = layoutHash * 31 + navigating.hashCode()
         layoutHash = layoutHash * 31 + expanded.hashCode()
         layoutHash = layoutHash * 31 +
@@ -2089,7 +2141,6 @@ class CarMapRenderer {
         layoutHash = layoutHash * 31 + internet.ordinal
         layoutHash = layoutHash * 31 + gpsOk.hashCode()
         layoutHash = layoutHash * 31 + area.bottom.toInt()
-        layoutHash = layoutHash * 31 + etaFallbackVisible.hashCode()
         if (layoutHash != lastJournaledRailHash) {
             lastJournaledRailHash = layoutHash
             statusSummaryState = "transport=$transportLabel" +
@@ -2097,8 +2148,9 @@ class CarMapRenderer {
                 " net=${internet.name.lowercase()}" +
                 " gpsSharing=$gpsOk moreExpanded=$expanded"
             ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-                "car layout=simplified primary=gap-left:Recenter,Mute,More " +
-                    "rightSide=route+speeds only hostXOnly=true " +
+                "car layout=left-gap primary=Recenter,Mute,More " +
+                    "gap=${CarControlRail.gapRect(area, minTop).let { "${it.left.toInt()},${it.top.toInt()}-${it.right.toInt()},${it.bottom.toInt()}" }} " +
+                    "middleRight=route+speeds only hostXOnly=true gpsNet=statusPillOnce " +
                     "statusPill=${pill.left.toInt()},${pill.top.toInt()}-" +
                     "${pill.right.toInt()},${pill.bottom.toInt()} " +
                     statusSummaryState +
@@ -2106,47 +2158,55 @@ class CarMapRenderer {
                         "${it.top.toInt()}-${it.right.toInt()}," +
                         "${it.bottom.toInt()}" } ?: ""))
         }
-        val pillRect = RectF(pill.left, pill.top, pill.right, pill.bottom)
-        canvas.drawRoundRect(
-            RectF(pillRect.left, pillRect.top + 2f, pillRect.right, pillRect.bottom + 2f),
-            pillRect.height() / 2f, pillRect.height() / 2f, paintDropShadowSoft)
-        canvas.drawRoundRect(pillRect, pillRect.height() / 2f,
-            pillRect.height() / 2f, bgPaint)
-        canvas.drawRoundRect(pillRect, pillRect.height() / 2f,
-            pillRect.height() / 2f, borderPaint)
-        val segments = listOf(
-            transportLabel to if (transportOk) 0xFF34A853.toInt()
-                else 0xFFEA4335.toInt(),
-            "Net" to when (internet) {
-                CommaInternetState.State.ONLINE -> 0xFF34A853.toInt()
-                CommaInternetState.State.OFFLINE -> 0xFFEA4335.toInt()
-                CommaInternetState.State.UNKNOWN -> 0xFF9AA0A6.toInt()
-            },
-            "GPS" to if (gpsOk) 0xFF34A853.toInt() else 0xFF9AA0A6.toInt()
-        )
-        val segW = pillRect.width() / segments.size
-        val dotPaint = paintRailDot
-        val pillScale = minOf(
-            pillRect.height() / CarControlRail.STATUS_PILL_H,
-            pillRect.width() / CarControlRail.STATUS_PILL_W)
-        labelPaint.textSize = 14f * pillScale
-        labelPaint.textAlign = Paint.Align.LEFT
-        labelPaint.getFontMetrics(railFontMetrics)
-        val fm = railFontMetrics
-        for ((i, seg) in segments.withIndex()) {
-            val segLeft = pillRect.left + i * segW
-            dotPaint.color = seg.second
-            canvas.drawCircle(segLeft + 14f * pillScale,
-                pillRect.centerY(), 5f * pillScale, dotPaint)
-            canvas.drawText(seg.first, segLeft + 24f * pillScale,
-                pillRect.centerY() - (fm.ascent + fm.descent) / 2f, labelPaint)
-        }
-        if (NavStateManager.softwareUpdateReady) {
-            dotPaint.color = 0xFFFBBC04.toInt()
-            canvas.drawCircle(pillRect.right - 8f * pillScale,
-                pillRect.top + 8f * pillScale, 4f * pillScale, dotPaint)
-        }
-        labelPaint.textAlign = Paint.Align.CENTER
+        if (!expanded) {
+            val pillRect = RectF(pill.left, pill.top, pill.right, pill.bottom)
+            canvas.drawRoundRect(
+                RectF(pillRect.left, pillRect.top + 2f, pillRect.right, pillRect.bottom + 2f),
+                pillRect.height() / 2f, pillRect.height() / 2f, paintDropShadowSoft)
+            canvas.drawRoundRect(pillRect, pillRect.height() / 2f,
+                pillRect.height() / 2f, bgPaint)
+            canvas.drawRoundRect(pillRect, pillRect.height() / 2f,
+                pillRect.height() / 2f, borderPaint)
+            val segments = listOf(
+                transportLabel to if (transportOk) 0xFF34A853.toInt()
+                    else 0xFFEA4335.toInt(),
+                "Net" to when (internet) {
+                    CommaInternetState.State.ONLINE -> 0xFF34A853.toInt()
+                    CommaInternetState.State.OFFLINE -> 0xFFEA4335.toInt()
+                    CommaInternetState.State.UNKNOWN -> 0xFF9AA0A6.toInt()
+                },
+                "GPS" to if (gpsOk) 0xFF34A853.toInt() else 0xFF9AA0A6.toInt()
+            )
+            val segW = pillRect.width() / segments.size
+            val dotPaint = paintRailDot
+            val pillScale = minOf(
+                pillRect.height() / CarControlRail.STATUS_PILL_H,
+                pillRect.width() / CarControlRail.STATUS_PILL_W)
+            labelPaint.textSize = 14f * pillScale
+            labelPaint.textAlign = Paint.Align.LEFT
+            labelPaint.getFontMetrics(railFontMetrics)
+            val fm = railFontMetrics
+            for ((i, seg) in segments.withIndex()) {
+                val segLeft = pillRect.left + i * segW
+                dotPaint.color = seg.second
+                canvas.drawCircle(segLeft + 14f * pillScale,
+                    pillRect.centerY(), 5f * pillScale, dotPaint)
+                canvas.drawText(seg.first, segLeft + 24f * pillScale,
+                    pillRect.centerY() - (fm.ascent + fm.descent) / 2f, labelPaint)
+            }
+            // Dividers: Net/GPS segments are tappable.
+            for (i in 1 until segments.size) {
+                val x = pillRect.left + i * segW
+                canvas.drawLine(x, pillRect.top + 8f * pillScale,
+                    x, pillRect.bottom - 8f * pillScale, borderPaint)
+            }
+            if (NavStateManager.softwareUpdateReady) {
+                dotPaint.color = 0xFFFBBC04.toInt()
+                canvas.drawCircle(pillRect.right - 8f * pillScale,
+                    pillRect.top + 8f * pillScale, 4f * pillScale, dotPaint)
+            }
+            labelPaint.textAlign = Paint.Align.CENTER
+            }
 
         // More panel background + destination/stops header
         // (preserves the old More toast info, now visible in
@@ -2177,18 +2237,19 @@ class CarMapRenderer {
                 val panelScale = panelRect.width() /
                     CarControlRail.panelNaturalWidth()
                 labelPaint.textAlign = Paint.Align.LEFT
-                labelPaint.textSize = 14f * panelScale
-                val headerW = panelRect.width() - 24f * panelScale
+                labelPaint.textSize = 13f * panelScale
+                // Reserve the header corner for More close.
+                val headerW = (panelRect.width() - 72f * panelScale).coerceAtLeast(0f)
                 canvas.drawText(
                     ellipsizeTo(cachedMoreHeader.first, labelPaint, headerW),
                     panelRect.left + 12f * panelScale,
-                    panelRect.top + 19f * panelScale, labelPaint)
+                    panelRect.top + 15f * panelScale, labelPaint)
                 if (cachedMoreHeader.second.isNotEmpty()) {
                     canvas.drawText(
                         ellipsizeTo(cachedMoreHeader.second,
                             labelPaint, headerW),
                         panelRect.left + 12f * panelScale,
-                        panelRect.top + 37f * panelScale, labelPaint)
+                        panelRect.top + 30f * panelScale, labelPaint)
                 }
                 labelPaint.textAlign = Paint.Align.CENTER
             }
@@ -2207,6 +2268,7 @@ class CarMapRenderer {
             canvas.drawCircle(cx, cy, r, btnBg)
             canvas.drawCircle(cx, cy, r, borderPaint)
             labelPaint.textSize = minOf(13f, box.width() * 0.27f)
+            if (!(expanded && rect.button == CarRailButton.MORE))
             canvas.drawText(
                 ellipsizeTo(CarControlRail.label(rect.button),
                     labelPaint,

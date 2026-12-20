@@ -6,11 +6,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Simplified car layout (2026-12-19, Param): NO controls on
- * the right side — gap/left column Recenter/Mute/More,
- * status pill dots above it, everything else behind More,
- * right half route + speed cluster extreme bottom-right
- * only. Our duplicate close X removed; host X only.
+ * Left-gap car layout (2026-12-19, Param v109 photo): ALL
+ * controls in the left gap between host turn card and ETA
+ * bar — status pill (BT/Net/GPS once) + Recenter/Mute/More
+ * row, More panel filling the same gap. Middle/right is
+ * route + speed cluster only. Host X only, no our-X.
  */
 class IssueBatch20cCarUiTest {
 
@@ -26,26 +26,20 @@ class IssueBatch20cCarUiTest {
         reported(0f, 0f, 800f, 180f)                         // shortest trusted area
     )
 
-    @Test fun primaryColumnOnlyRecenterMuteMore() {
+    @Test fun primaryRowOnlyRecenterMuteMoreInLeftGap() {
         for (area in areas) {
             for (nav in listOf(false, true)) {
                 val buttons = CarControlRail.rects(area, navigating = nav)
                 assertEquals(CarControlRail.PRIMARY_BUTTONS,
                     buttons.map { it.button })
-                // Left gap, one x, stacked, inside area; never
-                // on the right side.
+                val gap = CarControlRail.gapRect(area)
+                // Left gap row, inside gap, never middle/right.
                 assertTrue(buttons.all {
-                    it.left == area.left + CarControlRail.EDGE })
-                assertTrue(buttons.all {
-                    it.right <= area.left + area.width / 2f })
+                    it.left >= gap.left && it.right <= gap.right &&
+                        it.top >= gap.top && it.bottom <= gap.bottom })
                 for (i in 1 until buttons.size) {
-                    assertTrue(buttons[i].top >= buttons[i - 1].bottom)
+                    assertTrue(buttons[i].left >= buttons[i - 1].right)
                 }
-                assertTrue(buttons.all {
-                    it.top >= area.top && it.bottom <= area.bottom })
-                // Gap column clears the surface-card reserve.
-                assertTrue(buttons.all {
-                    it.right <= area.left + CarControlRail.RESERVED })
             }
         }
     }
@@ -53,7 +47,7 @@ class IssueBatch20cCarUiTest {
     @Test fun morePanelHiddenUntilExpandedAndPreservesAll() {
         val hud = CarCompactMode.hudArea(
             reported(520f, 200f, 1280f, 620f), 1280f, 720f, compact = false)
-        // Collapsed: only the primary column, even navigating.
+        // Collapsed: only the primary row, even navigating.
         assertEquals(CarControlRail.PRIMARY_BUTTONS,
             CarControlRail.rects(hud, navigating = true).map { it.button })
         // Expanded navigating: preserved actions (no our-X;
@@ -61,55 +55,64 @@ class IssueBatch20cCarUiTest {
         // the left/gap side, never the right half.
         val expanded = CarControlRail.rects(
             hud, navigating = true, moreExpanded = true)
-        assertEquals(CarControlRail.PRIMARY_BUTTONS +
+        assertEquals(listOf(CarRailButton.MORE) +
             CarControlRail.MORE_BUTTONS_NAV, expanded.map { it.button })
         val panel = CarControlRail.morePanelRect(hud, navigating = true)
-        val panelButtons = expanded.drop(3)
+        val panelButtons = expanded
         assertTrue(panelButtons.all {
             it.left >= panel.left && it.right <= panel.right &&
                 it.top >= panel.top && it.bottom <= panel.bottom })
-        assertTrue(panel.left >= hud.left && panel.right <= hud.right)
-        assertTrue(panel.right <= hud.left + hud.width / 2f)
-        assertTrue(expanded.all {
-            it.right <= hud.left + hud.width / 2f })
-        // Panel clears the bottom-right speed cluster.
-        assertTrue(panel.bottom <= hud.bottom -
-            SpeedHudPlacement.CLUSTER_H - SpeedHudPlacement.BOTTOM_MARGIN)
+        // Panel in the left gap, left of host inset/midline.
+        val gap = CarControlRail.gapRect(hud)
+        assertTrue(panel.left >= gap.left && panel.right <= gap.right)
+        assertTrue(panel.right <= 640f)
+        assertTrue(expanded.all { it.right <= gap.right })
+        assertTrue(panel.bottom <= gap.bottom)
         // Idle expanded: no nav-only actions.
         val idle = CarControlRail.rects(hud, moreExpanded = true)
-        assertEquals(CarControlRail.PRIMARY_BUTTONS +
+        assertEquals(listOf(CarRailButton.MORE) +
             CarControlRail.MORE_BUTTONS_IDLE, idle.map { it.button })
         assertTrue(idle.none {
             it.button in CarControlRail.NAV_ONLY_BUTTONS })
     }
 
-    @Test fun statusPillTopLeftGapDotsNotButtons() {
+    @Test fun statusPillLeftGapNetGpsOnceTappable() {
         val hud = CarCompactMode.hudArea(
             reported(520f, 200f, 1280f, 620f), 1280f, 720f, compact = false)
         val pill = CarControlRail.statusPillRect(hud)
         assertEquals(listOf(CarRailButton.HOME, CarRailButton.GLOBE,
             CarRailButton.SATELLITE), CarControlRail.STATUS_BUTTONS)
-        // Top of the left gap, above Recenter, not right side.
-        assertEquals(hud.left + CarControlRail.EDGE, pill.left, 0.01f)
-        assertTrue(pill.right <= hud.left + hud.width / 2f)
-        assertTrue(pill.top <= hud.top + 12f)
+        // Left gap (left of host inset), above primary row.
+        val gap = CarControlRail.gapRect(hud)
+        assertEquals(gap.left, pill.left, 0.01f)
+        assertTrue(pill.right <= gap.right)
+        assertTrue(pill.top >= gap.top)
         val recenter = CarControlRail.rects(hud, navigating = true).first()
         assertTrue(pill.bottom <= recenter.top)
-        // Status buttons are not in the tappable rects collapsed.
+        // Net/GPS tappable segments tile the pill, once only;
+        // not duplicated in primary or More rects.
+        val segs = CarControlRail.statusRects(hud)
+        assertEquals(CarControlRail.STATUS_BUTTONS, segs.map { it.button })
         assertTrue(CarControlRail.rects(hud, navigating = true)
             .none { it.button in CarControlRail.STATUS_BUTTONS })
+        assertTrue(CarControlRail.rects(
+            hud, navigating = true, moreExpanded = true)
+            .none { it.button == CarRailButton.GLOBE ||
+                it.button == CarRailButton.SATELLITE })
     }
 
     @Test fun railScalesDownOnShortAreas() {
         val tall = CarControlRail.rects(reported(0f, 0f, 800f, 620f)).first()
         assertEquals(CarControlRail.BUTTON, tall.right - tall.left, 0.01f)
-        val short = CarControlRail.rects(reported(0f, 0f, 800f, 240f))
+        val shortArea = reported(0f, 0f, 800f, 240f)
+        val short = CarControlRail.rects(shortArea)
         assertTrue(short.first().right - short.first().left <
             CarControlRail.BUTTON)
-        assertTrue(short.all { it.bottom <= 240f + 0.01f })
+        val gap = CarControlRail.gapRect(shortArea)
+        assertTrue(short.all { it.bottom <= gap.bottom + 0.01f })
     }
 
-    @Test fun unreportedColumnClearsHostButtonBand() {
+    @Test fun unreportedRowClearsHostButtonBand() {
         val area = CarVisibleArea.effective(null, 800f, 480f)
         assertTrue(CarControlRail.rects(area).all { it.top >= area.cardTop })
         assertTrue(CarControlRail.statusPillRect(area).top >= area.cardTop)
@@ -138,7 +141,7 @@ class IssueBatch20cCarUiTest {
                     SpeedHudPlacement.anchor(area, compact = true).startX +
                         SpeedHudPlacement.CLUSTER_W, 0.01f
                 )
-                assertTrue(anchor.startX >= area.left + CarControlRail.RESERVED)
+                assertTrue(anchor.startX > area.right / 2f)
                 // Bottom-right above AA bar, not mid-right.
                 assertEquals(area.bottom - SpeedHudPlacement.BOTTOM_MARGIN, anchor.bottomY, 0.01f)
                 // Provenance label below bottomY clears the bar.
@@ -150,36 +153,40 @@ class IssueBatch20cCarUiTest {
         }
     }
 
-    @Test fun transientStatusPillsAtHudTopStacked() {
+    @Test fun transientStatusPillsInLeftGapStacked() {
         for (area in areas) {
-            assertEquals(
-                area.left + CarControlRail.RESERVED,
-                StatusPillPlacement.transientLeft(area), 0.01f
-            )
+            val gap = CarControlRail.gapRect(area)
+            // Right of status pill, inside the left gap.
+            assertEquals(CarControlRail.noticeLeft(area),
+                StatusPillPlacement.transientLeft(area), 0.01f)
+            assertTrue(StatusPillPlacement.transientLeft(area) +
+                StatusPillPlacement.transientMaxWidth(area) <=
+                gap.right + 0.01f)
+            // Single transient slot (ending outranks rerouting).
             val slot0 = StatusPillPlacement.transientTop(area, slot = 0)
-            val slot1 = StatusPillPlacement.transientTop(area, slot = 1)
-            // HUD top (host cards own left), slots stacked.
-            assertEquals(area.top + 8f, slot0, 0.01f)
-            assertTrue(slot1 >= slot0 + StatusPillPlacement.PILL_H)
-            // Ribbons below transient slots, clear of fallback
-            // ETA pill top on 800x480 (bottom 396, pill 276).
-            val syncBottom = StatusPillPlacement.ribbonTop(area, 1) +
-                StatusPillPlacement.RIBBON_H
-            if (area.bottom >= 396f) assertTrue(syncBottom <= 276f)
+            assertTrue(slot0 >= gap.top)
+            // Ribbons below cluster, inside gap.
+            val ribbon = CarControlRail.ribbonRect(area, 0)
+            assertTrue(ribbon.left >= gap.left &&
+                ribbon.right <= gap.right)
         }
     }
 
     @Test fun fullHudAnchoredLeftTopBottomAboveBar() {
-        // Host cards inset visible area; full HUD anchors inside
-        // it so rail is right of cards, not behind them (v91).
+        // Host cards inset visible area; HUD left carries the
+        // inset so gapRect places controls left of it.
         val visible = reported(520f, 200f, 1280f, 620f)
         val hud = CarCompactMode.hudArea(visible, 1280f, 720f, compact = false)
         assertEquals(520f, hud.left, 0.01f); assertEquals(0f, hud.top, 0.01f)
         assertEquals(1280f, hud.right, 0.01f); assertEquals(620f, hud.bottom, 0.01f)
-        assertEquals(520f + CarControlRail.RESERVED, hud.left + CarCompactMode.leftReserve(false), 0.01f)
-        // Small dock inset (<15%) still anchors at surface edge.
+        assertEquals(CarControlRail.EDGE, CarCompactMode.leftReserve(false), 0.01f)
+        // Small dock inset (<15%) preserved, not host cards:
+        // controls anchor right of the dock.
         val dock = CarCompactMode.hudArea(reported(96f, 56f, 1280f, 620f), 1280f, 720f, false)
-        assertEquals(0f, dock.left, 0.01f)
+        assertEquals(96f, dock.left, 0.01f)
+        assertFalse(dock.hostCardInset)
+        assertTrue(CarControlRail.gapRect(dock).left >= 96f)
+        assertTrue(hud.hostCardInset)
         assertEquals(8f, CarCompactMode.maneuverTop(hud), 0.01f)
         // Unreported: bottom reserves AA bar.
         val un = CarCompactMode.hudArea(CarVisibleArea.effective(null, 1280f, 720f), 1280f, 720f, false)
@@ -213,17 +220,15 @@ class IssueBatch20cCarUiTest {
             stable = reported(96f, 102f, 1280f, 620f)
         )
         assertEquals(8f, CarCompactMode.maneuverTop(hud), 0.01f)
-        val bannerLeft = hud.left + CarCompactMode.leftReserve(false)
-        assertEquals(520f + CarControlRail.RESERVED, bannerLeft, 0.01f)
-        // Gap column sits left of the banner reserve.
+        // Controls in left gap, left of host inset (520).
         assertTrue(CarControlRail.rects(hud, navigating = true)
-            .all { it.right <= bannerLeft })
+            .all { it.right <= 520f })
         // Unreported (before first host callback): same extreme top.
         val un = CarCompactMode.hudArea(
             CarVisibleArea.effective(null, 1280f, 720f), 1280f, 720f, false
         )
         assertEquals(8f, CarCompactMode.maneuverTop(un), 0.01f)
-        assertEquals(CarControlRail.RESERVED, un.left + CarCompactMode.leftReserve(false), 0.01f)
+        assertEquals(CarControlRail.EDGE, CarCompactMode.leftReserve(false), 0.01f)
         // Compact: smaller banner at the panel's own top-left,
         // even when the panel is offset (bottom/right split).
         val panel = reported(640f, 380f, 1280f, 720f)
@@ -249,23 +254,23 @@ class IssueBatch20cCarUiTest {
         assertEquals(12f, rep.cardTop, 0.01f)
     }
 
-    @Test fun warningRibbonsClearCardRailAndTransientPills() {
-        val area = reported(0f, 0f, 1280f, 620f)
-        val left = StatusPillPlacement.ribbonLeft(area)
-        assertTrue(left >= area.left + CarControlRail.RESERVED)
-        // Below both transient slots (rerouting 0, ending 1).
-        val slot1Bottom = StatusPillPlacement.transientTop(area, slot = 1) +
-            StatusPillPlacement.PILL_H
-        val staleTop = StatusPillPlacement.ribbonTop(area, index = 0)
-        val syncTop = StatusPillPlacement.ribbonTop(area, index = 1)
-        assertTrue(staleTop >= slot1Bottom)
-        assertTrue(syncTop >= staleTop + StatusPillPlacement.RIBBON_H)
-        assertTrue(syncTop + StatusPillPlacement.RIBBON_H <= area.bottom)
-        // Width cap clears the speed cluster.
-        assertTrue(
-            left + StatusPillPlacement.ribbonMaxWidth(area) <=
-                area.right - SpeedHudPlacement.CLUSTER_W - SpeedHudPlacement.EDGE
-        )
+    @Test fun warningRibbonsInLeftGapBelowCluster() {
+        val hud = CarCompactMode.hudArea(
+            reported(364f, 120f, 800f, 400f), 800f, 480f,
+            compact = false)
+        val gap = CarControlRail.gapRect(hud, minTop = 120f)
+        val left = StatusPillPlacement.ribbonLeft(hud, minTop = 120f)
+        assertEquals(gap.left, left, 0.01f)
+        val staleTop = StatusPillPlacement.ribbonTop(
+            hud, index = 0, minTop = 120f)
+        val clusterBottom = CarControlRail.rects(
+            hud, navigating = true, minTop = 120f).first().bottom +
+            CarControlRail.LABEL_H
+        assertTrue(staleTop >= clusterBottom)
+        assertTrue(staleTop + StatusPillPlacement.RIBBON_H <=
+            gap.bottom + 0.01f)
+        assertTrue(left + StatusPillPlacement.ribbonMaxWidth(
+            hud, minTop = 120f) <= gap.right + 0.01f)
     }
 
     @Test fun compactWarningRibbonsBelowCompactBanner() {
@@ -286,11 +291,9 @@ class IssueBatch20cCarUiTest {
                 StatusPillPlacement.ribbonMaxWidth(panel, compact = true) <=
                 panel.right - SpeedHudPlacement.CLUSTER_W - SpeedHudPlacement.EDGE
         )
-        // Full ribbons anchor at HUD top slots (no phantom
-        // surface maneuver-card offset).
-        assertEquals(
-            StatusPillPlacement.transientTop(panel, slot = 2),
-            StatusPillPlacement.ribbonTop(panel, index = 0), 0.01f)
+        // Full ribbons below the left-gap cluster.
+        assertTrue(StatusPillPlacement.ribbonTop(panel, index = 0) >
+            CarControlRail.statusPillRect(panel).bottom)
     }
 
     @Test fun hudAreaNeverInvertedAndCompactIntersectsPanel() {
@@ -329,13 +332,14 @@ class IssueBatch20cCarUiTest {
 class SimplifiedLayoutMinTopTest {
     private fun reported(l: Float, t: Float, r: Float, b: Float) =
         CarVisibleArea(l, t, r, b, reported = true)
-    @org.junit.Test fun minTopPushesPillAndColumnBelowHostBar() {
+    @org.junit.Test fun minTopPushesPillAndRowBelowHostBar() {
         val hud = CarCompactMode.hudArea(
             reported(520f, 200f, 1280f, 620f), 1280f, 720f, compact = false)
         val rects = CarControlRail.rects(hud, navigating = true, minTop = 200f)
         org.junit.Assert.assertTrue(
             CarControlRail.statusPillRect(hud, minTop = 200f).top >= 208f)
         org.junit.Assert.assertTrue(rects.all { it.top >= 208f })
+        org.junit.Assert.assertTrue(rects.all { it.right <= 520f })
         org.junit.Assert.assertTrue(rects.all { it.bottom <= hud.bottom + 0.01f })
     }
     @org.junit.Test fun phantomMinTopNearBottomStaysOnArea() {
