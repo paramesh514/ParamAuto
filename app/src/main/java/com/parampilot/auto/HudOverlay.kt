@@ -1497,9 +1497,7 @@ class HudOverlay(
         val chipText = (if (chipExpanded) {
             CommaChipPolicy.expanded(
                 latestConnectionText,
-                CommaInternetState.resolve(
-                    NavStateManager.isConnected, NavStateManager.commaNetwork
-                ),
+                CommaInternetState.current(),
                 isSharing,
                 latestFreshnessText
             )

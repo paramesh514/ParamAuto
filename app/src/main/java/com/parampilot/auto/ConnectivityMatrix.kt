@@ -14,11 +14,12 @@ package com.parampilot.auto
  * 4. Neither has internet — everything that needs internet is
  *    disabled and the screens show "No internet connectivity".
  *
- * The comma's internet state comes from its Galaxy Networks link
+ * The comma's internet state combines its Galaxy Networks link
  * (wifi/cellular = it has a link; "none" = no link, hence no
- * internet). An unreported or unrecognized link classifies as
- * UNKNOWN and gates nothing: behavior stays exactly as before
- * the matrix existed. The phone's state is Android's own
+ * internet) with the nav snapshot's network word — see
+ * [commaHasInternet] for the combined verdict. An unreported
+ * or unrecognized state classifies as UNKNOWN and gates
+ * nothing. The phone's state is Android's own
  * validated-internet verdict, kept in
  * [NavStateManager.phoneInternet].
  */
@@ -47,20 +48,60 @@ object ConnectivityMatrix {
 
     /** The comma's internet state from its Galaxy link word:
      * true/false when the link settles it, null when unknown. */
-    fun commaHasInternet(commaLink: String?): Boolean? =
-        when (commaLink?.lowercase()) {
-            "wifi", "cellular" -> true
-            "none" -> false
+    private fun linkHasInternet(commaLink: String?): Boolean? = when {
+        commaLink?.trim().equals("wifi", ignoreCase = true) ||
+            commaLink?.trim().equals("cellular", ignoreCase = true) -> true
+        commaLink?.trim().equals("none", ignoreCase = true) -> false
+        else -> null
+    }
+
+    /**
+     * Combined comma internet verdict from BOTH reports.
+     *
+     * The navigation snapshot's `network` word is asymmetric on
+     * current StarPilot: `offline` when deviceState reports no
+     * network, otherwise `unknown` — it never says `online`
+     * (journal 2026-12-19: connected comma on internet stayed
+     * `network=unknown`, so Net stayed grey). The Galaxy
+     * Networks `link` word supplies the missing positive
+     * (wifi/cellular). An explicit negative from either report
+     * vetoes a positive from the other: the snapshot is fresher
+     * than the 30 s link refresh, so `offline` + stale `wifi`
+     * must not show green, and `none` + stale `online` must not
+     * either. No settled report either way stays unknown.
+     */
+    fun commaHasInternet(commaLink: String?, commaNetwork: String?): Boolean? {
+        val link = linkHasInternet(commaLink)
+        val network = when {
+            commaNetwork?.trim().equals("online", ignoreCase = true) -> true
+            commaNetwork?.trim().equals("offline", ignoreCase = true) -> false
             else -> null
         }
+        return when {
+            link == false || network == false -> false
+            link == true || network == true -> true
+            else -> null
+        }
+    }
+
+    fun snapshotSaysOffline(word: String?): Boolean =
+        word?.trim().equals("offline", ignoreCase = true)
+
+    fun linkIsNone(link: String?): Boolean =
+        link?.trim().equals("none", ignoreCase = true)
+
+    /** Explicit comma-offline verdict shared by routing policies. */
+    fun isCommaOffline(commaLink: String?, commaNetwork: String?): Boolean =
+        commaHasInternet(commaLink, commaNetwork) == false
 
     fun scenario(
-        commaFound: Boolean,
+        commaConnected: Boolean,
         commaLink: String?,
-        phoneInternet: Boolean
+        phoneInternet: Boolean,
+        commaNetwork: String?
     ): Scenario {
-        if (!commaFound) return Scenario.COMMA_OFFLINE
-        return when (commaHasInternet(commaLink)) {
+        if (!commaConnected) return Scenario.COMMA_OFFLINE
+        return when (commaHasInternet(commaLink, commaNetwork)) {
             true -> if (phoneInternet) Scenario.NORMAL else Scenario.COMMA_ONLY
             false -> if (phoneInternet) Scenario.COMMA_OUT_OF_SYNC else Scenario.NO_INTERNET
             null -> Scenario.UNKNOWN
@@ -69,9 +110,10 @@ object ConnectivityMatrix {
 
     /** The scenario for the app's current shared state. */
     fun current(): Scenario = scenario(
-        commaFound = NavStateManager.commaFound,
+        commaConnected = NavStateManager.isConnected,
         commaLink = NavStateManager.commaNetworks?.link,
-        phoneInternet = NavStateManager.phoneInternet
+        phoneInternet = NavStateManager.phoneInternet,
+        commaNetwork = NavStateManager.commaNetwork
     )
 
     /**

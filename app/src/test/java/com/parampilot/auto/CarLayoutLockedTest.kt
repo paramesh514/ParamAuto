@@ -23,19 +23,86 @@ class CarLayoutLockedTest {
     @Test fun commaInternetStates() {
         assertEquals(
             CommaInternetState.State.ONLINE,
-            CommaInternetState.resolve(true, "online")
+            CommaInternetState.resolve(true, "online", null)
         )
         assertEquals(
             CommaInternetState.State.OFFLINE,
-            CommaInternetState.resolve(true, "offline")
+            CommaInternetState.resolve(true, "offline", null)
         )
         assertEquals(
             CommaInternetState.State.OFFLINE,
-            CommaInternetState.resolve(false, "online")
+            CommaInternetState.resolve(false, "online", null)
         )
         assertEquals(
             CommaInternetState.State.UNKNOWN,
-            CommaInternetState.resolve(true, null)
+            CommaInternetState.resolve(true, null, null)
+        )
+    }
+
+    @Test fun commaInternetFromGalaxyLinkWhenSnapshotUnknown() {
+        // 2026-12-19 live case: comma on internet, snapshot
+        // network=unknown (StarPilot never says online), Net
+        // grey. Galaxy link wifi/cellular must paint it green.
+        assertEquals(
+            CommaInternetState.State.ONLINE,
+            CommaInternetState.resolve(true, "unknown", "wifi")
+        )
+        assertEquals(
+            CommaInternetState.State.ONLINE,
+            CommaInternetState.resolve(true, "unknown", "cellular")
+        )
+        assertEquals(
+            CommaInternetState.State.ONLINE,
+            CommaInternetState.resolve(true, null, "WiFi")
+        )
+        assertEquals(
+            CommaInternetState.State.OFFLINE,
+            CommaInternetState.resolve(true, "unknown", "none")
+        )
+        assertEquals(
+            CommaInternetState.State.UNKNOWN,
+            CommaInternetState.resolve(true, "unknown", "other")
+        )
+        assertEquals(
+            CommaInternetState.State.UNKNOWN,
+            CommaInternetState.resolve(true, "unknown", null)
+        )
+        // Explicit negative vetoes a stale positive either way.
+        assertEquals(
+            CommaInternetState.State.OFFLINE,
+            CommaInternetState.resolve(true, "offline", "wifi")
+        )
+        assertEquals(
+            CommaInternetState.State.OFFLINE,
+            CommaInternetState.resolve(true, "online", "none")
+        )
+        // Disconnected comma is offline whatever the stale link says.
+        assertEquals(
+            CommaInternetState.State.OFFLINE,
+            CommaInternetState.resolve(false, "unknown", "wifi")
+        )
+        // Matrix agrees with the pill on the live case.
+        assertEquals(
+            ConnectivityMatrix.Scenario.NORMAL,
+            ConnectivityMatrix.scenario(
+                commaConnected = true, commaLink = "wifi",
+                phoneInternet = true, commaNetwork = "unknown")
+        )
+        assertEquals(
+            CommaInternetState.State.ONLINE,
+            CommaInternetState.resolve(true, " unknown ", " wifi ")
+        )
+        assertEquals(
+            ConnectivityMatrix.Scenario.NO_INTERNET,
+            ConnectivityMatrix.scenario(
+                commaConnected = true, commaLink = "none",
+                phoneInternet = false, commaNetwork = "online")
+        )
+        assertEquals(
+            ConnectivityMatrix.Scenario.COMMA_OUT_OF_SYNC,
+            ConnectivityMatrix.scenario(
+                commaConnected = true, commaLink = "wifi",
+                phoneInternet = true, commaNetwork = "offline")
         )
     }
 

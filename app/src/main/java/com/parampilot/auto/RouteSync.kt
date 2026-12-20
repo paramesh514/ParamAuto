@@ -57,6 +57,7 @@ object RouteSync {
         lastCheckAtMs: Long,
         commaConnected: Boolean,
         commaNetwork: String?,
+        commaLink: String?,
         isPhoneOnlyNav: Boolean,
         phoneTripFed: Boolean,
         hasPhoneRoute: Boolean,
@@ -64,7 +65,7 @@ object RouteSync {
     ): Boolean {
         if (!commaConnected || !hasPhoneRoute || !hasDestination) return false
         val phoneFed = isPhoneOnlyNav || phoneTripFed ||
-            commaNetwork?.lowercase() == "offline"
+            ConnectivityMatrix.isCommaOffline(commaLink, commaNetwork)
         if (!phoneFed) return false
         return lastCheckAtMs <= 0L || nowMs - lastCheckAtMs >= CHECK_INTERVAL_MS
     }

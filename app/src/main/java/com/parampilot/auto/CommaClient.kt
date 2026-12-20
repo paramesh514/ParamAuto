@@ -70,10 +70,10 @@ class CommaClient(private val context: Context) {
     private val workers: MutableSet<Thread> =
         java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<Thread, Boolean>())
 
-    private fun launchWorker(name: String, block: () -> Unit) {
+    private fun launchWorker(name: String, block: () -> Unit): Boolean {
         if (workers.size >= 64) {
             Log.w(TAG, "Refusing worker '$name': ${workers.size} already running")
-            return
+            return false
         }
         lateinit var t: Thread
         t = Thread({
@@ -85,6 +85,7 @@ class CommaClient(private val context: Context) {
         }, name).apply { isDaemon = true }
         workers.add(t)
         t.start()
+        return true
     }
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activeClients: Int = 0
@@ -110,7 +111,13 @@ class CommaClient(private val context: Context) {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     /** Last Galaxy Networks refresh for the connectivity matrix (Addendum 143). */
-    private var lastNetworksRefreshMs: Long = 0L
+    @Volatile private var lastNetworksRefreshMonoMs: Long = 0L
+    @Volatile private var lastNetworksRefreshEndpoint: String? = null
+    @Volatile private var lastNetworksRefreshEpoch: Long = -1L
+    @Volatile private var lastCommaNetworkWord: String? = null
+    @Volatile private var pendingFlipRefresh: Boolean = false
+    private val networksRefreshInFlight =
+        java.util.concurrent.atomic.AtomicBoolean(false)
 
     fun attach(): CommaClient {
         synchronized(this) {
@@ -2705,7 +2712,8 @@ class CommaClient(private val context: Context) {
         // Phone-only rule: comma offline + phone online — do not
         // send the queued destination to a comma that cannot route.
         if (PhoneOnlyNav.shouldUsePhoneOnly(
-                NavStateManager.commaNetwork, NavStateManager.phoneInternet
+                NavStateManager.commaNetwork, NavStateManager.phoneInternet,
+                NavStateManager.commaNetworks?.link
             )
         ) return
         // The two background replays never run at once: both drive
@@ -3298,29 +3306,6 @@ class CommaClient(private val context: Context) {
                 // Transport table: the serving fetch IS this path's
                 // heartbeat — record its outcome (Param, 2026-11-29).
                 recordServingBeat(endpoint, ok = true)
-                // Addendum 143: keep the comma's network snapshot
-                // fresh for the connectivity matrix (its link is the
-                // comma half of the scenario) — one small GET every
-                // 30 s while connected, never while an update is
-                // pending (quiet mode is heartbeat-only).
-                if (sgMode && !NavStateManager.softwareUpdatePending &&
-                    System.currentTimeMillis() - lastNetworksRefreshMs >= 30_000L
-                ) {
-                    lastNetworksRefreshMs = System.currentTimeMillis()
-                    Thread {
-                        try {
-                            val linkBefore = NavStateManager.commaNetworks?.link
-                            NavigationManager().fetchNetworksSg(
-                                SgGalaxyClient.baseUrlFor(endpoint)
-                            )
-                            if (NavStateManager.commaNetworks?.link != linkBefore) {
-                                NavStateManager.notifyChanged()
-                            }
-                        } catch (e: Exception) {
-                            Log.d(TAG, "Networks refresh failed: ${e.message}")
-                        }
-                    }.start()
-                }
                 // Addendum 156: every heartbeat on a non-Local
                 // transport also learns the comma's current LAN
                 // address from the comma itself, so the Local probe
@@ -3354,6 +3339,64 @@ class CommaClient(private val context: Context) {
                     fromLiveComma = true
                 )
                 NavStateManager.updateTelemetry(withPower, commaIp, withPower.fromLiveComma, isGalaxyCloud)
+                // Addendum 143: keep the comma's network snapshot
+                // fresh (its link is the positive half of the Net
+                // verdict; snapshot never says online). One GET
+                // every 30 s, immediately on a new endpoint, and
+                // promptly when the snapshot word flips against
+                // the link (offline<->unknown) so recovery does
+                // not wait out the 30 s. Failed/absent endpoint
+                // still obeys the cooldown — no 1 Hz storm over
+                // BLE. After updateTelemetry so commaIp/presence
+                // are current; epoch guard drops stale results.
+                run {
+                    val nowMono = android.os.SystemClock.elapsedRealtime()
+                    val word = NavStateManager.commaNetwork
+                    val link = NavStateManager.commaNetworks?.link
+                    val flipped = lastCommaNetworkWord != null &&
+                        ConnectivityMatrix.snapshotSaysOffline(lastCommaNetworkWord) !=
+                            ConnectivityMatrix.snapshotSaysOffline(word) &&
+                        ((ConnectivityMatrix.snapshotSaysOffline(word) &&
+                            !ConnectivityMatrix.linkIsNone(link)) ||
+                            (!ConnectivityMatrix.snapshotSaysOffline(word) &&
+                                ConnectivityMatrix.linkIsNone(link)))
+                    if (flipped) pendingFlipRefresh = true
+                    lastCommaNetworkWord = word
+                    val epochNow = NavStateManager.commaConnectionEpoch
+                    val due = endpoint != lastNetworksRefreshEndpoint ||
+                        epochNow != lastNetworksRefreshEpoch ||
+                        nowMono - lastNetworksRefreshMonoMs >= 30_000L ||
+                        (pendingFlipRefresh &&
+                            nowMono - lastNetworksRefreshMonoMs >= 5_000L)
+                    if (sgMode && !NavStateManager.softwareUpdatePending && due &&
+                        networksRefreshInFlight.compareAndSet(false, true)
+                    ) {
+                        lastNetworksRefreshMonoMs = nowMono
+                        lastNetworksRefreshEndpoint = endpoint
+                        lastNetworksRefreshEpoch = epochNow
+                        val epoch = epochNow
+                        pendingFlipRefresh = false
+                        try {
+                        if (!launchWorker("comma-networks-refresh") {
+                            try {
+                                val linkBefore = NavStateManager.commaNetworks?.link
+                                NavigationManager().fetchNetworksSg(
+                                    SgGalaxyClient.baseUrlFor(endpoint), epoch)
+                                if (NavStateManager.commaNetworks?.link != linkBefore) {
+                                    NavStateManager.notifyChanged()
+                                }
+                            } catch (e: Exception) {
+                                Log.d(TAG, "Networks refresh failed: ${e.message}")
+                            } finally {
+                                networksRefreshInFlight.set(false)
+                            }
+                        }) networksRefreshInFlight.set(false)
+                        } catch (e: Exception) {
+                            networksRefreshInFlight.set(false)
+                            Log.d(TAG, "Networks refresh launch failed: ${e.message}")
+                        }
+                    }
+                }
                 mainHandler.post {
                     for (l in packetListeners) {
                         try { l.onPacket(withPower) } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }

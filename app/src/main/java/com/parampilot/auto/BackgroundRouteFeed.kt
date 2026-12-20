@@ -40,6 +40,7 @@ object BackgroundRouteFeedPolicy {
         destHasCoordinates: Boolean,
         commaConnected: Boolean,
         commaNetwork: String?,
+        commaLink: String?,
         commaHasRoute: Boolean,
         phoneInternet: Boolean,
         isSgGalaxy: Boolean,
@@ -59,7 +60,8 @@ object BackgroundRouteFeedPolicy {
         // Phone-trip is the SG/Galaxy contract; without ip/revision
         // there is nowhere to feed yet — retry as state arrives.
         if (!isSgGalaxy || !hasCommaIp || !hasRevision) return Action.NONE
-        val commaOffline = commaNetwork?.lowercase() == "offline"
+        val commaOffline =
+            ConnectivityMatrix.isCommaOffline(commaLink, commaNetwork)
         if (commaHasRoute && !commaOffline && !offRoute) return Action.NONE
         // Off-route with comma online: comma reroutes itself.
         if (offRoute && !commaOffline && commaConnected) return Action.NONE
@@ -202,6 +204,7 @@ object BackgroundRouteFeed {
             destHasCoordinates = dest.hasCoordinates,
             commaConnected = NavStateManager.isConnected,
             commaNetwork = NavStateManager.commaNetwork,
+            commaLink = NavStateManager.commaNetworks?.link,
             commaHasRoute = NavStateManager.commaRoutesForActiveTrip().isNotEmpty(),
             phoneInternet = NavStateManager.phoneInternet,
             isSgGalaxy = NavStateManager.isSgGalaxy,
@@ -223,6 +226,7 @@ object BackgroundRouteFeed {
         ConnectionJournal.record(ConnectionJournal.CAT_NAV,
             "bg route feed: $action dest=${dest.name} " +
                 "commaNetwork=${NavStateManager.commaNetwork} " +
+                "link=${NavStateManager.commaNetworks?.link} " +
                 "connected=${NavStateManager.isConnected}")
         Thread({ feed(ctx, dest, action) }, "bg-route-feed").start()
     }

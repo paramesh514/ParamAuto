@@ -6,6 +6,7 @@ import org.junit.Test
 class BackgroundRouteFeedTest {
     private fun decide(
         commaNetwork: String? = "offline",
+        commaLink: String? = null,
         commaConnected: Boolean = true,
         commaHasRoute: Boolean = false,
         hasPhoneRoute: Boolean = false,
@@ -22,6 +23,7 @@ class BackgroundRouteFeedTest {
     ) = BackgroundRouteFeedPolicy.decide(
         hasDestination = true, destHasCoordinates = true,
         commaConnected = commaConnected, commaNetwork = commaNetwork,
+        commaLink = commaLink,
         commaHasRoute = commaHasRoute, phoneInternet = phoneInternet,
         isSgGalaxy = isSgGalaxy, hasCommaIp = hasCommaIp,
         hasRevision = hasRevision, hasPhoneRoute = hasPhoneRoute,
@@ -75,6 +77,11 @@ class BackgroundRouteFeedTest {
                 phoneTripFed = true, offRoute = true))
     }
 
+    @Test fun linkNoneSnapshotUnknownFeedsImmediately() {
+        assertEquals(BackgroundRouteFeedPolicy.Action.FETCH_AND_FEED,
+            decide(commaNetwork = "unknown", commaLink = "none",
+                destinationAgeMs = 0L))
+    }
     @Test fun disconnectedCommaDoesNothing() {
         assertEquals(BackgroundRouteFeedPolicy.Action.NONE,
             decide(commaConnected = false))
