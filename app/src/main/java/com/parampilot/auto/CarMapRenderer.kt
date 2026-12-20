@@ -108,6 +108,15 @@ class CarMapRenderer {
     @Volatile private var lastSurfaceW = 0f
     @Volatile private var lastSurfaceH = 0f
 
+    /** Rotation cover scale of the last frame; NavScreen's
+     *  alt-route tap unprojection divides by it. */
+    @Volatile var lastMapCover: Float = 1f
+        private set
+
+    /** Pan offset of the frame being drawn; screen-space
+     *  culling in marker/label passes adds it back. */
+    @Volatile private var currentPan: CarPanPolicy.Offset = CarPanPolicy.ZERO
+
     /** Seeds the surface size synchronously from the host container
      *  (HIGH, 2026-12-12): [lastSurfaceW]/[lastSurfaceH] used to be
      *  populated only inside render() on the render executor, so a
@@ -211,6 +220,10 @@ class CarMapRenderer {
     fun statusSummary(): String = statusSummaryState
 
     @Volatile private var lastJournaledCommaInternet: String? = null
+    @Volatile private var lastCommaInternet: CommaInternetState.State =
+        CommaInternetState.State.UNKNOWN
+    /** Stabilized Net state as last drawn (Globe tap agrees). */
+    fun commaInternetState(): CommaInternetState.State = lastCommaInternet
 
     /** Last journaled heading state (mode + 15° bearing/rotation
      *  buckets + bitmap source), so a photo report like
@@ -625,18 +638,18 @@ class CarMapRenderer {
                     if (mapLoaded) break
                     mapLoaded = when (source) {
                         MapSourceChoice.AaSource.COMMA_STITCH ->
-                            fetchStitchedTiles(lat, lng, zoom, bearing, isNight, routePolyline, onBitmapReady, commaOnly = true)
+                            fetchStitchedTiles(lat, lng, zoom, bearing, isNight, routePolyline, onBitmapReady, source = MapTileProvider.TileSource.COMMA)
                         MapSourceChoice.AaSource.MAPBOX_STATIC ->
                             fetchMapboxStaticImage(lat, lng, zoom, bearing, mapboxToken!!, isNight, routePolyline, onBitmapReady)
                         MapSourceChoice.AaSource.FULL_STITCH ->
-                            fetchStitchedTiles(lat, lng, zoom, bearing, isNight, routePolyline, onBitmapReady)
+                            fetchStitchedTiles(lat, lng, zoom, bearing, isNight, routePolyline, onBitmapReady, source = MapTileProvider.TileSource.OSM)
                     }
                 }
                 lastPlanFailed = !mapLoaded
             } catch (e: Exception) {
                 android.util.Log.e("CarMapRenderer", "Map fetch error: ${e.message}")
                 try {
-                    lastPlanFailed = !fetchStitchedTiles(lat, lng, zoom, bearing, isNight, routePolyline, onBitmapReady)
+                    lastPlanFailed = !fetchStitchedTiles(lat, lng, zoom, bearing, isNight, routePolyline, onBitmapReady, source = MapTileProvider.TileSource.OSM)
                 } catch (e2: Exception) {
                     lastPlanFailed = true
                     android.util.Log.w("ParamAuto", "Ignored failure: ${e2.javaClass.simpleName}: ${e2.message}")
@@ -901,7 +914,7 @@ class CarMapRenderer {
         isNight: Boolean,
         routePolyline: String? = null,
         onBitmapReady: () -> Unit,
-        commaOnly: Boolean = false
+        source: MapTileProvider.TileSource
     ): Boolean {
         val z = zoom.roundToInt().coerceIn(10, 18)
         val n = 1 shl z
@@ -962,10 +975,17 @@ class CarMapRenderer {
             val completion = java.util.concurrent.ExecutorCompletionService<Triple<Int, Int, MapTileProvider.TileResult?>>(tileStitchExecutor)
             for ((tx, ty) in tileCoords) {
                 completion.submit(java.util.concurrent.Callable {
-                    Triple(tx, ty, tileProvider.getTileResult(z, tx, ty, isNight, commaOnly))
+                    Triple(tx, ty, tileProvider.getTileResult(z, tx, ty, isNight, source))
                 })
             }
-            val publishAt = StitchPolicy.publishThreshold(totalExpected, hasCurrentFrame = currentFrame.get() != null)
+            // COMMA publishes only a complete frame: a partial comma
+            // stitch must never replace a complete map mid-stitch
+            // (flicker/half-blank, review 2026-12-19). The partial
+            // is published below only as an offline fallback when
+            // nothing is on screen yet.
+            val publishAt = StitchPolicy.publishThresholdForSource(
+                totalExpected, currentFrame.get() != null,
+                requireComplete = source == MapTileProvider.TileSource.COMMA)
             var tilesLoaded = 0
             var tilesCompleted = 0
             var commaTileCount = 0
@@ -1009,7 +1029,19 @@ class CarMapRenderer {
                 }
             }
 
-            val usable = StitchPolicy.isUsable(tilesLoaded, totalExpected)
+            // One provider, whole screen (2026-12-19): a comma
+            // stitch that covers only part of the frame (comma has
+            // no tiles for the rest) must not win — the plan falls
+            // through to a complete OSM stitch. The partial comma
+            // frame already published stays only if OSM also fails
+            // (offline), which beats a blank map. OSM keeps the
+            // half-tiles usable bar: it is the last source.
+            val usable = StitchPolicy.isUsableForSource(
+                tilesLoaded, totalExpected,
+                requireComplete = source == MapTileProvider.TileSource.COMMA)
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "car map stitch source=$source tiles=$tilesLoaded/$totalExpected usable=$usable")
             val epoch = stitchEpoch
             if (epoch != null) {
                 android.util.Log.i("CarMapRenderer", "Map stitched ($tilesLoaded/$totalExpected tiles, comma=$commaTileCount): ${bmpW}x${bmpH}")
@@ -1031,10 +1063,21 @@ class CarMapRenderer {
                 }
                 return usable
             }
-            // Never published: nothing arrived (the plan falls
-            // through to its next source, B1) or a displayed frame
-            // stays up because this stitch never reached the bar for
-            // replacing it.
+            // Partial comma frame, nothing on screen: publish it as
+            // an offline fallback, but still return not-usable so
+            // the plan tries a complete OSM stitch over it. If OSM
+            // succeeds its publish supersedes this epoch and the
+            // drain stops; if OSM fails, partial comma beats blank.
+            if (tilesLoaded > 0 && currentFrame.get() == null) {
+                // No recordFetch/drain here: OSM runs next and must
+                // not compete with comma drain work or inherit a
+                // fetched-location mark from a failed stitch.
+                if (publishStitchCopy(stitched, stitchSource(), null) != null) {
+                    onBitmapReady()
+                }
+            }
+            // Never published (or fallback only): the plan falls
+            // through to its next source (B1).
             // I-06: never recycle — see setCachedMapBitmap.
             return false
         } finally {
@@ -1160,6 +1203,10 @@ class CarMapRenderer {
         // TravelEstimate (NavScreen tracks it): single source so
         // surface fallback and host ETA never both show/vanish.
         hostEstimatePresent: Boolean = true,
+        // Drag-pan offset (CarPanPolicy): shifts every map layer
+        // (bitmap, route, markers, chevron) off the vehicle
+        // anchor; HUD/controls/speeds stay put.
+        panOffset: CarPanPolicy.Offset = CarPanPolicy.ZERO,
         onNeedRedraw: () -> Unit
     ) {
         // Position: a real fix, else the destination, else
@@ -1229,15 +1276,18 @@ class CarMapRenderer {
         // of right half at 3/4 height; compact = panel middle,
         // ~2/3 down. Map frames shift so their baked vehicle
         // point lands here.
+        val netConnected = NavStateManager.isConnected
+        val netNetwork = NavStateManager.commaNetwork
+        val netLink = NavStateManager.commaNetworks?.link
         val commaInternet = internetStable.update(
-            CommaInternetState.resolve(
-                NavStateManager.isConnected, NavStateManager.commaNetwork),
+            CommaInternetState.resolve(netConnected, netNetwork, netLink),
             android.os.SystemClock.elapsedRealtime())
+        lastCommaInternet = commaInternet
         if (commaInternet.name != lastJournaledCommaInternet) {
             lastJournaledCommaInternet = commaInternet.name
             ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                 "comma internet=${commaInternet.name.lowercase()} " +
-                "(connected=${NavStateManager.isConnected} network=${NavStateManager.commaNetwork})")
+                "(connected=$netConnected network=$netNetwork link=$netLink)")
         }
         val (carX, carY) = CarVehicleAnchor.anchor(hudArea, compact)
 
@@ -1267,10 +1317,17 @@ class CarMapRenderer {
         // void (review r1 high): stitch vehicle sits at
         // (0.5,0.60) of the bitmap, so cover must reach every
         // surface edge from the anchor.
+        // Constant drag-pan margin (CarPanPolicy.MAX_FRACTION)
+        // baked into the overscan target: stitch frames cover
+        // the whole pan range, and because the margin is
+        // constant the target never thrashes during a drag.
+        val panM = CarPanPolicy.MAX_FRACTION
         val anchorCover = if (w > 0f && h > 0f) {
             maxOf(
-                carX / (0.5f * w), (w - carX) / (0.5f * w),
-                carY / (0.60f * h), (h - carY) / (0.40f * h)
+                (carX + panM * w) / (0.5f * w),
+                (w + panM * w - carX) / (0.5f * w),
+                (carY + panM * h) / (0.60f * h),
+                (h + panM * h - carY) / (0.40f * h)
             )
         } else 1f
         // Cold start: predict rotation from bearing so the first
@@ -1282,11 +1339,12 @@ class CarMapRenderer {
             else 0f
         stitchCoverTarget = if (coverRotation != 0f) {
             val baseCover = RotationCover.coverScale(
-                w, h, carX, carY, coverRotation,
-                carX - 0.5f * w, carY - 0.60f * h,
-                carX + 0.5f * w, carY + 0.40f * h
+                w * (1f + 2f * panM), h * (1f + 2f * panM),
+                carX + panM * w, carY + panM * h, coverRotation,
+                carX + panM * w - 0.5f * w, carY + panM * h - 0.60f * h,
+                carX + panM * w + 0.5f * w, carY + panM * h + 0.40f * h
             )
-            maxOf(anchorCover, (baseCover * 1.12f + 0.04f).coerceIn(1f, 2.9f))
+            maxOf(anchorCover, baseCover * 1.12f + 0.04f).coerceIn(1f, 2.9f)
         } else anchorCover.coerceIn(1f, 2.9f)
         if (hasPosition) {
             requestMapUpdate(lat, lng, zoom, bearing, token, isNight,
@@ -1349,12 +1407,28 @@ class CarMapRenderer {
             null
         }
 
+        // Drag-pan: translate the whole map layer stack
+        // (bitmap, route, markers, chevron, street pill) by the
+        // pan offset. Anchor/cover math above stays unpanned,
+        // so panning never triggers stitch refetches or
+        // rotation cover zoom-up; HUD below is outside.
+        currentPan = panOffset
+        val panned = panOffset.x != 0f || panOffset.y != 0f
+        if (panned) {
+            canvas.save()
+            canvas.translate(panOffset.x, panOffset.y)
+        }
         val mapCover = if (mapRotated) {
             val d = bmpDst ?: RectF(0f, 0f, w, h)
+            // Corners in pre-translate space: shift anchor and
+            // dst by the pan offset (rooms cancel, corners move).
             RotationCover.coverScale(
-                w, h, carX, carY, mapRotation, d.left, d.top, d.right, d.bottom
+                w, h, carX + panOffset.x, carY + panOffset.y, mapRotation,
+                d.left + panOffset.x, d.top + panOffset.y,
+                d.right + panOffset.x, d.bottom + panOffset.y
             )
         } else 1f
+        lastMapCover = mapCover
         if (mapRotated) {
             val cover = mapCover
             canvas.save()
@@ -1472,6 +1546,7 @@ class CarMapRenderer {
         if (!compact && dest == null && !street.isNullOrBlank()) {
             drawCurrentStreetPill(canvas, carX, carY + 36f, street)
         }
+        if (panned) canvas.restore()
 
         // ------------------------------------------------------------------------
         // LAYER 5 (Z=5): HUD & Overlay Layer (Always on top, never clipped)
@@ -1517,7 +1592,7 @@ class CarMapRenderer {
             if (dest == null) noticeText else null, minTop = area.top)
         if (!compact) drawControlRail(
             canvas, hudArea, isNorthUp, navigating = dest != null, minTop = area.top, internet = commaInternet,
-            recenterActive = kotlin.math.abs(zoom - 16.0) > 0.1 || isNorthUp,
+            recenterActive = kotlin.math.abs(zoom - 16.0) > 0.1 || isNorthUp || panOffset.isDeviated,
             destName = dest?.name
         ) else {
             hitState = ControlHitState()
@@ -2717,8 +2792,8 @@ class CarMapRenderer {
                 val dy = (y - anchorY) * mapCover
                 val sx = anchorX + (dx * cosR - dy * sinR).toFloat()
                 val sy = anchorY + (dx * sinR + dy * cosR).toFloat()
-                if (sx < -margin || sx > w + margin ||
-                    sy < -margin || sy > h + margin) continue
+                if (sx + currentPan.x < -margin || sx + currentPan.x > w + margin ||
+                    sy + currentPan.y < -margin || sy + currentPan.y > h + margin) continue
                 drawEmojiMarker(canvas, emoji, sx, sy, scaleX.toFloat())
             }
         }
@@ -2820,13 +2895,15 @@ class CarMapRenderer {
             val phX = anchorX + ((projX(phone.longitude) - cx) * scaleX).toFloat()
             val phY = anchorY + ((projY(phone.latitude) - cy) * scaleY).toFloat()
             val (sx, sy) = transform(phX, phY)
-            if (sx > -bound && sx < w + bound && sy > -bound && sy < h + bound) {
+            if (sx + currentPan.x > -bound && sx + currentPan.x < w + bound &&
+                sy + currentPan.y > -bound && sy + currentPan.y < h + bound) {
                 drawGoogleVehicleChevron(canvas, sx, sy,
                     phone.bearing.toFloat() + mapRotation)
             }
         }
         val (carSx, carSy) = transform(carPx, carPy)
-        if (carSx > -bound && carSx < w + bound && carSy > -bound && carSy < h + bound) {
+        if (carSx + currentPan.x > -bound && carSx + currentPan.x < w + bound &&
+            carSy + currentPan.y > -bound && carSy + currentPan.y < h + bound) {
             drawEmojiMarker(canvas, "🚗", carSx, carSy, scaleX.toFloat())
             val stale = CommaLocationStore.freshness(comma.atMs, now) !=
                 CommaLocationStore.Freshness.FRESH ||
@@ -2974,7 +3051,8 @@ class CarMapRenderer {
         val (sx, sy) = CarHeadingRotation.screenPoint(
             anchor.x, anchor.y, vehicleAnchorX, vehicleAnchorY,
             canvasRotation, mapCover)
-        if (sx < 50f || sx > w - 50f || sy < 30f || sy > h - 30f) return
+        if (sx + currentPan.x < 50f || sx + currentPan.x > w - 50f ||
+            sy + currentPan.y < 30f || sy + currentPan.y > h - 30f) return
         val text = RouteChoice.labelText(route)
         val pillW = paintAltLabelText.measureText(text) + 22f
         val pillH = 27f

@@ -22,17 +22,36 @@ object CarVehicleAnchor {
         }
 }
 
-/** Comma internet for the globe icon: green globe = internet,
- *  gray globe + red slash = no internet, gray = unknown yet. */
+/** Comma internet for the globe / Net pill: green = internet,
+ *  red slash / red dot = no internet, gray = unknown yet.
+ *  Shared by car and
+ *  phone so both surfaces agree. The verdict combines the nav
+ *  snapshot word with the Galaxy Networks link word — see
+ *  [ConnectivityMatrix.commaHasInternet] for why neither alone
+ *  is enough (snapshot never says online; link refreshes only
+ *  every 30 s). */
 object CommaInternetState {
     enum class State { ONLINE, OFFLINE, UNKNOWN }
 
-    fun resolve(commaConnected: Boolean, commaNetwork: String?): State = when {
-        !commaConnected -> State.OFFLINE
-        commaNetwork.equals("offline", ignoreCase = true) -> State.OFFLINE
-        commaNetwork.equals("online", ignoreCase = true) -> State.ONLINE
-        else -> State.UNKNOWN
+    fun resolve(
+        commaConnected: Boolean,
+        commaNetwork: String?,
+        commaLink: String?
+    ): State {
+        if (!commaConnected) return State.OFFLINE
+        return when (ConnectivityMatrix.commaHasInternet(commaLink, commaNetwork)) {
+            true -> State.ONLINE
+            false -> State.OFFLINE
+            null -> State.UNKNOWN
+        }
     }
+
+    /** Verdict for the app's current shared state (car + phone). */
+    fun current(): State = resolve(
+        NavStateManager.isConnected,
+        NavStateManager.commaNetwork,
+        NavStateManager.commaNetworks?.link
+    )
 }
 
 /** ETA X (Param, 2026-12-13): cancels ONLY the next destination

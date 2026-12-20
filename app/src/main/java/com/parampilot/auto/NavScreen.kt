@@ -74,6 +74,14 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     private var currentZoom: Double = DEFAULT_ZOOM
     @Volatile
     private var isNorthUp: Boolean = false
+
+    /** Drag-pan offset from the vehicle anchor (CarPanPolicy).
+     *  Written on the main thread by onScroll/onFling, read by
+     *  the render thread. */
+    @Volatile
+    private var panOffset: CarPanPolicy.Offset = CarPanPolicy.ZERO
+    private var flingVelocityX = 0f
+    private var flingVelocityY = 0f
     private var locationManager: LocationManager? = null
 
     /** True while this screen holds a phone location subscription (see B7 handling below). */
@@ -172,7 +180,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     }
 
     private fun isViewDeviated(): Boolean =
-        kotlin.math.abs(currentZoom - DEFAULT_ZOOM) > 0.1 || isNorthUp
+        kotlin.math.abs(currentZoom - DEFAULT_ZOOM) > 0.1 || isNorthUp ||
+            panOffset.isDeviated
 
     /** Zoom/north deviation: auto re-center in ~10 s unless the
      *  user re-centers first (Param, 2026-12-14). */
@@ -190,6 +199,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     private fun recenter() {
         deviatedAtMs = 0L
         mainHandler.removeCallbacks(autoRecenterRunnable)
+        stopFling()
+        mainHandler.removeCallbacks(panJournalRunnable)
+        panOffset = CarPanPolicy.ZERO
         currentZoom = DEFAULT_ZOOM
         isNorthUp = false
         NavStateManager.sharedZoom = currentZoom
@@ -200,11 +212,27 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
     private val carNavCallback = object : androidx.car.app.navigation.NavigationManagerCallback {
         override fun onStopNavigation() {
-            // Host-initiated (another app took turn-by-turn): NOT
-            // the user's End — the comma route must survive it.
+            // Host ETA X (the only close control; our duplicate X
+            // was removed 2026-12-19): same instant cancel as the
+            // phone X — local teardown now, comma clear in the
+            // background. Previously this parked the claim and
+            // cancelled nothing, so pressing X appeared to hang.
             mainHandler.post {
                 NavigationNotification.cancel(carContext)
-                stopNavigationFromHost()
+                val foreground = lifecycle.currentState
+                    .isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+                if (EndRouteFlow.hostStopIsUserCancel(
+                        foreground,
+                        NavStateManager.activeDestination != null,
+                        isCarNavActive, hostStopped)) {
+                    ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                        "host ETA X: onStopNavigation -> instant cancel")
+                    etaCloseTapped()
+                } else {
+                    // Another app took turn-by-turn (NF-5): park
+                    // claim, comma route survives.
+                    stopNavigationFromHost()
+                }
             }
         }
 
@@ -846,6 +874,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
     override fun onStop(owner: LifecycleOwner) {
         mainHandler.removeCallbacks(autoRecenterRunnable)
+        stopFling()
+        if (isViewDeviated() && deviatedAtMs == 0L) {
+            deviatedAtMs = android.os.SystemClock.elapsedRealtime()
+        }
     }
 
     override fun onStart(owner: LifecycleOwner) {
@@ -879,6 +911,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         mainHandler.removeCallbacks(noticeRecheck)
         mainHandler.removeCallbacks(modeRecheck)
         mainHandler.removeCallbacks(autoRecenterRunnable)
+        mainHandler.removeCallbacks(panJournalRunnable)
+        stopFling()
         phoneLocationSubscribed = false
         locationManager = null
         NavStateManager.removeListener(navListener)
@@ -905,6 +939,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // host controls + large ETA card over the compact surface,
         // with no later invalidate to correct it.
         mapRenderer.noteSurfaceSize(container.width, container.height)
+        panOffset = CarPanPolicy.clamp(
+            panOffset, container.width.toFloat(), container.height.toFloat())
         // New surface (open/reopen/full<->compact resize): force
         // the next render to re-sync host template with mode.
         lastCompactState = null
@@ -942,6 +978,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 visibleArea.left, visibleArea.top, visibleArea.right, visibleArea.bottom
             )
             noteContainerSize()
+            surfaceContainer?.let {
+                panOffset = CarPanPolicy.clamp(
+                    panOffset, it.width.toFloat(), it.height.toFloat())
+            }
             if (visibleArea != lastJournaledVisibleArea) {
                 lastJournaledVisibleArea = Rect(visibleArea)
                 ConnectionJournal.record(ConnectionJournal.CAT_NAV,
@@ -982,12 +1022,14 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // goes away; the in-flight render's finally releases
         // isDrawing and re-dispatches any pending redraw (which
         // no-ops if no new surface has arrived).
+        stopFling()
         synchronized(surfaceLock) {
             surfaceContainer = null
         }
     }
 
     override fun onClick(x: Float, y: Float) {
+        stopFling()
         val container = surfaceContainer
         val w = (container?.width ?: 800).toFloat()
         val h = (container?.height ?: 480).toFloat()
@@ -1050,9 +1092,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                             "${NavStateManager.activeTransport} (no action)")
                 }
                 CarRailButton.GLOBE -> {
-                    val state = CommaInternetState.resolve(
-                        NavStateManager.isConnected, NavStateManager.commaNetwork
-                    )
+                    val state = mapRenderer.commaInternetState()
                     ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                         "rail Globe tapped (car): comma internet=${state.name.lowercase()}")
                     CarToast.makeText(
@@ -1208,7 +1248,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 Math.pow(2.0, currentZoom.roundToInt().coerceIn(10, 18).toDouble())
             // Vehicle anchor is the visible area's centre now
             // (I-45/I-46), in the same 800x480 virtual units.
-            val (anchorX, anchorY) = mapRenderer.vehicleAnchor(w, h)
+            val (baseAnchorX, baseAnchorY) = mapRenderer.vehicleAnchor(w, h)
+            val anchorX = baseAnchorX + panOffset.x
+            val anchorY = baseAnchorY + panOffset.y
             var dxM = (x / (w / 800.0) - anchorX / (w / 800.0)) * mpp
             var dyM = (y / (h / 480.0) - anchorY / (h / 480.0)) * mpp
             if (!isNorthUp) {
@@ -1217,6 +1259,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 val ry = dxM * kotlin.math.sin(b) + dyM * kotlin.math.cos(b)
                 dxM = rx; dyM = ry
             }
+            // Route geometry is scaled by the rotation cover
+            // around the anchor; unproject the same factor.
+            val cover = mapRenderer.lastMapCover
+            if (cover > 1f) { dxM /= cover; dyM /= cover }
             val tapLat = gps.latitude - dyM / 110540.0
             val tapLng = gps.longitude + dxM /
                 (111320.0 * kotlin.math.cos(Math.toRadians(gps.latitude)))
@@ -1224,7 +1270,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 routes,
                 NavStateManager.effectiveSelectedRouteId(),
                 tapLat, tapLng,
-                maxDistanceM = 48.0 * mpp
+                maxDistanceM = 48.0 * mpp / cover.coerceAtLeast(1f)
             )
             if (alt != null) {
                 CarRouteSelection.select(carContext, client, alt) { invalidate() }
@@ -1256,6 +1302,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     }
 
     override fun onScale(focusX: Float, focusY: Float, scaleFactor: Float) {
+        stopFling()
         // Pinch in/out on the car surface (host forwards the
         // two-finger gesture here): proportional step via the
         // shared PinchZoom policy, same range as the phone.
@@ -1269,6 +1316,99 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         mainHandler.postDelayed(pinchJournalRunnable, 800L)
         scheduleAutoRecenter()
         drawMapOnSurface()
+    }
+
+    private val panJournalRunnable = Runnable {
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "pan (car): offset=%.0f,%.0f".format(
+                java.util.Locale.US, panOffset.x, panOffset.y))
+    }
+
+    private val flingRunnable = object : Runnable {
+        override fun run() {
+            val container = surfaceContainer
+            if (container == null) {
+                stopFling()
+                scheduleAutoRecenter()
+                return
+            }
+            val nowMs = android.os.SystemClock.elapsedRealtime()
+            val frameMs = if (lastFlingAtMs == 0L) 16L
+                else (nowMs - lastFlingAtMs).coerceIn(1L, 64L)
+            lastFlingAtMs = nowMs
+            val step = CarPanPolicy.flingStep(
+                panOffset, flingVelocityX, flingVelocityY,
+                container.width.toFloat(), container.height.toFloat(),
+                frameMs = frameMs
+            )
+            val moved = step.offset != panOffset
+            panOffset = step.offset
+            flingVelocityX = step.velocityX
+            flingVelocityY = step.velocityY
+            if (moved) drawMapOnSurface()
+            if (CarPanPolicy.flingAlive(flingVelocityX, flingVelocityY)) {
+                mainHandler.postDelayed(this, 16L)
+            } else {
+                scheduleAutoRecenter()
+                mainHandler.removeCallbacks(panJournalRunnable)
+                mainHandler.postDelayed(panJournalRunnable, 800L)
+            }
+        }
+    }
+
+    private var lastFlingAtMs = 0L
+
+    private fun stopFling() {
+        mainHandler.removeCallbacks(flingRunnable)
+        flingVelocityX = 0f
+        flingVelocityY = 0f
+        lastFlingAtMs = 0L
+    }
+
+    override fun onScroll(distanceX: Float, distanceY: Float) {
+        // Drag pan (2026-12-19: zoom worked, pan did not — this
+        // override was missing, so the host's scroll events hit
+        // the interface default and were dropped). Content
+        // follows the finger; auto re-center after ~10 s like
+        // zoom/north deviation, Recenter clears immediately.
+        val container = surfaceContainer ?: return
+        if (NavStateManager.currentGps == null &&
+            NavStateManager.activeDestination == null) return
+        val collapsedMore = mapRenderer.moreExpanded()
+        if (collapsedMore) mapRenderer.setMoreExpanded(false)
+        stopFling()
+        val next = CarPanPolicy.applyScroll(
+            panOffset, distanceX, distanceY,
+            container.width.toFloat(), container.height.toFloat()
+        )
+        if (next == panOffset) {
+            // Dragging against the clamp wall still counts as
+            // holding the view: refresh the re-center timer.
+            if (isViewDeviated()) scheduleAutoRecenter()
+            if (collapsedMore) drawMapOnSurface()
+            return
+        }
+        panOffset = next
+        mainHandler.removeCallbacks(panJournalRunnable)
+        mainHandler.postDelayed(panJournalRunnable, 800L)
+        scheduleAutoRecenter()
+        drawMapOnSurface()
+    }
+
+    override fun onFling(velocityX: Float, velocityY: Float) {
+        if (surfaceContainer == null) return
+        if (NavStateManager.currentGps == null &&
+            NavStateManager.activeDestination == null) return
+        flingVelocityX = CarPanPolicy.clampVelocity(velocityX)
+        flingVelocityY = CarPanPolicy.clampVelocity(velocityY)
+        if (!CarPanPolicy.flingAlive(flingVelocityX, flingVelocityY)) {
+            stopFling()
+            return
+        }
+        scheduleAutoRecenter()
+        mainHandler.removeCallbacks(flingRunnable)
+        lastFlingAtMs = 0L
+        mainHandler.post(flingRunnable)
     }
 
     private fun drawMapOnSurface() {
@@ -1352,6 +1492,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                         // its X would be unresponsive (r2).
                         hostEstimatePresent = lastHostEstimatePresent ||
                             NavStateManager.activeDestination == null,
+                        panOffset = panOffset,
                         onNeedRedraw = { drawMapOnSurface() }
                     )
 
@@ -1736,8 +1877,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         }
     }
 
-    /** Stops to start after an ETA-X cancel teardown completes;
-     *  cleared if the comma refuses the clear (route stays). */
+    /** Stops to start immediately after an ETA-X local cancel. */
     @Volatile private var pendingAdvanceStops: List<WaypointQueue.Stop>? = null
 
     private fun stopNavigation(advanceToNextStop: Boolean = false) {
@@ -1772,55 +1912,58 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             if (!queuedStop) NavStateManager.noteLocalEndAwaitingReconnect()
             return
         }
-        // Device-confirmed End Route (Feature 3): the comma's clear runs
-        // FIRST; local state, the car navigation session and the "ended"
-        // toast happen only when the comma confirms. On failure the route
-        // stays up and the error is surfaced instead.
-        // End Route confidence (backlog #3): the car surface shows
-        // "Ending route…" from the tap until the comma answers.
-        NavStateManager.noteEndRouteStarted(NavStateManager.activeDestination?.name)
+        // Instant cancel (Param, 2026-12-19): local teardown +
+        // next-stop advance NOW, comma clear in the background.
+        // Generation gate skips the unscoped clear if a newer
+        // destination was selected meanwhile; sends wait on it.
+        val destName = NavStateManager.activeDestination?.name
+            ?: NavStateManager.endRouteDestName
+        NavStateManager.noteEndRouteStarted(destName)
+        val (generation, clearLatch) =
+            NavStateManager.beginBackgroundCommaClear()
         val endpoint = client.commaIp ?: GalaxyLinks.HOTSPOT_GATEWAY
         val sg = NavStateManager.isSgGalaxy
-        Thread {
-            var sgOk = false
-            var legacyOk = false
-            if (sg) {
-                sgOk = NavigationManager().clearCommaNavigationSg(
-                    SgGalaxyClient.baseUrlFor(endpoint), NavStateManager.sgRevision
-                )
-                if (!sgOk) {
-                    legacyOk = NavigationManager().clearCommaNavigation(endpoint, client.getGalaxyCookie())
-                }
-            } else {
-                legacyOk = NavigationManager().clearCommaNavigation(endpoint, client.getGalaxyCookie())
+        val cookie = client.getGalaxyCookie()
+        try {
+            teardownNavigationUi()
+        } catch (e: Exception) {
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "cancel immediate (car) teardown error: ${e.message}")
+        }
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "cancel immediate (car): '$destName' cleared locally, " +
+            "comma clear in background gen=$generation")
+        NavStateManager.executeBackgroundCommaClear(clearLatch) {
+            val confirmed = try {
+                NavigationManager().clearCommaNavigationAuto(endpoint, cookie, sg)
+            } catch (e: Exception) {
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "background comma clear (car) error: ${e.message}")
+                false
             }
-            val confirmed = EndRouteFlow.confirmed(sg, sgOk, legacyOk)
-            mainHandler.post {
-                if (confirmed) {
-                    // The comma confirmed the clear: the surface shows
-                    // "Route ended ✓" (a later no-destination snapshot
-                    // re-confirms it; a snapshot still carrying the
-                    // destination flips it to the stuck warning).
-                    NavStateManager.noteEndRouteActionConfirmed()
-                    teardownNavigationUi()
-                } else {
-                    // The clear failed: the route is still live, so the
-                    // surface goes back to normal navigation.
-                    pendingAdvanceStops = null
-                    NavStateManager.noteEndRouteFailed()
-                    CarToast.makeText(
-                        carContext,
-                        EndRouteFlow.failureMessage(NavigationManager.lastSendError),
-                        CarToast.LENGTH_LONG
-                    ).show()
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "background comma clear (car): confirmed=$confirmed sg=$sg")
+            val showToast =
+                NavStateManager.settleBackgroundClear(generation, confirmed)
+            if (NavStateManager.destinationGeneration == generation &&
+                NavStateManager.activeDestination == null) {
+                mainHandler.post {
+                    if (showToast) {
+                        CarToast.makeText(
+                            carContext,
+                            EndRouteFlow.failureMessage(
+                                NavigationManager.lastSendError),
+                            CarToast.LENGTH_LONG
+                        ).show()
+                    }
                     drawMapOnSurface()
                     try { invalidate() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
                 }
             }
-        }.start()
+        }
     }
 
-    /** Local teardown once the comma has confirmed the end of navigation. */
+    /** Immediate local teardown on cancel (comma clear follows in background). */
     private fun teardownNavigationUi() {
         // An ended route must not leave its offline queue entry
         // behind (agy review, 2026-12-05): it would resurrect the
@@ -1853,8 +1996,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         mainHandler.post {
             drawMapOnSurface()
             try { invalidate() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
-            if (!advanceStops.isNullOrEmpty()) startWaypointStop(advanceStops)
         }
+        // Advance synchronously (main thread) before the caller
+        // starts the background clear, matching phone ordering.
+        if (!advanceStops.isNullOrEmpty()) startWaypointStop(advanceStops)
     }
 
     /** Start the first of [stops] (ETA-X cancel advance): arm the
@@ -1942,6 +2087,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         if (!dest.hasCoordinates || !PhoneOnlyNav.shouldNavigateStandalone(
                 commaConnected = NavStateManager.isConnected,
                 commaNetwork = NavStateManager.commaNetwork,
+                commaLink = NavStateManager.commaNetworks?.link,
                 phoneInternet = NavStateManager.phoneInternet,
                 simulating = SimulationEngine.isSimulating
             )
