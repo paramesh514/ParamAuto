@@ -38,7 +38,6 @@ class MapTileProvider(
             override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
         }
 ) {
-    private val commaLocalKeys = java.util.Collections.synchronizedSet(HashSet<String>())
     private val comma404Tiles = java.util.Collections.synchronizedSet(HashSet<String>())
 
     init { MemoryTrimPolicy.register(memoryCache) }
@@ -58,26 +57,42 @@ class MapTileProvider(
             "https://tile.openstreetmap.org/$z/$x/$y.png"
     }
 
+    /** One stitch = one provider (Paramesh, 2026-12-19: "Don't show
+     *  half and half on the screen, show one map provider"). A tile
+     *  request names its provider and NEVER falls back per-tile to
+     *  the other one: per-tile fallback stitched comma tiles beside
+     *  OSM tiles in one frame, split down the middle of the car
+     *  screen. Fallback happens per-FRAME in the renderer's plan
+     *  (MapSourceChoice.aaPlan): comma stitch, then OSM stitch. */
+    enum class TileSource(val diskSource: String) {
+        COMMA(CommaTileDiskCache.SOURCE_COMMA),
+        OSM(CommaTileDiskCache.SOURCE_OSM)
+    }
+
     data class TileResult(val bitmap: Bitmap, val isCommaLocal: Boolean)
 
 
-    fun getTileResult(z: Int, x: Int, y: Int, isNight: Boolean, commaOnly: Boolean = false): TileResult? {
-        // 1. PRIMARY: Check memory cache first, then phone disk cache
+    fun getTileResult(z: Int, x: Int, y: Int, isNight: Boolean, source: TileSource): TileResult? {
+        // Memory cache first (provider-scoped key), then disk.
         val theme = if (isNight) "dark" else "light"
-        val key = "$z/$x/$y-$theme"
+        val key = "$source/$z/$x/$y-$theme"
         memoryCache.get(key)?.takeIf { !it.isRecycled }?.let {
-            return TileResult(it, isCommaLocal = commaLocalKeys.contains(key))
+            return TileResult(it, isCommaLocal = source == TileSource.COMMA)
         }
 
-        // 1a. PHONE DISK CACHE: If tile was previously saved from comma to phone, use it directly!
-        val diskBitmap = CommaTileDiskCache.getTileBitmap(z, x, y, theme)
+        // Phone disk cache, scoped to this provider only.
+        val diskBitmap = CommaTileDiskCache.getTileBitmap(z, x, y, theme, source.diskSource)
         if (diskBitmap != null && !diskBitmap.isRecycled) {
             memoryCache.put(key, diskBitmap)
-            Log.d(TAG, "Tile loaded from phone disk cache: $z/$x/$y ($theme)")
-            return TileResult(diskBitmap, isCommaLocal = true)
+            return TileResult(diskBitmap, isCommaLocal = source == TileSource.COMMA)
+        }
+        if (source == TileSource.OSM) {
+            val fallback = fetchOsmTile(z, x, y, isNight) ?: return null
+            memoryCache.put(key, fallback)
+            return TileResult(fallback, isCommaLocal = false)
         }
 
-        // 1b. FETCH FROM COMMA: If connected to comma on LAN/hotspot, fetch and cache to phone
+        // COMMA source: fetch from comma on LAN/hotspot, cache scoped.
         val commaBaseUrl = getBaseUrl()
         val isCommaLan = NavStateManager.activeTransport != NavStateManager.TransportType.BLUETOOTH &&
             NavStateManager.commaFound && !commaBaseUrl.isNullOrBlank() && !comma404Tiles.contains(key)
@@ -97,14 +112,14 @@ class MapTileProvider(
                     if (code == 200) {
                         val bytes = conn.inputStream.use { it.readBytes() }
                         // Save tile bytes to phone internal storage
-                        CommaTileDiskCache.putTileBytes(z, x, y, theme, bytes)
+                        CommaTileDiskCache.putTileBytes(
+                            z, x, y, theme, bytes, source.diskSource)
 
                         val opts = BitmapFactory.Options().apply {
                             inPreferredConfig = Bitmap.Config.RGB_565
                         }
                         val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
                         if (bitmap != null) {
-                            commaLocalKeys.add(key)
                             memoryCache.put(key, bitmap)
                             Log.d(TAG, "Comma local tile loaded and cached to phone: $z/$x/$y")
                             return TileResult(bitmap, isCommaLocal = true)
@@ -122,17 +137,13 @@ class MapTileProvider(
             }
         }
 
-        // 2. FALLBACK: Fetch over cellular (OpenStreetMap standard tiles).
-        // Skipped in commaOnly mode: the caller is probing whether the
-        // comma's own tiles can serve this view before trying Mapbox.
-        if (commaOnly) return null
-        val fallback = fetchCellularFallbackTile(z, x, y, isNight) ?: return null
-        commaLocalKeys.remove(key)
-        memoryCache.put(key, fallback)
-        return TileResult(fallback, isCommaLocal = false)
+        // COMMA source with no comma tile: null. The frame-level
+        // plan falls through to a whole OSM stitch; this tile is
+        // never silently replaced by an OSM tile (one provider).
+        return null
     }
 
-    private fun fetchCellularFallbackTile(z: Int, x: Int, y: Int, isNight: Boolean): Bitmap? {
+    private fun fetchOsmTile(z: Int, x: Int, y: Int, isNight: Boolean): Bitmap? {
         // OSM standard tiles ONLY. CARTO was tried first here until
         // 2026-11-20 and poisoned the fallback: its basemaps now demand
         // an API key and answer every tile with HTTP 200 carrying the
@@ -158,7 +169,8 @@ class MapTileProvider(
                 val bytes = conn.inputStream.use { it.readBytes() }
                 val theme = if (isNight) "dark" else "light"
                 // Cache tile permanently to phone disk so future loads are instantaneous (<1ms)
-                CommaTileDiskCache.putTileBytes(z, x, y, theme, bytes)
+                CommaTileDiskCache.putTileBytes(
+                    z, x, y, theme, bytes, TileSource.OSM.diskSource)
                 val opts = BitmapFactory.Options().apply {
                     inPreferredConfig = Bitmap.Config.RGB_565
                 }

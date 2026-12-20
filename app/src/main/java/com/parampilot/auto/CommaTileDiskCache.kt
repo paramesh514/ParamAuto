@@ -25,7 +25,16 @@ import java.util.concurrent.atomic.AtomicLong
 object CommaTileDiskCache {
 
     private const val TAG = "CommaTileDiskCache"
-    private const val CACHE_DIR_NAME = "comma_tiles"
+    // v2: provider-scoped (comma/osm/carto subdirs). The v1 cache keyed
+    // tiles only by z/x/y/theme, so OSM/CARTO fallback tiles were stored
+    // as "comma" tiles and later stitched beside real comma tiles —
+    // half the car screen one provider, half another (2026-12-19 photo).
+    // v1 contents are of unknown provider and are deleted on init.
+    private const val CACHE_DIR_NAME = "comma_tiles_v2"
+    private const val LEGACY_CACHE_DIR_NAME = "comma_tiles"
+    const val SOURCE_COMMA = "comma"
+    const val SOURCE_OSM = "osm"
+    const val SOURCE_CARTO = "carto"
 
     // Max cache size: 500 MB (~25,000 to 50,000 tiles)
     private const val MAX_CACHE_BYTES = 500L * 1024L * 1024L
@@ -61,6 +70,8 @@ object CommaTileDiskCache {
                 }
                 baseDir = dir
                 scanInitialFiles(dir)
+                val legacy = File(context.applicationContext.cacheDir, LEGACY_CACHE_DIR_NAME)
+                if (legacy.exists()) pruningExecutor.execute { legacy.deleteRecursively() }
                 Log.i(TAG, "Initialized comma tile cache at ${dir.absolutePath} with ${knownTiles.size} tiles")
             }
         }
@@ -88,24 +99,47 @@ object CommaTileDiskCache {
     // "voyager_..." lived in file dark_... — the disk read still
     // found the file, but the in-memory index, the cached-tile
     // count and prune bookkeeping disagreed with the disk.
-    private fun tileKey(z: Int, x: Int, y: Int, theme: String): String =
-        "${if (theme.equals("light", ignoreCase = true)) "light" else "dark"}_${z}_${x}_${y}"
+    private fun cleanSource(source: String): String = when (source.lowercase(java.util.Locale.ROOT)) {
+        SOURCE_COMMA -> SOURCE_COMMA
+        SOURCE_OSM -> SOURCE_OSM
+        SOURCE_CARTO -> SOURCE_CARTO
+        // Never coerce an unknown provider into comma: that is the
+        // cross-provider cache pollution this scoping exists to kill.
+        else -> throw IllegalArgumentException("Unknown tile source: $source")
+    }
+
+    /** Only the expected source/theme PNG layout, so stray
+     *  files never enter the index under a bogus provider key. */
+    private fun tileFiles(root: File): List<File> {
+        val files = ArrayList<File>()
+        for (source in listOf(SOURCE_COMMA, SOURCE_OSM, SOURCE_CARTO)) {
+            for (theme in listOf("light", "dark")) {
+                File(File(root, source), theme).listFiles()?.forEach { file ->
+                    if (file.isFile && file.extension == "png" && file.length() > 0) {
+                        files.add(file)
+                    }
+                }
+            }
+        }
+        return files
+    }
+
+    private fun keyFor(file: File): String {
+        val theme = file.parentFile?.name ?: "dark"
+        val source = file.parentFile?.parentFile?.name ?: SOURCE_COMMA
+        return "${source}_${theme}_${file.nameWithoutExtension}"
+    }
+
+    private fun tileKey(z: Int, x: Int, y: Int, theme: String, source: String): String =
+        "${cleanSource(source)}_${if (theme.equals("light", ignoreCase = true)) "light" else "dark"}_${z}_${x}_${y}"
 
     private fun scanInitialFiles(root: File) {
         pruningExecutor.execute {
             try {
                 var count = 0
-                root.listFiles()?.forEach { themeDir ->
-                    if (themeDir.isDirectory) {
-                        val theme = themeDir.name
-                        themeDir.listFiles()?.forEach { file ->
-                            if (file.isFile && file.extension == "png" && file.length() > 0) {
-                                val nameWithoutExt = file.nameWithoutExtension
-                                knownTiles["${theme}_$nameWithoutExt"] = file.lastModified()
-                                count++
-                            }
-                        }
-                    }
+                tileFiles(root).forEach { file ->
+                    knownTiles[keyFor(file)] = file.lastModified()
+                    count++
                 }
                 Log.d(TAG, "Scanned $count existing tiles into memory index")
             } catch (e: Exception) {
@@ -114,10 +148,10 @@ object CommaTileDiskCache {
         }
     }
 
-    private fun getFileForTile(z: Int, x: Int, y: Int, theme: String, createParents: Boolean = false): File? {
+    private fun getFileForTile(z: Int, x: Int, y: Int, theme: String, source: String, createParents: Boolean = false): File? {
         val root = getOrInitDir() ?: return null
         val cleanTheme = if (theme.equals("light", ignoreCase = true)) "light" else "dark"
-        val themeDir = File(root, cleanTheme)
+        val themeDir = File(File(root, cleanSource(source)), cleanTheme)
         if (createParents && !themeDir.exists()) {
             themeDir.mkdirs()
         }
@@ -126,8 +160,8 @@ object CommaTileDiskCache {
 
 
     /** Retrieves the raw PNG bytes for a tile from memory or phone disk, or null on cache miss. */
-    fun getTileBytes(z: Int, x: Int, y: Int, theme: String): ByteArray? {
-        val key = tileKey(z, x, y, theme)
+    fun getTileBytes(z: Int, x: Int, y: Int, theme: String, source: String = SOURCE_COMMA): ByteArray? {
+        val key = tileKey(z, x, y, theme, source)
         // 1. Instant in-memory LruCache hit (0 ms)
         memoryTileCache.get(key)?.let {
             hitCount.incrementAndGet()
@@ -135,7 +169,7 @@ object CommaTileDiskCache {
         }
 
         // 2. Persistent phone disk cache
-        val file = getFileForTile(z, x, y, theme) ?: return null
+        val file = getFileForTile(z, x, y, theme, source) ?: return null
         if (!file.exists() || file.length() < 64L || KnownBadTiles.isBad(file.length())) {
             if (file.exists() && (file.length() == 0L || KnownBadTiles.isBad(file.length()))) file.delete()
             missCount.incrementAndGet()
@@ -163,8 +197,8 @@ object CommaTileDiskCache {
     }
 
     /** Retrieves the decoded RGB_565 Bitmap for a tile from phone disk, or null on cache miss. */
-    fun getTileBitmap(z: Int, x: Int, y: Int, theme: String): Bitmap? {
-        val key = tileKey(z, x, y, theme)
+    fun getTileBitmap(z: Int, x: Int, y: Int, theme: String, source: String = SOURCE_COMMA): Bitmap? {
+        val key = tileKey(z, x, y, theme, source)
         // If present in memory cache, decode directly from bytes
         memoryTileCache.get(key)?.let { bytes ->
             val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
@@ -175,7 +209,7 @@ object CommaTileDiskCache {
             }
         }
 
-        val file = getFileForTile(z, x, y, theme) ?: return null
+        val file = getFileForTile(z, x, y, theme, source) ?: return null
         if (!file.exists() || file.length() < 64L || KnownBadTiles.isBad(file.length())) {
             if (file.exists() && KnownBadTiles.isBad(file.length())) file.delete()
             missCount.incrementAndGet()
@@ -216,10 +250,10 @@ object CommaTileDiskCache {
      * Persists tile PNG bytes received from the comma device to phone storage.
      * Caches immediately to memory and uses atomic disk write so repeat requests never query again.
      */
-    fun putTileBytes(z: Int, x: Int, y: Int, theme: String, bytes: ByteArray) {
+    fun putTileBytes(z: Int, x: Int, y: Int, theme: String, bytes: ByteArray, source: String = SOURCE_COMMA) {
         if (!isValidPng(bytes)) return
-        val targetFile = getFileForTile(z, x, y, theme, createParents = true) ?: return
-        val key = tileKey(z, x, y, theme)
+        val targetFile = getFileForTile(z, x, y, theme, source, createParents = true) ?: return
+        val key = tileKey(z, x, y, theme, source)
 
         // Store immediately in fast memory cache so subsequent calls never wait on disk or re-query
         memoryTileCache.put(key, bytes)
@@ -295,25 +329,17 @@ object CommaTileDiskCache {
                 val totalSize = calculateDirSize(root)
                 if (totalSize > MAX_CACHE_BYTES) {
                     Log.i(TAG, "Tile cache size ($totalSize bytes) exceeds $MAX_CACHE_BYTES bytes, pruning...")
-                    val allFiles = mutableListOf<File>()
-                    root.listFiles()?.forEach { themeDir ->
-                        if (themeDir.isDirectory) {
-                            themeDir.listFiles()?.filter { it.isFile && it.extension == "png" }?.let {
-                                allFiles.addAll(it)
-                            }
-                        }
-                    }
-                    // Sort by oldest modified
-                    allFiles.sortBy { it.lastModified() }
+                    // Snapshot metadata once: sorting must not stat
+                    // every file per comparison.
+                    val snapshot = tileFiles(root)
+                        .map { Triple(it, it.lastModified(), it.length()) }
+                        .sortedBy { it.second }
                     var currentSize = totalSize
-                    for (file in allFiles) {
+                    for ((file, _, length) in snapshot) {
                         if (currentSize <= PRUNE_TARGET_BYTES) break
-                        val length = file.length()
-                        val theme = file.parentFile?.name ?: "dark"
-                        val key = "${theme}_${file.nameWithoutExtension}"
                         if (file.delete()) {
                             currentSize -= length
-                            knownTiles.remove(key)
+                            knownTiles.remove(keyFor(file))
                         }
                     }
                     Log.i(TAG, "Pruned tile cache to $currentSize bytes")

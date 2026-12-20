@@ -47,4 +47,30 @@ object StitchPolicy {
         if (totalTiles <= 0) return false
         return loadedTiles * 2 >= totalTiles
     }
+
+    /** Tiles before a stitch may publish: a require-complete
+     *  source publishes only its complete frame. */
+    fun publishThresholdForSource(
+        totalTiles: Int,
+        hasCurrentFrame: Boolean,
+        requireComplete: Boolean
+    ): Int =
+        if (requireComplete) totalTiles.coerceAtLeast(1)
+        else publishThreshold(totalTiles, hasCurrentFrame)
+
+    /**
+     * Whether a stitch may end the source plan. A [requireComplete]
+     * source (comma) wins only when it covers the WHOLE frame —
+     * a partial comma stitch beside blank/OSM tiles is the
+     * half-and-half screen Paramesh rejected (2026-12-19); the
+     * plan then falls through to one complete OSM stitch. The
+     * last source keeps the half-tiles bar.
+     */
+    fun isUsableForSource(
+        loadedTiles: Int,
+        totalTiles: Int,
+        requireComplete: Boolean
+    ): Boolean =
+        if (requireComplete) totalTiles > 0 && loadedTiles >= totalTiles
+        else isUsable(loadedTiles, totalTiles)
 }

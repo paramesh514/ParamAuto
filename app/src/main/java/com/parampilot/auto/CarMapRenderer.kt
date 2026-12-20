@@ -626,18 +626,18 @@ class CarMapRenderer {
                     if (mapLoaded) break
                     mapLoaded = when (source) {
                         MapSourceChoice.AaSource.COMMA_STITCH ->
-                            fetchStitchedTiles(lat, lng, zoom, bearing, isNight, routePolyline, onBitmapReady, commaOnly = true)
+                            fetchStitchedTiles(lat, lng, zoom, bearing, isNight, routePolyline, onBitmapReady, source = MapTileProvider.TileSource.COMMA)
                         MapSourceChoice.AaSource.MAPBOX_STATIC ->
                             fetchMapboxStaticImage(lat, lng, zoom, bearing, mapboxToken!!, isNight, routePolyline, onBitmapReady)
                         MapSourceChoice.AaSource.FULL_STITCH ->
-                            fetchStitchedTiles(lat, lng, zoom, bearing, isNight, routePolyline, onBitmapReady)
+                            fetchStitchedTiles(lat, lng, zoom, bearing, isNight, routePolyline, onBitmapReady, source = MapTileProvider.TileSource.OSM)
                     }
                 }
                 lastPlanFailed = !mapLoaded
             } catch (e: Exception) {
                 android.util.Log.e("CarMapRenderer", "Map fetch error: ${e.message}")
                 try {
-                    lastPlanFailed = !fetchStitchedTiles(lat, lng, zoom, bearing, isNight, routePolyline, onBitmapReady)
+                    lastPlanFailed = !fetchStitchedTiles(lat, lng, zoom, bearing, isNight, routePolyline, onBitmapReady, source = MapTileProvider.TileSource.OSM)
                 } catch (e2: Exception) {
                     lastPlanFailed = true
                     android.util.Log.w("ParamAuto", "Ignored failure: ${e2.javaClass.simpleName}: ${e2.message}")
@@ -902,7 +902,7 @@ class CarMapRenderer {
         isNight: Boolean,
         routePolyline: String? = null,
         onBitmapReady: () -> Unit,
-        commaOnly: Boolean = false
+        source: MapTileProvider.TileSource
     ): Boolean {
         val z = zoom.roundToInt().coerceIn(10, 18)
         val n = 1 shl z
@@ -963,10 +963,17 @@ class CarMapRenderer {
             val completion = java.util.concurrent.ExecutorCompletionService<Triple<Int, Int, MapTileProvider.TileResult?>>(tileStitchExecutor)
             for ((tx, ty) in tileCoords) {
                 completion.submit(java.util.concurrent.Callable {
-                    Triple(tx, ty, tileProvider.getTileResult(z, tx, ty, isNight, commaOnly))
+                    Triple(tx, ty, tileProvider.getTileResult(z, tx, ty, isNight, source))
                 })
             }
-            val publishAt = StitchPolicy.publishThreshold(totalExpected, hasCurrentFrame = currentFrame.get() != null)
+            // COMMA publishes only a complete frame: a partial comma
+            // stitch must never replace a complete map mid-stitch
+            // (flicker/half-blank, review 2026-12-19). The partial
+            // is published below only as an offline fallback when
+            // nothing is on screen yet.
+            val publishAt = StitchPolicy.publishThresholdForSource(
+                totalExpected, currentFrame.get() != null,
+                requireComplete = source == MapTileProvider.TileSource.COMMA)
             var tilesLoaded = 0
             var tilesCompleted = 0
             var commaTileCount = 0
@@ -1010,7 +1017,19 @@ class CarMapRenderer {
                 }
             }
 
-            val usable = StitchPolicy.isUsable(tilesLoaded, totalExpected)
+            // One provider, whole screen (2026-12-19): a comma
+            // stitch that covers only part of the frame (comma has
+            // no tiles for the rest) must not win — the plan falls
+            // through to a complete OSM stitch. The partial comma
+            // frame already published stays only if OSM also fails
+            // (offline), which beats a blank map. OSM keeps the
+            // half-tiles usable bar: it is the last source.
+            val usable = StitchPolicy.isUsableForSource(
+                tilesLoaded, totalExpected,
+                requireComplete = source == MapTileProvider.TileSource.COMMA)
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "car map stitch source=$source tiles=$tilesLoaded/$totalExpected usable=$usable")
             val epoch = stitchEpoch
             if (epoch != null) {
                 android.util.Log.i("CarMapRenderer", "Map stitched ($tilesLoaded/$totalExpected tiles, comma=$commaTileCount): ${bmpW}x${bmpH}")
@@ -1032,10 +1051,21 @@ class CarMapRenderer {
                 }
                 return usable
             }
-            // Never published: nothing arrived (the plan falls
-            // through to its next source, B1) or a displayed frame
-            // stays up because this stitch never reached the bar for
-            // replacing it.
+            // Partial comma frame, nothing on screen: publish it as
+            // an offline fallback, but still return not-usable so
+            // the plan tries a complete OSM stitch over it. If OSM
+            // succeeds its publish supersedes this epoch and the
+            // drain stops; if OSM fails, partial comma beats blank.
+            if (tilesLoaded > 0 && currentFrame.get() == null) {
+                // No recordFetch/drain here: OSM runs next and must
+                // not compete with comma drain work or inherit a
+                // fetched-location mark from a failed stitch.
+                if (publishStitchCopy(stitched, stitchSource(), null) != null) {
+                    onBitmapReady()
+                }
+            }
+            // Never published (or fallback only): the plan falls
+            // through to its next source (B1).
             // I-06: never recycle — see setCachedMapBitmap.
             return false
         } finally {
