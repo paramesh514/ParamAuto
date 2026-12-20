@@ -62,20 +62,15 @@ object EndRouteConfidence {
         if (state == State.ENDING || state == State.STUCK) State.ENDED else state
 
     /**
-     * The clear action failed. A normal end returns to normal
-     * navigation (the route is still live). A failed STUCK retry
-     * returns to STUCK instead (agy review, 2026-12-05): the comma
-     * is still navigating, so the warning must stay up until a
-     * clear actually succeeds or a no-destination snapshot
-     * confirms the device let go — dropping to IDLE would hide it
-     * permanently, since only ENDED can transition back to STUCK.
+     * The background clear failed. Local state already cancelled
+     * immediately (Param, 2026-12-19), so failure always lands on
+     * STUCK — the comma is still navigating and the warning with
+     * tap-to-retry must stay up until a clear succeeds or a
+     * no-destination snapshot confirms the device let go.
+     * [wasStuckRetry] kept for call-site compatibility.
      */
     fun onEndFailed(state: State, wasStuckRetry: Boolean = false): State =
-        if (state == State.ENDING) {
-            if (wasStuckRetry) State.STUCK else State.IDLE
-        } else {
-            state
-        }
+        if (state == State.ENDING) State.STUCK else state
 
     /**
      * A snapshot with no destination confirms the end — from ENDING
@@ -111,11 +106,14 @@ object EndRouteConfidence {
         hasActiveDestination: Boolean,
         endedAtMs: Long,
         nowMs: Long,
-        commaConnected: Boolean = true
+        commaConnected: Boolean = true,
+        wasStuckRetry: Boolean = false
     ): Boolean =
         when (state) {
             State.IDLE -> false
-            State.ENDING -> true
+            // Initial cancel: route already gone locally, no card.
+            // STUCK retry: keep feedback while retry runs.
+            State.ENDING -> wasStuckRetry && !hasActiveDestination
             State.ENDED -> !hasActiveDestination && nowMs - endedAtMs in 0 until ENDED_SHOW_MS
             State.STUCK -> !hasActiveDestination && commaConnected
         }

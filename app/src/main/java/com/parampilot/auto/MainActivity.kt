@@ -1254,7 +1254,8 @@ class MainActivity : Activity() {
                         NavStateManager.endRouteState,
                         NavStateManager.activeDestination != null,
                         NavStateManager.endRouteAtMs, System.currentTimeMillis(),
-                        NavStateManager.isConnected
+                        NavStateManager.isConnected,
+                        NavStateManager.endAttemptWasStuckRetry
                     )
                 ) {
                     turnBanner.showEndState(NavStateManager.endRouteState, NavStateManager.endRouteDestName)
@@ -3204,10 +3205,9 @@ class MainActivity : Activity() {
     }
 
     /**
-     * User-initiated End Route (Feature 3): the same device-confirmation
-     * discipline as sending a destination. The comma's clear action runs
-     * FIRST; local state and UI are cleared only when the comma confirms.
-     * On failure the destination stays on screen and the error is surfaced.
+     * User-initiated End Route: local state/UI cancel IMMEDIATELY
+     * (Param, 2026-12-19); the comma clear runs in the background
+     * and a failure surfaces as STUCK tap-to-retry.
      * Internal clears (rollback, nav-ended mirroring, simulation) keep using
      * [clearNavigation] directly and are unchanged.
      */
@@ -3276,58 +3276,60 @@ class MainActivity : Activity() {
     }
 
     /**
-     * The comma-confirmed end-route engine (End Route confidence,
-     * backlog #3), shared by the user's End Route action and by
-     * phone-guidance arrival on a comma-owned trip (agy round-3
-     * F2): the comma's clear runs FIRST with the full
-     * started/confirmed/failed bookkeeping, and local state is
-     * torn down only when the comma confirms — a failed clear
-     * leaves the trip live, and a comma that keeps publishing the
-     * destination flips the state to STUCK with tap-to-retry
-     * instead of the trip silently staying half-ended.
+     * Instant-cancel engine shared by phone X and phone-guidance
+     * arrival: local teardown + next-stop advance happen NOW; the
+     * comma clear runs in the background. The generation gate
+     * skips the unscoped clear if a newer destination was selected
+     * meanwhile (its send replaces the comma destination), and
+     * destination sends wait on the gate so they cannot race it.
      */
     private fun runCommaEndRoute(onEnded: (() -> Unit)? = null) {
-        // The nav header shows "Ending route…" until the comma answers.
-        NavStateManager.noteEndRouteStarted(activeDestination?.name ?: NavStateManager.endRouteDestName)
+        val destName = activeDestination?.name ?: NavStateManager.endRouteDestName
+        NavStateManager.noteEndRouteStarted(destName)
+        val (generation, clearLatch) =
+            NavStateManager.beginBackgroundCommaClear()
         val target = client?.getEffectiveNavigationEndpoint() ?: GalaxyLinks.HOTSPOT_GATEWAY
         val cookie = client?.getGalaxyCookie()
         val sg = NavStateManager.isSgGalaxy
-        Thread {
-            var sgOk = false
-            var legacyOk = false
-            if (sg) {
-                sgOk = navManager.clearCommaNavigationSg(
-                    SgGalaxyClient.baseUrlFor(target)
-                )
-                if (!sgOk) {
-                    legacyOk = navManager.clearCommaNavigation(target, cookie)
-                }
-            } else {
-                legacyOk = navManager.clearCommaNavigation(target, cookie)
+        // Immediate local cancel (the whole point): route, banner,
+        // ETA and lockout clear before any comma round-trip.
+        try {
+            clearQueueIfMatchesActive()
+            clearNavigation(notifySharedState = true, sendClearToComma = false)
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "cancel immediate (phone): '$destName' cleared locally, " +
+                "comma clear in background gen=$generation")
+            onEnded?.invoke()
+        } catch (e: Exception) {
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "cancel immediate (phone) teardown error: ${e.message}")
+        }
+        NavStateManager.executeBackgroundCommaClear(clearLatch) {
+            // Always run: sends are gated behind this clear, and a
+            // standalone/failed-resolve next selection still needs
+            // the old comma route cleared.
+            val confirmed = try {
+                navManager.clearCommaNavigationAuto(target, cookie, sg)
+            } catch (e: Exception) {
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "background comma clear (phone) error: ${e.message}")
+                false
             }
-            val confirmed = EndRouteFlow.confirmed(sg, sgOk, legacyOk)
-            runOnUiThread {
-                if (confirmed) {
-                    // The comma confirmed the clear: the header shows
-                    // "Route ended ✓" (a later no-destination snapshot
-                    // re-confirms it; a snapshot still carrying the
-                    // destination flips it to the stuck warning).
-                    NavStateManager.noteEndRouteActionConfirmed()
-                    clearQueueIfMatchesActive()
-                    clearNavigation(notifySharedState = true, sendClearToComma = false)
-                    onEnded?.invoke()
-                } else {
-                    // The clear failed: the route is still live, so the
-                    // header goes back to normal navigation.
-                    NavStateManager.noteEndRouteFailed()
-                    Toast.makeText(
-                        this@MainActivity,
-                        EndRouteFlow.failureMessage(NavigationManager.lastSendError),
-                        Toast.LENGTH_LONG
-                    ).show()
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "background comma clear (phone): confirmed=$confirmed sg=$sg")
+            if (NavStateManager.settleBackgroundClear(generation, confirmed)) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            EndRouteFlow.failureMessage(
+                                NavigationManager.lastSendError),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                 }
             }
-        }.start()
+        }
     }
 
     private fun clearNavigation(notifySharedState: Boolean = true, sendClearToComma: Boolean = true) {

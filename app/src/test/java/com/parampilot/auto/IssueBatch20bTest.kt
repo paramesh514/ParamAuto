@@ -13,11 +13,11 @@ class IssueBatch20bTest {
         assertEquals(EndRouteFlow.Action.LOCAL,
             EndRouteFlow.decide(false, false, true))
         // H2: connected but unconfirmed still sends the clear.
-        assertEquals(EndRouteFlow.Action.CONFIRM,
+        assertEquals(EndRouteFlow.Action.BACKGROUND,
             EndRouteFlow.decide(true, false, false))
-        assertEquals(EndRouteFlow.Action.CONFIRM,
+        assertEquals(EndRouteFlow.Action.BACKGROUND,
             EndRouteFlow.decide(true, false, true))
-        assertEquals(EndRouteFlow.Action.CONFIRM,
+        assertEquals(EndRouteFlow.Action.BACKGROUND,
             EndRouteFlow.decide(true, false, false, isStuck = true))
         // Background BLE does not override standalone presence.
         assertEquals(EndRouteFlow.Action.LOCAL,

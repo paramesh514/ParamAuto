@@ -1272,6 +1272,7 @@ class NavigationManager {
      * Includes automatic deduplication to suppress rapid duplicate calls.
      */
     fun sendToComma(target: String, dest: NavDestination, galaxyCookie: String? = null, force: Boolean = false): Boolean {
+        NavStateManager.awaitBackgroundCommaClear()
         // Never put non-finite / unset coordinates on the wire:
         // JSONObject.put(NaN) throws, and 0,0 sends the comma to
         // the Gulf of Guinea (Claude H3).
@@ -1413,6 +1414,22 @@ class NavigationManager {
         }
     }
 
+    /** Shared background-clear fallback: SG typed clear first,
+     *  legacy clear if refused. Returns comma-confirmed. */
+    fun clearCommaNavigationAuto(
+        endpoint: String, galaxyCookie: String?, sg: Boolean
+    ): Boolean {
+        var sgOk = false
+        var legacyOk = false
+        if (sg) {
+            sgOk = clearCommaNavigationSg(SgGalaxyClient.baseUrlFor(endpoint))
+            if (!sgOk) legacyOk = clearCommaNavigation(endpoint, galaxyCookie)
+        } else {
+            legacyOk = clearCommaNavigation(endpoint, galaxyCookie)
+        }
+        return EndRouteFlow.confirmed(sg, sgOk, legacyOk)
+    }
+
     fun clearCommaNavigation(target: String, galaxyCookie: String? = null): Boolean {
         resetLastSent()
         // Same heartbeat-transport rule as the legacy send above.
@@ -1526,6 +1543,10 @@ class NavigationManager {
         baseUrl: String, dest: NavDestination, revision: String?,
         force: Boolean = false
     ): Boolean {
+        NavStateManager.awaitBackgroundCommaClear()
+        // Fresh revision after the gate: the clear may have
+        // advanced it via its snapshot response.
+        val freshRevision = NavStateManager.sgRevision ?: revision
         if (!dest.hasCoordinates) {
             lastSendError = "destination '${dest.name}' has no valid coordinates"
             Log.w(TAG, "Refusing to send coordinate-less destination '${dest.name}'")
@@ -1559,7 +1580,7 @@ class NavigationManager {
             ConnectionJournal.CAT_NAV,
             "sending destination '${dest.name}' to the comma"
         )
-        val (code, resp) = postNavActionWithRetry(SgGalaxyClient(baseUrl), revision) { rev ->
+        val (code, resp) = postNavActionWithRetry(SgGalaxyClient(baseUrl), freshRevision) { rev ->
             JSONObject().apply {
                 put("action", "select")
                 put("destination", destJson)
@@ -1911,6 +1932,7 @@ class NavigationManager {
         revision: String?,
         allowRetry: Boolean
     ): Boolean {
+        NavStateManager.awaitBackgroundCommaClear()
         // Addendum 171: the arrived-resend guard covers search-picked
         // places too — the candidate carries no coordinates yet, so
         // the guard matches it by name + address.
@@ -1929,7 +1951,7 @@ class NavigationManager {
         // Present the search-time revision (see the KDoc on
         // selectCommaPlaceSg); postNavActionWithRetry still re-fetches the
         // status snapshot and retries once with a fresh revision on a 409.
-        val effectiveRevision = commaSearchRevision ?: revision
+        val effectiveRevision = commaSearchRevision ?: NavStateManager.sgRevision ?: revision
         val (code, resp) = postNavActionWithRetry(SgGalaxyClient(baseUrl), effectiveRevision) { rev ->
             JSONObject().apply {
                 put("action", "selectPlace")
