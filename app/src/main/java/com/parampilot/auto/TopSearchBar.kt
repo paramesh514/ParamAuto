@@ -782,9 +782,13 @@ class TopSearchBar(
 
     fun showResults(destinations: List<NavDestination>) {
         // I-48: favorites/recents matching any word chunk of the
-        // typed/voice query ride on top of the network results —
-        // and are still offered when the whole-phrase network
-        // search found nothing.
+        // typed/voice query are offered with the network results —
+        // and still offered when the whole-phrase network search
+        // found nothing. Param, 2026-12-20: they no longer ride
+        // ON TOP unconditionally (an exact typed address rendered
+        // last, below favorites matching only "Ave"/"Phoenix");
+        // SearchOrdering ranks exact first, favorites tie-break
+        // inside their relevance tier.
         val queryText = if (::searchInput.isInitialized) {
             searchInput.text?.toString().orEmpty()
         } else {
@@ -793,16 +797,19 @@ class TopSearchBar(
         val favoriteMatches = VoiceChunkSearch.matchFavorites(
             NavStateManager.commaFavorites + NavStateManager.commaRecents, queryText
         )
-        val merged = if (favoriteMatches.isEmpty()) {
-            destinations
-        } else {
-            val seen = HashSet<String>()
-            (favoriteMatches + destinations).filter { dest ->
-                seen.add(
-                    dest.name.lowercase() + "|" +
-                        dest.latitude + "|" + dest.longitude
-                )
-            }
+        val gps = NavStateManager.currentGps
+        val merged = SearchOrdering.mergeFavorites(
+            queryText, favoriteMatches, destinations,
+            gps?.latitude, gps?.longitude
+        )
+        if (isUserTyping && merged != lastRenderedResults && merged.isNotEmpty()) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "search ranking: results=${merged.size} " +
+                    "exact=${SearchOrdering.exactCount(queryText, merged)} " +
+                    "topTier=" +
+                    SearchOrdering.tier(queryText, merged.first())
+            )
         }
         lastRenderedResults = merged
         if (!isUserTyping) {
