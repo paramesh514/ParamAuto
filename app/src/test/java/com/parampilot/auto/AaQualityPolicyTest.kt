@@ -423,4 +423,124 @@ class AaQualityPolicyTest {
         assertNull(AaQualityPolicy.distanceBucketMeters(null))
         assertNull(AaQualityPolicy.distanceBucketMeters(Double.NaN))
     }
+
+    @Test fun aaParkedExactSequenceFailOpenWithReason() {
+        // v107/108 live fail (2026-12-19): AA connected,
+        // parked, Driving mode shown with NO reason line.
+        // Exact sequence: AA connect parked 0 -> drive >5
+        // sustained -> park (fresh comma "parked", erroneous
+        // >5 phone speed) -> unlock, reason always present.
+        val mph = Units.MPH_TO_MS
+        val c = PhoneLockoutCoordinator() // real 2 s hold
+        fun sample(at: Long, packetMph: Double?,
+                   phoneMph: Double?, state: String?,
+                   stateAge: Long = 500L) =
+            PhoneLockoutCoordinator.Sample(
+                carSessionActive = true,
+                packet = packetMph?.let {
+                    SpeedReading(it * mph, at) },
+                phone = phoneMph?.let {
+                    SpeedReading(it * mph, at) },
+                commaState = state,
+                aaConnectionType =
+                    AaQualityPolicy.AA_TYPE_PROJECTION,
+                sessionCount = 1, bluetoothConnected = true,
+                aaTypeAgeMs = 60_000L,
+                appVersion = "0.1.0(108)",
+                commaStateAgeMs = stateAge)
+        var t = 1_000_000L
+        // 1) AA connects parked, speed 0: usable, reason +
+        //    display non-empty from the very first update.
+        val parked0 = c.update(sample(t, 0.0, 0.0, "parked"), t)
+        assertFalse(parked0.locked)
+        assertEquals("speed<=5", parked0.reason)
+        assertTrue(parked0.displayLine
+            .startsWith("REASON speed<=5"))
+        // 2) Drive: >5 sustained past hold locks with reason.
+        t += 1_000
+        assertFalse(c.update(
+            sample(t, 30.0, 30.0, "driving"), t).locked)
+        t += 2_500
+        val driving = c.update(
+            sample(t, 30.0, 30.0, "driving"), t)
+        assertTrue(driving.locked)
+        assertEquals("aa+session+speed>5", driving.reason)
+        assertTrue(driving.displayLine
+            .startsWith("REASON aa+session+speed>5"))
+        assertTrue(driving.journalLine!!
+            .contains("reason=aa+session+speed>5"))
+        // 3) Park: fresh "parked" vetoes even erroneous
+        //    >5 phone GPS + stale packet speed. Immediate.
+        t += 1_000
+        // Phone fix newer than packet 0: freshest (12 mph
+        // glitch) is picked, parked veto suppresses it.
+        val parked = c.update(
+            sample(t, 0.0, 12.0, "parked").copy(
+                packet = SpeedReading(0.0, t - 500)), t)
+        assertFalse(parked.locked)
+        assertEquals("comma-parked", parked.reason)
+        assertTrue(parked.displayLine
+            .startsWith("REASON comma-parked"))
+        assertTrue(parked.journalLine!!
+            .contains("reason=comma-parked"))
+        assertTrue(parked.debugLine.contains("parkedVeto=true"))
+        // 4) Stale parked must NOT veto driving lockout.
+        t += 1_000
+        val stale = c.update(sample(t, 30.0, 30.0, "parked",
+            stateAge = PhoneLockoutCoordinator
+                .PARKED_VETO_MS + 1), t)
+        assertFalse(stale.debugLine.contains("parkedVeto=true"))
+        t += 2_500
+        assertTrue(c.update(sample(t, 30.0, 30.0, "parked",
+            stateAge = PhoneLockoutCoordinator
+                .PARKED_VETO_MS + 1), t).locked)
+        // 5) AA parked, no comma, speed 0: usable + reason.
+        val c2 = PhoneLockoutCoordinator(PhoneLockoutGate(0))
+        val noComma = c2.update(
+            sample(t, 0.0, 0.0, null, stateAge = -1L), t)
+        assertFalse(noComma.locked)
+        assertEquals("speed<=5", noComma.reason)
+        assertTrue(noComma.displayLine.isNotBlank())
+
+        // 6) Parked-veto boundaries + case/whitespace.
+        for ((age, veto) in listOf(
+            0L to true,
+            PhoneLockoutCoordinator.PARKED_VETO_MS - 1 to true,
+            PhoneLockoutCoordinator.PARKED_VETO_MS to false,
+            -1L to false)) {
+            val cc = PhoneLockoutCoordinator(
+                PhoneLockoutGate(0))
+            val r = cc.update(sample(t, 0.0, 12.0,
+                " Parked ", stateAge = age).copy(
+                packet = SpeedReading(0.0, t - 500)), t)
+            assertEquals("age=$age", veto, !r.locked)
+            if (veto) assertEquals("comma-parked", r.reason)
+        }
+        // Route end: readings cleared, parked, no fresh
+        // speed -> unlock with reason, never stranded.
+        val routeEnd = c.update(
+            sample(t + 1_000, null, null, "parked"), t + 1_000)
+        assertFalse(routeEnd.locked)
+        assertEquals("no-fresh-speed", routeEnd.reason)
+        assertTrue(routeEnd.displayLine
+            .startsWith("REASON no-fresh-speed"))
+        // Contradictory parked at highway speed, comma
+        // packet corroborating moving: veto must NOT unlock.
+        val hw = PhoneLockoutCoordinator(PhoneLockoutGate(0))
+            .update(sample(t, 30.0, 30.0, "parked"), t)
+        assertTrue(hw.locked)
+        assertEquals("aa+session+speed>5", hw.reason)
+        // Packet corroboration below ceiling: fresh comma
+        // 10 mph overrides parked heartbeat.
+        assertTrue(PhoneLockoutCoordinator(
+            PhoneLockoutGate(0)).update(
+            sample(t, 10.0, 10.0, "parked"), t).locked)
+        // Ceiling boundary, phone-only glitch.
+        assertFalse(PhoneLockoutCoordinator(
+            PhoneLockoutGate(0)).update(
+            sample(t, null, 19.9, "parked"), t).locked)
+        assertTrue(PhoneLockoutCoordinator(
+            PhoneLockoutGate(0)).update(
+            sample(t, null, 20.1, "parked"), t).locked)
+    }
 }

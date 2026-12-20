@@ -353,11 +353,13 @@ class MainActivity : Activity() {
     }
 
     private var drivingLockoutDestTv: TextView? = null
+    private var drivingLockoutReasonTv: TextView? = null
     private var drivingLockoutDebugTv: TextView? = null
     private var drivingLockoutScroll: android.widget.ScrollView? = null
     private var lastLockoutErrorClass: Class<*>? = null
     private var lastLockoutErrorMs = 0L
     @Volatile private var drivingLockoutShown = false
+    private var lockoutRenderFailJournaled = false
 
     /**
      * VI-1 (Play vc66): while driving, phone features requiring
@@ -372,8 +374,57 @@ class MainActivity : Activity() {
         // dialog/journal side effects that could throw.
         try {
             val snap = NavStateManager.phoneLockoutSnapshot()
-            val locked = snap.locked
+            // Reason ALWAYS visible (v107/108 live fail:
+            // AA parked lockout, no reason line): render
+            // reason+debug BEFORE showing, and fail open if
+            // the render path is missing/blank — a reason-less
+            // lockout must never be shown.
+            // Gate text work on locked (review r1): unlocked
+            // ticker does no string/UI work; locked renders
+            // reason+debug BEFORE visibility below.
+            var renderOk = true
+            if (snap.locked) {
+                renderOk = drivingLockoutScroll != null &&
+                    drivingLockoutReasonTv != null &&
+                    drivingLockoutDebugTv != null &&
+                    snap.reason.isNotBlank()
+                val reasonText = "REASON ${snap.reason}"
+                val debugText = snap.displayLine
+                    .ifBlank { reasonText }
+                // Dest too, BEFORE visible: no stale frame.
+                val destText = NavStateManager
+                    .activeDestination
+                    ?.let { "To ${it.name}" } ?: ""
+                if (drivingLockoutDestTv?.text?.toString()
+                    != destText)
+                    drivingLockoutDestTv?.text = destText
+                if (drivingLockoutReasonTv?.text?.toString()
+                    != reasonText)
+                    drivingLockoutReasonTv?.text = reasonText
+                if (drivingLockoutDebugTv?.text?.toString()
+                    != debugText)
+                    drivingLockoutDebugTv?.text = debugText
+                if (!renderOk &&
+                    !lockoutRenderFailJournaled) {
+                    lockoutRenderFailJournaled = true
+                    try { ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "driving lockout fail-open render " +
+                            "reason=${snap.reason} " +
+                            "renderOk=false ${snap.debugLine}")
+                    } catch (_: Exception) {}
+                }
+                if (renderOk) lockoutRenderFailJournaled = false
+            } else {
+                lockoutRenderFailJournaled = false
+            }
+            val locked = snap.locked && renderOk
             val debug = snap.debugLine
+            // Reconcile with ACTUAL visibility, not only the
+            // flag: a stranded/desynced overlay self-heals
+            // and journals the real transition.
+            val wasShown = drivingLockoutScroll
+                ?.visibility == View.VISIBLE
             drivingLockoutScroll?.visibility =
                 if (locked) View.VISIBLE else View.GONE
             if (locked) {
@@ -384,18 +435,9 @@ class MainActivity : Activity() {
                     NavStateManager.reprobeCarConnection(
                         "lockout-visible")
                 } catch (_: Exception) {}
-                val destText = NavStateManager.activeDestination
-                    ?.let { "To ${it.name}" } ?: ""
-                if (drivingLockoutDestTv?.text?.toString() != destText)
-                    drivingLockoutDestTv?.text = destText
-                // Prominent debug (Paramesh, 2026-12-18):
-                // version/aaType/session/speed/source/ages/
-                // reason, live every ticker, same as journal.
-                val debugText = snap.displayLine
-                if (drivingLockoutDebugTv?.text?.toString() != debugText)
-                    drivingLockoutDebugTv?.text = debugText
             }
-            if (locked != drivingLockoutShown) {
+            if (locked != wasShown ||
+                locked != drivingLockoutShown) {
                 drivingLockoutShown = locked
                 if (locked) {
                     drivingLockoutScroll?.scrollTo(0, 0)
@@ -420,7 +462,7 @@ class MainActivity : Activity() {
                     ConnectionJournal.CAT_NAV,
                     "driving lockout overlay " +
                         "${if (locked) "shown" else "hidden"} " +
-                        "$debug overlay=" +
+                        "reason=${snap.reason} renderOk=$renderOk $debug overlay=" +
                         "${if (drivingLockoutScroll == null)
                             "missing" else "present"}")
                 } catch (_: Exception) {}
@@ -3312,6 +3354,9 @@ class MainActivity : Activity() {
             NavStateManager.clear()
         }
         PhoneGpsFeeder.stopIfNothingNeedsSharing("navigation cleared on phone", includeEntry = true)
+        // Route end re-evaluates lockout immediately (mirror
+        // clear path included): parked phone must unlock.
+        updateDrivingLockout()
         val map = mapLibreMap
         destinationMarker?.let { map?.removeMarker(it) }; destinationMarker = null
         altRouteMarkers.forEach { map?.removeMarker(it) }; altRouteMarkers.clear()
@@ -5348,6 +5393,22 @@ class MainActivity : Activity() {
             setTextColor(0xFFFFFFFF.toInt())
             gravity = Gravity.CENTER
         })
+        val lockReason = TextView(this).apply {
+            // Default non-blank: overlay can never render
+            // without a reason line, even before first tick.
+            text = "REASON unknown"
+            textSize = 20f
+            typeface = android.graphics.Typeface.create(
+                android.graphics.Typeface.MONOSPACE,
+                android.graphics.Typeface.BOLD)
+            setTextColor(0xFFFFD54F.toInt())
+            gravity = Gravity.CENTER
+            setPadding(0, lockDp(16), 0, 0)
+        }
+        lockReason.accessibilityLiveRegion =
+            View.ACCESSIBILITY_LIVE_REGION_POLITE
+        lockout.addView(lockReason)
+        drivingLockoutReasonTv = lockReason
         lockout.addView(TextView(this).apply {
             text = AaQualityPolicy.LOCKOUT_MESSAGE
             textSize = 18f
@@ -5363,7 +5424,7 @@ class MainActivity : Activity() {
         }
         lockout.addView(lockDest)
         val lockDebug = TextView(this).apply {
-            textSize = 17f
+            textSize = 14f
             typeface = android.graphics.Typeface.create(
                 android.graphics.Typeface.MONOSPACE,
                 android.graphics.Typeface.BOLD)

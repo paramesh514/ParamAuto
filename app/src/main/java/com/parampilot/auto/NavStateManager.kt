@@ -298,14 +298,16 @@ object NavStateManager {
         val version = appVersion() // IPC outside the lock
         val result: PhoneLockoutCoordinator.Result
         synchronized(phoneLockoutLock) {
-            val nowMonoMs =
-                android.os.SystemClock.elapsedRealtime()
+            // Capture stamp ONCE, before clock: two volatile
+            // reads could pair old "parked" with fresh stamp.
+            val stamp = deviceStateStamp
+            val nowMonoMs = monoNowMs()
             result = phoneLockoutCoordinator.update(
                 PhoneLockoutCoordinator.Sample(
                     carSessionActive = carSessionActive,
                     packet = packetLockoutSpeed,
                     phone = phoneLockoutSpeed,
-                    commaState = deviceState,
+                    commaState = stamp.state,
                     aaConnectionType = carConnectionType,
                     sessionCount = carSessionCount.get(),
                     bluetoothConnected =
@@ -313,7 +315,11 @@ object NavStateManager {
                     aaTypeAgeMs = carConnectionTypeSinceMs
                         .takeIf { it >= 0L }
                         ?.let { nowMonoMs - it } ?: -1L,
-                    appVersion = version
+                    appVersion = version,
+                    commaStateAgeMs = stamp.monoAtMs
+                        .takeIf { it >= 0L }
+                        ?.let { (nowMonoMs - it)
+                            .coerceAtLeast(0L) } ?: -1L
                 ),
                 nowMonoMs = nowMonoMs
             )
@@ -1978,21 +1984,60 @@ object NavStateManager {
         notifyChanged()
     }
 
-    @Volatile
-    private var _deviceState: String? = null
+    /** Device state + heartbeat stamp as ONE volatile
+     *  holder: lockout parked veto must never read a new
+     *  "parked" with an old stamp (or vice versa) across
+     *  poll/UI threads (review r1 HIGH). */
+    private data class DeviceStateStamp(
+        val state: String?, val monoAtMs: Long)
+    @Volatile private var deviceStateStamp =
+        DeviceStateStamp(null, -1L)
     val deviceState: String?
-        get() = _deviceState
+        get() = deviceStateStamp.state
+    /** Monotonic now; nanoTime fallback for JVM unit tests
+     *  where android.os.SystemClock is a stub. */
+    private fun monoNowMs(): Long = try {
+        android.os.SystemClock.elapsedRealtime()
+    } catch (_: RuntimeException) {
+        System.nanoTime() / 1_000_000L
+    }
+
+    /** Single mutation path for device state. Blank/null
+     *  clears stamp to -1 (no misleading age). Re-evaluates
+     *  lockout on change AND on fresh "parked" refresh, so
+     *  a resumed parked heartbeat unlocks immediately. */
+    private val deviceStateLock = Any()
+    private fun applyDeviceState(
+        state: String?, notify: Boolean = true): Boolean {
+        val clean = state?.trim()?.takeIf { it.isNotEmpty() }
+        // Lock only the stamp read-modify-write; callbacks
+        // (notify/refresh) run outside (review r3 HIGH).
+        val prev = synchronized(deviceStateLock) {
+            val p = deviceStateStamp.state
+            deviceStateStamp = DeviceStateStamp(
+                clean, if (clean == null) -1L else monoNowMs())
+            p
+        }
+        if (notify && clean != prev) notifyChanged()
+        if (clean != prev || clean.equals(
+                "parked", ignoreCase = true)) {
+            try { refreshPhoneLockout() } catch (e: Exception) {
+                try { ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "lockout refresh on device state failed: " +
+                        e.javaClass.simpleName)
+                } catch (_: Exception) {}
+            }
+        }
+        return clean != prev
+    }
 
     fun setDeviceState(state: String?) {
-        if (_deviceState != state) {
-            _deviceState = state
-            notifyChanged()
-        }
+        applyDeviceState(state)
     }
 
     fun updatePower(power: PowerState?, state: String?) {
         val prevPower = latestPower
-        val prevState = _deviceState
         val prevPktPower = latestPacket?.power
         if (power != null) {
             latestPower = power
@@ -2000,8 +2045,10 @@ object NavStateManager {
         }
         // Heartbeat callers only: a missing/empty state clears a
         // stale "parked" to unknown (review r2).
-        _deviceState = state
-        if (latestPower != prevPower || _deviceState != prevState || latestPacket?.power != prevPktPower) {
+        val stateChanged = applyDeviceState(
+            state, notify = false)
+        if (latestPower != prevPower || stateChanged ||
+            latestPacket?.power != prevPktPower) {
             notifyChanged()
         }
     }
@@ -2473,7 +2520,7 @@ object NavStateManager {
         isGalaxyCloud = isCloud
         if (!found && clearContactOnNotFound) {
             clearCommaContact()
-            _deviceState = null
+            applyDeviceState(null, notify = false)
             commaNetwork = null
             // A disconnected comma cannot be out of sync.
             if (routeSyncOutOfSync) setRouteSync(false, null)
@@ -2529,6 +2576,13 @@ object NavStateManager {
         // sharing stops with it unless a queued destination or armed
         // multi-stop remainder still needs it (2026-12-14).
         PhoneGpsFeeder.stopIfNothingNeedsSharing("navigation cleared")
+        // Route end (2026-12-19 sequence: drive home, route
+        // ended, comma parked 0, lockout stranded): speed
+        // writers may stop at route end, so clear readings
+        // and re-evaluate lockout NOW instead of waiting for
+        // a speed packet/ticker that may never come. Fresh
+        // >5 after this re-locks via the normal hold.
+        resetPhoneLockoutSpeeds()
         notifyChanged()
     }
 
