@@ -240,7 +240,12 @@ class PhoneLockoutCoordinator(
         // process (-1 = never observed); it does not prove
         // the OS connection itself is fresh.
         val aaTypeAgeMs: Long = -1L,
-        val appVersion: String = "unknown"
+        val appVersion: String = "unknown",
+        // Age of commaState heartbeat stamp; -1 = unknown.
+        // Only a FRESH "parked" vetoes lockout (fail open
+        // parked, v107/108 live fail 2026-12-19: AA connected,
+        // parked, lockout with no reason line).
+        val commaStateAgeMs: Long = -1L
     )
     data class Result(
         val locked: Boolean,
@@ -258,6 +263,7 @@ class PhoneLockoutCoordinator(
     private var lastLocked = false
     private var lastDebugLine = ""
     private var lastDisplayLine = ""
+    private var lastReason = ""
 
     /** AA transition: clear gate only. lastLocked is kept so
      *  the next update() journals the real transition with
@@ -281,12 +287,38 @@ class PhoneLockoutCoordinator(
         // neither alone locks. Bluetooth/comma state never lock.
         val sessionLive = sample.carSessionActive &&
             sample.sessionCount > 0
+        // Fail open parked: a fresh comma "parked" heartbeat
+        // vetoes lockout even if a speed source erroneously
+        // reports >5 mph parked (GPS multipath / stale packet
+        // re-stamped at receipt). Comma state still never
+        // LOCKS; "parked" only unlocks. Stale parked (age
+        // unknown or past window) does not veto, so a lost
+        // heartbeat cannot disable lockout while driving.
+        // Veto is bounded (review r4 H1): never at highway
+        // speed, and never when the comma's own fresh packet
+        // speed corroborates moving >5 mph — a contradictory
+        // "parked" heartbeat must not unlock driving. It
+        // covers the parked glitch: packet 0/absent, phone
+        // GPS multipath >5 mph.
+        val packetFresh = pickFresher(
+            null, sample.packet, nowMonoMs)
+        val parkedVeto = sample.commaState?.trim()
+            ?.equals("parked", ignoreCase = true) == true &&
+            sample.commaStateAgeMs in 0 until PARKED_VETO_MS &&
+            speedMs <= PARKED_VETO_MAX_MS &&
+            (packetFresh == null || packetFresh.speedMs <=
+                AaQualityPolicy.LOCKOUT_SPEED_MS)
         val locked = gate.update(
-            aa && sessionLive, speedMs, nowMonoMs,
+            aa && sessionLive && !parkedVeto, speedMs, nowMonoMs,
             readingMonoAtMs = picked?.first?.monoAtMs ?: nowMonoMs)
         val reason = when {
             locked -> "aa+session+speed>5"
             !aa -> "aa-off"
+            // Only when veto actually suppressed a would-be
+            // lock; parked at 0 mph reports speed<=5 (r4 H2).
+            parkedVeto && sessionLive && speedMs >
+                AaQualityPolicy.LOCKOUT_SPEED_MS ->
+                "comma-parked"
             !sessionLive && speedMs >
                 AaQualityPolicy.LOCKOUT_SPEED_MS -> "aa-no-session"
             !sessionLive -> "session-off"
@@ -299,7 +331,12 @@ class PhoneLockoutCoordinator(
         // Unlocked steady state: no formatting hot path;
         // return last transition debug so overlay-hide
         // journal still names deciding inputs (r4 #2/#3).
-        if (!locked && !transition)
+        // Reason change must rebuild debug/display: returning
+        // last transition debug with a new reason would show
+        // a reason that contradicts its own inputs.
+        if (!locked && !transition &&
+            lastDisplayLine.isNotEmpty() &&
+            reason == lastReason)
             return Result(false, speedMs, null,
                 lastDebugLine, reason, lastDisplayLine)
         fun age(r: SpeedReading?) =
@@ -318,21 +355,34 @@ class PhoneLockoutCoordinator(
             "packetAgeMs=${age(sample.packet)} " +
             "phoneAgeMs=${age(sample.phone)} " +
             "commaState=${sample.commaState?.trim()
-                ?.replace(" ", "_")
+                ?.replace(WHITESPACE_REGEX, "_")
                 ?.takeIf { it.isNotEmpty() } ?: "none"} " +
+            "commaStateAgeMs=${sample.commaStateAgeMs} " +
+            "parkedVeto=$parkedVeto " +
             "locked=$locked reason=$reason"
         val display = "REASON $reason\n" +
             "AA type=${sample.aaConnectionType} " +
             "session=${sample.sessionCount}/${sample.carSessionActive} " +
             "speed=$speedMph mph\n" +
             debug.replace(" ", "\n")
+        val prevReason = lastReason
         lastDebugLine = debug
         lastDisplayLine = display
-        val line = if (transition) {
-            lastLocked = locked
-            "driving-mode phone lockout: " +
-                "${if (locked) "on" else "off"} ($debug)"
-        } else null
+        lastReason = reason
+        val vetoOverride = reason == "comma-parked" &&
+            prevReason != "comma-parked"
+        val line = when {
+            transition -> {
+                lastLocked = locked
+                "driving-mode phone lockout: " +
+                    "${if (locked) "on" else "off"} ($debug)"
+            }
+            // Evidence for root cause (r4 H2): journal every
+            // veto that suppresses a fresh >5 mph speed.
+            vetoOverride ->
+                "driving-mode lockout vetoed parked ($debug)"
+            else -> null
+        }
         return Result(locked, speedMs, line, debug, reason,
             display)
     }
@@ -347,6 +397,15 @@ class PhoneLockoutCoordinator(
          * 10 s (Paramesh photo, 2026-12-17).
          */
         const val SPEED_FRESH_MS = 3_000L
+
+        /** Fresh "parked" heartbeat veto window. Heartbeat
+         *  is ~1 Hz; 15 s tolerates poll gaps while a lost
+         *  heartbeat still expires the veto promptly. */
+        const val PARKED_VETO_MS = 15_000L
+        /** Veto ceiling: above this, speed wins over a
+         *  contradictory parked heartbeat. */
+        const val PARKED_VETO_MAX_MS = 20.0 * Units.MPH_TO_MS
+        private val WHITESPACE_REGEX = Regex("\\s+")
 
         /** Freshest fresh reading wins; packet wins ties. */
         fun selectSpeedMs(sample: Sample, nowMonoMs: Long): Double =
