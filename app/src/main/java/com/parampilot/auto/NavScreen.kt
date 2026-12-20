@@ -1004,20 +1004,43 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             drawMapOnSurface()
             return
         }
-        // X on the compact fallback ETA pill: hit-test the exact
-        // rect CarMapRenderer drew; same cancel-next semantics
-        // as full ETA_X / compact host End.
-        if (NavStateManager.activeDestination != null &&
-            mapRenderer.etaCloseRect()?.contains(x, y) == true
-        ) {
-            etaCloseTapped()
+        // Simplified layout: status pill dots are not buttons;
+        // a tap there (or on the More panel background) must
+        // not fall through to the map. Tap outside an expanded
+        // panel collapses it and is consumed.
+        if (!compact && mapRenderer.statusPillRect()?.contains(x, y) == true) {
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "car status pill tapped (dots, no action): " +
+                    mapRenderer.statusSummary())
+            // Outside the open More panel: collapse it too.
+            if (mapRenderer.moreExpanded()) {
+                mapRenderer.setMoreExpanded(false)
+                drawMapOnSurface()
+            }
             return
         }
         val railHit = if (compact) null else mapRenderer.railRects()
             .firstOrNull { it.contains(x, y) &&
-                (it.button !in CarControlRail.ETA_BUTTONS ||
+                (it.button !in CarControlRail.NAV_ONLY_BUTTONS ||
                     NavStateManager.activeDestination != null) }
+        if (railHit == null && !compact && mapRenderer.moreExpanded()) {
+            if (mapRenderer.morePanelRect()?.contains(x, y) == true) return
+            mapRenderer.setMoreExpanded(false)
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "car More panel collapsed (tap outside)")
+            drawMapOnSurface()
+            return
+        }
         if (railHit != null) {
+            // Panel actions collapse the panel, except repeat-
+            // tap controls (zoom/north) which keep it open.
+            // Collapse + redraw AFTER the branch so branches
+            // that only toast still clear the panel (review r1).
+            val collapsePanel = railHit.button != CarRailButton.MORE &&
+                !CarControlRail.keepsPanelOpen(railHit.button) &&
+                mapRenderer.moreExpanded()
+            if (collapsePanel) mapRenderer.setMoreExpanded(false)
+            try {
             when (railHit.button) {
                 CarRailButton.HOME -> {
                     // Status only (Param, 2026-12-14): icon shows
@@ -1120,14 +1143,20 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     etaActionTapped(CarEtaAction.ALTERNATE_ROUTES)
                 CarRailButton.SEARCH -> {
                     ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-                        "search tapped (car right controls)")
+                        "search tapped (car More panel)")
                     if (screenManager.top === this) {
                         screenManager.push(SearchScreen(carContext, client))
                     }
                 }
                 CarRailButton.PIN -> etaActionTapped(CarEtaAction.PIN)
-                CarRailButton.MORE -> etaActionTapped(CarEtaAction.MORE)
-                CarRailButton.ETA_X -> etaCloseTapped()
+                CarRailButton.MORE -> {
+                    val expanded = !mapRenderer.moreExpanded()
+                    mapRenderer.setMoreExpanded(expanded)
+                    ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                        "car More tapped: panel " +
+                            if (expanded) "expanded" else "collapsed")
+                    drawMapOnSurface()
+                }
                 CarRailButton.ZOOM_IN -> stepZoom(1.0, "zoom in (car button)")
                 CarRailButton.ZOOM_OUT -> stepZoom(-1.0, "zoom out (car button)")
                 CarRailButton.COMPASS -> {
@@ -1145,6 +1174,13 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                         if (isNorthUp) "Map: North Up" else "Map: Heading Up",
                         CarToast.LENGTH_SHORT
                     ).show()
+                }
+            }
+            } finally {
+                // Runs even on early return inside a branch;
+                // skip redraw if a branch pushed another screen.
+                if (collapsePanel && screenManager.top === this) {
+                    drawMapOnSurface()
                 }
             }
             return
@@ -1697,16 +1733,6 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     screenManager.push(RoutesScreen(carContext, client))
                 }
             CarEtaAction.PIN -> bookmarkHere()
-            CarEtaAction.MORE -> {
-                val stops = WaypointQueue.peek(carContext.applicationContext)
-                CarToast.makeText(
-                    carContext,
-                    "To ${NavStateManager.activeDestination?.name ?: "destination"}" +
-                    if (stops.isEmpty()) "" else
-                        " · then ${stops.joinToString(" → ") { it.name }}",
-                    CarToast.LENGTH_LONG
-                ).show()
-            }
         }
     }
 
@@ -2244,7 +2270,14 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 // compliant green (Param, 2026-12-15).
                 .setRemainingTimeColor(NAV_ETA_TEXT)
                 .setRemainingDistanceColor(NAV_ETA_TEXT)
-                .setTripText(CarText.create(dest?.name ?: ""))
+                // Simplified layout (2026-12-19): no trip/
+                // destination title line ("Home") — optional
+                // field, omitting it shrinks the host ETA card.
+                .apply {
+                    HostCardContent.tripText()?.let {
+                        setTripText(CarText.create(it))
+                    }
+                }
                 .build()
         } else {
             null
@@ -2282,8 +2315,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     .apply { maneuverIcon(Maneuver.TYPE_STRAIGHT)
                         ?.let { setIcon(it) } }
                     .build())
-                .setCue(dest?.name?.ifBlank { "Destination" }
-                    ?: "Destination")
+                .setCue(HostCardContent.cue(dest?.name, "Destination"))
                 .build()
         } else buildCurrentStep(effectiveNav, nav, dest, targetRoad)
         val routingInfo = when {
@@ -2345,9 +2377,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     setDestinationTravelEstimate(estimate)
                 }
                 // Single source: CarCompactMode.hostActions.
-                // Full APP_ICON only (alt/ETA X are right-column
-                // surface buttons); compact APP_ICON + End, with
-                // ETA-X cancel-next semantics — title says
+                // Full APP_ICON only (no surface X; host ETA X
+                // is the only close); compact APP_ICON + End,
+                // with cancel-next semantics — title says
                 // "Skip stop" when stops remain so it never
                 // surprises as end-all (review r1).
                 val endTitle = if (compact && WaypointQueue.hasRemaining(
@@ -2377,6 +2409,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                         " etaSec=${totalEtaSeconds != null}" +
                         " effValid=${effectiveNav.valid}" +
                         " stepFallback=$hostStepFallback" +
+                        " layout=simplified cueLines=1 road=none" +
+                        " tripText=none more=${mapRenderer.moreExpanded()}" +
                         " route=${route != null} gps=${progressGps != null}")
             }
             .build()
@@ -2471,12 +2505,14 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val stepManeuver = Maneuver.Builder(mType)
             .apply { maneuverIcon(mType)?.let { setIcon(it) } }
             .build()
-        val stepRoad = dest?.placeName?.takeIf { it.isNotEmpty() && it != targetRoad } ?: ""
         return Step.Builder()
             .setManeuver(stepManeuver)
-            .setCue(targetRoad)
+            // Simplified layout (2026-12-19): one cue line
+            // (the road), no extra road/place line — smaller
+            // host turn card. Lanes still speed-gated below.
+            .setCue(HostCardContent.cue(targetRoad))
             .apply {
-                if (stepRoad.isNotEmpty()) setRoad(stepRoad)
+                HostCardContent.roadLine()?.let { setRoad(it) }
                 // NF-2: template Step carries real lane guidance
                 // in full AND compact; only the surface strip is
                 // compact-hidden.

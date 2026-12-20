@@ -61,17 +61,20 @@ data class CarVisibleArea(
     }
 }
 
-/** Split control columns (Param, 2026-12-15, approved diagram
- *  paramauto-layout-v93d): host NavigationTemplate cards own the
- *  left, so map controls sit immediately right of the host-card
- *  inset as a vertical column — North,
- *  recenter, Zoom +/− pill (plus/minus last) — and status icons
- *  (transport, Globe comma internet, Satellite phone-to-comma GPS,
- *  Mute) form a vertical column at the extreme right, starting
- *  below the host car icon at the top-right. Same button
- *  size/style as the previous single rail. Speed cluster sits
- *  bottom-right left of the status column (SpeedHudPlacement). */
-enum class CarRailButton { HOME, GLOBE, SATELLITE, MUTE, COMPASS, RECENTER, ZOOM_IN, ZOOM_OUT, ALTERNATE_ROUTES, SEARCH, PIN, MORE, ETA_X }
+/** Simplified car layout (Param, 2026-12-19): NO controls
+ *  on the right side at all — right half is route + speed
+ *  limit / current speed only (host car icon stays). The
+ *  status pill (transport / comma internet / phone-to-comma
+ *  GPS dots, status only), the Recenter/Mute/More column
+ *  and the More panel all sit in the left gap right of the
+ *  host cards. Everything else that existed — alternate
+ *  routes, search, pin, zoom +/-, north, GPS toggle, globe
+ *  status — lives behind More, hidden until tapped
+ *  (merge-standards rule: nothing dropped). Our duplicate
+ *  close X is removed entirely; the host ETA X / host End
+ *  action is the only cancel/end control. Compact keeps no
+ *  surface controls. */
+enum class CarRailButton { HOME, GLOBE, SATELLITE, MUTE, COMPASS, RECENTER, ZOOM_IN, ZOOM_OUT, ALTERNATE_ROUTES, SEARCH, PIN, MORE }
 
 data class CarRailRect(
     val button: CarRailButton,
@@ -88,106 +91,196 @@ object CarControlRail {
     const val BUTTON = 48f
     const val GAP = 8f
     const val EDGE = 12f
-
-    /** Width reserved at the left of the HUD area for cards that
-     *  must clear the gap column. The column always sits inside
-     *  the HUD/visible area (right of the host-card inset), so
-     *  this reserve always applies in full mode. */
+    /** Width reserved at the HUD left (gap right of the host
+     *  cards) for the primary control column; surface
+     *  cards/pills anchor right of it. */
     const val RESERVED = EDGE + BUTTON + 8f
+    /** Label drawn under each primary/panel button. */
+    const val LABEL_H = 18f
+    const val STATUS_PILL_H = 34f
+    const val STATUS_PILL_W = 204f
+    /** More panel: 2 columns beside the primary column, so
+     *  even expanded it stays on the left/gap side. */
+    const val PANEL_COLS = 2
+    const val PANEL_CELL_W = 76f
+    const val PANEL_CELL_H = 68f
+    const val PANEL_PAD = 8f
+    const val PANEL_HEADER_H = 44f
 
-    /** Gap column top-to-bottom: North first, zoom pill last. */
-    val LEFT_BUTTONS = listOf(
-        CarRailButton.COMPASS, CarRailButton.RECENTER,
-        CarRailButton.ZOOM_IN, CarRailButton.ZOOM_OUT
+    /** Always-visible gap/left column, top-to-bottom. */
+    val PRIMARY_BUTTONS = listOf(
+        CarRailButton.RECENTER, CarRailButton.MUTE, CarRailButton.MORE
     )
-    /** Extreme-right status column top-to-bottom. */
-    val RIGHT_BUTTONS = listOf(
-        CarRailButton.HOME, CarRailButton.GLOBE,
-        CarRailButton.SATELLITE, CarRailButton.MUTE
+    /** Status-pill dots, left-to-right: transport, comma
+     *  internet, phone-to-comma GPS. Dots, not buttons; the
+     *  globe/GPS actions are preserved in the More panel. */
+    val STATUS_BUTTONS = listOf(
+        CarRailButton.HOME, CarRailButton.GLOBE, CarRailButton.SATELLITE
     )
-    /** Former ETA-card bottom buttons (Param, 2026-12-15),
-     *  below the status group on the right while navigating:
-     *  alternate routes, search, pin/bookmark, more, ETA X
-     *  (cancel next destination). */
-    val ETA_BUTTONS = listOf(
+    /** Behind More while navigating. No cancel X here: the
+     *  host ETA X is the only close control (2026-12-19). */
+    val MORE_BUTTONS_NAV = listOf(
         CarRailButton.ALTERNATE_ROUTES, CarRailButton.SEARCH,
-        CarRailButton.PIN, CarRailButton.MORE, CarRailButton.ETA_X
+        CarRailButton.PIN, CarRailButton.ZOOM_IN,
+        CarRailButton.ZOOM_OUT, CarRailButton.COMPASS,
+        CarRailButton.SATELLITE, CarRailButton.GLOBE
     )
+    /** Nav-only buttons (tap gating in NavScreen). */
+    val NAV_ONLY_BUTTONS = listOf(
+        CarRailButton.ALTERNATE_ROUTES, CarRailButton.PIN
+    )
+    /** Behind More while idle: nav-only actions stay hidden,
+     *  exactly as before (alt/pin were navigating-only). */
+    val MORE_BUTTONS_IDLE =
+        MORE_BUTTONS_NAV.filterNot { it in NAV_ONLY_BUTTONS }
 
-    /**
-     * Both columns for [area] (the HUD area). The gap column
-     * anchors at the HUD area's left edge — which hudArea sets
-     * to the host-reported visible-area left inset when the
-     * NavigationTemplate direction/ETA cards occupy the left —
-     * so every button is inside the area the host guarantees
-     * unoccluded (SurfaceCallback.onVisibleAreaChanged). It
-     * must NOT anchor at the surface edge left of that inset:
-     * the visible rect is one rectangle right of the cards and
-     * carries no vertical gap bounds between them, so a
-     * surface-edge column centred vertically draws behind the
-     * direction card (North hidden) and the ETA card
-     * (recenter/zoom clipped) — v96/97 highway photo,
-     * 2026-12-17. Gap column is vertically centred in the HUD;
-     * status column starts one button below the top at the
-     * extreme right, clear of the host car icon. Scales down
-     * on short areas. Before the host reports an area, cardTop
-     * clears its button band.
-     */
-    fun rects(area: CarVisibleArea, navigating: Boolean = false, minTop: Float = area.top): List<CarRailRect> {
+    fun moreButtons(navigating: Boolean): List<CarRailButton> =
+        if (navigating) MORE_BUTTONS_NAV else MORE_BUTTONS_IDLE
+
+    fun label(button: CarRailButton): String = when (button) {
+        CarRailButton.RECENTER -> "Recenter"
+        CarRailButton.MUTE -> "Mute"
+        CarRailButton.MORE -> "More"
+        CarRailButton.ALTERNATE_ROUTES -> "Alt routes"
+        CarRailButton.SEARCH -> "Search"
+        CarRailButton.PIN -> "Pin"
+        CarRailButton.ZOOM_IN -> "Zoom +"
+        CarRailButton.ZOOM_OUT -> "Zoom −"
+        CarRailButton.COMPASS -> "North"
+        CarRailButton.SATELLITE -> "GPS"
+        CarRailButton.GLOBE -> "Net"
+        CarRailButton.HOME -> "Link"
+    }
+
+    /** Tapping these keeps the panel open for repeat taps. */
+    fun keepsPanelOpen(button: CarRailButton): Boolean =
+        button == CarRailButton.ZOOM_IN ||
+            button == CarRailButton.ZOOM_OUT ||
+            button == CarRailButton.COMPASS
+
+    private fun topStart(area: CarVisibleArea, minTop: Float): Float {
         val startMin = if (area.reported) area.top + 8f else area.cardTop
-        // hudArea.top is forced 0 in full mode; minTop carries
-        // the raw visible-area top so North never clips under a
-        // genuine host top bar (review r2). Left column only:
-        // applying it to avail/right column shrank all right
-        // buttons on card insets (review r3 F1). Clamped so a
-        // phantom top near the bottom cannot push the column
-        // off-area or crush it below usable size.
-        val leftStartMin = if (area.reported)
+        // minTop carries the raw visible-area top so the pill
+        // never clips under a genuine host top bar; clamped so
+        // a phantom top cannot push everything off-area.
+        return if (area.reported)
             maxOf(startMin, minOf(minTop + 8f, area.bottom - 112f))
             else startMin
-        val avail = (area.bottom - startMin - 8f).coerceAtLeast(1f)
-        // Tallest column: host car-icon reserve + 4 status
-        // buttons (+ 5 ETA buttons and a double group gap while
-        // navigating); gap column has 2 gaps (zoom pill halves
-        // adjacent).
-        val naturalH = if (navigating) 10 * BUTTON + 10 * GAP
-            else 5 * BUTTON + 4 * GAP
-        val scale = minOf(1f, avail / naturalH)
+    }
+
+    /** Scale for pill + primary column on short areas. */
+    private fun primaryScale(area: CarVisibleArea, minTop: Float): Float {
+        val avail = (area.bottom - topStart(area, minTop) - 8f)
+            .coerceAtLeast(1f)
+        val natural = STATUS_PILL_H + GAP +
+            PRIMARY_BUTTONS.size * (BUTTON + LABEL_H) +
+            (PRIMARY_BUTTONS.size - 1) * GAP
+        return minOf(1f, avail / natural)
+    }
+
+    /** Status pill: top of the left gap, above the primary
+     *  column (never on the right side). */
+    fun statusPillRect(
+        area: CarVisibleArea, minTop: Float = area.top
+    ): CarEtaRect {
+        val scale = primaryScale(area, minTop)
+        // Left half only, even on narrow HUDs (review r2).
+        val w = minOf(STATUS_PILL_W * scale,
+            (area.width / 2f - EDGE).coerceAtLeast(1f))
+        val left = area.left + EDGE
+        val top = topStart(area, minTop)
+        return CarEtaRect(left, top, left + w,
+            top + STATUS_PILL_H * scale)
+    }
+
+    /** More panel geometry: immediately right of the primary
+     *  gap column, top-aligned under the status pill, scaled
+     *  to fit the HUD without reaching the speed cluster. */
+    fun panelNaturalWidth(): Float =
+        PANEL_COLS * PANEL_CELL_W + 2 * PANEL_PAD
+
+    /** Notice pill left edge (full): right of the status pill. */
+    fun noticeLeft(area: CarVisibleArea): Float =
+        statusPillRect(area).right + GAP
+
+    fun morePanelRect(
+        area: CarVisibleArea, navigating: Boolean,
+        minTop: Float = area.top,
+        etaFallbackVisible: Boolean = false
+    ): CarEtaRect {
+        val rows = (moreButtons(navigating).size + PANEL_COLS - 1) /
+            PANEL_COLS
+        val header = if (navigating) PANEL_HEADER_H else 0f
+        val naturalW = panelNaturalWidth()
+        val naturalH = header + rows * PANEL_CELL_H + 2 * PANEL_PAD
+        val scale0 = primaryScale(area, minTop)
+        val panelLeft = area.left + EDGE + BUTTON * scale0 + GAP
+        // Left half only + clear of the speed cluster (r2).
+        val rightLimit = minOf(
+            area.right - EDGE - SpeedHudPlacement.CLUSTER_W - GAP,
+            area.left + area.width / 2f)
+        val availW = (rightLimit - panelLeft).coerceAtLeast(1f)
+        val topLimit = statusPillRect(area, minTop).bottom + GAP
+        // Stop above the fallback ETA pill only when it is
+        // actually shown, else use the full height (r1+r2).
+        val bottomLimit = if (etaFallbackVisible)
+            area.bottom - CarEtaPill.BOTTOM_MARGIN -
+                CarEtaPill.FULL_FALLBACK_H - GAP
+            else area.bottom - EDGE
+        val availH = (bottomLimit - topLimit).coerceAtLeast(1f)
+        val scale = minOf(1f, availW / naturalW, availH / naturalH)
+        val w = naturalW * scale
+        val h = naturalH * scale
+        return CarEtaRect(panelLeft, topLimit,
+            panelLeft + w, topLimit + h)
+    }
+
+    private fun moreRects(
+        area: CarVisibleArea, navigating: Boolean, minTop: Float,
+        etaFallbackVisible: Boolean = false
+    ): List<CarRailRect> {
+        val panel = morePanelRect(area, navigating, minTop,
+            etaFallbackVisible)
+        val rows = (moreButtons(navigating).size + PANEL_COLS - 1) /
+            PANEL_COLS
+        val header = if (navigating) PANEL_HEADER_H else 0f
+        val scale = panel.width / panelNaturalWidth()
         val btn = BUTTON * scale
+        return moreButtons(navigating).mapIndexed { i, button ->
+            val col = i % PANEL_COLS
+            val row = i / PANEL_COLS
+            val cellLeft = panel.left + PANEL_PAD * scale +
+                col * PANEL_CELL_W * scale
+            val cellTop = panel.top + (PANEL_PAD + header) * scale +
+                row * PANEL_CELL_H * scale
+            val left = cellLeft + (PANEL_CELL_W * scale - btn) / 2f
+            CarRailRect(button, left, cellTop, left + btn, cellTop + btn)
+        }
+    }
+
+    /**
+     * Primary column (always) + More panel buttons (only when
+     * [moreExpanded]). Every rect inside [area] on the
+     * left/gap side; nothing is drawn on the right side.
+     */
+    fun rects(
+        area: CarVisibleArea, navigating: Boolean = false,
+        minTop: Float = area.top, moreExpanded: Boolean = false,
+        etaFallbackVisible: Boolean = false
+    ): List<CarRailRect> {
+        val scale = primaryScale(area, minTop)
+        val btn = BUTTON * scale
+        val labelH = LABEL_H * scale
         val gap = GAP * scale
-        val leftAvail = (area.bottom - leftStartMin - 8f).coerceAtLeast(1f)
-        val leftScale = minOf(1f, leftAvail / (4 * BUTTON + 2 * GAP))
-        val leftBtn = BUTTON * leftScale
-        val leftGap = GAP * leftScale
-        val leftX = area.left + EDGE
-        val rightX = (area.right - EDGE - btn).coerceAtLeast(leftX + leftBtn + gap)
-        // Gap column centred in the HUD height, clamped on-area.
-        val leftH = 4 * leftBtn + 2 * leftGap
-        val leftTop = (area.centerY - leftH / 2f)
-            .coerceIn(leftStartMin,
-                (area.bottom - leftH - 8f).coerceAtLeast(leftStartMin))
-        val rightButtons = if (navigating) RIGHT_BUTTONS + ETA_BUTTONS
-            else RIGHT_BUTTONS
-        val rightH = rightButtons.size * btn +
-            (rightButtons.size - 1) * gap + if (navigating) gap else 0f
-        // Below the host car icon (top-right, Param 2026-12-15).
-        val rightTop = (startMin + btn + gap)
-            .coerceAtMost((area.bottom - rightH - 8f).coerceAtLeast(startMin))
+        val x = area.left + EDGE
+        var top = statusPillRect(area, minTop).bottom + gap
         val out = mutableListOf<CarRailRect>()
-        var top = leftTop
-        for ((i, button) in LEFT_BUTTONS.withIndex()) {
-            if (i > 0 && button != CarRailButton.ZOOM_OUT) top += leftGap
-            out += CarRailRect(button, leftX, top, leftX + leftBtn, top + leftBtn)
-            top += leftBtn
+        for (button in PRIMARY_BUTTONS) {
+            out += CarRailRect(button, x, top, x + btn, top + btn)
+            top += btn + labelH + gap
         }
-        top = rightTop
-        for ((i, button) in rightButtons.withIndex()) {
-            if (i > 0) top += gap
-            // Extra gap separates status group from ETA group.
-            if (button == CarRailButton.ALTERNATE_ROUTES) top += gap
-            out += CarRailRect(button, rightX, top, rightX + btn, top + btn)
-            top += btn
-        }
+        if (moreExpanded) out += moreRects(area, navigating, minTop,
+            etaFallbackVisible)
         return out
     }
 }
@@ -214,10 +307,8 @@ object CarCompactMode {
         area.reported && surfaceW > 0f &&
             area.left >= surfaceW * HOST_CARD_LEFT_FRACTION
     /** Left reserve inside HUD area for surface cards/pills:
-     *  compact panel edge (no surface controls); full always
-     *  the rail reserve — the gap column sits inside the HUD
-     *  area right of the host-card inset (2026-12-17), so
-     *  cards/pills must clear it there too. */
+     *  compact panel edge; full clears the gap control column
+     *  (simplified layout, 2026-12-19). */
     fun leftReserve(compact: Boolean): Float =
         if (compact) MANEUVER_LEFT_COMPACT else CarControlRail.RESERVED
     /** Height at/below this = true top/bottom split, not host bars. */
@@ -356,8 +447,7 @@ object CarCompactMode {
      *  keeps ETA-X cancel-next semantics, speed limit + current
      *  speed stay. Surface ETA pill is fallback-only, when the
      *  host estimate cannot exist (see surfaceEtaFallbackVisible);
-     *  compact fallback keeps its X, full fallback needs none
-     *  (right column carries ETA X + action buttons). */
+     *  fallback has no X — host ETA X / host End only. */
     /** Locked layout (Param, 2026-12-14): while navigating, NO
      *  host action strip — it renders extra buttons top-right
      *  (Alt/Routes/Bookmark/End) duplicating the surface rail +
@@ -396,11 +486,10 @@ object CarCompactMode {
 }
 
 /** Surface fallback ETA card geometry (layer 2, pure): drawn
- *  only when the host TravelEstimate cannot exist. Full:
- *  bottom-left text card (right column carries alt/search/pin/
- *  more/X). Compact: smaller card with X + two text rows.
- *  One layout shared by CarMapRenderer (draws) and NavScreen
- *  (hit-tests compact X), so tapped = drawn. */
+ *  only when the host TravelEstimate cannot exist. Full and
+ *  compact: bottom-left card, two text rows, NO close X —
+ *  the host ETA X / host End is the only cancel control
+ *  (Param, 2026-12-19). */
 data class CarEtaRect(
     val left: Float, val top: Float, val right: Float, val bottom: Float
 ) {
@@ -416,22 +505,18 @@ enum class CarHostAction(val title: String) {
 
 // No SEARCH: hanging search button on car while navigating
 // removed (Param, 2026-12-14); alt/pin/more remain.
-enum class CarEtaAction { ALTERNATE_ROUTES, PIN, MORE }
+enum class CarEtaAction { ALTERNATE_ROUTES, PIN }
 
 object CarEtaPill {
-    const val CLOSE_W = 44f
     const val BOTTOM_MARGIN = 16f
-    const val FULL_W = 440f
-    /** Full fallback height: two text rows, no action row (the
-     *  right column carries alt/search/pin/more/X, 2026-12-15). */
-    const val FULL_FALLBACK_H = 104f
+    const val FULL_W = 360f
+    /** Full fallback height: two text rows, smaller card
+     *  (simplified layout, 2026-12-19 diagram). */
+    const val FULL_FALLBACK_H = 88f
     const val COMPACT_W = 340f
     const val COMPACT_H = 84f
 
-    data class Layout(
-        val pill: CarEtaRect,
-        val close: CarEtaRect?
-    )
+    data class Layout(val pill: CarEtaRect)
 
     /** Null when even a minimal card cannot fit left of the
      *  speed cluster (narrow panel) — draw nothing rather than
@@ -440,7 +525,7 @@ object CarEtaPill {
     fun layout(
         area: CarVisibleArea, compact: Boolean,
         clusterW: Float, clusterEdge: Float,
-        leftReserve: Float? = null, closeVisible: Boolean = compact
+        leftReserve: Float? = null
     ): Layout? {
         val reserved = leftReserve ?: if (compact)
             CarCompactMode.MANEUVER_LEFT_COMPACT
@@ -458,13 +543,9 @@ object CarEtaPill {
         val left = area.left + reserved
         val bottom = area.bottom - BOTTOM_MARGIN
         val pill = CarEtaRect(left, bottom - cardH, left + cardW, bottom)
-        val close = if (closeVisible)
-            CarEtaRect(pill.left, pill.top, pill.left + CLOSE_W, pill.top + CLOSE_W)
-            else null
-        return Layout(pill, close)
+        return Layout(pill)
     }
 
-    /** Text left inset: right of the X when shown, else 16. */
-    fun textLeftInset(layout: Layout): Float =
-        if (layout.close != null) CLOSE_W + 8f else 16f
+    /** Text left inset (no close X any more). */
+    fun textLeftInset(layout: Layout): Float = 16f
 }
