@@ -76,18 +76,18 @@ object SettingsSearchIndex {
         ),
         Entry(
             "comma_settings", "Comma settings", "Comma",
-            // I-40/I-41/I-42 parity remainder: Spotify and tmux
-            // have no native screens yet
-            // (docs/PARITY_REMAINDER.md); searching those words
-            // lands on the generic Galaxy settings pages /
-            // WebView fallback instead of finding nothing.
-            // StarPort joined the Galaxy page menu 2026-12-17
-            // (tracker idea #13), so its fix-suggestion words
-            // land on the same entry.
+            // I-42 parity remainder: tmux has no native screen
+            // yet (docs/PARITY_REMAINDER.md); searching it lands
+            // on the generic Galaxy settings pages instead of
+            // finding nothing. StarPort joined the Galaxy page
+            // menu 2026-12-17 (tracker idea #13), so its
+            // fix-suggestion words land on the same entry.
+            // Spotify got its own native sheet 2026-12-21
+            // (tracker idea #17, spotify_music_pipe below).
             listOf(
                 "lane", "torque", "display", "galaxy settings",
                 "device settings", "tuning", "vehicle", "pip",
-                "vasm", "blind spot", "starport", "spotify",
+                "vasm", "blind spot", "starport",
                 "experimental fixes", "fix suggestions",
                 "head-unit",
                 "tmux", "console", "sentry sensitivity"
@@ -100,6 +100,13 @@ object SettingsSearchIndex {
         Entry(
             "models_audio", "Driving models & audio", "Comma",
             listOf("model", "sound", "audio", "ai", "laboratory")
+        ),
+        Entry(
+            "spotify_music_pipe", "Spotify & Music Pipe", "Comma",
+            listOf(
+                "spotify", "music", "pipe", "phone audio", "soloist",
+                "car speakers", "audio output", "starport music"
+            )
         ),
         Entry(
             "software", "Comma Software", "Comma",

@@ -36,19 +36,21 @@ This batch only made these findable: settings search now
 matches vehicle/pip/vasm/blind spot/sentry sensitivity/branch/
 rollback/schedule and lands on the existing generic pages.
 
-## I-41 — Native StarPort/Spotify: PARTIAL (StarPort settings rows reachable; ladder and Spotify not done)
+## I-41 — Native StarPort/Spotify: PARTIAL (StarPort ladder + Spotify routing native; Soloist install/key in Galaxy)
 
-No `/api/starport*` or `/api/spotify*` calls in the app.
 Since 2026-12-17 (tracker idea #13) `starport_options` is in
-the Comma settings menu as its own StarPort section, so the
-experimental-fix switches the comma serves as settings rows
-are reachable natively; the guided-ladder control actions
-(continue_ladder / dismiss_fix_suggestion) are still not
-consumed. Settings search for "starport"/"spotify" lands on
-Comma settings instead of finding nothing. Remaining native
-work needs the StarPort guided-setup and Spotify
-audio-routing contracts pinned from Dom source first; do not
-guess payloads.
+the Comma settings menu as its own StarPort section, and the
+guided-ladder control actions (continue_ladder /
+dismiss_fix_suggestion) are consumed natively (2026-12-18).
+Since 2026-12-21 (tracker idea #17) the Spotify & Music Pipe
+sheet consumes GET `/api/spotify/setup` and POST
+`/api/spotify/enable|preferences`: source (Spotify Connect vs
+phone over Bluetooth), output (StarPort / Bluetooth audioSink /
+silent test), phone picker, on/off, parked gating, journal
+verification. Still Galaxy-only: Soloist install/upload, API
+key entry, playback controls, cache/alert tuning. Settings
+search for "spotify" lands on the native sheet; "starport"
+lands on Comma settings.
 
 ## I-42 — Native tmux live console: NOT DONE
 

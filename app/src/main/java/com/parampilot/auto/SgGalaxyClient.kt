@@ -616,6 +616,35 @@ class SgGalaxyClient(
         postJson(StarPortGuided.CONTROL_PATH, body)
 
     /**
+     * GET /api/spotify/setup (see [SpotifyMusicPipe]): the Music
+     * Pipe / Spotify routing state. Needs a Galaxy session (401
+     * otherwise); small JSON, any transport.
+     */
+    fun fetchSpotifySetup(): Pair<Int, JSONObject?> {
+        val (code, body) = getRaw(SpotifyMusicPipe.SETUP_PATH)
+        val json = body?.let {
+            try { JSONObject(it) } catch (_: org.json.JSONException) { null }
+        }
+        return code to json
+    }
+
+    /**
+     * POST /api/spotify/enable {"enabled": bool} — 200 carries the
+     * fresh setup; refusals carry the comma's own error text.
+     */
+    fun postSpotifyEnable(body: JSONObject): Pair<Int, JSONObject?> =
+        postJson(SpotifyMusicPipe.ENABLE_PATH, body)
+
+    /**
+     * POST /api/spotify/preferences with one exact body built by
+     * [SpotifyMusicPipe] (source / output / phone) — 200 carries
+     * the fresh setup; output and phone changes are parked-only
+     * on the comma and refuse with its own error text.
+     */
+    fun postSpotifyPreferences(body: JSONObject): Pair<Int, JSONObject?> =
+        postJson(SpotifyMusicPipe.PREFERENCES_PATH, body)
+
+    /**
      * POST /api/bluetooth/uniden with one exact operation body built by
      * [UnidenDetector] (status, configure, mute, lock, locks, unlock).
      */
