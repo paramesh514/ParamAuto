@@ -1093,10 +1093,21 @@ class SgGalaxyClient(
         }
     }
 
-    fun getJson(path: String): JSONObject? {
-        val (code, body) = getRaw(path)
-        if (code != 200 || body == null) return null
-        return try { JSONObject(body) } catch (_: Exception) { null }
+    fun getJson(path: String, readTimeoutOverrideMs: Int? = null): JSONObject? =
+        getJsonWithCode(path, readTimeoutOverrideMs).second
+
+    /** getJson preserving HTTP code (-1 = no answer). */
+    fun getJsonWithCode(
+        path: String, readTimeoutOverrideMs: Int? = null
+    ): Pair<Int, JSONObject?> {
+        val (code, body) = getRaw(path, readTimeoutOverrideMs)
+        if (code != 200 || body == null) return code to null
+        return code to try {
+            JSONObject(body)
+        } catch (e: Exception) {
+            Log.w(TAG, "GET $path: 200 but invalid JSON: ${e.message}")
+            null
+        }
     }
 
     /**

@@ -23,6 +23,16 @@ import org.json.JSONObject
  */
 object ActiveModel {
 
+    internal const val KEY_MODELS = "models"
+    internal const val KEY_JETSON_MODELS = "jetsonModels"
+
+    /** Manager payload arrays carrying model entries, catalog first. */
+    internal val MODEL_ARRAY_KEYS = listOf(KEY_MODELS, KEY_JETSON_MODELS)
+
+    /** optString that treats an explicit JSON null as absent (org.json returns "null"). */
+    fun cleanString(json: JSONObject, key: String): String =
+        if (json.isNull(key)) "" else json.optString(key, "").trim()
+
     fun extract(managerJson: JSONObject?): String? {
         if (managerJson == null) return null
 
@@ -63,12 +73,16 @@ object ActiveModel {
     /** The label of the model entry whose value is [value], or null. */
     fun labelForValue(managerJson: JSONObject?, value: String): String? {
         if (managerJson == null || value.isEmpty()) return null
-        val models = managerJson.optJSONArray("models") ?: return null
-        for (i in 0 until models.length()) {
-            val m = models.optJSONObject(i) ?: continue
-            if (m.optString("value", "") == value) {
-                val label = m.optString("label", "").trim()
-                if (label.isNotEmpty()) return label
+        // Jetson big models live in their own list (StarPilot
+        // 2026-12-19); an active Jetlink pick names one of those.
+        for (key in MODEL_ARRAY_KEYS) {
+            val models = managerJson.optJSONArray(key) ?: continue
+            for (i in 0 until models.length()) {
+                val m = models.optJSONObject(i) ?: continue
+                if (cleanString(m, "value") == value) {
+                    val label = cleanString(m, "label")
+                    if (label.isNotEmpty()) return label
+                }
             }
         }
         return null
@@ -78,17 +92,20 @@ object ActiveModel {
     data class ManagerActives(
         val activeSmall: String?,
         val activeBig: String?,
-        val current: String?
+        val current: String?,
+        /** Jetlink (not Chestnut) chooses the big model right now. */
+        val jetlinkBig: Boolean = false
     )
 
     fun actives(managerJson: JSONObject?): ManagerActives {
         if (managerJson == null) return ManagerActives(null, null, null)
         fun pointer(key: String): String? =
-            managerJson.optString(key, "").trim().ifEmpty { null }
+            cleanString(managerJson, key).ifEmpty { null }
         return ManagerActives(
             activeSmall = pointer("activeSmallModel"),
             activeBig = pointer("activeBigModel"),
-            current = pointer("currentModel")
+            current = pointer("currentModel"),
+            jetlinkBig = managerJson.optBoolean("jetlinkBig", false)
         )
     }
 
@@ -116,4 +133,51 @@ object ActiveModel {
      * the "small" slot, big (external-GPU) models in "big".
      */
     fun profileFor(small: Boolean): String = if (small) "small" else "big"
+
+    /** Where a Jetson model's ONNX is, in the sheet's words; null when unknown. */
+    fun jetsonWhereText(where: String?): String? = when (where) {
+        "jetson" -> "Built on the Jetson"
+        "comma" -> "Already on the comma"
+        "download" -> "Jetson downloads it if needed"
+        else -> null
+    }
+
+    /** Row subtitle on the Driving models sheet. */
+    fun subtitleFor(item: GalaxyModelItem, jetlinkBig: Boolean = false): String {
+        val base = if (item.jetsonOnly) {
+            val where = jetsonWhereText(item.jetsonWhere)
+            if (where != null) "Big · Jetson · $where" else "Big · Jetson"
+        } else {
+            "${item.value} · ${sizeClass(item.small)}"
+        }
+        if (item.selectable) return base
+        val note = item.unavailableReason?.takeIf { it.isNotBlank() }
+            ?: if (!item.jetsonOnly && !item.small && jetlinkBig) {
+                "Not selectable while Jetlink chooses Big"
+            } else {
+                "Not selectable"
+            }
+        return "$base · $note"
+    }
+
+    /**
+     * Why tapping this row cannot select it, or null when it can.
+     * StarPilot 2026-12-19: while Jetlink chooses the big model,
+     * catalog (Chestnut) big models come back selectable=false and
+     * the server rejects picking one — explain instead of firing a
+     * doomed activation. A Jetson row is selectable only in that
+     * same Jetlink mode.
+     */
+    fun notSelectableReason(item: GalaxyModelItem, jetlinkBig: Boolean = false): String? {
+        if (item.selectable) return null
+        item.unavailableReason?.takeIf { it.isNotBlank() }?.let { return it }
+        return when {
+            item.jetsonOnly && jetlinkBig ->
+                "This Jetson model cannot be selected right now"
+            item.jetsonOnly -> "Turn on Jetlink to use this Jetson model"
+            !item.small && jetlinkBig ->
+                "Jetlink chooses the big model — pick a Jetson model instead"
+            else -> "This model cannot be selected right now"
+        }
+    }
 }

@@ -42,6 +42,7 @@ import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -71,6 +72,7 @@ class SettingsDialogs(private val activity: Activity) {
         dialog.show()
     }
 
+    private val modelLaboratoryLoading = AtomicBoolean(false)
     companion object {
         fun dismissActive() = DialogRegistry.dismissAll()
     }
@@ -7501,54 +7503,159 @@ class SettingsDialogs(private val activity: Activity) {
             return
         }
 
-        val baseUrl = SgGalaxyClient.baseUrlFor(endpoint ?: "127.0.0.1")
-        val repo = ModelManagerRepository(SgGalaxyClient(baseUrl))
+        // Follow the heartbeat-identified transport: when it is
+        // Cloud, the LAN endpoint may be stale/unreachable (comma
+        // on car AP) — models must ride the cloud base that the
+        // heartbeat just proved, not the saved LAN IP.
+        val cloudBase = client?.takeIf {
+            it.hasDedicatedGalaxyUrl() && it.isCloudConfigured() &&
+                NavStateManager.connectionMode == CommaClient.MODE_AUTO
+        }
+            ?.getGalaxyCloudBase()
+        val baseUrl = if (
+            NavStateManager.activeTransport ==
+                NavStateManager.TransportType.CLOUD && cloudBase != null
+        ) cloudBase else SgGalaxyClient.baseUrlFor(endpoint ?: "127.0.0.1")
+        var effectiveBase = baseUrl
+        var repo = ModelManagerRepository(SgGalaxyClient(baseUrl))
         val devState = NavStateManager.deviceState?.lowercase()?.trim()
 
-        Toast.makeText(activity, "Loading models...", Toast.LENGTH_SHORT).show()
-        Thread {
-            // Model Laboratory pair (tracker idea #18) loads in
-            // parallel on its own client, so a slow/older comma
-            // without the endpoint never delays the existing sheet.
-            var laboratory: ModelLaboratory.Snapshot? = null
-            val labThread = Thread {
-                laboratory = ModelManagerRepository(
-                    SgGalaxyClient(baseUrl)
-                ).getLaboratory()
-            }.apply { start() }
-            val isParked = repo.isVehicleParked(devState)
-            val models = repo.getInstalledModels()
-            val latestModels = repo.getLatestModels(5)
-            val allModels = repo.getAllModels()
-            val activeModel = repo.getActiveModel()
-            val actives = repo.getManagerActives()
-            val downloadState = repo.getDownloadState()
-            val soundPacks = repo.getSoundPacks()
-            // Null on a comma build without the endpoint — the pair
-            // card is then omitted, everything else unchanged.
-            labThread.join()
-            val laboratorySnapshot = laboratory
-            // The Active badge needs a row to land on: if an active pick
-            // (e.g. the built-in default) is filtered out of the installed
-            // list, add its entry from the full catalog.
-            val displayModels = models.toMutableList().also { list ->
-                val present = list.map { it.value }.toSet()
-                for (id in listOf(actives.current, actives.activeSmall, actives.activeBig)) {
-                    if (id != null && id !in present) {
-                        allModels.firstOrNull { it.value == id }?.let { list.add(it) }
+        if (!modelLaboratoryLoading.compareAndSet(false, true)) {
+            Toast.makeText(activity, "Loading models...", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val loadThread = Thread {
+            val isParked: Boolean
+            val latestModels: List<GalaxyModelItem>
+            val allModels: List<GalaxyModelItem>
+            val actives: ActiveModel.ManagerActives
+            val activeModel: Pair<String, String>?
+            val downloadState: ModelDownloadState?
+            val soundPacks: List<GalaxySoundPack>
+            val managerError: String?
+            val laboratorySnapshot: ModelLaboratory.Snapshot?
+            val displayModels: List<GalaxyModelItem>
+            try {
+                // Model Laboratory pair (tracker idea #18) loads in
+                // parallel on its own client, so a slow/older comma
+                // without the endpoint never delays the existing sheet.
+                var laboratory: ModelLaboratory.Snapshot? = null
+                var cloudLaboratory: ModelLaboratory.Snapshot? = null
+                var labThread = Thread {
+                    laboratory = ModelManagerRepository(
+                        SgGalaxyClient(baseUrl)
+                    ).getLaboratory()
+                }.apply { start() }
+                var retriedViaCloud = false
+                var models = repo.getInstalledModels()
+                // LAN read failed but heartbeat/cloud may still reach
+                // the comma: retry once via Galaxy Cloud before
+                // showing an empty sheet.
+                if (ModelManagerRepository.shouldRetryViaCloud(
+                        repo.managerError,
+                        GalaxyCloudHost.isCloudEndpoint(baseUrl),
+                        cloudBase != null
+                    )
+                ) {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_HTTP,
+                        "driving models: local read failed, retrying via cloud"
+                    )
+                    retriedViaCloud = true
+                    effectiveBase = cloudBase!!
+                    repo = ModelManagerRepository(SgGalaxyClient(cloudBase))
+                    // Separate slot: never join/stall on the local
+                    // lab thread; cloud lab runs parallel to manager.
+                    labThread = Thread {
+                        cloudLaboratory = ModelManagerRepository(
+                            SgGalaxyClient(cloudBase)
+                        ).getLaboratory()
+                    }.apply { start() }
+                    models = repo.getInstalledModels()
+                }
+                isParked = if (repo.managerError == null) {
+                    repo.isVehicleParked(devState)
+                } else devState == "parked"
+                latestModels =
+                    if (repo.managerError == null) repo.getLatestModels(5)
+                    else emptyList()
+                allModels =
+                    if (repo.managerError == null) repo.getAllModels()
+                    else emptyList()
+                // Unreachable comma: don't stack more 20 s timeouts.
+                actives = repo.getManagerActives()
+                activeModel = if (
+                    repo.managerError == null &&
+                    actives.current == null && actives.activeSmall == null &&
+                    actives.activeBig == null
+                ) repo.getActiveModel(
+                    ModelManagerRepository.MODELS_READ_TIMEOUT_MS) else null
+                downloadState = repo.getDownloadState()
+                soundPacks =
+                    if (repo.managerError == null) repo.getSoundPacks()
+                    else emptyList()
+                managerError = repo.managerError
+                // Null on a comma build without the endpoint — the pair
+                // card is then omitted, everything else unchanged.
+                if (managerError == null) {
+                    labThread.join()
+                } else {
+                    labThread.join(2000L)
+                }
+                laboratorySnapshot = if (labThread.isAlive) {
+                    null
+                } else {
+                    if (managerError != null) labThread.join()
+                    if (retriedViaCloud) cloudLaboratory else laboratory
+                }
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_APP,
+                    ModelManagerRepository.journalLine(
+                        NavStateManager.activeTransport.name,
+                        if (GalaxyCloudHost.isCloudEndpoint(effectiveBase)) "cloud" else "local",
+                        models.size, latestModels.size,
+                        laboratorySnapshot != null, managerError
+                    )
+                )
+                // The Active badge needs a row to land on: if an active pick
+                // (e.g. the built-in default) is filtered out of the installed
+                // list, add its entry from the full catalog.
+                displayModels = models.toMutableList().also { list ->
+                    val present = list.map { it.value }.toSet()
+                    for (id in listOf(actives.current, actives.activeSmall, actives.activeBig)) {
+                        if (id != null && id !in present) {
+                            allModels.firstOrNull { it.value == id }?.let { list.add(it) }
+                        }
                     }
                 }
+            } catch (t: Throwable) {
+                modelLaboratoryLoading.set(false)
+                throw t
             }
 
-            activity.runOnUiThread {
+            val showSheet = Runnable {
+                modelLaboratoryLoading.set(false)
+                if (activity.isFinishing || activity.isDestroyed) {
+                    return@Runnable
+                }
                 val activeLabel = actives.current?.let { id ->
-                    allModels.firstOrNull { it.value == id }?.label ?: id
+                    allModels.firstOrNull { it.value == id }?.displayLabel() ?: id
                 } ?: actives.activeSmall?.let { id ->
-                    allModels.firstOrNull { it.value == id }?.label ?: id
-                } ?: activeModel?.second ?: activeModel?.first ?: "Default"
+                    allModels.firstOrNull { it.value == id }?.displayLabel() ?: id
+                } ?: actives.activeBig?.let { id ->
+                    allModels.firstOrNull { it.value == id }?.displayLabel() ?: id
+                } ?: activeModel?.second?.ifEmpty { null }
+                    ?: activeModel?.first?.ifEmpty { null }
+                    ?: if (managerError != null) "unavailable" else "Default"
                 val (dialog, body, pal) = createM3Dialog(
                     "Driving models",
-                    "Active: $activeLabel · ${if (isParked) "Parked" else "Locked while driving"}" +
+                    "Active: $activeLabel · ${when {
+                        managerError == ModelManagerRepository.NO_ANSWER ->
+                            "Comma unreachable"
+                        managerError != null -> "Comma error"
+                        isParked -> "Parked"
+                        else -> "Locked while driving"
+                    }}" +
                         if (downloadState != null) " · Downloading — set/download/delete disabled" else ""
                 )
 
@@ -7603,7 +7710,7 @@ class SettingsDialogs(private val activity: Activity) {
                     } else {
                         showSheetConfirm(
                             title = "Delete model",
-                            message = "Delete ${m.label} from the comma? You can download it again later.",
+                            message = "Delete ${m.displayLabel()} from the comma? You can download it again later.",
                             positiveLabel = "Delete",
                             danger = true,
                             onPositive = {
@@ -7611,7 +7718,7 @@ class SettingsDialogs(private val activity: Activity) {
                                     val res = repo.deleteModel(m.value, null)
                                     activity.runOnUiThread {
                                         res.onSuccess {
-                                            Toast.makeText(activity, "Deleted: ${m.label}", Toast.LENGTH_SHORT).show()
+                                            Toast.makeText(activity, "Deleted: ${m.displayLabel()}", Toast.LENGTH_SHORT).show()
                                             dialog.dismiss()
                                             showModelLaboratoryDialog(client)
                                         }.onFailure { e ->
@@ -7626,7 +7733,11 @@ class SettingsDialogs(private val activity: Activity) {
 
                 val card = createGroupCard(pal)
                 if (displayModels.isEmpty()) {
-                    card.addView(createKeyValueRow("Installed models", "None reported", pal))
+                    card.addView(createKeyValueRow(
+                        "Installed models",
+                        managerError ?: "None reported",
+                        pal
+                    ))
                 } else {
                     displayModels.forEachIndexed { idx, m ->
                         if (idx > 0) card.addView(createDivider(pal))
@@ -7634,11 +7745,11 @@ class SettingsDialogs(private val activity: Activity) {
                         card.addView(
                             createSettingsRow(
                                 iconKind = SettingsIconView.Kind.SPARK,
-                                title = m.label,
-                                subtitle = "${m.value} · ${ActiveModel.sizeClass(m.small)}",
+                                title = m.displayLabel(),
+                                subtitle = ActiveModel.subtitleFor(m, actives.jetlinkBig),
                                 badgeText = badge,
                                 badgeActive = badge != null,
-                                trailingActionText = if (m.installed && !m.builtin) "Delete" else null,
+                                trailingActionText = if (m.isDeletable()) "Delete" else null,
                                 onTrailingAction = { confirmDeleteModel(m) },
                                 enabled = !downloadInProgress,
                                 pal = pal
@@ -7651,12 +7762,19 @@ class SettingsDialogs(private val activity: Activity) {
                                     Toast.makeText(activity, "Shift into Park to switch models", Toast.LENGTH_SHORT).show()
                                     return@createSettingsRow
                                 }
+                                // Jetlink mode: Chestnut big rows are
+                                // shown for delete/visibility but the
+                                // comma rejects selecting them now.
+                                ActiveModel.notSelectableReason(m, actives.jetlinkBig)?.let { reason ->
+                                    Toast.makeText(activity, reason, Toast.LENGTH_LONG).show()
+                                    return@createSettingsRow
+                                }
                                 dialog.dismiss()
                                 Thread {
                                     val res = repo.activateModel(m.value, m.small, null)
                                     activity.runOnUiThread {
                                         res.onSuccess {
-                                            Toast.makeText(activity, "Set for next drive: ${m.label}", Toast.LENGTH_SHORT).show()
+                                            Toast.makeText(activity, "Set for next drive: ${m.displayLabel()}", Toast.LENGTH_SHORT).show()
                                         }.onFailure { e ->
                                             Toast.makeText(activity, "Failed: ${e.message}", Toast.LENGTH_LONG).show()
                                         }
@@ -7667,6 +7785,18 @@ class SettingsDialogs(private val activity: Activity) {
                     }
                 }
                 body.addView(card)
+                if (managerError != null) {
+                    val retryBtn = createTonalButton("Retry", pal) {
+                        dialog.dismiss()
+                        showModelLaboratoryDialog(client)
+                    }.apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { setMargins(0, dp(10), 0, 0) }
+                    }
+                    body.addView(retryBtn)
+                }
 
                 if (latestModels.isNotEmpty()) {
                     val latestLabel = TextView(activity).apply {
@@ -7694,6 +7824,10 @@ class SettingsDialogs(private val activity: Activity) {
                         val dlThis = if (downloadState != null && downloadState.model == m.value) downloadState else null
                         val isDownloadingThis = dlThis != null
                         if (dlThis != null) subtitleParts.add(dlThis.displayText())
+                        if (m.installed || !m.downloadAvailable) {
+                            ActiveModel.notSelectableReason(m, actives.jetlinkBig)
+                                ?.let { subtitleParts.add(it) }
+                        }
                         val latestSubtitle = subtitleParts.joinToString(" · ")
                         val activeBadge = ActiveModel.badgeFor(m.value, actives)
                         val latestBadge = activeBadge ?: when {
@@ -7705,11 +7839,11 @@ class SettingsDialogs(private val activity: Activity) {
                         latestCard.addView(
                             createSettingsRow(
                                 iconKind = SettingsIconView.Kind.SPARK,
-                                title = m.label,
+                                title = m.displayLabel(),
                                 subtitle = latestSubtitle,
                                 badgeText = latestBadge,
                                 badgeActive = activeBadge != null || m.installed,
-                                trailingActionText = if (m.installed && !m.builtin) "Delete" else null,
+                                trailingActionText = if (m.isDeletable()) "Delete" else null,
                                 onTrailingAction = { confirmDeleteModel(m) },
                                 enabled = !downloadInProgress,
                                 pal = pal
@@ -7729,7 +7863,7 @@ class SettingsDialogs(private val activity: Activity) {
                                         val sizeText = if (sizeMb > 0) " ($sizeMb MB)" else ""
                                         showSheetConfirm(
                                             title = "Download model",
-                                            message = "Download ${m.label}$sizeText to the comma now?",
+                                            message = "Download ${m.displayLabel()}$sizeText to the comma now?",
                                             positiveLabel = "Download",
                                             onPositive = {
                                                 // Close the lab sheet while the
@@ -7742,7 +7876,7 @@ class SettingsDialogs(private val activity: Activity) {
                                                     val res = repo.downloadModel(m.value, null)
                                                     activity.runOnUiThread {
                                                         res.onSuccess {
-                                                            Toast.makeText(activity, "Download started: ${m.label}", Toast.LENGTH_SHORT).show()
+                                                            Toast.makeText(activity, "Download started: ${m.displayLabel()}", Toast.LENGTH_SHORT).show()
                                                             dialog.dismiss()
                                                             showModelLaboratoryDialog(client)
                                                         }.onFailure { e ->
@@ -7763,7 +7897,7 @@ class SettingsDialogs(private val activity: Activity) {
                                             val res = repo.activateModel(m.value, m.small, null)
                                             activity.runOnUiThread {
                                                 res.onSuccess {
-                                                    Toast.makeText(activity, "Set for next drive: ${m.label}", Toast.LENGTH_SHORT).show()
+                                                    Toast.makeText(activity, "Set for next drive: ${m.displayLabel()}", Toast.LENGTH_SHORT).show()
                                                 }.onFailure { e ->
                                                     Toast.makeText(activity, "Failed: ${e.message}", Toast.LENGTH_LONG).show()
                                                 }
@@ -7771,11 +7905,12 @@ class SettingsDialogs(private val activity: Activity) {
                                         }.start()
                                     }
                                     m.installed && m.builtin -> {
-                                        Toast.makeText(activity, "${m.label} is built into the comma", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(activity, "${m.displayLabel()} is built into the comma", Toast.LENGTH_SHORT).show()
                                     }
                                     else -> {
-                                        if (!m.unavailableReason.isNullOrEmpty()) {
-                                            Toast.makeText(activity, m.unavailableReason, Toast.LENGTH_SHORT).show()
+                                        val reason = ActiveModel.notSelectableReason(m, actives.jetlinkBig)
+                                        if (!reason.isNullOrEmpty()) {
+                                            Toast.makeText(activity, reason, Toast.LENGTH_LONG).show()
                                         }
                                     }
                                 }
@@ -7813,7 +7948,7 @@ class SettingsDialogs(private val activity: Activity) {
                     body.addView(labCard)
                 }
 
-                val deletableModels = allModels.filter { it.installed && !it.builtin }
+                val deletableModels = allModels.filter { it.isDeletable() }
                 if (deletableModels.isNotEmpty()) {
                     val deleteBtn = createTonalButton(
                         "Delete downloaded models", pal,
@@ -7841,7 +7976,7 @@ class SettingsDialogs(private val activity: Activity) {
                     body.addView(soundBtn)
                 }
                 showDialogSafely(dialog)
-                if (downloadState != null) {
+                if (downloadState != null && dialog.isShowing) {
                     // Addendum 135: keep the banner current while the
                     // sheet stays open. When the download ends, reopen
                     // once so the model lands in its installed state.
@@ -7851,25 +7986,60 @@ class SettingsDialogs(private val activity: Activity) {
                         override fun run() {
                             if (!dialog.isShowing) return
                             Thread {
-                                repo.getAllModels()
+                                repo.getAllModels(force = true)
                                 val fresh = repo.getDownloadState()
+                                val fetchError = repo.managerError
                                 activity.runOnUiThread {
-                                    if (!dialog.isShowing) return@runOnUiThread
-                                    if (fresh == null) {
-                                        dialog.dismiss()
-                                        showModelLaboratoryDialog(client)
-                                    } else {
-                                        downloadValueView?.text = fresh.displayText()
-                                        handler.postDelayed(this, 3000L)
+                                    if (!dialog.isShowing ||
+                                        activity.isFinishing ||
+                                        activity.isDestroyed
+                                    ) return@runOnUiThread
+                                    when {
+                                        fetchError != null -> {
+                                            consecutiveFailures =
+                                                (consecutiveFailures + 1).coerceAtMost(4)
+                                            downloadValueView?.text =
+                                                "Checking download status… ($fetchError)"
+                                            val delayMs =
+                                                (3000L shl consecutiveFailures).coerceAtMost(15_000L)
+                                            handler.postDelayed(this, delayMs)
+                                        }
+                                        fresh == null -> {
+                                            dialog.dismiss()
+                                            showModelLaboratoryDialog(client)
+                                        }
+                                        else -> {
+                                            consecutiveFailures = 0
+                                            downloadValueView?.text = fresh.displayText()
+                                            handler.postDelayed(this, 3000L)
+                                        }
                                     }
                                 }
                             }.start()
                         }
+
+                        private var consecutiveFailures = 0
+                    }
+                    dialog.setOnDismissListener {
+                        handler.removeCallbacksAndMessages(null)
                     }
                     handler.postDelayed(refresh, 3000L)
                 }
             }
-        }.start()
+            var postedToUi = false
+            try {
+                postedToUi = Handler(Looper.getMainLooper()).post(showSheet)
+            } finally {
+                if (!postedToUi) modelLaboratoryLoading.set(false)
+            }
+        }
+        try {
+            Toast.makeText(activity, "Loading models...", Toast.LENGTH_SHORT).show()
+            loadThread.start()
+        } catch (t: Throwable) {
+            modelLaboratoryLoading.set(false)
+            throw t
+        }
     }
 
     /**
@@ -8323,7 +8493,7 @@ class SettingsDialogs(private val activity: Activity) {
             card.addView(
                 createSettingsRow(
                     iconKind = SettingsIconView.Kind.SPARK,
-                    title = m.label,
+                    title = m.displayLabel(),
                     subtitle = if (sizeMb > 0) "$sizeMb MB" else m.value,
                     badgeText = null,
                     badgeActive = false,
@@ -8340,7 +8510,7 @@ class SettingsDialogs(private val activity: Activity) {
                     }
                     showSheetConfirm(
                         title = "Delete model",
-                        message = "Delete ${m.label} from the comma? You can download it again later.",
+                        message = "Delete ${m.displayLabel()} from the comma? You can download it again later.",
                         positiveLabel = "Delete",
                         danger = true,
                         onPositive = {
@@ -8348,7 +8518,7 @@ class SettingsDialogs(private val activity: Activity) {
                                 val res = repo.deleteModel(m.value, null)
                                 activity.runOnUiThread {
                                     res.onSuccess {
-                                        Toast.makeText(activity, "Deleted: ${m.label}", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(activity, "Deleted: ${m.displayLabel()}", Toast.LENGTH_SHORT).show()
                                         dialog.dismiss()
                                         showModelLaboratoryDialog(client)
                                     }.onFailure { e ->

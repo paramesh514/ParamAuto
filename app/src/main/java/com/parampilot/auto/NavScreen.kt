@@ -912,6 +912,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         mainHandler.removeCallbacks(modeRecheck)
         mainHandler.removeCallbacks(autoRecenterRunnable)
         mainHandler.removeCallbacks(panJournalRunnable)
+        mainHandler.removeCallbacks(configRedrawRunnable)
         stopFling()
         phoneLocationSubscribed = false
         locationManager = null
@@ -1046,27 +1047,27 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             drawMapOnSurface()
             return
         }
-        // Simplified layout: status pill dots are not buttons;
-        // a tap there (or on the More panel background) must
-        // not fall through to the map. Tap outside an expanded
-        // panel collapses it and is consumed.
-        if (!compact && mapRenderer.statusPillRect()?.contains(x, y) == true) {
+        // Left-gap layout: GPS/Net live once, as tappable
+        // status-pill segments (GPS toggle / Net toast);
+        // transport segment is status only. A pill tap must
+        // not fall through to the map.
+        val hit = mapRenderer.hitState()
+        val statusHit = if (compact) null else
+            hit.statusRects.firstOrNull { it.contains(x, y) }
+        if (statusHit != null &&
+            statusHit.button == CarRailButton.HOME) {
             ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-                "car status pill tapped (dots, no action): " +
+                "car status pill transport tapped (status only): " +
                     mapRenderer.statusSummary())
-            // Outside the open More panel: collapse it too.
-            if (mapRenderer.moreExpanded()) {
-                mapRenderer.setMoreExpanded(false)
-                drawMapOnSurface()
-            }
             return
         }
-        val railHit = if (compact) null else mapRenderer.railRects()
-            .firstOrNull { it.contains(x, y) &&
+        val railHit = if (compact) null else
+            hit.railRects.firstOrNull { it.contains(x, y) &&
                 (it.button !in CarControlRail.NAV_ONLY_BUTTONS ||
                     NavStateManager.activeDestination != null) }
-        if (railHit == null && !compact && mapRenderer.moreExpanded()) {
-            if (mapRenderer.morePanelRect()?.contains(x, y) == true) return
+                ?: statusHit
+        if (railHit == null && !compact && hit.moreExpanded) {
+            if (hit.morePanelRect?.contains(x, y) == true) return
             mapRenderer.setMoreExpanded(false)
             ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                 "car More panel collapsed (tap outside)")
@@ -1080,7 +1081,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             // that only toast still clear the panel (review r1).
             val collapsePanel = railHit.button != CarRailButton.MORE &&
                 !CarControlRail.keepsPanelOpen(railHit.button) &&
-                mapRenderer.moreExpanded()
+                hit.moreExpanded
             if (collapsePanel) mapRenderer.setMoreExpanded(false)
             try {
             when (railHit.button) {
@@ -1653,6 +1654,34 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 NavStateManager.markDestinationSelected(it)
             }
         SimulationEngine.start(NavStateManager.commaSelectedRouteForActiveTrip()?.points, dest)
+    }
+
+    /**
+     * Host configuration changed (e.g. car day/night flip): the
+     * SYSTEM theme reads carContext.isDarkMode at draw/template
+     * time, so rebuild the host template and redraw the surface
+     * instead of waiting for the next telemetry tick. Posted to
+     * the main thread: invalidate() is main-thread work, and
+     * drawMapOnSurface() is itself thread-safe (atomic draw
+     * guard + render executor).
+     */
+    fun onCarConfigurationChanged() {
+        mainHandler.removeCallbacks(configRedrawRunnable)
+        mainHandler.post(configRedrawRunnable)
+    }
+
+    private val configRedrawRunnable = Runnable {
+        if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.CREATED)) {
+            return@Runnable
+        }
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "car configuration changed: invalidate + redraw " +
+                "isDarkMode=${carContext.isDarkMode}")
+        try { invalidate() } catch (e: Exception) {
+            android.util.Log.w("ParamAuto",
+                "Ignored failure: ${e.javaClass.simpleName}: ${e.message}")
+        }
+        drawMapOnSurface()
     }
 
     /**

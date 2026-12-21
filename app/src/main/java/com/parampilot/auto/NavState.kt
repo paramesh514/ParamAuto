@@ -227,8 +227,23 @@ data class GalaxyModelItem(
     val builtin: Boolean = false,
     val artifactSizeBytes: Long = 0L,
     /** The comma's own size class: true unless the model requires the external GPU. */
-    val small: Boolean = true
-)
+    val small: Boolean = true,
+    /**
+     * StarPilot 2026-12-19: a big model from the separate
+     * `jetsonModels` list — it runs on a Jetson over Jetlink, is
+     * never installed/downloaded/deleted on the comma, and is
+     * selectable only while Jetlink chooses the big model.
+     */
+    val jetsonOnly: Boolean = false,
+    /** Where a Jetson model's ONNX is: "jetson" (built), "comma", or "download". */
+    val jetsonWhere: String? = null
+) {
+    /** Non-blank display label, falling back to the model id. */
+    fun displayLabel(): String = label.ifBlank { value }
+
+    /** True when the model can be deleted from the comma. */
+    fun isDeletable(): Boolean = installed && !builtin && !jetsonOnly
+}
 
 /** Sound pack item from /api/sounds (Section 6.3). */
 data class GalaxySoundPack(
