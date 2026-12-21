@@ -38,7 +38,7 @@ object ActiveModel {
 
         // Top-level pointers first.
         for (key in listOf("activeModel", "active", "currentModel")) {
-            val v = managerJson.optString(key, "").trim()
+            val v = cleanString(managerJson, key)
             if (v.isNotEmpty()) {
                 // "currentModel" is a model id, not a display name:
                 // resolve it to the entry's label when the payload
@@ -50,22 +50,24 @@ object ActiveModel {
             }
         }
         managerJson.optJSONObject("current")?.let { current ->
-            val label = current.optString("label", "").trim()
-                .ifEmpty { current.optString("model", "").trim() }
-                .ifEmpty { current.optString("active", "").trim() }
+            val label = cleanString(current, "label")
+                .ifEmpty { cleanString(current, "model") }
+                .ifEmpty { cleanString(current, "active") }
             if (label.isNotEmpty()) return label
         }
 
-        val models = managerJson.optJSONArray("models") ?: return null
-        for (i in 0 until models.length()) {
-            val m = models.optJSONObject(i) ?: continue
-            val marked = m.optBoolean("active", false) ||
-                m.optBoolean("selected", false) ||
-                m.optBoolean("current", false)
-            if (!marked) continue
-            val name = m.optString("label", "").trim()
-                .ifEmpty { m.optString("value", "").trim() }
-            if (name.isNotEmpty()) return name
+        for (key in MODEL_ARRAY_KEYS) {
+            val models = managerJson.optJSONArray(key) ?: continue
+            for (i in 0 until models.length()) {
+                val m = models.optJSONObject(i) ?: continue
+                val marked = m.optBoolean("active", false) ||
+                    m.optBoolean("selected", false) ||
+                    m.optBoolean("current", false)
+                if (!marked) continue
+                val name = cleanString(m, "label")
+                    .ifEmpty { cleanString(m, "value") }
+                if (name.isNotEmpty()) return name
+            }
         }
         return null
     }

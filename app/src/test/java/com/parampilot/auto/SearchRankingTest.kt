@@ -41,6 +41,52 @@ class SearchRankingTest {
         assertTrue(SearchOrdering.tier(query, home) > SearchOrdering.TIER_STRONG)
     }
 
+    @Test fun standaloneStateNameMatchesPoiName() {
+        val center = NavDestination(
+            "Arizona Science Center", "600 E Washington St, Phoenix, AZ 85004",
+            33.45, -112.07
+        )
+        assertTrue(
+            SearchOrdering.tier("Arizona", center) <= SearchOrdering.TIER_STRONG
+        )
+        val pizza = NavDestination(
+            "New York Pizza", "100 Main St, Phoenix, AZ 85003", 33.45, -112.07
+        )
+        assertEquals(
+            SearchOrdering.TIER_EXACT, SearchOrdering.tier("New York", pizza)
+        )
+        val university = NavDestination(
+            "University of Arizona", "1200 E University Blvd, Tucson, AZ 85721",
+            32.23, -110.95
+        )
+        assertEquals(
+            SearchOrdering.TIER_EXACT,
+            SearchOrdering.tier("University of Arizona", university)
+        )
+        assertEquals(
+            SearchOrdering.TIER_EXACT,
+            SearchOrdering.tier("the Arizona", center.copy(name = "Arizona"))
+        )
+        val bank = NavDestination(
+            "Bank of New York", "100 Main St, Phoenix, AZ 85003", 33.45, -112.07
+        )
+        assertEquals(
+            SearchOrdering.TIER_EXACT,
+            SearchOrdering.tier("Bank of New York", bank)
+        )
+        val merged = SearchOrdering.mergeFavorites(
+            "Arizona", listOf(home), listOf(center), 33.66, -112.10
+        )
+        assertEquals("Arizona Science Center", merged[0].name)
+        // Address context still collapses state names.
+        assertEquals(
+            SearchOrdering.TIER_EXACT,
+            SearchOrdering.tier(
+                "2804 W Maryland Ave, Phoenix, Arizona 85017", exact
+            )
+        )
+    }
+
     @Test fun exactMatchesAcrossAbbreviations() {
         val spelled = NavDestination(
             "Some Temple", "2804 West Maryland Avenue, Phoenix, AZ 85017",
