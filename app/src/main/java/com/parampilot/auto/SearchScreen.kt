@@ -63,7 +63,7 @@ class SearchScreen(
 
     /** Incremented by every performSearch; a completion whose
      * generation is stale (a newer search superseded it) is dropped. */
-    private var searchGeneration = 0
+    @Volatile private var searchGeneration = 0
 
     /** Query whose explicit search came back empty (drives the "No results" row). */
     private var noResultsForQuery: String? = null
@@ -141,7 +141,7 @@ class SearchScreen(
             val localMatches = VoiceChunkSearch.matchFavorites(
                 NavStateManager.commaFavorites + NavStateManager.commaRecents, searchText
             )
-            searchResults.addAll(localMatches)
+            val instantFavorites = localMatches
             // HIGH (2026-12-12): the instant-results cache scope must
             // be the SAME scope performSearch writes/looks up
             // (SearchCache.commaScopeForContext). This used to build
@@ -161,11 +161,18 @@ class SearchScreen(
             ).let { list ->
                 if (!useCommaSearch) list else list.filter { it.source == "comma" }
             }
-            for (c in cached) {
-                if (searchResults.none { it.latitude == c.latitude && it.longitude == c.longitude }) {
-                    searchResults.add(c)
-                }
-            }
+            // Ranked merge even for instant rows (review 2026-12-20):
+            // favorites must not sit above a cached exact address
+            // while the network search is still pending, and
+            // coordinate-less cached suggestions must not collapse
+            // into one 0.0,0.0 row.
+            val gps = NavStateManager.currentGps
+            searchResults.addAll(
+                SearchOrdering.mergeFavorites(
+                    searchText, instantFavorites, cached,
+                    gps?.latitude, gps?.longitude
+                )
+            )
         }
         scheduleAutoSearch(searchText)
         invalidate()
@@ -233,8 +240,26 @@ class SearchScreen(
             // the chunk fallback below may resolve a voice phrase
             // the whole-phrase search once failed on.
             searchResults.clear()
-            searchResults.addAll(cached)
-            noResultsForQuery = if (cached.isEmpty()) query else null
+            searchResults.addAll(
+                SearchOrdering.mergeFavorites(
+                    query,
+                    VoiceChunkSearch.matchFavorites(
+                        NavStateManager.commaFavorites +
+                            NavStateManager.commaRecents, query
+                    ),
+                    cached, cacheLat, cacheLng
+                )
+            )
+            if (searchResults.isNotEmpty()) {
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "search ranking (car cache): results=${searchResults.size} " +
+                        "exact=${SearchOrdering.exactCount(query, searchResults)} " +
+                        "topTier=${SearchOrdering.tier(query, searchResults.first())}"
+                )
+            }
+            noResultsForQuery =
+                if (searchResults.isEmpty()) query else null
             lastSearchCommaError = null
             isLoading = false
             searchPending = false
@@ -313,21 +338,17 @@ class SearchScreen(
                     if (results.isNotEmpty()) break
                 }
             }
-            // Favorites matching any chunk ride on top of the
-            // network results instead of being cleared by them.
-            val favoriteMatches = VoiceChunkSearch.matchFavorites(
-                NavStateManager.commaFavorites + NavStateManager.commaRecents, query
-            )
-            if (favoriteMatches.isNotEmpty()) {
-                val seen = HashSet<String>()
-                results = (favoriteMatches + results).filter { dest ->
-                    seen.add(
-                        dest.name.lowercase() + "|" +
-                            dest.latitude + "|" + dest.longitude
-                    )
-                }
-            }
-
+            // Favorites matching any chunk are offered with the
+            // network results instead of being cleared by them —
+            // ranked, not prepended (Param, 2026-12-20: an exact
+            // typed address rendered last below favorites matching
+            // only "Ave"/"Phoenix"; exact now leads, favorites
+            // tie-break inside their relevance tier).
+            // Cache the RAW network results first: caching the
+            // merged list would persist favorites (stripped of
+            // comma id/label) as network results for the 7-day
+            // TTL, and an empty network answer plus favorites
+            // would block future network searches (review High).
             if (results.isNotEmpty()) {
                 val putScope = if (source == "comma") SearchCache.commaScopeForContext(carContext) else "phone"
                 SearchCache.put(
@@ -339,7 +360,12 @@ class SearchScreen(
                     }
                 }
             }
-
+            val favoriteMatches = VoiceChunkSearch.matchFavorites(
+                NavStateManager.commaFavorites + NavStateManager.commaRecents, query
+            )
+            results = SearchOrdering.mergeFavorites(
+                query, favoriteMatches, results, lat, lng
+            )
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 // A newer search superseded this one while it ran —
                 // its results own the screen now.
@@ -351,6 +377,14 @@ class SearchScreen(
                     }
                     searchResults.clear()
                     searchResults.addAll(results)
+                    if (results.isNotEmpty()) {
+                        ConnectionJournal.record(
+                            ConnectionJournal.CAT_NAV,
+                            "search ranking (car): results=${results.size} " +
+                                "exact=${SearchOrdering.exactCount(query, results)} " +
+                                "topTier=${SearchOrdering.tier(query, results.first())}"
+                        )
+                    }
                     noResultsForQuery = if (results.isEmpty()) query else null
                     lastSearchCommaError =
                         if (results.isEmpty() && source == "comma") {

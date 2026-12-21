@@ -2640,12 +2640,13 @@ class MainActivity : Activity() {
         // Result shaping (Param, 2026-11-20): dedupe without
         // collapsing coordinate-less suggestions into one row, and
         // sort by distance from the phone's own location when a fix
-        // exists (see SearchOrdering).
+        // exists (see SearchOrdering). Param, 2026-12-20: relevance
+        // ranks first — distance alone sank a far exact address
+        // below near favorites; distance now orders inside a tier.
         fun ordered(list: List<NavDestination>): List<NavDestination> {
             val deduped = SearchOrdering.dedupe(list)
-            val gps = currentGps ?: return deduped
-            return SearchOrdering.sortByDistance(
-                deduped, gps.latitude, gps.longitude
+            return SearchOrdering.rank(
+                query, deduped, currentGps?.latitude, currentGps?.longitude
             )
         }
 
