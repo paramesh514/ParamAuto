@@ -1335,6 +1335,7 @@ class SettingsDialogs(private val activity: Activity) {
             "comma_settings" -> showCommaSettingsListDialog(client, onStatusRefresh)
             "personality" -> showPersonalityProfileDialog(client)
             "models_audio" -> showModelLaboratoryDialog(client)
+            "spotify_music_pipe" -> SpotifyMusicPipeDialog.show(activity, client)
             "software" -> showSoftwareUpdateDialog(client)
             "health" -> HealthDialog.show(activity, client)
             "recordings" -> RecordingsDialog.show(activity, client)
@@ -1748,6 +1749,25 @@ class SettingsDialogs(private val activity: Activity) {
             ) {
                 host.dismiss()
                 showModelLaboratoryDialog(client)
+            }
+        )
+        driveCard.addView(createDivider(pal))
+
+        // Spotify & Music Pipe (tracker idea #17, 2026-12-21): the
+        // comma's Spotify / phone-audio routing natively —
+        // GET /api/spotify/setup, POST .../enable|preferences.
+        // Install/API-key stay in Galaxy; routing lives here.
+        driveCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.PLAY,
+                title = "Spotify & Music Pipe",
+                subtitle = "Spotify or phone music through the comma to the car",
+                iconTint = pal.accentAmber,
+                iconTileBg = pal.accentAmberTonalBg,
+                pal = pal
+            ) {
+                host.dismiss()
+                SpotifyMusicPipeDialog.show(activity, client)
             }
         )
         driveCard.addView(createDivider(pal))
