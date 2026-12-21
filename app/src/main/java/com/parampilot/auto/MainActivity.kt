@@ -320,13 +320,26 @@ class MainActivity : Activity() {
             ExternalMapNav.consumeOffer()
             return
         }
+        fun dismissOffer() {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "external map offer dismissed: " +
+                    "source=${offer.source} pkg=${offer.packageName}"
+            )
+            ExternalMapNav.dismiss(dest)
+        }
         externalNavDialog = AlertDialog.Builder(this)
             .setTitle("From ${ExternalMapNav.appName(offer.packageName)}")
             .setMessage("Navigate to $dest in ParamAuto?")
-            .setNegativeButton("No") { _, _ -> ExternalMapNav.dismiss(dest) }
-            .setOnCancelListener { ExternalMapNav.dismiss(dest) }
+            .setNegativeButton("No") { _, _ -> dismissOffer() }
+            .setOnCancelListener { dismissOffer() }
             .setPositiveButton("Navigate") { _, _ ->
                 ExternalMapNav.consumeOffer()
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "external map offer accepted, seeding search: " +
+                        "source=${offer.source} pkg=${offer.packageName}"
+                )
                 topBar.submitExternalQuery(dest)
             }
             .create().also { DialogRegistry.show(it) }

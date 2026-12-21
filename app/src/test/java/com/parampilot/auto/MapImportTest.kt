@@ -139,6 +139,165 @@ class MapImportTest {
         ExternalMapNav.resetForTest()
     }
 
+    @Test fun mapNotificationArriveLineNeverSeedsSearch() {
+        // Param, 2026-12-21: Google Maps put "Arrive 11:23 AM" in
+        // subText; ETA_REGEX ("arrival"/"ETA") missed it, the
+        // subText fallback promoted it to destination, and search
+        // was seeded with the ETA line instead of a place.
+        val parsed = MapNotificationParser.parse(
+            "com.google.android.apps.maps",
+            "0.5 mi · Turn left onto Chapel Rd",
+            "12 min · 5.2 mi",
+            "Arrive 11:23 AM"
+        )
+        assertNull(parsed?.destination)
+        assertNull(parsed?.destinationSource)
+        assertTrue(parsed?.rejectedStatusDestination == true)
+        assertEquals("12 min · 5.2 mi", parsed?.etaText)
+
+        // Every ETA/status shape, via subText and via heading.
+        for (status in listOf(
+            "Arrive 11:23 AM", "Arrival 11:23", "Arriving at 11 AM",
+            "Arrive in 11 min", "ETA 11:23 AM", "11:23 AM",
+            "11 min", "5.2 mi", "11 min left",
+            "11 min · 5.2 mi · Arrive 11:23 AM", "You have arrived",
+            "Arrive 11:23\u202FAM", "11:23\u00A0AM", "ETA: 11:23 AM",
+            "Arrives 11:23 AM", "Arrive by 11:23 a.m.", "Arriving soon",
+            "< 1 min", "1,200 mi", "30 sec", "11:23 AM (12 min)",
+            "5.2 mi • Arrive 11:23 AM", "1500 ft", "1200 mi",
+            "Arriving in < 1 min", "Arrive in 30 sec",
+            "You’ve arrived", "12 min · ETA: 11:23 AM"
+        )) {
+            val viaSub = MapNotificationParser.parse(
+                "com.google.android.apps.maps", "Turn left", null, status)
+            assertNull("subText '$status' -> ${viaSub?.destination}",
+                viaSub?.destination)
+            val viaHeading = MapNotificationParser.parse(
+                "com.waze", "Heading to $status", null, null)
+            assertNull("heading '$status' -> ${viaHeading?.destination}",
+                viaHeading?.destination)
+        }
+
+        // Real places that merely look numeric/status-ish survive,
+        // and the journal source field is recorded.
+        val diner = MapNotificationParser.parse(
+            "com.google.android.apps.maps", "Turn left", null,
+            "Arrive 11 Diner")
+        assertEquals("Arrive 11 Diner", diner?.destination)
+        assertEquals("subText", diner?.destinationSource)
+        val mileRd = MapNotificationParser.parse(
+            "com.google.android.apps.maps", "Turn left", null,
+            "10 Mile Rd")
+        assertEquals("10 Mile Rd", mileRd?.destination)
+        val heading = MapNotificationParser.parse(
+            "com.waze", "Heading to Home · Arrive 11:23 AM", null, null)
+        assertEquals("Home", heading?.destination)
+        assertEquals("heading", heading?.destinationSource)
+        assertFalse(heading?.rejectedStatusDestination == true)
+
+        // r3: localized ETA backstop + real places survive.
+        assertNull(MapNotificationParser.parse(
+            "com.google.android.apps.maps", "Turn left", null,
+            "Ankunft 11:23")?.destination)
+        assertNull(MapNotificationParser.parse(
+            "com.google.android.apps.maps", "Turn left", null,
+            "Arrive \u206811:23\u2069 AM")?.destination)
+        for (place in listOf(
+            "Eta Thai Kitchen", "8 Mile", "Arrived Cafe"
+        )) {
+            assertEquals(place, MapNotificationParser.parse(
+                "com.waze", "Heading to $place", null, null)?.destination)
+        }
+        // r3 M2: bare distance is not etaText; arrived title
+        // stays the instruction.
+        val dist = MapNotificationParser.parse(
+            "com.google.android.apps.maps", "500 ft", null, "Costco")
+        assertNull(dist?.etaText)
+        assertEquals("500 ft", dist?.instruction)
+        // r4 M1/M2: repeated-duration line parses promptly;
+        // Arabic-Indic clock digits are still an ETA line.
+        // Completion without exponential backtracking is the
+        // assertion; the trailing x makes it a non-status line.
+        assertTrue(MapNotificationParser.parse(
+            "com.google.android.apps.maps", "Turn left", null,
+            "1 min   ".repeat(12) + "x") != null)
+        assertNull(MapNotificationParser.parse(
+            "com.google.android.apps.maps", "Turn left", null,
+            "Arrive ١١:٢٣")?.destination)
+        val arrived = MapNotificationParser.parse(
+            "com.google.android.apps.maps", "You have arrived",
+            null, "Costco")
+        assertEquals("You have arrived", arrived?.instruction)
+
+        // r5 H1/H2/M1/M2: multi-line bigText, decimal title and
+        // place, original digits preserved, metric bare units.
+        assertEquals("Home", MapNotificationParser.parse(
+            "com.google.android.apps.maps", null, null, null,
+            "Heading to Home\nArrive 11:23 AM")?.destination)
+        assertEquals("Costco", MapNotificationParser.parse(
+            "com.google.android.apps.maps", null, null, null,
+            "Turn left\nHeading to Costco")?.destination)
+        assertEquals("0.25 mi · Turn left onto Chapel Rd",
+            MapNotificationParser.parse(
+                "com.google.android.apps.maps",
+                "0.25 mi · Turn left onto Chapel Rd", null,
+                "Costco")?.instruction)
+        assertEquals("Pier 1.50 Grill", MapNotificationParser.parse(
+            "com.waze", "Heading to Pier 1.50 Grill", null,
+            null)?.destination)
+        assertEquals("شارع ١٢", MapNotificationParser.parse(
+            "com.google.android.apps.maps", "Turn left", null,
+            "شارع ١٢")?.destination)
+        assertNull(MapNotificationParser.parse(
+            "com.google.android.apps.maps", "Turn left", null,
+            "500 m")?.destination)
+        assertNull(MapNotificationParser.parse(
+            "com.google.android.apps.maps", "Turn left", null,
+            "1 h 20 min")?.destination)
+
+        // "to" path guarded too; short numeric places survive;
+        // a rejected heading does not block a valid subText, and
+        // the rejected field is named for the journal.
+        val viaTo = MapNotificationParser.parse(
+            "com.waze", null, "to Arrive 11:23 AM", null)
+        assertNull(viaTo?.destination)
+        assertEquals("to", viaTo?.rejectedSource)
+        for (place in listOf("100 M", "24 H")) {
+            assertEquals(place, MapNotificationParser.parse(
+                "com.google.android.apps.maps", "Turn left", null,
+                place)?.destination)
+        }
+        val recovered = MapNotificationParser.parse(
+            "com.google.android.apps.maps",
+            "Heading to Arrive 11:23 AM", null, "Costco")
+        assertEquals("Costco", recovered?.destination)
+        assertEquals("subText", recovered?.destinationSource)
+        assertEquals("heading", recovered?.rejectedSource)
+
+        // Rejection journal dedupe: once per package per cooldown;
+        // a backward clock jump re-arms instead of locking out.
+        ExternalMapNav.resetForTest()
+        try {
+            assertTrue(ExternalMapNav.noteRejectedStatus("com.waze", 1_000L))
+            assertFalse(ExternalMapNav.noteRejectedStatus("com.waze", 2_000L))
+            assertTrue(ExternalMapNav.noteRejectedStatus(
+                "com.google.android.apps.maps", 2_000L))
+            assertTrue(ExternalMapNav.noteRejectedStatus(
+                "com.waze", 1_000L + ExternalMapNav.DISMISS_COOLDOWN_MS))
+            assertTrue(ExternalMapNav.noteRejectedStatus("com.waze", 500L))
+            // Offer carries the journal source through note().
+            val offerParsed = MapNotificationParser.parse(
+                "com.google.android.apps.maps", "Turn left", null,
+                "Costco")
+            assertTrue(ExternalMapNav.note(
+                offerParsed!!, "com.google.android.apps.maps", 10_000L))
+            assertEquals("subText",
+                ExternalMapNav.peekOffer()?.source)
+        } finally {
+            ExternalMapNav.resetForTest()
+        }
+    }
+
     @Test fun waypointAdvanceClaimSurvivesCardConsume() {
         // r4 HIGH: phone nulls pendingArrival before claiming.
         NavStateManager.pendingArrival = null
