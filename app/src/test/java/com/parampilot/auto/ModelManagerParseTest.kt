@@ -136,6 +136,23 @@ class ModelManagerParseTest {
     }
 
     @Test
+    fun extractFindsActiveJetsonModelAndIgnoresJsonNull() {
+        val json = payload(jetlinkBig = true)
+        json.put("currentModel", JSONObject.NULL)
+        json.getJSONArray("jetsonModels").getJSONObject(0)
+            .put("active", true)
+        assertEquals("Jetson Big", ActiveModel.extract(json))
+        // Unselectable Jetson rows stay in the pick list.
+        val items = ModelManagerRepository.parseModels(
+            payload(jetlinkBig = false)
+        )
+        assertTrue(
+            ModelManagerRepository.pickListModels(items)
+                .any { it.jetsonOnly && !it.selectable }
+        )
+    }
+
+    @Test
     fun oldServerWithoutJetsonListParsesAsBefore() {
         val json = JSONObject().put(
             "models", JSONArray()

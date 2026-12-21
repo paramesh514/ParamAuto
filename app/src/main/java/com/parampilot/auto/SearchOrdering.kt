@@ -311,7 +311,7 @@ object SearchOrdering {
         } else {
             noPlus4
         }
-        val collapsed = collapseTwoWordState(dcCollapsed, stateNames)
+        val collapsed = collapseTwoWordState(dcCollapsed, stateNames, ',' in text)
         val zipTail = zipTailCount(collapsed)
         return collapsed.mapIndexed { index, token ->
             val atStateSlot = stateNames &&
@@ -335,7 +335,16 @@ object SearchOrdering {
                     ABBREVIATIONS[prev] !in STREET_SUFFIXES &&
                     (earlierSuffix ||
                         collapsed.firstOrNull()?.any { !it.isDigit() } == true)))
-            if (inStatePosition) {
+            // A state name in a POI search ("Arizona",
+            // "University of Arizona") is not an address state
+            // slot: collapsing it to the generic abbreviation
+            // loses the name match. Collapse only with address
+            // structure: ZIP, comma, city+state, or street suffix.
+            val stateNameNeedsContext = token in STATE_NAMES &&
+                !hasStateSlotContext(
+                    collapsed.subList(0, index), zipTail, ',' in text
+                )
+            if (inStatePosition && !stateNameNeedsContext) {
                 STATE_NAMES[token] ?: token
             } else {
                 ABBREVIATIONS[token] ?: token
@@ -370,7 +379,17 @@ object SearchOrdering {
         // Voice framing at the edges only ("take me to the Tejas
         // school", "Costco near me") — mid-phrase stop words are
         // part of real names ("Jack in the Box", "100 A St").
-        var result = tokens(rest)
+        // Strip edge stop words before state collapsing, so
+        // "the Arizona" stays a POI query, not state slot "az".
+        val words = rest.split(Regex("\\s+")).filter { it.isNotEmpty() }
+            .toMutableList()
+        while (words.isNotEmpty() &&
+            words.first().lowercase().trim(',', '.') in LEADING_STOP_WORDS
+        ) words.removeAt(0)
+        while (words.isNotEmpty() &&
+            words.last().lowercase().trim(',', '.') in TRAILING_STOP_WORDS
+        ) words.removeAt(words.lastIndex)
+        var result = tokens(words.joinToString(" "))
         while (result.isNotEmpty() && result.first() in LEADING_STOP_WORDS) {
             result = result.drop(1)
         }
@@ -404,22 +423,39 @@ object SearchOrdering {
     }
 
     /** "new york" -> "ny" etc., only at the end / before ZIP. */
+    private fun hasStateSlotContext(
+        prefix: List<String>,
+        zipTail: Int,
+        hasComma: Boolean
+    ): Boolean = zipTail > 0 || hasComma || prefix.size == 1 ||
+        prefix.any { it in STREET_SUFFIXES || ABBREVIATIONS[it] in STREET_SUFFIXES }
+
     private fun collapseTwoWordState(
         tokens: List<String>,
-        stateNames: Boolean
+        stateNames: Boolean,
+        hasComma: Boolean = false
     ): List<String> {
         if (!stateNames || tokens.size < 2) return tokens
-        // "District of Columbia" -> dc (three tokens).
-        val dcEnd = tokens.size - zipTailCount(tokens)
-        if (dcEnd >= 3 &&
-            tokens.subList(dcEnd - 3, dcEnd) ==
+        val zipTail = zipTailCount(tokens)
+        val stateEnd = tokens.size - zipTail
+        // "District of Columbia" -> dc (three tokens), only in
+        // an address state slot, not a standalone POI query.
+        if (stateEnd >= 3 &&
+            hasStateSlotContext(tokens.subList(0, stateEnd - 3), zipTail, hasComma) &&
+            tokens.subList(stateEnd - 3, stateEnd) ==
             listOf("district", "of", "columbia")
         ) {
-            return tokens.subList(0, dcEnd - 3) + "dc" +
-                tokens.subList(dcEnd, tokens.size)
+            return tokens.subList(0, stateEnd - 3) + "dc" +
+                tokens.subList(stateEnd, tokens.size)
         }
-        val pairEnd = tokens.size - zipTailCount(tokens)
+        val pairEnd = stateEnd
         if (pairEnd < 2) return tokens
+        // "New York" / "Bank of New York" are POI queries, not a
+        // state slot; collapse only with address structure.
+        if (!hasStateSlotContext(
+                tokens.subList(0, pairEnd - 2), zipTail, hasComma
+            )
+        ) return tokens
         val pair = "${tokens[pairEnd - 2]} ${tokens[pairEnd - 1]}"
         val abbrev = TWO_WORD_STATES[pair] ?: return tokens
         return tokens.subList(0, pairEnd - 2) + abbrev +

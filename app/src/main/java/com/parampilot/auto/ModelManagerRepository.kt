@@ -128,6 +128,15 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
          * list while Jetlink can use them). Undated entries keep
          * device order after the dated ones.
          */
+        /**
+         * Driving-models pick list: installed/selectable rows plus
+         * every Jetson row, so unselectable Jetson models stay
+         * visible with their "Turn on Jetlink..." explanation
+         * instead of being hidden entirely.
+         */
+        fun pickListModels(items: List<GalaxyModelItem>): List<GalaxyModelItem> =
+            items.filter { it.installed || it.selectable || it.jetsonOnly }
+
         fun latestModels(items: List<GalaxyModelItem>, limit: Int = 5): List<GalaxyModelItem> {
             val dated = mutableListOf<Pair<GalaxyModelItem, LocalDate>>()
             val undated = mutableListOf<GalaxyModelItem>()
@@ -277,11 +286,12 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
     }
 
     /**
-     * Returns list of installed and available neural driving models from /api/models/manager.
+     * Pick-list models from /api/models/manager: installed and
+     * selectable rows, plus Jetson rows even when unselectable
+     * (see [pickListModels]).
      */
-    fun getInstalledModels(): List<GalaxyModelItem> {
-        return fetchAllModels().filter { it.installed || it.selectable }
-    }
+    fun getInstalledModels(): List<GalaxyModelItem> =
+        pickListModels(fetchAllModels())
 
     /**
      * Returns every neural driving model known to the device from /api/models/manager,
