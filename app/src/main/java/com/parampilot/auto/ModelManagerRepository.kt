@@ -17,12 +17,134 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
         private const val PATH_MODELS_DELETE = "/api/models/delete"
 
         /**
+         * Manager/laboratory snapshots can take well over the 3 s
+         * local default on a busy comma (journal 2026-12-19 20:08:
+         * both GETs "no answer" while heartbeat was fresh, sheet
+         * showed no models). Read timeout only; connect stays short.
+         */
+        const val MODELS_READ_TIMEOUT_MS = 20_000
+
+        /** Retry via Galaxy Cloud whenever a local read failed. */
+        fun shouldRetryViaCloud(
+            managerError: String?,
+            baseIsCloud: Boolean,
+            hasCloudBase: Boolean
+        ): Boolean = !managerError.isNullOrEmpty() && !baseIsCloud && hasCloudBase
+
+        const val NO_ANSWER = "no answer from comma"
+
+        fun journalLine(
+            transport: String,
+            baseKind: String,
+            installed: Int,
+            latest: Int,
+            laboratory: Boolean,
+            error: String?
+        ): String =
+            "driving models: transport=$transport base=$baseKind " +
+                "installed=$installed latest=$latest lab=$laboratory " +
+                "error=${error ?: "none"}"
+
+        /**
          * The training-results parse (Addendum 149; API audit
          * 2026-11-26). Current servers send
          * `current {status, fresh, ageSeconds, progress {samples,
          * blocks, requiredBlocks}}`; the older `training` object
          * and the flat shape stay accepted.
          */
+        /**
+         * Every model entry in a /api/models/manager payload: the
+         * comma catalog (`models`) plus, on StarPilot builds from
+         * 2026-12-19, the Jetson list (`jetsonModels`) — big models
+         * Jetlink runs on a Jetson. Upstream moved Jetlink's big
+         * pick to that list: catalog big models are no longer
+         * selectable while Jetlink chooses the big model (the
+         * server rejects them), and `activeBigModel` names a
+         * `jetlink:<hash>` id that only exists in `jetsonModels`.
+         * Merging both lists keeps the active badge, the pick list,
+         * and activation working; older servers send no
+         * `jetsonModels` and parse exactly as before. Duplicate ids
+         * keep the catalog entry.
+         */
+        fun parseModels(json: JSONObject?): List<GalaxyModelItem> {
+            if (json == null) return emptyList()
+            val out = mutableListOf<GalaxyModelItem>()
+            val seen = mutableSetOf<String>()
+            for (key in ActiveModel.MODEL_ARRAY_KEYS) {
+                val arr = json.optJSONArray(key) ?: continue
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i)
+                        ?.let { parseModelItem(it, fromJetsonList = key == ActiveModel.KEY_JETSON_MODELS) }
+                        ?: continue
+                    if (seen.add(item.value)) out.add(item)
+                }
+            }
+            return out
+        }
+
+        private fun parseModelItem(m: JSONObject, fromJetsonList: Boolean): GalaxyModelItem? {
+            val value = ActiveModel.cleanString(m, "value")
+            if (value.isEmpty()) return null
+            val installed = m.optBoolean("installed", false)
+            val jetsonOnly = fromJetsonList || m.optBoolean("jetsonOnly", false)
+            val jetson = m.optJSONObject("jetson")
+            val artifactSize = m.optLong("artifactSize", 0L)
+            return GalaxyModelItem(
+                value = value,
+                label = ActiveModel.cleanString(m, "label"),
+                version = ActiveModel.cleanString(m, "version"),
+                series = ActiveModel.cleanString(m, "series"),
+                installed = installed,
+                // Servers that predate the field: an installed
+                // model was selectable.
+                selectable = if (m.has("selectable") && !m.isNull("selectable")) {
+                    m.optBoolean("selectable", false)
+                } else {
+                    installed
+                },
+                downloadAvailable = m.optBoolean("downloadAvailable", false),
+                unavailableReason = ActiveModel.cleanString(m, "unavailableReason")
+                    .ifEmpty { null },
+                released = ActiveModel.cleanString(m, "released"),
+                builtin = m.optBoolean("builtin", false),
+                // Jetson entries carry their size under jetson.size.
+                artifactSizeBytes = (if (artifactSize > 0L) {
+                    artifactSize
+                } else {
+                    jetson?.optLong("size", 0L) ?: 0L
+                }).coerceAtLeast(0L),
+                // A Jetson entry is always a big model, even if "small" is omitted or true.
+                small = if (jetsonOnly) false else m.optBoolean("small", true),
+                jetsonOnly = jetsonOnly,
+                jetsonWhere = jetson?.let {
+                    ActiveModel.cleanString(it, "where").ifEmpty { null }
+                }
+            )
+        }
+
+        /**
+         * Most recently released comma models first; Jetson models
+         * are excluded (not comma downloads, already in the pick
+         * list while Jetlink can use them). Undated entries keep
+         * device order after the dated ones.
+         */
+        fun latestModels(items: List<GalaxyModelItem>, limit: Int = 5): List<GalaxyModelItem> {
+            val dated = mutableListOf<Pair<GalaxyModelItem, LocalDate>>()
+            val undated = mutableListOf<GalaxyModelItem>()
+            for (item in items) {
+                if (item.jetsonOnly) continue
+                val text = item.released.trim()
+                val date = if (text.isEmpty()) null else try {
+                    LocalDate.parse(text, DateTimeFormatter.ISO_LOCAL_DATE)
+                } catch (_: Exception) {
+                    null
+                }
+                if (date != null) dated.add(item to date) else undated.add(item)
+            }
+            dated.sortByDescending { it.second }
+            return (dated.map { it.first } + undated).take(limit.coerceAtLeast(0))
+        }
+
         fun parseFlmStatus(json: JSONObject): GalaxyFlmStatus {
             val training = json.optJSONObject("training")
                 ?: json.optJSONObject("current") ?: json
@@ -71,9 +193,19 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
         }
     }
 
-    /** The most recent /api/models/manager payload, kept for its top-level fields. */
+    private data class ManagerSnapshot(
+        val json: JSONObject?,
+        val models: List<GalaxyModelItem>?,
+        val error: String?
+    )
+
+    /** Atomic snapshot of the most recent /api/models/manager fetch. */
     @Volatile
-    private var lastManagerJson: JSONObject? = null
+    private var managerSnapshot = ManagerSnapshot(null, null, null)
+
+    /** Why the last manager fetch produced nothing, if it did. */
+    val managerError: String?
+        get() = managerSnapshot.error
 
     /**
      * The manager snapshot's active-model pointers (active small pick,
@@ -81,13 +213,13 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
      * most recent manager fetch. All null when no fetch has succeeded.
      */
     fun getManagerActives(): ActiveModel.ManagerActives =
-        ActiveModel.actives(lastManagerJson)
+        ActiveModel.actives(managerSnapshot.json)
 
     /**
      * The model download currently running on the comma, from the most
      * recent manager fetch (Addendum 135); null when none is running.
      */
-    fun getDownloadState(): ModelDownloadState? = ModelDownload.parse(lastManagerJson)
+    fun getDownloadState(): ModelDownloadState? = ModelDownload.parse(managerSnapshot.json)
 
     /**
      * Fresh download gate for the three model mutations (Param,
@@ -99,7 +231,7 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
      * Returns the blocking state, or null when actions may proceed.
      */
     private fun downloadBlockingActions(): ModelDownloadState? {
-        fetchAllModels()
+        fetchAllModels(force = true)
         return getDownloadState()
     }
 
@@ -114,31 +246,33 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
      * Parses every model entry from /api/models/manager, keeping only entries
      * with a non-empty model id, in the device's own order.
      */
-    private fun fetchAllModels(): List<GalaxyModelItem> {
-        val json = client.getJson(SgGalaxyClient.PATH_MODELS_MANAGER) ?: return emptyList()
-        lastManagerJson = json
-        val arr = json.optJSONArray("models") ?: return emptyList()
-        val out = mutableListOf<GalaxyModelItem>()
-        for (i in 0 until arr.length()) {
-            val m = arr.optJSONObject(i) ?: continue
-            val item = GalaxyModelItem(
-                value = m.optString("value", ""),
-                label = m.optString("label", ""),
-                version = m.optString("version", ""),
-                series = m.optString("series", ""),
-                installed = m.optBoolean("installed", false),
-                selectable = m.optBoolean("selectable", false),
-                downloadAvailable = m.optBoolean("downloadAvailable", false),
-                unavailableReason = m.optString("unavailableReason", "").ifEmpty { null },
-                released = m.optString("released", ""),
-                builtin = m.optBoolean("builtin", false),
-                artifactSizeBytes = m.optLong("artifactSize", 0L),
-                small = m.optBoolean("small", true)
-            )
-            if (item.value.isNotEmpty()) {
-                out.add(item)
+    private fun fetchAllModels(force: Boolean = false): List<GalaxyModelItem> {
+        // One fetch per sheet: installed/latest/all used to each
+        // re-GET the manager (3x timeouts on a slow comma).
+        if (!force) managerSnapshot.models?.let { return it }
+        val (code, json) = client.getJsonWithCode(
+            SgGalaxyClient.PATH_MODELS_MANAGER, MODELS_READ_TIMEOUT_MS
+        )
+        if (json == null) {
+            val error = when {
+                code <= 0 -> NO_ANSWER
+                code == 200 -> "comma sent invalid model data"
+                else -> "comma answered HTTP $code"
             }
+            managerSnapshot = ManagerSnapshot(null, null, error)
+            return emptyList()
         }
+        // Jetson payloads split the catalog across models +
+        // jetsonModels; either list alone is a valid answer.
+        if (ActiveModel.MODEL_ARRAY_KEYS.none {
+                json.optJSONArray(it) != null
+            }
+        ) {
+            managerSnapshot = ManagerSnapshot(null, null, "comma sent no model list")
+            return emptyList()
+        }
+        val out = parseModels(json)
+        managerSnapshot = ManagerSnapshot(json, out, null)
         return out
     }
 
@@ -153,8 +287,8 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
      * Returns every neural driving model known to the device from /api/models/manager,
      * with no installed/selectable filtering.
      */
-    fun getAllModels(): List<GalaxyModelItem> {
-        return fetchAllModels()
+    fun getAllModels(force: Boolean = false): List<GalaxyModelItem> {
+        return fetchAllModels(force)
     }
 
     /**
@@ -163,37 +297,16 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
      * first; models with a missing or unparseable date keep their device order
      * after the dated ones.
      */
-    fun getLatestModels(limit: Int = 5): List<GalaxyModelItem> {
-        val dated = mutableListOf<Pair<GalaxyModelItem, LocalDate>>()
-        val undated = mutableListOf<GalaxyModelItem>()
-        for (item in getAllModels()) {
-            val date = parseReleaseDate(item.released)
-            if (date != null) {
-                dated.add(item to date)
-            } else {
-                undated.add(item)
-            }
-        }
-        dated.sortByDescending { it.second }
-        val sorted = dated.map { it.first } + undated
-        return sorted.take(limit.coerceAtLeast(0))
-    }
+    fun getLatestModels(limit: Int = 5): List<GalaxyModelItem> =
+        latestModels(getAllModels(), limit)
 
-    private fun parseReleaseDate(raw: String): LocalDate? {
-        val text = raw.trim()
-        if (text.isEmpty()) return null
-        return try {
-            LocalDate.parse(text, DateTimeFormatter.ISO_LOCAL_DATE)
-        } catch (e: Exception) {
-            null
-        }
-    }
 
     /**
      * Returns the currently active driving model identifier and label from /api/models/status.
      */
-    fun getActiveModel(): Pair<String, String>? {
-        val json = client.getJson(SgGalaxyClient.PATH_MODELS_STATUS) ?: return null
+    fun getActiveModel(readTimeoutMs: Int? = null): Pair<String, String>? {
+        val json = client.getJson(
+            SgGalaxyClient.PATH_MODELS_STATUS, readTimeoutMs) ?: return null
         val current = json.optJSONObject("current") ?: json
         val modelId = current.optString("model", "").ifEmpty {
             current.optString("active", "")
@@ -236,16 +349,27 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
                 Log.w(TAG, "Model activation '$modelId' rejected: code=$code, error=$serverError")
                 return Result.failure(Exception(serverError ?: "Comma answered HTTP $code"))
             }
-            fetchAllModels()
-            val actives = getManagerActives()
+            fetchAllModels(force = true)
+            val snap = managerSnapshot
+            val actives = ActiveModel.actives(snap.json)
             val savedPick = if (small) actives.activeSmall else actives.activeBig
             if (savedPick != modelId) {
-                Log.w(TAG, "Model activation not confirmed: expected $modelId in $profile, found $savedPick")
+                val readErr = snap.error
+                Log.w(TAG, "Model activation not confirmed: expected $modelId in $profile, found $savedPick (readError=$readErr)")
+                val detail = if (readErr != null) {
+                    "confirmation read failed ($readErr)"
+                } else {
+                    "it still has ${savedPick ?: "another model"} selected"
+                }
                 return Result.failure(
-                    Exception("The comma didn't confirm the change — it still has ${savedPick ?: "another model"} selected")
+                    Exception("The comma didn't confirm the change — $detail")
                 )
             }
             Log.i(TAG, "Model activation '$modelId' confirmed in profile $profile")
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_APP,
+                "model selected: $modelId profile=$profile confirmed by manager re-read"
+            )
             Result.success(true)
         } catch (e: Exception) {
             Log.w(TAG, "activateModel error: ${e.message}")
@@ -312,7 +436,8 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
      * the sheet then simply omits the pair section.
      */
     fun getLaboratory(): ModelLaboratory.Snapshot? = runCatching {
-        ModelLaboratory.parse(client.getJson(SgGalaxyClient.PATH_MODELS_LABORATORY))
+        ModelLaboratory.parse(client.getJson(
+            SgGalaxyClient.PATH_MODELS_LABORATORY, MODELS_READ_TIMEOUT_MS))
     }.getOrNull()
 
     /**

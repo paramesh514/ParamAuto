@@ -1486,7 +1486,8 @@ class HudOverlay(
 
         val isSharing = GpsFeedIndicator.shouldShow(PhoneGpsFeeder.isSharingNow)
 
-        if (statusPill.contentDescription == null || statusLabelView.isSingleLine == chipExpanded) {
+        // Use maxLines (API 16) instead of TextView.isSingleLine getter (API 29) for minSdk 28.
+        if (statusPill.contentDescription == null || (statusLabelView.maxLines == 1) == chipExpanded) {
             statusLabelView.isSingleLine = !chipExpanded
             statusLabelView.maxLines = if (chipExpanded) 2 else 1
             statusPill.contentDescription =

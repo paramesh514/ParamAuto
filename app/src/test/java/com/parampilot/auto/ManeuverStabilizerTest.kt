@@ -133,18 +133,17 @@ class ManeuverStabilizerTest {
         assertEquals(1280f, docked.right, 0.01f)
         assertEquals(620f, docked.bottom, 0.01f)
         assertEquals(8f, CarCompactMode.maneuverTop(docked), 0.01f)
-        assertEquals(
-            520f + CarControlRail.RESERVED,
-            docked.left + CarCompactMode.leftReserve(false), 0.01f
-        )
-        // Simplified layout: primary column in the left gap
-        // right of the host-card inset; nothing on the right.
+        assertEquals(CarControlRail.EDGE,
+            CarCompactMode.leftReserve(false), 0.01f)
+        // Left-gap layout: primary row left of host inset,
+        // between turn card and ETA bar; nothing middle/right.
         val rail = CarControlRail.rects(docked, navigating = true)
         assertEquals(CarControlRail.PRIMARY_BUTTONS, rail.map { it.button })
+        val gap = CarControlRail.gapRect(docked)
         assertTrue(rail.all {
-            it.left == 520f + CarControlRail.EDGE })
-        assertTrue(rail.all {
-            it.right <= 520f + CarControlRail.RESERVED })
+            it.left >= gap.left && it.right <= gap.right &&
+                it.top >= gap.top && it.bottom <= gap.bottom })
+        assertTrue(rail.all { it.right <= 520f })
     }
 
     @Test fun compactContractHidesControlsKeepsEtaAndSpeeds() {
@@ -210,14 +209,16 @@ class ManeuverStabilizerTest {
         assertTrue(CarEtaPill.layout(
             CarVisibleArea(0f, 0f, 200f, 620f, true), compact = false,
             clusterW = 132f, clusterEdge = 14f) == null)
-        // Full fallback (host estimate absent): rows only,
-        // shorter card, clears the gap column.
+        // Full fallback (host estimate absent): same place
+        // as host ETA bar, bottom-left at surface edge.
         val fallback = CarEtaPill.layout(
-            CarVisibleArea(520f, 0f, 1280f, 620f, true),
+            CarCompactMode.hudArea(
+                CarVisibleArea(520f, 0f, 1280f, 620f, true),
+                1280f, 720f, compact = false),
             compact = false, clusterW = 180f, clusterEdge = 20f,
             leftReserve = CarCompactMode.leftReserve(false))!!
         assertEquals(CarEtaPill.FULL_FALLBACK_H, fallback.pill.height, 0.01f)
-        assertEquals(520f + CarControlRail.RESERVED, fallback.pill.left, 0.01f)
+        assertEquals(CarControlRail.EDGE, fallback.pill.left, 0.01f)
         assertTrue(fallback.pill.right <= 1280f - 180f)
     }
 

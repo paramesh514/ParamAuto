@@ -192,18 +192,41 @@ class CarMapRenderer {
     /** Rail rects as last drawn; NavScreen hit-tests these exact
      *  rects (review r1: recomputing with a possibly different
      *  navigating flag shifted every button). */
-    @Volatile private var railRects: List<CarRailRect> = emptyList()
-    fun railRects(): List<CarRailRect> = railRects
+    /** Immutable hit-test snapshot swapped atomically. */
+    data class ControlHitState(
+        val railRects: List<CarRailRect> = emptyList(),
+        val statusRects: List<CarRailRect> = emptyList(),
+        val statusPillRect: CarEtaRect? = null,
+        val morePanelRect: CarEtaRect? = null,
+        val moreExpanded: Boolean = false
+    )
+    @Volatile private var hitState = ControlHitState()
+    fun railRects(): List<CarRailRect> = hitState.railRects
+    fun hitState(): ControlHitState = hitState
 
     /** Simplified layout (2026-12-19): More panel expanded?
      *  NavScreen toggles it; renderer draws/hit-tests match. */
     @Volatile private var moreExpandedState: Boolean = false
     fun moreExpanded(): Boolean = moreExpandedState
     fun setMoreExpanded(expanded: Boolean) { moreExpandedState = expanded }
-    @Volatile private var statusPillRectState: CarEtaRect? = null
-    fun statusPillRect(): CarEtaRect? = statusPillRectState
-    @Volatile private var morePanelRectState: CarEtaRect? = null
-    fun morePanelRect(): CarEtaRect? = morePanelRectState
+    fun statusPillRect(): CarEtaRect? = hitState.statusPillRect
+    fun statusRects(): List<CarRailRect> = hitState.statusRects
+    fun morePanelRect(): CarEtaRect? = hitState.morePanelRect
+    // Cached hit geometry (GeminiMax 2026-12-20: no
+    // per-frame list/RectF churn in the render loop).
+    private val emptyHitState = ControlHitState()
+    private var cachedHitArea: CarVisibleArea? = null
+    private var cachedHitMinTop: Float = Float.NaN
+    private var cachedHitNav: Boolean = false
+    private var cachedHitExpanded: Boolean = false
+    private val railScratchRect = RectF()
+    private val railShadowRect = RectF()
+    private val railScratchPath = Path()
+    /** Rising-edge urgent-alert tracker: More auto-collapses
+     *  when an alert starts, but a persistent stale/sync
+     *  state must not lock the driver out of More. */
+    private var lastUrgentAlertMask: Int = 0
+    private var lastReroutingCollapsedAtMs: Long = 0L
     @Volatile private var statusSummaryState: String = "unknown"
     fun statusSummary(): String = statusSummaryState
 
@@ -280,6 +303,15 @@ class CarMapRenderer {
     @Volatile private var lastFetchNorthUp: Boolean? = null
     @Volatile private var currentFetchNorthUp: Boolean = false
 
+    /** Day/night mode last seen / awaiting a fetch:
+     *  a theme toggle must bypass both the 2.5s cooldown and
+     *  movement/zoom/bearing gates, else a stopped or straight-driving
+     *  car keeps the stale-theme map bitmap. */
+    @Volatile private var lastSeenNight: Boolean? = null
+    @Volatile private var pendingThemeToggle: Boolean = false
+    @Volatile private var lastFetchNight: Boolean? = null
+    @Volatile private var currentFetchNight: Boolean = false
+
     @Volatile
     private var lastFetchTimeMs: Long = 0L
 
@@ -298,6 +330,7 @@ class CarMapRenderer {
         lastFetchZoom = zoom
         lastFetchBearing = bearing
         lastFetchNorthUp = currentFetchNorthUp
+        lastFetchNight = currentFetchNight
         lastFetchPolyline = routePolyline
     }
 
@@ -550,6 +583,16 @@ class CarMapRenderer {
             pendingOrientationToggle = true
         }
         lastSeenNorthUp = isNorthUp
+        val prevNight = lastSeenNight
+        if (prevNight != null && prevNight != isNight) {
+            pendingThemeToggle = true
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "car map theme toggle: ${if (prevNight) "night" else "day"}->" +
+                    "${if (isNight) "night" else "day"} (fetching=${isFetching.get()})"
+            )
+        }
+        lastSeenNight = isNight
         if (isFetching.get()) return
 
         val polylineChanged = routePolyline != lastFetchPolyline
@@ -575,7 +618,7 @@ class CarMapRenderer {
         val stitchUpgrade = cachedMapBitmap != null &&
             cachedBitmapSource != BitmapSource.MAPBOX &&
             (cachedMapBitmap?.width ?: 0) < neededStitchW - 4
-        if (!retryDue && !stitchUpgrade && !pendingOrientationToggle && cachedMapBitmap != null && !polylineChanged && (now - lastFetchTimeMs) < 2500L) {
+        if (!retryDue && !stitchUpgrade && !pendingOrientationToggle && !pendingThemeToggle && cachedMapBitmap != null && !polylineChanged && (now - lastFetchTimeMs) < 2500L) {
             return
         }
 
@@ -595,9 +638,11 @@ class CarMapRenderer {
         val viewportHeightM = metersPerPixel * 480.0
         val moveThresholdM = (0.25 * viewportHeightM).coerceIn(40.0, 400.0)
 
+        val themeGateBypass = pendingThemeToggle || lastFetchNight != isNight
         if (!retryDue && !stitchUpgrade &&
             !CarHeadingRotation.orientationGateBypass(
                 pendingOrientationToggle, lastFetchNorthUp, isNorthUp) &&
+            !themeGateBypass &&
             cachedMapBitmap != null && !polylineChanged && distMoved < moveThresholdM && zoomDiff < 0.3 && bearingDiff < 12.0) {
             return
         }
@@ -605,6 +650,8 @@ class CarMapRenderer {
         if (!isFetching.compareAndSet(false, true)) return
         pendingOrientationToggle = false
         currentFetchNorthUp = isNorthUp
+        pendingThemeToggle = false
+        currentFetchNight = isNight
         lastFetchTimeMs = now
 
         mapFetchExecutor.execute {
@@ -720,6 +767,8 @@ class CarMapRenderer {
     ) {
         if (currentFrame.get() != null) return
         lastFrameNight = isNight
+        currentFetchNight = isNight
+        lastSeenNight = isNight
         setCachedMapBitmap(bitmap, source)
         recordFetch(lat, lng, zoom, 0.0, null)
     }
@@ -1568,22 +1617,56 @@ class CarMapRenderer {
             speedLimitStale = speedLimitMph <= 0 && NavStateManager.lastKnownSpeedLimitMph > 0
         )
 
-        // Simplified layout (2026-12-19): NO controls on the
-        // right side — gap/left column Recenter/Mute/More +
-        // status pill, the rest behind More; right half is
-        // route + speeds only. Compact: no surface controls, panel
+        // Urgent alerts computed once: rising-edge More
+        // auto-collapse (safety pills/ribbons must not stay
+        // hidden behind an open panel) + ribbon rendering.
+        val nowMs = System.currentTimeMillis()
+        val staleAgeMs = if (NavStateManager.isConnected)
+            staleDataAgeMs() else null
+        val routeSyncActive = NavStateManager.isConnected &&
+            NavStateManager.routeSyncOutOfSync &&
+            NavStateManager.routeSyncMessage != null
+        val endingActive = isNavRunning &&
+            NavStateManager.endRouteState ==
+                EndRouteConfidence.State.ENDING
+        val rerouteAt = NavStateManager.reroutingAtMs
+        val reroutingActive = isNavRunning && rerouteAt > 0L &&
+            nowMs - rerouteAt < 3000L
+        val urgentMask = (if (endingActive) 1 else 0) or
+            (if (reroutingActive) 2 else 0) or
+            (if (staleAgeMs != null) 4 else 0) or
+            (if (routeSyncActive) 8 else 0)
+        val newUrgentBits =
+            urgentMask and lastUrgentAlertMask.inv()
+        val newReroute = reroutingActive &&
+            rerouteAt != lastReroutingCollapsedAtMs
+        if (newReroute)
+            lastReroutingCollapsedAtMs = rerouteAt
+        if (!compact && moreExpandedState &&
+            (newUrgentBits != 0 || newReroute)) {
+            moreExpandedState = false
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "car More auto-collapsed (urgent alert onset " +
+                    "mask=$urgentMask)")
+        }
+        lastUrgentAlertMask = urgentMask
+
+        // Left-gap layout (2026-12-19): ALL controls between
+        // host turn card and ETA bar; middle/right is route +
+        // speeds only. Compact: no surface controls, panel
         // collapsed so it cannot reappear stale on full flip.
-        drawNoticePill(canvas, hudArea, compact, if (dest == null) noticeText else null)
+        val expanded = !compact && moreExpandedState
         if (!compact) drawControlRail(
-            canvas, hudArea, isNorthUp, navigating = dest != null, minTop = area.top, internet = commaInternet,
-            recenterActive = kotlin.math.abs(zoom - 16.0) > 0.1 || isNorthUp || panOffset.isDeviated,
-            destName = dest?.name,
-            etaFallbackVisible = dest != null &&
-                CarCompactMode.surfaceEtaFallbackVisible(hostEstimatePresent)
+            canvas, hudArea, isNorthUp,
+            navigating = dest != null, expanded = expanded,
+            minTop = area.top, internet = commaInternet,
+            recenterActive = kotlin.math.abs(zoom - 16.0) > 0.1 ||
+                isNorthUp || panOffset.isDeviated,
+            destName = dest?.name
         ) else {
-            railRects = emptyList()
-            statusPillRectState = null
-            morePanelRectState = null
+            if (hitState !== emptyHitState)
+                hitState = emptyHitState
+            cachedHitArea = null
             moreExpandedState = false
         }
 
@@ -1596,7 +1679,6 @@ class CarMapRenderer {
         // card vanishes, so the surface fallback pill restores
         // partial ETA/destination (drawFallbackEtaPill self-gates
         // on exactly that). No surface X: host X only.
-        val leftReserve = CarCompactMode.leftReserve(compact)
         val fallbackEtaTop = if (dest != null) {
             drawFallbackEtaPill(canvas, hudArea, dest, route, gps,
                 speedMs, compact, surfaceW = w,
@@ -1605,60 +1687,119 @@ class CarMapRenderer {
             lastJournaledEtaFallback = null
             null
         }
-        drawMapWatermark(canvas, hudArea, bmpSource, hasBitmap, compact,
-            fallbackEtaTop, leftReserve)
-
         // Same transient states the phone shows (Param, 2026-11-03:
         // everything except Settings also belongs on the car screen).
-        if (!compact) {
-            drawReroutingPill(canvas, hudArea, isNavRunning,
-                fallbackEtaTop, leftReserve)
-            drawEndRoutePill(canvas, hudArea, isNavRunning,
-                fallbackEtaTop, leftReserve)
+        var transientDrawn = false
+        if (!compact && !expanded) {
+            // Ending outranks rerouting for the one slot.
+            transientDrawn = drawEndRoutePill(canvas, hudArea,
+                endingActive, fallbackEtaTop, minTop = area.top)
+            if (!transientDrawn) transientDrawn =
+                drawReroutingPill(canvas, hudArea, reroutingActive,
+                    fallbackEtaTop, minTop = area.top)
         }
-        // Warning ribbons below transient pills, right of the
-        // gap column; skipped when they would overlap the
-        // fallback ETA pill on short areas (review 2026-12-15).
-        // Ribbons draw in compact too: safety/state alerts.
-        if (NavStateManager.isConnected) {
-            drawStaleDataRibbon(canvas, hudArea, compact, fallbackEtaTop, leftReserve)
-            drawRouteSyncRibbon(canvas, hudArea, compact, fallbackEtaTop, leftReserve)
+        // Warning ribbons in the left gap (slot 0 below the
+        // cluster, slot 1 beside the status pill). Ribbons
+        // draw in compact too: safety/state alerts.
+        var ribbonSlot0Taken = false
+        if (NavStateManager.isConnected && (compact || !expanded)) {
+            if (staleAgeMs != null) ribbonSlot0Taken =
+                drawStaleDataRibbon(canvas, hudArea, staleAgeMs,
+                    compact, fallbackEtaTop, minTop = area.top)
+            val syncDrawn = drawRouteSyncRibbon(canvas, hudArea,
+                compact, fallbackEtaTop, minTop = area.top,
+                slot0Taken = ribbonSlot0Taken,
+                sideSlotTaken = transientDrawn)
+            if (!ribbonSlot0Taken && syncDrawn)
+                ribbonSlot0Taken = true
         }
+        // Idle notice AFTER ribbons: a safety ribbon wins
+        // slot 0; the notice never suppresses it.
+        drawNoticePill(canvas, hudArea, compact, expanded,
+            if (dest == null) noticeText else null,
+            slot0Taken = ribbonSlot0Taken, minTop = area.top)
+        var idleBottomCardTop: Float? = null
         if (!compact && dest == null) {
-            // Drive summary on the car screen (Day 5, display parity):
-            // with a fresh arrival it rides as a "Driven:" line on the
-            // arrival card; with no fresh arrival (e.g. user End Route)
-            // it gets its own card; stale summaries show nothing.
-            val now = System.currentTimeMillis()
-            val arrivalAgeMs = NavStateManager.lastArrival?.let { now - NavStateManager.lastArrivalAtMs }
-            val driveAgeMs = NavStateManager.lastDriveSummary?.let { now - NavStateManager.lastDriveSummaryAtMs }
-            val arrivalFresh = arrivalAgeMs != null && AaDriveSummary.isFresh(arrivalAgeMs)
-            val driveFresh = driveAgeMs != null && AaDriveSummary.isFresh(driveAgeMs)
-            if (arrivalFresh) {
-                drawArrivalCard(canvas, hudArea)
-            } else if (AaDriveSummary.showStandalone(arrivalAgeMs, driveAgeMs)) {
-                drawDriveSummaryCard(canvas, hudArea)
-            }
-            // End Route confidence (backlog #3): the surface shows the
-            // comma-confirmed end — "Route ended ✓" for 20 s, or the
-            // stuck warning until it resolves. Stacked below the
-            // arrival / drive-summary card when one is showing, so the
-            // trip numbers stay visible too.
+            // Drive summary on the car screen (Day 5, display
+            // parity): fresh arrival carries a "Driven:" line;
+            // standalone summary after End Route. End Route
+            // confidence card stacks only where it fits clear
+            // of the gap cluster (idleCardLayout: top zone
+            // above the gap, else bottom-left ETA reserve).
+            val arrival = NavStateManager.lastArrival
+            val drive = NavStateManager.lastDriveSummary
+            val arrivalAgeMs = arrival?.let {
+                nowMs - NavStateManager.lastArrivalAtMs }
+            val driveAgeMs = drive?.let {
+                nowMs - NavStateManager.lastDriveSummaryAtMs }
+            val arrivalFresh = arrivalAgeMs != null &&
+                AaDriveSummary.isFresh(arrivalAgeMs)
+            val driveFresh = driveAgeMs != null &&
+                AaDriveSummary.isFresh(driveAgeMs)
+            val drivenLine = if (arrivalFresh && driveFresh)
+                AaDriveSummary.drivenLine(drive) else null
+            val showStandaloneDrive = !arrivalFresh &&
+                AaDriveSummary.showStandalone(
+                    arrivalAgeMs, driveAgeMs)
             val endState = NavStateManager.endRouteState
-            if (EndRouteConfidence.isVisible(
-                    endState, false, NavStateManager.endRouteAtMs, now,
-                    NavStateManager.isConnected
-                )
-            ) {
-                val arrivalDriven = driveFresh
-                val endTop = when {
-                    arrivalFresh -> hudArea.cardTop + (if (arrivalDriven) 118f else 96f) + 8f
-                    driveFresh -> hudArea.cardTop + 96f + 8f
-                    else -> hudArea.cardTop
-                }
-                drawEndRouteCard(canvas, hudArea, endTop)
+            val endTitle = EndRouteConfidence.title(endState)
+            val endDest = NavStateManager.endRouteDestName
+                ?: NavStateManager.clearedDestination?.name
+            val endDetail =
+                EndRouteConfidence.cardDetail(endState)
+            val endVisible = endTitle != null &&
+                endDest != null && endDetail != null &&
+                EndRouteConfidence.isVisible(endState, false,
+                    NavStateManager.endRouteAtMs, nowMs,
+                    NavStateManager.isConnected)
+            val primaryH = when {
+                arrivalFresh && drivenLine != null ->
+                    CarControlRail.IDLE_ARRIVAL_DRIVEN_H
+                arrivalFresh || showStandaloneDrive ->
+                    CarControlRail.IDLE_CARD_H
+                else -> 0f
+            }
+            val primaryMinH =
+                if (arrivalFresh && drivenLine != null)
+                    CarControlRail.IDLE_ARRIVAL_DRIVEN_COMPACT_H
+                else primaryH
+            val cardLayout = CarControlRail.idleCardLayout(
+                hudArea, minTop = area.top,
+                primaryHeight = primaryH,
+                primaryMinHeight = primaryMinH,
+                hasSecondary = endVisible)
+            val wmBandTop = hudArea.bottom - 36f
+            cardLayout.primary?.let { rect ->
+                if (rect.bottom >= wmBandTop)
+                    idleBottomCardTop = idleBottomCardTop
+                        ?.let { minOf(it, rect.top) } ?: rect.top
+                if (arrivalFresh && arrival != null)
+                    drawArrivalCard(canvas, rect, arrival,
+                        drivenLine)
+                else if (showStandaloneDrive && drive != null)
+                    drawDriveSummaryCard(canvas, rect, drive)
+            }
+            cardLayout.secondary?.let { rect ->
+                if (rect.bottom >= wmBandTop)
+                    idleBottomCardTop = idleBottomCardTop
+                        ?.let { minOf(it, rect.top) } ?: rect.top
+                if (endTitle != null && endDest != null &&
+                    endDetail != null)
+                    drawEndRouteCard(canvas, rect, endState,
+                        endTitle, endDest, endDetail)
             }
         }
+        // Watermark last: above fallback ETA / idle bottom
+        // card, skipped if that would land on gap content.
+        val bottomAvoidTop = fallbackEtaTop ?: idleBottomCardTop
+        val gapBottomOccupied =
+            expanded || ribbonSlot0Taken || noticeTarget != null
+        val watermarkMinY = WatermarkPlacement.minY(
+            hudArea, minTop = area.top, compact = compact,
+            gapBottomOccupied = gapBottomOccupied)
+        drawMapWatermark(canvas, hudArea, bmpSource, hasBitmap,
+            compact, avoidTop = bottomAvoidTop,
+            minY = watermarkMinY)
     }
 
     private fun drawPerspectiveGrid(canvas: Canvas, w: Float, h: Float) {
@@ -1758,51 +1899,62 @@ class CarMapRenderer {
     }
 
 
+    private fun staleDataAgeMs(): Long? {
+        val ageMs = NavStateManager.dataAgeMs() ?: return null
+        val isBluetooth = NavStateManager.activeTransport ==
+            NavStateManager.TransportType.BLUETOOTH
+        return if (StaleDataPolicy.isStale(ageMs, isBluetooth))
+            ageMs else null
+    }
+
+    /** One transient pill in the status-pill side slot.
+     *  Returns true when drawn (slot taken). Skips when the
+     *  side slot is too narrow to read, never clips. */
     private fun drawTransientPill(
-        canvas: Canvas, area: CarVisibleArea, slot: Int, text: String,
-        fallbackEtaTop: Float?, leftReserve: Float
-    ) {
-        val top = StatusPillPlacement.transientTop(area, slot)
-        if (top + StatusPillPlacement.PILL_H > area.bottom) return
+        canvas: Canvas, area: CarVisibleArea, text: String,
+        fallbackEtaTop: Float?, minTop: Float = area.top
+    ): Boolean {
+        val pill = hitState.statusPillRect
+            ?: CarControlRail.statusPillRect(area, minTop)
+        val top = pill.top
+        val pillH = minOf(StatusPillPlacement.PILL_H, pill.height)
+        if (top + pillH > area.bottom) return false
         if (fallbackEtaTop != null &&
-            top + StatusPillPlacement.PILL_H > fallbackEtaTop - 4f) return
-        val left = StatusPillPlacement.transientLeft(area, leftReserve)
+            top + pillH > fallbackEtaTop - 4f) return false
+        val left = pill.right + CarControlRail.GAP
+        val maxW = (CarControlRail.gapRect(area, minTop).right -
+            left).coerceAtLeast(0f)
+        if (maxW < CarControlRail.SIDE_SLOT_MIN_W) return false
+        val padX = if (maxW < 120f) 10f else 16f
         val pillW = minOf(
-            paintTransientText.measureText(text) + 32f,
-            (SpeedHudPlacement.clusterLeft(area, compact = false) -
-                12f - left).coerceAtLeast(0f))
-        if (pillW < 60f) return
-        val rect = RectF(left, top, left + pillW,
-            top + StatusPillPlacement.PILL_H)
-        canvas.drawRoundRect(rect, 17f, 17f, paintTransientBg)
-        canvas.drawText(text, rect.left + 16f, top + 23f, paintTransientText)
+            paintTransientText.measureText(text) + padX * 2f, maxW)
+        railScratchRect.set(left, top, left + pillW, top + pillH)
+        canvas.drawRoundRect(railScratchRect, 17f, 17f,
+            paintTransientBg)
+        val tfm = paintTransientText.fontMetrics
+        canvas.drawText(
+            ellipsizeTo(text, paintTransientText,
+                (pillW - padX * 2f).coerceAtLeast(0f)),
+            railScratchRect.left + padX,
+            railScratchRect.centerY() -
+                (tfm.ascent + tfm.descent) / 2f,
+            paintTransientText)
+        return true
     }
 
     /** "Rerouting…" pill, same 3 s window as phone banner. */
     private fun drawReroutingPill(
-        canvas: Canvas, area: CarVisibleArea, isNavRunning: Boolean,
-        fallbackEtaTop: Float? = null,
-        leftReserve: Float = CarControlRail.RESERVED
-    ) {
-        if (!isNavRunning) return
-        val at = NavStateManager.reroutingAtMs
-        if (at <= 0L || System.currentTimeMillis() - at >= 3000L) return
-        drawTransientPill(canvas, area, 0, "Rerouting…",
-            fallbackEtaTop, leftReserve)
-    }
+        canvas: Canvas, area: CarVisibleArea, active: Boolean,
+        fallbackEtaTop: Float? = null, minTop: Float = area.top
+    ): Boolean = active && drawTransientPill(
+        canvas, area, "Rerouting…", fallbackEtaTop, minTop)
 
     /** "Ending route…" pill while End Route clear in flight. */
     private fun drawEndRoutePill(
-        canvas: Canvas, area: CarVisibleArea, isNavRunning: Boolean,
-        fallbackEtaTop: Float? = null,
-        leftReserve: Float = CarControlRail.RESERVED
-    ) {
-        if (!isNavRunning) return
-        if (NavStateManager.endRouteState !=
-            EndRouteConfidence.State.ENDING) return
-        drawTransientPill(canvas, area, 1, "Ending route…",
-            fallbackEtaTop, leftReserve)
-    }
+        canvas: Canvas, area: CarVisibleArea, active: Boolean,
+        fallbackEtaTop: Float? = null, minTop: Float = area.top
+    ): Boolean = active && drawTransientPill(
+        canvas, area, "Ending route…", fallbackEtaTop, minTop)
 
     /**
      * End Route confidence card on the surface (backlog #3): "Route
@@ -1811,22 +1963,15 @@ class CarMapRenderer {
      * card; the caller stacks it below the arrival / drive-summary
      * card when one is showing.
      */
-    private fun drawEndRouteCard(canvas: Canvas, area: CarVisibleArea, top: Float) {
-        val state = NavStateManager.endRouteState
-        val title = EndRouteConfidence.title(state) ?: return
-        val destName = NavStateManager.endRouteDestName
-            ?: NavStateManager.clearedDestination?.name ?: return
-        val detail = EndRouteConfidence.cardDetail(state) ?: return
-        // No width floor beyond a minimal card (HIGH, 2026-12-12):
-        // the old coerceAtLeast(200f) pushed the card past the
-        // visible right edge (under the speed HUD) on narrow areas.
-        val cardW = min(380f, (area.width - CarControlRail.RESERVED - 24f).coerceAtLeast(80f))
-        val cardH = 96f
-        val left = (area.centerX - cardW / 2f).coerceIn(
-            area.left + CarControlRail.RESERVED,
-            maxOf(area.left + CarControlRail.RESERVED, area.right - cardW - 12f)
-        )
-        val rect = RectF(left, top, left + cardW, top + cardH)
+    private fun drawEndRouteCard(
+        canvas: Canvas, cardRect: CarEtaRect,
+        state: EndRouteConfidence.State,
+        title: String, destName: String, detail: String
+    ) {
+        val left = cardRect.left
+        val top = cardRect.top
+        val cardW = cardRect.width
+        val rect = RectF(left, top, cardRect.right, cardRect.bottom)
         canvas.drawRoundRect(RectF(rect.left, rect.top + 3f, rect.right, rect.bottom + 3f), 20f, 20f, paintDropShadow)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = if (state == EndRouteConfidence.State.STUCK) 0xF28C1D18.toInt() else 0xF21E1F20.toInt()
@@ -1863,27 +2008,18 @@ class CarMapRenderer {
      * destination is active — the car-screen counterpart of the
      * phone's arrival card (Feature 2).
      */
-    private fun drawArrivalCard(canvas: Canvas, area: CarVisibleArea) {
-        val summary = NavStateManager.lastArrival ?: return
-        if (System.currentTimeMillis() - NavStateManager.lastArrivalAtMs >= 20_000L) return
-        // Day 5: when this same trip produced a drive summary, append it
-        // as a "Driven:" line — exactly what the phone's arrival card does.
-        val driven = if (NavStateManager.lastDriveSummary != null &&
-            AaDriveSummary.isFresh(
-                System.currentTimeMillis() - NavStateManager.lastDriveSummaryAtMs
-            )
-        ) AaDriveSummary.drivenLine(NavStateManager.lastDriveSummary) else null
-        // No width floor beyond a minimal card (HIGH, 2026-12-12):
-        // the old coerceAtLeast(200f) pushed the card past the
-        // visible right edge (under the speed HUD) on narrow areas.
-        val cardW = min(380f, (area.width - CarControlRail.RESERVED - 24f).coerceAtLeast(80f))
-        val cardH = if (driven != null) 118f else 96f
-        val left = (area.centerX - cardW / 2f).coerceIn(
-            area.left + CarControlRail.RESERVED,
-            maxOf(area.left + CarControlRail.RESERVED, area.right - cardW - 12f)
-        )
-        val top = area.cardTop
-        val rect = RectF(left, top, left + cardW, top + cardH)
+    private fun drawArrivalCard(
+        canvas: Canvas, cardRect: CarEtaRect,
+        summary: ArrivalSummary, driven: String?
+    ) {
+        val left = cardRect.left
+        val top = cardRect.top
+        val cardW = cardRect.width
+        // Compact driven layout when idleCardLayout had to
+        // fit the 4-line card into the ETA reserve (100px).
+        val compactDriven = driven != null && cardRect.height <
+            CarControlRail.IDLE_ARRIVAL_DRIVEN_H - 1f
+        val rect = RectF(left, top, cardRect.right, cardRect.bottom)
         canvas.drawRoundRect(RectF(rect.left, rect.top + 3f, rect.right, rect.bottom + 3f), 20f, 20f, paintDropShadow)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xF21E1F20.toInt()
@@ -1908,11 +2044,11 @@ class CarMapRenderer {
             typeface = Typeface.create("sans-serif", Typeface.NORMAL)
         }
         val textW = (cardW - 48f).coerceAtLeast(0f)
-        canvas.drawText(ellipsizeTo("Arrived", titlePaint, textW), left + 24f, top + 32f, titlePaint)
-        canvas.drawText(ellipsizeTo(summary.destinationName, subPaint, textW), left + 24f, top + 58f, subPaint)
-        canvas.drawText(ellipsizeTo(summary.detailText(), detailPaint, textW), left + 24f, top + 80f, detailPaint)
+        canvas.drawText(ellipsizeTo("Arrived", titlePaint, textW), left + 24f, top + if (compactDriven) 24f else 32f, titlePaint)
+        canvas.drawText(ellipsizeTo(summary.destinationName, subPaint, textW), left + 24f, top + if (compactDriven) 46f else 58f, subPaint)
+        canvas.drawText(ellipsizeTo(summary.detailText(), detailPaint, textW), left + 24f, top + if (compactDriven) 68f else 80f, detailPaint)
         if (driven != null) {
-            canvas.drawText(ellipsizeTo(driven, detailPaint, textW), left + 24f, top + 102f, detailPaint)
+            canvas.drawText(ellipsizeTo(driven, detailPaint, textW), left + 24f, top + if (compactDriven) 89f else 102f, detailPaint)
         }
         canvas.restore()
     }
@@ -1924,23 +2060,14 @@ class CarMapRenderer {
      * unit previously showed nothing. Same card style as the arrival
      * card; every number comes from the tracker's real fixes.
      */
-    private fun drawDriveSummaryCard(canvas: Canvas, area: CarVisibleArea) {
-        val summary = NavStateManager.lastDriveSummary ?: return
-        if (!AaDriveSummary.isFresh(
-                System.currentTimeMillis() - NavStateManager.lastDriveSummaryAtMs
-            )
-        ) return
-        // No width floor beyond a minimal card (HIGH, 2026-12-12):
-        // the old coerceAtLeast(200f) pushed the card past the
-        // visible right edge (under the speed HUD) on narrow areas.
-        val cardW = min(380f, (area.width - CarControlRail.RESERVED - 24f).coerceAtLeast(80f))
-        val cardH = 96f
-        val left = (area.centerX - cardW / 2f).coerceIn(
-            area.left + CarControlRail.RESERVED,
-            maxOf(area.left + CarControlRail.RESERVED, area.right - cardW - 12f)
-        )
-        val top = area.cardTop
-        val rect = RectF(left, top, left + cardW, top + cardH)
+    private fun drawDriveSummaryCard(
+        canvas: Canvas, cardRect: CarEtaRect,
+        summary: DriveSummary
+    ) {
+        val left = cardRect.left
+        val top = cardRect.top
+        val cardW = cardRect.width
+        val rect = RectF(left, top, cardRect.right, cardRect.bottom)
         canvas.drawRoundRect(RectF(rect.left, rect.top + 3f, rect.right, rect.bottom + 3f), 20f, 20f, paintDropShadow)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xF21E1F20.toInt()
@@ -1971,66 +2098,96 @@ class CarMapRenderer {
         canvas.restore()
     }
 
-    /** One warning ribbon pill in the band below the maneuver
-     *  card + transient pills, right of the control rail
-     *  ([StatusPillPlacement.ribbonTop]); width capped clear of
-     *  the speed cluster, text ellipsized to fit. Skipped when
-     *  the band would fall below the HUD bottom (very short
-     *  full area) rather than overlapping what is above it. */
+    /** One warning ribbon pill in the left gap (slot 0
+     *  below the cluster, slot 1 beside the status pill;
+     *  compact below the host bar). Returns true when
+     *  drawn. Skipped when it would overlap the fallback
+     *  ETA pill or leave the gap. */
     private fun drawWarningRibbon(
-        canvas: Canvas, area: CarVisibleArea, index: Int, text: String,
-        bgPaint: Paint, compact: Boolean = false,
+        canvas: Canvas, area: CarVisibleArea, index: Int,
+        text: String, bgPaint: Paint, compact: Boolean = false,
         fallbackEtaTop: Float? = null,
-        leftReserve: Float? = null
-    ) {
-        val top = StatusPillPlacement.ribbonTop(area, index, compact)
-        if (top + StatusPillPlacement.RIBBON_H > area.bottom) return
+        minTop: Float = area.top,
+        slot0Taken: Boolean = false,
+        sideSlotTaken: Boolean = false
+    ): Boolean {
+        val slot = if (compact) index
+            else if (!slot0Taken) 0 else 1
+        if (!compact && slot > 0 && sideSlotTaken) return false
+        val top: Float
+        val left: Float
+        val maxW: Float
+        if (compact) {
+            top = StatusPillPlacement.ribbonTop(
+                area, slot, compact = true, minTop = minTop)
+            left = StatusPillPlacement.ribbonLeft(
+                area, compact = true, minTop = minTop, index = slot)
+            maxW = StatusPillPlacement.ribbonMaxWidth(
+                area, compact = true, minTop = minTop, index = slot)
+        } else {
+            val gap = CarControlRail.gapRect(area, minTop)
+            val ribbon = CarControlRail.ribbonRect(area, slot, minTop)
+            if (ribbon.top + StatusPillPlacement.RIBBON_H >
+                gap.bottom + 0.01f) return false
+            top = ribbon.top
+            left = ribbon.left
+            maxW = ribbon.width
+        }
+        if (top + StatusPillPlacement.RIBBON_H > area.bottom)
+            return false
         if (fallbackEtaTop != null &&
-            top + StatusPillPlacement.RIBBON_H > fallbackEtaTop - 4f) return
-        val maxW = StatusPillPlacement.ribbonMaxWidth(area, compact, leftReserve)
-        if (maxW < 80f) return
-        val fitted = ellipsizeTo(text, paintStaleText, maxW - 32f)
-        val pillW = min(paintStaleText.measureText(fitted) + 32f, maxW)
-        val left = StatusPillPlacement.ribbonLeft(area, compact, leftReserve)
-        val rect = RectF(left, top, left + pillW, top + StatusPillPlacement.RIBBON_H)
-        canvas.drawRoundRect(rect, 17f, 17f, bgPaint)
-        canvas.drawText(fitted, rect.centerX(), top + 22f, paintStaleText)
+            top + StatusPillPlacement.RIBBON_H > fallbackEtaTop)
+            return false
+        if (maxW < CarControlRail.SIDE_SLOT_MIN_W) return false
+        val padX = if (maxW < 120f) 10f else 16f
+        val fitted = ellipsizeTo(text, paintStaleText,
+            (maxW - padX * 2f).coerceAtLeast(0f))
+        val pillW = min(
+            paintStaleText.measureText(fitted) + padX * 2f, maxW)
+        railScratchRect.set(left, top, left + pillW,
+            top + StatusPillPlacement.RIBBON_H)
+        canvas.drawRoundRect(railScratchRect, 17f, 17f, bgPaint)
+        canvas.drawText(fitted, railScratchRect.centerX(),
+            top + 20f, paintStaleText)
+        return true
     }
 
     /** RouteSync out-of-sync ribbon (magenta, matching the
      *  comma route), below the stale ribbon's slot. */
     private fun drawRouteSyncRibbon(
-        canvas: Canvas, area: CarVisibleArea, compact: Boolean = false,
-        fallbackEtaTop: Float? = null, leftReserve: Float? = null
-    ) {
-        if (!NavStateManager.routeSyncOutOfSync) return
-        val text = NavStateManager.routeSyncMessage ?: return
-        drawWarningRibbon(
+        canvas: Canvas, area: CarVisibleArea,
+        compact: Boolean = false,
+        fallbackEtaTop: Float? = null,
+        minTop: Float = area.top,
+        slot0Taken: Boolean = false,
+        sideSlotTaken: Boolean = false
+    ): Boolean {
+        if (!NavStateManager.routeSyncOutOfSync) return false
+        val text = NavStateManager.routeSyncMessage ?: return false
+        return drawWarningRibbon(
             canvas, area, index = 1, text = text,
             bgPaint = paintRouteSyncBg, compact = compact,
-            fallbackEtaTop = fallbackEtaTop, leftReserve = leftReserve
-        )
+            fallbackEtaTop = fallbackEtaTop, minTop = minTop,
+            slot0Taken = slot0Taken,
+            sideSlotTaken = sideSlotTaken)
     }
 
     private fun drawStaleDataRibbon(
-        canvas: Canvas, area: CarVisibleArea, compact: Boolean = false,
-        fallbackEtaTop: Float? = null, leftReserve: Float? = null
-    ) {
-        val ageMs = NavStateManager.dataAgeMs() ?: return
-        // Staleness is graded per transport (StaleDataPolicy, layer 2):
-        // a healthy Bluetooth bridge cycle takes seconds, so the flat
-        // 5 s rule cried wolf on a working Bluetooth link (Param's
-        // photo, 2026-11-06: "last update 5s ago" while connected).
-        val isBluetooth = NavStateManager.activeTransport ==
-            NavStateManager.TransportType.BLUETOOTH
-        if (!StaleDataPolicy.isStale(ageMs, isBluetooth)) return
+        canvas: Canvas, area: CarVisibleArea, ageMs: Long,
+        compact: Boolean = false,
+        fallbackEtaTop: Float? = null,
+        minTop: Float = area.top
+    ): Boolean {
+        // Staleness is graded per transport (StaleDataPolicy,
+        // layer 2): a healthy Bluetooth bridge cycle takes
+        // seconds, so the flat 5 s rule cried wolf on a
+        // working Bluetooth link (Param's photo, 2026-11-06).
         val ageText = StaleDataPolicy.ageText(ageMs)
-        drawWarningRibbon(
+        return drawWarningRibbon(
             canvas, area, index = 0,
             text = "⚠ STALE DATA — last update $ageText ago",
             bgPaint = paintStaleBg, compact = compact,
-            fallbackEtaTop = fallbackEtaTop, leftReserve = leftReserve
-        )
+            fallbackEtaTop = fallbackEtaTop, minTop = minTop)
     }
 
     private fun drawMapWatermark(
@@ -2039,8 +2196,8 @@ class CarMapRenderer {
         source: BitmapSource,
         hasBitmap: Boolean,
         compact: Boolean = false,
-        fallbackEtaTop: Float? = null,
-        leftReserve: Float = CarControlRail.RESERVED
+        avoidTop: Float? = null,
+        minY: Float = area.top + 14f
     ) {
         // Attribution follows the tile source actually on screen (review B4);
         // the no-bitmap grid fallback shows none. Compact mode keeps a
@@ -2062,51 +2219,109 @@ class CarMapRenderer {
             // (bottom-16, 30 tall) so the two never clash.
             val maxW = (clusterLeft - 10f - (area.left + 10f)).coerceAtLeast(0f)
             val fitted = ellipsizeTo(text, paintWatermarkCompact, maxW)
-            val y = fallbackEtaTop?.let { it - 8f } ?: (area.bottom - 20f)
-            canvas.drawText(fitted, area.left + 10f, y, paintWatermarkCompact)
+            WatermarkPlacement.baselineY(area, avoidTop, minY)
+                ?.let { y ->
+                    canvas.drawText(fitted, area.left + 10f, y,
+                        paintWatermarkCompact)
+                }
             return
         }
-        // 20c: attribution on the left too — only speed limit +
-        // current speed sit on the right. Above the fallback ETA
-        // pill's slot (bottom-left, 40 tall) so the two never clash.
-        val left = area.left + leftReserve
+        // Attribution bottom-left too — only speed limit +
+        // current speed sit on the right. Above the fallback
+        // ETA pill's slot so the two never clash.
+        // Bottom-left at the surface edge, not at the
+        // host-card inset (that is mid-screen).
+        val left = if (area.hostCardInset) CarControlRail.EDGE
+            else area.left + CarControlRail.EDGE
         val fitted = ellipsizeTo(
             text, paintWatermark, (clusterLeft - 10f - left).coerceAtLeast(0f)
         )
-        val y = fallbackEtaTop?.let { it - 8f } ?: (area.bottom - 20f)
-        canvas.drawText(fitted, left, y, paintWatermark)
+        WatermarkPlacement.baselineY(area, avoidTop, minY)
+            ?.let { y ->
+                canvas.drawText(fitted, left, y, paintWatermark)
+            }
+    }
+
+    /** Pure watermark geometry (unit-tested): baseline must
+     *  clear the left-gap bottom (expanded More panel / slot-0
+     *  ribbon / notice, else collapsed cluster) in every
+     *  non-compact frame — nav fallback-ETA and host-ETA
+     *  frames included, not only idle bottom-card frames. */
+    internal object WatermarkPlacement {
+        fun minY(
+            hudArea: CarVisibleArea,
+            minTop: Float,
+            compact: Boolean,
+            gapBottomOccupied: Boolean
+        ): Float {
+            val topFloor = hudArea.top + 14f
+            if (compact) return topFloor
+            val gapClearY = if (gapBottomOccupied)
+                CarControlRail.gapRect(hudArea, minTop).bottom + 12f
+            else CarControlRail.collapsedBottom(
+                hudArea, minTop) + 12f
+            return maxOf(topFloor, gapClearY)
+        }
+
+        fun baselineY(
+            area: CarVisibleArea,
+            avoidTop: Float?,
+            minY: Float
+        ): Float? {
+            val y = avoidTop?.let { it - 8f }
+                ?: (area.bottom - 20f)
+            return if (y >= minY) y else null
+        }
     }
 
     /**
-     * Locked layout rail (Param, 2026-12-13): circular icons down
-     * the extreme left — Home, Globe (comma internet), Satellite
-     * (phone-to-comma GPS), Mute, North/compass — then the Zoom
-     * +/- pill. No Settings. Surface-drawn; NavScreen hit-tests
-     * the same [CarControlRail.rects].
+     * Left-gap controls (Param, 2026-12-19): status pill
+     * (transport/Net/GPS once) + Recenter/Mute/More row
+     * between host turn card and ETA bar; More panel fills
+     * the same gap. NavScreen hit-tests the same rects.
      */
     private fun drawNoticePill(
-        canvas: Canvas, area: CarVisibleArea, compact: Boolean, text: String?
+        canvas: Canvas, area: CarVisibleArea, compact: Boolean,
+        expanded: Boolean, text: String?,
+        slot0Taken: Boolean, minTop: Float = area.top
     ) {
-        if (text.isNullOrBlank()) { noticeTarget = null; return }
-        // Full: right of the status pill (top band shared).
-        val left = if (compact) area.left + 8f
-            else CarControlRail.noticeLeft(area)
-        val maxW = minOf(area.width * 0.78f, area.right - left - 8f)
-        if (maxW < 80f) { noticeTarget = null; return }
-        val avail = maxW - 64f
-        val count = noticeTextPaint.breakText(text, true, avail, null)
-        val label = if (count >= text.length) text
-            else text.take((count - 1).coerceAtLeast(0)).trimEnd() + "…"
-        val pillW = noticeTextPaint.measureText(label) + 64f
-        val top = area.top + 8f
-        val rect = RectF(left, top, left + pillW, top + 44f)
-        canvas.drawRoundRect(rect, 22f, 22f, noticeBgPaint)
+        // Safety ribbon in slot 0 wins over the idle notice.
+        if (text.isNullOrBlank() || compact || expanded ||
+            slot0Taken) {
+            noticeTarget = null; return
+        }
+        val slot = CarControlRail.noticeRect(area, minTop)
+        if (slot == null) {
+            noticeTarget = null; return
+        }
+        noticeTextPaint.textSize =
+            minOf(17f, slot.height * 0.52f)
+        val label = ellipsizeTo(
+            text, noticeTextPaint, slot.width - 64f)
+        val pillW = minOf(
+            noticeTextPaint.measureText(label) + 64f, slot.width)
+        railScratchRect.set(slot.left, slot.top,
+            slot.left + pillW, slot.bottom)
+        canvas.drawRoundRect(railScratchRect,
+            slot.height / 2f, slot.height / 2f, noticeBgPaint)
         val fm = noticeTextPaint.fontMetrics
-        val baseline = rect.centerY() - (fm.ascent + fm.descent) / 2f
-        canvas.drawText(label, rect.left + 18f, baseline, noticeTextPaint)
-        canvas.drawText("✕", rect.right - 34f, baseline, noticeTextPaint)
-        noticeTarget = NoticeHitTarget(
-            CarEtaRect(rect.left, rect.top, rect.right, rect.bottom), text)
+        val baseline = railScratchRect.centerY() -
+            (fm.ascent + fm.descent) / 2f
+        canvas.drawText(label, railScratchRect.left + 18f,
+            baseline, noticeTextPaint)
+        canvas.drawText("✕", railScratchRect.right - 34f,
+            baseline, noticeTextPaint)
+        val prev = noticeTarget
+        if (prev == null || prev.text != text ||
+            prev.rect.left != railScratchRect.left ||
+            prev.rect.top != railScratchRect.top ||
+            prev.rect.right != railScratchRect.right ||
+            prev.rect.bottom != railScratchRect.bottom) {
+            noticeTarget = NoticeHitTarget(
+                CarEtaRect(railScratchRect.left,
+                    railScratchRect.top, railScratchRect.right,
+                    railScratchRect.bottom), text)
+        }
     }
 
     private fun drawControlRail(
@@ -2114,35 +2329,40 @@ class CarMapRenderer {
         area: CarVisibleArea,
         isNorthUp: Boolean,
         navigating: Boolean = false,
+        expanded: Boolean = false,
         minTop: Float = area.top,
         recenterActive: Boolean = false,
-        internet: CommaInternetState.State = CommaInternetState.State.UNKNOWN,
-        destName: String? = null,
-        etaFallbackVisible: Boolean = false
+        internet: CommaInternetState.State =
+            CommaInternetState.State.UNKNOWN,
+        destName: String? = null
     ) {
-        val bgPaint = paintRailBg
-        val borderPaint = paintRailBorder
-        val glyphPaint = paintRailGlyph.apply {
-            color = Color.WHITE; textAlign = Paint.Align.CENTER
-        }
-        val strokePaint = paintRailStroke.apply {
-            color = Color.WHITE; strokeWidth = 3f
-        }
-        val labelPaint = paintRailLabel.apply {
-            textSize = 13f; textAlign = Paint.Align.CENTER
-        }
-        val expanded = moreExpandedState
-        val rects = CarControlRail.rects(area, navigating, minTop,
-            expanded, etaFallbackVisible)
-        railRects = rects
-        val pill = CarControlRail.statusPillRect(area, minTop)
-        statusPillRectState = pill
-        val panel = if (expanded) CarControlRail.morePanelRect(
-            area, navigating, minTop, etaFallbackVisible) else null
-        morePanelRectState = panel
+        // Cached hit geometry: rebuild only when geometry /
+        // mode inputs change, not every render frame.
+        val hitChanged = cachedHitArea != area ||
+            cachedHitMinTop != minTop ||
+            cachedHitNav != navigating ||
+            cachedHitExpanded != expanded
+        val curHit = if (hitChanged) {
+            val built = ControlHitState(
+                railRects = CarControlRail.rects(
+                    area, navigating, minTop, expanded),
+                statusRects = if (expanded) emptyList()
+                    else CarControlRail.statusRects(area, minTop),
+                statusPillRect = if (expanded) null
+                    else CarControlRail.statusPillRect(
+                        area, minTop),
+                morePanelRect = if (expanded)
+                    CarControlRail.morePanelRect(
+                        area, navigating, minTop) else null,
+                moreExpanded = expanded)
+            cachedHitArea = area
+            cachedHitMinTop = minTop
+            cachedHitNav = navigating
+            cachedHitExpanded = expanded
+            hitState = built
+            built
+        } else hitState
 
-        // Status pill (dots, not buttons): transport / comma
-        // internet / phone-to-comma GPS, top of left gap.
         val transportLabel = when (NavStateManager.activeTransport) {
             NavStateManager.TransportType.BLUETOOTH -> "BT"
             NavStateManager.TransportType.CLOUD -> "Cloud"
@@ -2152,10 +2372,12 @@ class CarMapRenderer {
         val gpsOk = PhoneGpsFeeder.isSharingNow
         // Primitive journal gate: no per-frame string building
         // unless layout/status actually changed (review r2).
-        var layoutHash = area.left.toInt().toLong()
+        var layoutHash = area.left.toInt().toLong() * 31 +
+            minTop.toInt()
         layoutHash = layoutHash * 31 + area.right.toInt()
         layoutHash = layoutHash * 31 + area.top.toInt()
-        layoutHash = layoutHash * 31 + minTop.toInt()
+        layoutHash = layoutHash * 31 +
+            area.hostCardInset.hashCode()
         layoutHash = layoutHash * 31 + navigating.hashCode()
         layoutHash = layoutHash * 31 + expanded.hashCode()
         layoutHash = layoutHash * 31 +
@@ -2164,310 +2386,362 @@ class CarMapRenderer {
         layoutHash = layoutHash * 31 + internet.ordinal
         layoutHash = layoutHash * 31 + gpsOk.hashCode()
         layoutHash = layoutHash * 31 + area.bottom.toInt()
-        layoutHash = layoutHash * 31 + etaFallbackVisible.hashCode()
         if (layoutHash != lastJournaledRailHash) {
             lastJournaledRailHash = layoutHash
+            val pillForLog = curHit.statusPillRect
+                ?: CarControlRail.statusPillRect(area, minTop)
             statusSummaryState = "transport=$transportLabel" +
                 " connected=$transportOk" +
                 " net=${internet.name.lowercase()}" +
                 " gpsSharing=$gpsOk moreExpanded=$expanded"
-            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-                "car layout=simplified primary=gap-left:Recenter,Mute,More " +
-                    "rightSide=route+speeds only hostXOnly=true " +
-                    "statusPill=${pill.left.toInt()},${pill.top.toInt()}-" +
-                    "${pill.right.toInt()},${pill.bottom.toInt()} " +
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "car layout=left-gap primary=Recenter,Mute,More " +
+                    "gap=${CarControlRail.gapRect(area, minTop).let { "${it.left.toInt()},${it.top.toInt()}-${it.right.toInt()},${it.bottom.toInt()}" }} " +
+                    "middleRight=route+speeds only hostXOnly=true gpsNet=statusPillOnce " +
+                    "statusPill=${pillForLog.left.toInt()},${pillForLog.top.toInt()}-" +
+                    "${pillForLog.right.toInt()},${pillForLog.bottom.toInt()} " +
                     statusSummaryState +
-                    (panel?.let { " morePanel=${it.left.toInt()}," +
-                        "${it.top.toInt()}-${it.right.toInt()}," +
-                        "${it.bottom.toInt()}" } ?: ""))
+                    (curHit.morePanelRect?.let {
+                        " morePanel=${it.left.toInt()},${it.top.toInt()}-" +
+                            "${it.right.toInt()},${it.bottom.toInt()}"
+                    } ?: ""))
         }
-        val pillRect = RectF(pill.left, pill.top, pill.right, pill.bottom)
-        canvas.drawRoundRect(
-            RectF(pillRect.left, pillRect.top + 2f, pillRect.right, pillRect.bottom + 2f),
-            pillRect.height() / 2f, pillRect.height() / 2f, paintDropShadowSoft)
-        canvas.drawRoundRect(pillRect, pillRect.height() / 2f,
-            pillRect.height() / 2f, bgPaint)
-        canvas.drawRoundRect(pillRect, pillRect.height() / 2f,
-            pillRect.height() / 2f, borderPaint)
-        val segments = listOf(
-            transportLabel to if (transportOk) 0xFF34A853.toInt()
-                else 0xFFEA4335.toInt(),
-            "Net" to when (internet) {
-                CommaInternetState.State.ONLINE -> 0xFF34A853.toInt()
-                CommaInternetState.State.OFFLINE -> 0xFFEA4335.toInt()
-                CommaInternetState.State.UNKNOWN -> 0xFF9AA0A6.toInt()
-            },
-            "GPS" to if (gpsOk) 0xFF34A853.toInt() else 0xFF9AA0A6.toInt()
-        )
-        val segW = pillRect.width() / segments.size
-        val dotPaint = paintRailDot
-        val pillScale = minOf(
-            pillRect.height() / CarControlRail.STATUS_PILL_H,
-            pillRect.width() / CarControlRail.STATUS_PILL_W)
-        labelPaint.textSize = 14f * pillScale
-        labelPaint.textAlign = Paint.Align.LEFT
-        labelPaint.getFontMetrics(railFontMetrics)
-        val fm = railFontMetrics
-        for ((i, seg) in segments.withIndex()) {
-            val segLeft = pillRect.left + i * segW
-            dotPaint.color = seg.second
-            canvas.drawCircle(segLeft + 14f * pillScale,
-                pillRect.centerY(), 5f * pillScale, dotPaint)
-            canvas.drawText(seg.first, segLeft + 24f * pillScale,
-                pillRect.centerY() - (fm.ascent + fm.descent) / 2f, labelPaint)
-        }
-        if (NavStateManager.softwareUpdateReady) {
-            dotPaint.color = 0xFFFBBC04.toInt()
-            canvas.drawCircle(pillRect.right - 8f * pillScale,
-                pillRect.top + 8f * pillScale, 4f * pillScale, dotPaint)
-        }
-        labelPaint.textAlign = Paint.Align.CENTER
 
-        // More panel background + destination/stops header
-        // (preserves the old More toast info, now visible in
-        // the panel; ETA card no longer carries the title).
-        if (panel != null) {
-            val panelRect = RectF(panel.left, panel.top, panel.right, panel.bottom)
-            canvas.drawRoundRect(
-                RectF(panelRect.left, panelRect.top + 2f, panelRect.right, panelRect.bottom + 2f),
-                18f, 18f, paintDropShadowSoft)
-            canvas.drawRoundRect(panelRect, 18f, 18f, bgPaint)
-            canvas.drawRoundRect(panelRect, 18f, 18f, borderPaint)
-            if (navigating) {
-                // Cached 2-line header: WaypointQueue.peek parses
-                // prefs JSON, never per frame (review r3).
-                val nowMs = android.os.SystemClock.elapsedRealtime()
-                if (cachedMoreHeaderDest != destName ||
-                    nowMs - cachedMoreHeaderAtMs > 5_000L) {
-                    val stops = NavStateManager.appContext?.let {
-                        WaypointQueue.peek(it)
-                    } ?: emptyList()
-                    cachedMoreHeader = "To ${destName ?: "destination"}" to
-                        if (stops.isEmpty()) ""
-                        else "Next: " +
-                            stops.joinToString(" → ") { it.name }
-                    cachedMoreHeaderDest = destName
-                    cachedMoreHeaderAtMs = nowMs
-                }
-                val panelScale = panelRect.width() /
-                    CarControlRail.panelNaturalWidth()
-                labelPaint.textAlign = Paint.Align.LEFT
-                labelPaint.textSize = 14f * panelScale
-                val headerW = panelRect.width() - 24f * panelScale
-                canvas.drawText(
-                    ellipsizeTo(cachedMoreHeader.first, labelPaint, headerW),
-                    panelRect.left + 12f * panelScale,
-                    panelRect.top + 19f * panelScale, labelPaint)
-                if (cachedMoreHeader.second.isNotEmpty()) {
-                    canvas.drawText(
-                        ellipsizeTo(cachedMoreHeader.second,
-                            labelPaint, headerW),
-                        panelRect.left + 12f * panelScale,
-                        panelRect.top + 37f * panelScale, labelPaint)
-                }
-                labelPaint.textAlign = Paint.Align.CENTER
-            }
+        curHit.statusPillRect?.let { pill ->
+            drawStatusPill(canvas, pill, transportLabel,
+                transportOk, internet, gpsOk)
         }
+        val panelScale = curHit.morePanelRect?.let { panel ->
+            drawMorePanel(canvas, panel, navigating, destName)
+        } ?: 1f
         val voiceOn = NavStateManager.appContext?.let {
             VoiceGuidancePrefs.isEnabled(it)
         } ?: true
-        for (rect in rects) {
-            val box = RectF(rect.left, rect.top, rect.right, rect.bottom)
-            val cx = box.centerX(); val cy = box.centerY()
-            val r = box.width() / 2f
-            // More button highlighted while its panel is open.
-            val btnBg = if (rect.button == CarRailButton.MORE && expanded)
-                paintRailMoreActiveBg else bgPaint
-            canvas.drawCircle(cx, cy + 2f, r, paintDropShadowSoft)
-            canvas.drawCircle(cx, cy, r, btnBg)
-            canvas.drawCircle(cx, cy, r, borderPaint)
-            labelPaint.textSize = minOf(13f, box.width() * 0.27f)
-            canvas.drawText(
-                ellipsizeTo(CarControlRail.label(rect.button),
-                    labelPaint,
-                    CarControlRail.PANEL_CELL_W *
-                        (box.width() / CarControlRail.BUTTON) - 4f),
-                cx, box.bottom + labelPaint.textSize + 1f, labelPaint)
-            glyphPaint.textSize = box.width() * 0.46f
-            glyphPaint.color = Color.WHITE
-            strokePaint.color = Color.WHITE
-            when (rect.button) {
-                CarRailButton.HOME -> {
-                    // Icon = current transport (Param, 2026-12-14):
-                    // Bluetooth / Home (local) / Cloud; status only.
-                    when (NavStateManager.activeTransport) {
-                        NavStateManager.TransportType.BLUETOOTH -> {
-                            val bt = Path().apply {
-                                moveTo(cx - r * 0.22f, cy - r * 0.45f)
-                                lineTo(cx + r * 0.28f, cy - r * 0.12f)
-                                lineTo(cx - r * 0.22f, cy + r * 0.18f)
-                                lineTo(cx - r * 0.22f, cy - r * 0.45f)
-                                moveTo(cx - r * 0.22f, cy + r * 0.45f)
-                                lineTo(cx + r * 0.28f, cy + r * 0.12f)
-                                lineTo(cx - r * 0.22f, cy - r * 0.18f)
-                            }
-                            canvas.drawPath(bt, strokePaint)
-                            canvas.drawLine(cx - r * 0.22f, cy - r * 0.45f, cx - r * 0.22f, cy + r * 0.45f, strokePaint)
-                        }
-                        NavStateManager.TransportType.CLOUD -> {
-                            canvas.drawArc(RectF(cx - r*0.45f, cy - r*0.15f, cx - r*0.05f, cy + r*0.35f), 90f, 180f, false, strokePaint)
-                            canvas.drawArc(RectF(cx - r*0.2f, cy - r*0.42f, cx + r*0.25f, cy + r*0.2f), 180f, 180f, false, strokePaint)
-                            canvas.drawArc(RectF(cx + r*0.05f, cy - r*0.15f, cx + r*0.45f, cy + r*0.35f), 270f, 180f, false, strokePaint)
-                            canvas.drawLine(cx - r*0.25f, cy + r*0.35f, cx + r*0.25f, cy + r*0.35f, strokePaint)
-                        }
-                        else -> {
-                    val home = Path().apply {
-                        moveTo(cx - r * 0.45f, cy + r * 0.05f)
-                        lineTo(cx, cy - r * 0.45f)
-                        lineTo(cx + r * 0.45f, cy + r * 0.05f)
-                        moveTo(cx - r * 0.32f, cy - r * 0.08f)
-                        lineTo(cx - r * 0.32f, cy + r * 0.42f)
-                        lineTo(cx + r * 0.32f, cy + r * 0.42f)
-                        lineTo(cx + r * 0.32f, cy - r * 0.08f)
-                    }
-                    canvas.drawPath(home, strokePaint)
-                        }
+        for (rect in curHit.railRects) {
+            drawRailButton(canvas, rect, expanded, panelScale,
+                isNorthUp, recenterActive, voiceOn)
+        }
+    }
+
+    /** Status pill: transport / Net / GPS once only;
+     *  Net/GPS segments tappable, transport status only. */
+    private fun drawStatusPill(
+        canvas: Canvas, pill: CarEtaRect,
+        transportLabel: String, transportOk: Boolean,
+        internet: CommaInternetState.State, gpsOk: Boolean
+    ) {
+        val labelPaint = paintRailLabel
+        railScratchRect.set(pill.left, pill.top,
+            pill.right, pill.bottom)
+        railShadowRect.set(pill.left, pill.top + 2f,
+            pill.right, pill.bottom + 2f)
+        val radius = railScratchRect.height() / 2f
+        canvas.drawRoundRect(railShadowRect, radius, radius,
+            paintDropShadowSoft)
+        canvas.drawRoundRect(railScratchRect, radius, radius,
+            paintRailBg)
+        canvas.drawRoundRect(railScratchRect, radius, radius,
+            paintRailBorder)
+        val segCount = CarControlRail.STATUS_BUTTONS.size
+        val segW = railScratchRect.width() / segCount
+        val pillScale = minOf(
+            railScratchRect.height() /
+                CarControlRail.STATUS_PILL_H,
+            railScratchRect.width() /
+                CarControlRail.STATUS_PILL_W)
+        labelPaint.textSize = 14f * pillScale
+        labelPaint.textAlign = Paint.Align.LEFT
+        labelPaint.getFontMetrics(railFontMetrics)
+        val textY = railScratchRect.centerY() -
+            (railFontMetrics.ascent + railFontMetrics.descent) / 2f
+        for (i in 0 until segCount) {
+            val segLabel: String
+            val segColor: Int
+            when (i) {
+                0 -> {
+                    segLabel = transportLabel
+                    segColor = if (transportOk)
+                        0xFF34A853.toInt() else 0xFFEA4335.toInt()
+                }
+                1 -> {
+                    segLabel = "Net"
+                    segColor = when (internet) {
+                        CommaInternetState.State.ONLINE ->
+                            0xFF34A853.toInt()
+                        CommaInternetState.State.OFFLINE ->
+                            0xFFEA4335.toInt()
+                        CommaInternetState.State.UNKNOWN ->
+                            0xFF9AA0A6.toInt()
                     }
                 }
-                CarRailButton.GLOBE -> {
-                    // Green globe = comma internet; gray + red
-                    // slash = no internet; gray = unknown.
-                    strokePaint.color = when (internet) {
-                        CommaInternetState.State.ONLINE -> 0xFF34A853.toInt()
-                        else -> 0xFF9AA0A6.toInt()
-                    }
-                    val gr = r * 0.48f
-                    canvas.drawCircle(cx, cy, gr, strokePaint)
-                    canvas.drawLine(cx - gr, cy, cx + gr, cy, strokePaint)
-                    canvas.drawOval(
-                        RectF(cx - gr * 0.45f, cy - gr, cx + gr * 0.45f, cy + gr),
-                        strokePaint
-                    )
-                    if (internet == CommaInternetState.State.OFFLINE) {
-                        strokePaint.color = 0xFFEA4335.toInt()
-                        canvas.drawLine(
-                            cx - gr * 0.85f, cy + gr * 0.85f,
-                            cx + gr * 0.85f, cy - gr * 0.85f, strokePaint
-                        )
-                    }
-                    if (NavStateManager.softwareUpdateReady) {
-                        canvas.drawCircle(
-                            cx + r * 0.55f, cy - r * 0.55f, r * 0.16f,
-                            Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                                color = 0xFFFBBC04.toInt(); style = Paint.Style.FILL
-                            }
-                        )
-                    }
-                }
-                CarRailButton.SATELLITE -> {
-                    // Phone-to-comma GPS: blue only while actually sharing
-                    // (best-source policy may hold phone fixes back).
-                    val feeding = PhoneGpsFeeder.isSharingNow
-                    strokePaint.color = if (feeding) 0xFF8AB4F8.toInt()
+                else -> {
+                    segLabel = "GPS"
+                    segColor = if (gpsOk) 0xFF34A853.toInt()
                         else 0xFF9AA0A6.toInt()
-                    canvas.drawCircle(
-                        cx - r * 0.25f, cy + r * 0.3f, r * 0.14f,
-                        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                            color = strokePaint.color; style = Paint.Style.FILL
-                        }
-                    )
-                    for (arcR in listOf(0.38f, 0.62f)) {
-                        canvas.drawArc(
-                            RectF(
-                                cx - r * 0.25f - r * arcR, cy + r * 0.3f - r * arcR,
-                                cx - r * 0.25f + r * arcR, cy + r * 0.3f + r * arcR
-                            ),
-                            -80f, 70f, false, strokePaint
-                        )
-                    }
                 }
-                CarRailButton.MUTE -> {
-                    val speaker = Path().apply {
-                        moveTo(cx - r * 0.45f, cy - r * 0.18f)
-                        lineTo(cx - r * 0.15f, cy - r * 0.18f)
-                        lineTo(cx + r * 0.15f, cy - r * 0.42f)
-                        lineTo(cx + r * 0.15f, cy + r * 0.42f)
-                        lineTo(cx - r * 0.15f, cy + r * 0.18f)
-                        lineTo(cx - r * 0.45f, cy + r * 0.18f)
-                        close()
-                    }
-                    canvas.drawPath(speaker, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = if (voiceOn) Color.WHITE else 0xFF9AA0A6.toInt()
-                        style = Paint.Style.FILL
-                    })
-                    if (voiceOn) {
-                        canvas.drawArc(
-                            RectF(cx, cy - r * 0.35f, cx + r * 0.7f, cy + r * 0.35f),
-                            -50f, 100f, false, strokePaint
-                        )
-                    } else {
-                        strokePaint.color = 0xFFEA4335.toInt()
-                        canvas.drawLine(
-                            cx + r * 0.25f, cy - r * 0.3f,
-                            cx + r * 0.55f, cy + r * 0.3f, strokePaint
-                        )
-                        canvas.drawLine(
-                            cx + r * 0.55f, cy - r * 0.3f,
-                            cx + r * 0.25f, cy + r * 0.3f, strokePaint
-                        )
-                    }
-                }
-                CarRailButton.COMPASS -> {
-                    glyphPaint.color = if (isNorthUp) {
-                        0xFF8AB4F8.toInt()
-                    } else Color.WHITE
-                    canvas.drawText(
-                        if (isNorthUp) "N" else "↑", cx, cy + r * 0.34f, glyphPaint
-                    )
-                }
-                CarRailButton.RECENTER -> {
-                    // Target glyph (Param, 2026-12-14: re-center
-                    // button was missing on car); blue while the
-                    // view is deviated from vehicle/default zoom.
-                    strokePaint.color = if (recenterActive) 0xFF8AB4F8.toInt()
-                        else Color.WHITE
-                    canvas.drawCircle(cx, cy, r * 0.42f, strokePaint)
-                    glyphPaint.color = strokePaint.color
-                    canvas.drawCircle(cx, cy, r * 0.13f, glyphPaint)
-                    canvas.drawLine(cx, cy - r * 0.78f, cx, cy - r * 0.55f, strokePaint)
-                    canvas.drawLine(cx, cy + r * 0.55f, cx, cy + r * 0.78f, strokePaint)
-                    canvas.drawLine(cx - r * 0.78f, cy, cx - r * 0.55f, cy, strokePaint)
-                    canvas.drawLine(cx + r * 0.55f, cy, cx + r * 0.78f, cy, strokePaint)
-                    glyphPaint.color = Color.WHITE
-                    strokePaint.color = Color.WHITE
-                }
-                CarRailButton.ZOOM_IN ->
-                    canvas.drawText("+", cx, cy + r * 0.34f, glyphPaint)
-                CarRailButton.ZOOM_OUT ->
-                    canvas.drawText("−", cx, cy + r * 0.34f, glyphPaint)
-                CarRailButton.ALTERNATE_ROUTES -> {
-                    val fork = Path().apply {
-                        moveTo(cx, cy + r * 0.5f); lineTo(cx, cy - r * 0.05f)
-                        quadTo(cx, cy - r * 0.4f, cx - r * 0.4f, cy - r * 0.4f)
-                        moveTo(cx, cy - r * 0.05f)
-                        quadTo(cx, cy - r * 0.4f, cx + r * 0.4f, cy - r * 0.4f)
-                    }
-                    canvas.drawPath(fork, strokePaint)
-                    canvas.drawCircle(cx - r * 0.4f, cy - r * 0.48f, r * 0.14f, glyphPaint)
-                    canvas.drawCircle(cx + r * 0.4f, cy - r * 0.48f, r * 0.14f, glyphPaint)
-                }
-                CarRailButton.SEARCH -> {
-                    canvas.drawCircle(cx - r * 0.12f, cy - r * 0.12f, r * 0.34f, strokePaint)
-                    canvas.drawLine(cx + r * 0.14f, cy + r * 0.14f,
-                        cx + r * 0.48f, cy + r * 0.48f, strokePaint)
-                }
-                CarRailButton.PIN -> {
-                    canvas.drawCircle(cx, cy - r * 0.18f, r * 0.32f, strokePaint)
-                    val pin = Path().apply {
-                        moveTo(cx - r * 0.28f, cy + r * 0.05f)
-                        lineTo(cx + r * 0.28f, cy + r * 0.05f)
-                        lineTo(cx, cy + r * 0.55f); close()
-                    }
-                    canvas.drawPath(pin, glyphPaint)
-                }
-                CarRailButton.MORE ->
-                    canvas.drawText("···", cx, cy + r * 0.3f, glyphPaint)
             }
+            val segLeft = railScratchRect.left + i * segW
+            paintRailDot.color = segColor
+            canvas.drawCircle(segLeft + 14f * pillScale,
+                railScratchRect.centerY(), 5f * pillScale,
+                paintRailDot)
+            canvas.drawText(
+                ellipsizeTo(segLabel, labelPaint,
+                    (segW - 26f * pillScale).coerceAtLeast(0f)),
+                segLeft + 24f * pillScale, textY, labelPaint)
+        }
+        // Dividers: Net/GPS segments are tappable.
+        for (i in 1 until segCount) {
+            val x = railScratchRect.left + i * segW
+            canvas.drawLine(x, railScratchRect.top + 8f * pillScale,
+                x, railScratchRect.bottom - 8f * pillScale,
+                paintRailBorder)
+        }
+        if (NavStateManager.softwareUpdateReady) {
+            paintRailDot.color = 0xFFFBBC04.toInt()
+            canvas.drawCircle(railScratchRect.right - 8f * pillScale,
+                railScratchRect.top + 8f * pillScale,
+                4f * pillScale, paintRailDot)
+        }
+        labelPaint.textAlign = Paint.Align.CENTER
+    }
+
+    /** More panel background + destination/stops header
+     *  (preserves the old More toast info, now visible in
+     *  the panel). Returns panel scale. */
+    private fun drawMorePanel(
+        canvas: Canvas, panel: CarEtaRect,
+        navigating: Boolean, destName: String?
+    ): Float {
+        railScratchRect.set(panel.left, panel.top,
+            panel.right, panel.bottom)
+        railShadowRect.set(panel.left, panel.top + 2f,
+            panel.right, panel.bottom + 2f)
+        canvas.drawRoundRect(railShadowRect, 18f, 18f,
+            paintDropShadowSoft)
+        canvas.drawRoundRect(railScratchRect, 18f, 18f,
+            paintRailBg)
+        canvas.drawRoundRect(railScratchRect, 18f, 18f,
+            paintRailBorder)
+        val scaleX = railScratchRect.width() /
+            CarControlRail.panelNaturalWidth()
+        val scaleY = railScratchRect.height() /
+            CarControlRail.panelNaturalHeight(navigating)
+        val panelScale = minOf(scaleX, scaleY)
+        if (navigating) {
+            // Cached 2-line header: WaypointQueue.peek parses
+            // prefs JSON, never per frame (review r3).
+            val nowMs = android.os.SystemClock.elapsedRealtime()
+            if (cachedMoreHeaderDest != destName ||
+                nowMs - cachedMoreHeaderAtMs > 5_000L) {
+                val stops = NavStateManager.appContext?.let {
+                    WaypointQueue.peek(it)
+                } ?: emptyList()
+                cachedMoreHeader =
+                    "To ${destName ?: "destination"}" to
+                        if (stops.isEmpty()) ""
+                        else "Next: " + stops.joinToString(" → ") {
+                            it.name }
+                cachedMoreHeaderDest = destName
+                cachedMoreHeaderAtMs = nowMs
+            }
+            val headerBandH = (CarControlRail.PANEL_PAD +
+                CarControlRail.PANEL_HEADER_H) * scaleY
+            val closeReserve = CarControlRail.moreCloseWidth(
+                railScratchRect.width(), scaleX)
+            val labelPaint = paintRailLabel
+            labelPaint.textAlign = Paint.Align.LEFT
+            // Readable floor on 800x480 (was ~9.7px).
+            labelPaint.textSize = maxOf(11f, 13f * panelScale)
+                .coerceAtMost(headerBandH * 0.36f)
+            val headerW = (railScratchRect.width() -
+                closeReserve - 16f * scaleX).coerceAtLeast(0f)
+            val line1Y = railScratchRect.top +
+                labelPaint.textSize + 4f * scaleY
+            canvas.drawText(
+                ellipsizeTo(cachedMoreHeader.first, labelPaint,
+                    headerW),
+                railScratchRect.left + 10f * scaleX,
+                line1Y, labelPaint)
+            if (cachedMoreHeader.second.isNotEmpty()) {
+                canvas.drawText(
+                    ellipsizeTo(cachedMoreHeader.second,
+                        labelPaint, headerW),
+                    railScratchRect.left + 10f * scaleX,
+                    line1Y + labelPaint.textSize + 3f * scaleY,
+                    labelPaint)
+            }
+            labelPaint.textAlign = Paint.Align.CENTER
+        }
+        return panelScale
+    }
+
+    /** One rail button: collapsed square rect, or expanded
+     *  full-cell hit rect with circle+label drawn inside. */
+    private fun drawRailButton(
+        canvas: Canvas, rect: CarRailRect, expanded: Boolean,
+        panelScale: Float, isNorthUp: Boolean,
+        recenterActive: Boolean, voiceOn: Boolean
+    ) {
+        val glyphPaint = paintRailGlyph.apply {
+            color = Color.WHITE; textAlign = Paint.Align.CENTER
+        }
+        val strokePaint = paintRailStroke.apply {
+            color = Color.WHITE; strokeWidth = 3f
+        }
+        val labelPaint = paintRailLabel.apply {
+            textAlign = Paint.Align.CENTER
+        }
+        val boxW = rect.right - rect.left
+        val boxH = rect.bottom - rect.top
+        val cx = (rect.left + rect.right) / 2f
+        val cy: Float
+        val circleD: Float
+        if (expanded && rect.button == CarRailButton.MORE) {
+            circleD = (minOf(boxW, boxH) - 6f * panelScale)
+                .coerceAtLeast(8f)
+            cy = (rect.top + rect.bottom) / 2f
+        } else if (expanded) {
+            val labelSize = maxOf(10.5f, minOf(12f, boxW * 0.17f))
+                .let { if (boxH < 36f) minOf(it, boxH * 0.28f)
+                    else it }
+            labelPaint.textSize = labelSize
+            circleD = minOf(
+                CarControlRail.PANEL_BUTTON * panelScale,
+                (boxW - 4f).coerceAtLeast(8f),
+                (boxH - labelSize - 5f).coerceAtLeast(8f))
+            cy = rect.top + 2f + circleD / 2f
+        } else {
+            circleD = boxW
+            cy = (rect.top + rect.bottom) / 2f
+        }
+        val r = circleD / 2f
+        // More button highlighted while its panel is open.
+        val btnBg = if (rect.button == CarRailButton.MORE &&
+            expanded) paintRailMoreActiveBg else paintRailBg
+        canvas.drawCircle(cx, cy + 2f, r, paintDropShadowSoft)
+        canvas.drawCircle(cx, cy, r, btnBg)
+        canvas.drawCircle(cx, cy, r, paintRailBorder)
+        if (!(expanded && rect.button == CarRailButton.MORE)) {
+            if (expanded) {
+                canvas.drawText(
+                    ellipsizeTo(
+                        CarControlRail.label(rect.button),
+                        labelPaint, (boxW - 4f).coerceAtLeast(0f)),
+                    cx, rect.bottom - 3f, labelPaint)
+            } else {
+                val scale = boxW / CarControlRail.BUTTON
+                labelPaint.textSize = minOf(12f,
+                    maxOf(10.5f * scale, boxW * 0.24f)).let {
+                        if (boxW < 32f) minOf(it, boxW * 0.30f)
+                        else it }
+                val cellMaxW =
+                    CarControlRail.PRIMARY_CELL_W * scale - 4f
+                canvas.drawText(
+                    ellipsizeTo(
+                        CarControlRail.label(rect.button),
+                        labelPaint, cellMaxW.coerceAtLeast(0f)),
+                    cx, rect.bottom + labelPaint.textSize,
+                    labelPaint)
+            }
+        }
+        glyphPaint.textSize = circleD * 0.46f
+        glyphPaint.color = Color.WHITE
+        strokePaint.color = Color.WHITE
+        when (rect.button) {
+            CarRailButton.HOME,
+            CarRailButton.GLOBE,
+            CarRailButton.SATELLITE -> Unit // status pill only
+            CarRailButton.MUTE -> {
+                railScratchPath.reset()
+                railScratchPath.apply {
+                    moveTo(cx - r * 0.45f, cy - r * 0.18f)
+                    lineTo(cx - r * 0.15f, cy - r * 0.18f)
+                    lineTo(cx + r * 0.15f, cy - r * 0.42f)
+                    lineTo(cx + r * 0.15f, cy + r * 0.42f)
+                    lineTo(cx - r * 0.15f, cy + r * 0.18f)
+                    lineTo(cx - r * 0.45f, cy + r * 0.18f)
+                    close()
+                }
+                paintRailDot.color = if (voiceOn) Color.WHITE
+                    else 0xFF9AA0A6.toInt()
+                canvas.drawPath(railScratchPath, paintRailDot)
+                if (voiceOn) {
+                    railScratchRect.set(cx, cy - r * 0.35f,
+                        cx + r * 0.7f, cy + r * 0.35f)
+                    canvas.drawArc(railScratchRect, -50f, 100f,
+                        false, strokePaint)
+                } else {
+                    strokePaint.color = 0xFFEA4335.toInt()
+                    canvas.drawLine(
+                        cx + r * 0.25f, cy - r * 0.3f,
+                        cx + r * 0.55f, cy + r * 0.3f, strokePaint
+                    )
+                    canvas.drawLine(
+                        cx + r * 0.55f, cy - r * 0.3f,
+                        cx + r * 0.25f, cy + r * 0.3f, strokePaint
+                    )
+                }
+            }
+            CarRailButton.COMPASS -> {
+                glyphPaint.color = if (isNorthUp) {
+                    0xFF8AB4F8.toInt()
+                } else Color.WHITE
+                canvas.drawText(
+                    if (isNorthUp) "N" else "↑", cx, cy + r * 0.34f, glyphPaint
+                )
+            }
+            CarRailButton.RECENTER -> {
+                // Target glyph (Param, 2026-12-14: re-center
+                // button was missing on car); blue while the
+                // view is deviated from vehicle/default zoom.
+                strokePaint.color = if (recenterActive) 0xFF8AB4F8.toInt()
+                    else Color.WHITE
+                canvas.drawCircle(cx, cy, r * 0.42f, strokePaint)
+                glyphPaint.color = strokePaint.color
+                canvas.drawCircle(cx, cy, r * 0.13f, glyphPaint)
+                canvas.drawLine(cx, cy - r * 0.78f, cx, cy - r * 0.55f, strokePaint)
+                canvas.drawLine(cx, cy + r * 0.55f, cx, cy + r * 0.78f, strokePaint)
+                canvas.drawLine(cx - r * 0.78f, cy, cx - r * 0.55f, cy, strokePaint)
+                canvas.drawLine(cx + r * 0.55f, cy, cx + r * 0.78f, cy, strokePaint)
+                glyphPaint.color = Color.WHITE
+                strokePaint.color = Color.WHITE
+            }
+            CarRailButton.ZOOM_IN ->
+                canvas.drawText("+", cx, cy + r * 0.34f, glyphPaint)
+            CarRailButton.ZOOM_OUT ->
+                canvas.drawText("−", cx, cy + r * 0.34f, glyphPaint)
+            CarRailButton.ALTERNATE_ROUTES -> {
+                railScratchPath.reset()
+                railScratchPath.apply {
+                    moveTo(cx, cy + r * 0.5f); lineTo(cx, cy - r * 0.05f)
+                    quadTo(cx, cy - r * 0.4f, cx - r * 0.4f, cy - r * 0.4f)
+                    moveTo(cx, cy - r * 0.05f)
+                    quadTo(cx, cy - r * 0.4f, cx + r * 0.4f, cy - r * 0.4f)
+                }
+                canvas.drawPath(railScratchPath, strokePaint)
+                canvas.drawCircle(cx - r * 0.4f, cy - r * 0.48f, r * 0.14f, glyphPaint)
+                canvas.drawCircle(cx + r * 0.4f, cy - r * 0.48f, r * 0.14f, glyphPaint)
+            }
+            CarRailButton.SEARCH -> {
+                canvas.drawCircle(cx - r * 0.12f, cy - r * 0.12f, r * 0.34f, strokePaint)
+                canvas.drawLine(cx + r * 0.14f, cy + r * 0.14f,
+                    cx + r * 0.48f, cy + r * 0.48f, strokePaint)
+            }
+            CarRailButton.PIN -> {
+                canvas.drawCircle(cx, cy - r * 0.18f, r * 0.32f, strokePaint)
+                railScratchPath.reset()
+                railScratchPath.apply {
+                    moveTo(cx - r * 0.28f, cy + r * 0.05f)
+                    lineTo(cx + r * 0.28f, cy + r * 0.05f)
+                    lineTo(cx, cy + r * 0.55f); close()
+                }
+                canvas.drawPath(railScratchPath, glyphPaint)
+            }
+            CarRailButton.MORE ->
+                canvas.drawText(if (expanded) "✕" else "···",
+                    cx, cy + r * 0.3f, glyphPaint)
         }
     }
 

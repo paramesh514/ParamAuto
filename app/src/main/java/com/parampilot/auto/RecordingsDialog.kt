@@ -2,12 +2,9 @@ package com.parampilot.auto
 
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.ContentValues
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
-import android.os.Environment
-import android.provider.MediaStore
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -58,6 +55,10 @@ object RecordingsDialog {
 
     /** Detail fetches per list render — bounds the background work. */
     private const val MAX_DETAIL_ROUTES = 20
+
+    /** One video download at a time — no stacked duplicates. */
+    private val inFlight =
+        java.util.concurrent.atomic.AtomicBoolean(false)
 
     fun show(activity: Activity, client: CommaClient?) {
         val den = activity.resources.displayMetrics.density
@@ -414,134 +415,159 @@ object RecordingsDialog {
         entry: RecordingEntry,
         camera: RecordingMedia.Camera
     ) {
-        val den = activity.resources.displayMetrics.density
-        fun dp(v: Int) = (v * den).roundToInt()
-        val fileName = RecordingMedia.downloadFileName(
-            entry.displayName, camera.id
-        )
-        val resolver = activity.contentResolver
-        val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-            put(MediaStore.Downloads.MIME_TYPE, "video/mp4")
-            put(
-                MediaStore.Downloads.RELATIVE_PATH,
-                Environment.DIRECTORY_DOWNLOADS
-            )
-            put(MediaStore.Downloads.IS_PENDING, 1)
-        }
-        val uri = try {
-            resolver.insert(
-                MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
-            )
-        } catch (_: Exception) {
-            null
-        }
-        if (uri == null) {
+        if (!inFlight.compareAndSet(false, true)) {
             Toast.makeText(
-                activity, "Couldn't open Downloads for saving",
-                Toast.LENGTH_LONG
+                activity, "A download is already in progress",
+                Toast.LENGTH_SHORT
             ).show()
             return
         }
-        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
-        val box = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-        }
-        val bar = ProgressBar(
-            activity, null, android.R.attr.progressBarStyleHorizontal
-        ).apply {
-            max = 100
-            isIndeterminate = true
-        }
-        box.addView(bar)
-        val progressText = TextView(activity).apply {
-            text = "Starting…"
-            textSize = 13f
-            setTextColor(HudOverlay.COLOR_TEXT_MUTED)
-            setPadding(0, dp(8), 0, 0)
-        }
-        box.addView(progressText)
-        val progressDialog = AlertDialog.Builder(activity)
-            .setTitle("Downloading ${camera.label}")
-            .setView(box)
-            .setNegativeButton("Cancel") { _, _ -> cancelled.set(true) }
-            .create()
-        progressDialog.setOnCancelListener { cancelled.set(true) }
-        DialogRegistry.show(progressDialog)
-        val path = RecordingMedia.routeVideoPath(entry.routeId, camera.id)
-        Thread {
-            val result = try {
-                val stream = resolver.openOutputStream(uri)
-                if (stream == null) {
-                    -1 to "Couldn't open the file"
-                } else {
-                    stream.use { out ->
-                        sg.downloadMedia(path, out, { cancelled.get() }) {
-                                downloaded, total ->
-                            activity.runOnUiThread {
-                                if (!progressDialog.isShowing) {
-                                    return@runOnUiThread
-                                }
-                                if (total > 0) {
-                                    bar.isIndeterminate = false
-                                    bar.progress =
-                                        (downloaded * 100 / total).toInt()
-                                    progressText.text =
-                                        "${formatBytes(downloaded)} of " +
-                                            formatBytes(total)
+        var shownDialog: AlertDialog? = null
+        try {
+            val den = activity.resources.displayMetrics.density
+            fun dp(v: Int) = (v * den).roundToInt()
+            val fileName = RecordingMedia.downloadFileName(
+                entry.displayName, camera.id
+            )
+            val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+            val box = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(8), dp(20), 0)
+            }
+            val bar = ProgressBar(
+                activity, null, android.R.attr.progressBarStyleHorizontal
+            ).apply {
+                max = 100
+                isIndeterminate = true
+            }
+            box.addView(bar)
+            val progressText = TextView(activity).apply {
+                text = "Starting…"
+                textSize = 13f
+                setTextColor(HudOverlay.COLOR_TEXT_MUTED)
+                setPadding(0, dp(8), 0, 0)
+            }
+            box.addView(progressText)
+            val progressDialog = AlertDialog.Builder(activity)
+                .setTitle("Downloading ${camera.label}")
+                .setView(box)
+                .setNegativeButton("Cancel") { _, _ -> cancelled.set(true) }
+                .create()
+            progressDialog.setOnCancelListener { cancelled.set(true) }
+            shownDialog = progressDialog
+            DialogRegistry.show(progressDialog)
+            val path = RecordingMedia.routeVideoPath(entry.routeId, camera.id)
+            val appContext = activity.applicationContext
+            Thread {
+                var savedTarget: DownloadTarget? = null
+                var result: Pair<Int, String?> = -2 to "Cancelled"
+                var publishError: String? = null
+                var createFailed = false
+                try {
+                    if (!cancelled.get()) {
+                        val target = DownloadTarget.create(appContext, fileName, "video/mp4")
+                        if (target == null) {
+                            createFailed = true
+                        } else {
+                            savedTarget = target
+                            result = try {
+                                if (cancelled.get()) {
+                                    -2 to "Cancelled"
                                 } else {
-                                    progressText.text =
-                                        "${formatBytes(downloaded)} downloaded"
+                                    val stream = target.openOutputStream()
+                                    if (stream == null) {
+                                        -1 to "Couldn't open the file"
+                                    } else {
+                                        stream.use { out ->
+                                            sg.downloadMedia(path, out, { cancelled.get() }) {
+                                                    downloaded, total ->
+                                                activity.runOnUiThread {
+                                                    if (!progressDialog.isShowing) {
+                                                        return@runOnUiThread
+                                                    }
+                                                    if (total > 0) {
+                                                        bar.isIndeterminate = false
+                                                        bar.progress =
+                                                            (downloaded * 100 / total).toInt()
+                                                        progressText.text =
+                                                            "${RecordingEntry.formatBytes(downloaded)} of " +
+                                                                RecordingEntry.formatBytes(total)
+                                                    } else {
+                                                        progressText.text =
+                                                            "${RecordingEntry.formatBytes(downloaded)} downloaded"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
+                            } catch (e: Exception) {
+                                if (cancelled.get()) -2 to "Cancelled"
+                                else -1 to (e.message ?: "Download failed")
+                            }
+                            // Finalize the download target on the background thread so
+                            // finishing/destroying the Activity cannot skip publish or
+                            // partial-file cleanup.
+                            publishError = if (result.first == 200) {
+                                target.publish().also { err ->
+                                    if (err != null) target.discard()
+                                }
+                            } else {
+                                target.discard()
+                                null
                             }
                         }
                     }
+                } finally {
+                    inFlight.set(false)
                 }
-            } catch (e: Exception) {
-                -1 to (e.message ?: "Download failed")
-            }
-            activity.runOnUiThread {
-                if (progressDialog.isShowing) progressDialog.dismiss()
-                if (activity.isFinishing) return@runOnUiThread
-                if (result.first == 200) {
-                    try {
-                        resolver.update(
-                            uri,
-                            ContentValues().apply {
-                                put(MediaStore.Downloads.IS_PENDING, 0)
-                            },
-                            null, null
-                        )
-                    } catch (_: Exception) {
+                val finalTarget = savedTarget
+                val finalResult = result
+                val finalPublishError = publishError
+                val didCreateFail = createFailed
+                activity.runOnUiThread {
+                    if (!activity.isDestroyed && progressDialog.isShowing) {
+                        progressDialog.dismiss()
                     }
-                    Toast.makeText(
-                        activity, "Saved to Downloads: $fileName",
-                        Toast.LENGTH_LONG
-                    ).show()
-                } else {
-                    try {
-                        resolver.delete(uri, null, null)
-                    } catch (_: Exception) {
+                    if (activity.isFinishing || activity.isDestroyed) {
+                        return@runOnUiThread
                     }
-                    if (result.first != -2) {
-                        Toast.makeText(
+                    when {
+                        didCreateFail -> if (!cancelled.get()) {
+                            Toast.makeText(
+                                activity, "Couldn't open storage for saving",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        finalPublishError != null -> Toast.makeText(
+                            activity,
+                            "Download failed — $finalPublishError",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        finalResult.first == 200 && finalTarget != null -> Toast.makeText(
+                            activity, finalTarget.savedMessage(),
+                            Toast.LENGTH_LONG
+                        ).show()
+                        finalResult.first != -2 -> Toast.makeText(
                             activity,
                             "Download failed — " +
-                                (result.second ?: "HTTP ${result.first}"),
+                                (finalResult.second ?: "HTTP ${finalResult.first}"),
                             Toast.LENGTH_LONG
                         ).show()
                     }
                 }
+            }.start()
+        } catch (t: Throwable) {
+            inFlight.set(false)
+            try {
+                val dialog = shownDialog
+                if (dialog != null && !activity.isDestroyed && dialog.isShowing) {
+                    dialog.dismiss()
+                }
+            } catch (_: Throwable) {
             }
-        }.start()
-    }
-
-    private fun formatBytes(bytes: Long): String = when {
-        bytes >= 1_000_000_000 ->
-            String.format(java.util.Locale.US, "%.2f GB", bytes / 1e9)
-        else ->
-            String.format(java.util.Locale.US, "%.1f MB", bytes / 1e6)
+            throw t
+        }
     }
 
     private fun confirmDelete(

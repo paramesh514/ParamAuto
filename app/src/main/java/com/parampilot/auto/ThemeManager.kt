@@ -75,14 +75,20 @@ object ThemeManager {
      * androidx.car.app.CarContext.isDarkMode when in SYSTEM mode.
      */
     fun isCarNightMode(carContext: androidx.car.app.CarContext): Boolean {
-        return try {
-            when (getTheme(carContext)) {
-                AppTheme.DARK -> true
-                AppTheme.LIGHT -> false
-                AppTheme.SYSTEM -> carContext.isDarkMode || isNightMode(carContext)
-            }
+        val theme = try {
+            getTheme(carContext)
         } catch (_: Exception) {
-            isNightMode(carContext)
+            AppTheme.SYSTEM
+        }
+        return when (theme) {
+            AppTheme.DARK -> true
+            AppTheme.LIGHT -> false
+            AppTheme.SYSTEM -> runCatching { carContext.isDarkMode }.getOrElse {
+                runCatching {
+                    (carContext.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                        Configuration.UI_MODE_NIGHT_YES
+                }.getOrDefault(false)
+            }
         }
     }
 
