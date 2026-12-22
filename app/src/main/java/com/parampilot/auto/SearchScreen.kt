@@ -88,6 +88,18 @@ class SearchScreen(
      * state (Addendum 154, A2). */
     private var searchSettledQuery: String? = null
 
+    /** Remaining count the budget warning was last journaled for
+     *  (tracker idea #7): onGetTemplate runs on every invalidate,
+     *  so the verification line logs once per distinct count,
+     *  not once per render. */
+    private var budgetWarningLoggedRemaining: Int? = null
+
+    /** True while the box text arrived as a whole phrase (voice/
+     *  paste, tracker idea #7): only then is a leading voice
+     *  instruction stripped before searching, so typed place
+     *  names starting with instruction words stay verbatim. */
+    private var voiceArrival: Boolean = false
+
     init {
         // Backstop: if this screen is torn down mid-entry (popped, session
         // ended), destination entry is over — stop feeding phone GPS.
@@ -103,6 +115,23 @@ class SearchScreen(
         // follows automatically once the text settles (see
         // scheduleAutoSearch) — that is also what makes voice search
         // work, since voice arrives as a text change with no submit.
+        // Tracker idea #7: journal a whole-phrase arrival (voice
+        // or paste) so the voice path is verifiable from the app
+        // journal on the car — word count only, never the text.
+        // searchQuery still holds the PREVIOUS text here; it is
+        // assigned further down.
+        val arrivedAsPhrase =
+            VoiceChunkSearch.arrivedAsFullPhrase(searchQuery, searchText)
+        voiceArrival = VoiceChunkSearch.nextVoiceArrival(
+            voiceArrival, searchQuery, searchText, arrivedAsPhrase
+        )
+        if (arrivedAsPhrase) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "car search text arrived as full phrase (voice/paste): " +
+                    "words=${VoiceChunkSearch.wordCount(searchText)}"
+            )
+        }
         // Typing a destination is when the comma needs the phone's position:
         // start feeding on the empty -> non-empty transition. The feeder's
         // 120 s cap and the stop() in onDestinationSelected bound the session.
@@ -209,8 +238,46 @@ class SearchScreen(
     }
 
     /** Explicit user-initiated search: cache first, network only on a miss. */
-    private fun performSearch(query: String) {
+    private fun performSearch(rawQuery: String) {
         cancelPendingAutoSearch()
+        // Tracker idea #7 (AA voice search): a spoken instruction
+        // ("navigate to Tejas school") searches its destination
+        // phrase first — cache, provider, favorites and ranking
+        // all key on it — instead of spending a provider call on
+        // the whole sentence and chunking only after it fails
+        // (I-48 fallback below stays for phrases that still miss).
+        // Stripping applies only to voice-arrived text: a typed
+        // place name starting with instruction words is searched
+        // verbatim, as before.
+        // Screen state (settled / no-results) keeps the RAW text,
+        // which is what the search box shows.
+        val trimmedRaw = rawQuery.trim()
+        val destinationQuery = if (voiceArrival) {
+            VoiceChunkSearch.destinationPhrase(rawQuery)
+        } else {
+            trimmedRaw
+        }
+        if (destinationQuery != trimmedRaw) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "car search: instruction stripped, " +
+                    "destination words=${VoiceChunkSearch.wordCount(destinationQuery)}"
+            )
+        }
+        if (destinationQuery.isEmpty()) {
+            // Whitespace-only submit: settle without spending a
+            // provider call on an empty search. Supersede any
+            // in-flight search and clear its stale rows/error.
+            searchGeneration++
+            searchResults.clear()
+            noResultsForQuery = null
+            lastSearchCommaError = null
+            isLoading = false
+            searchPending = false
+            searchSettledQuery = rawQuery
+            invalidate()
+            return
+        }
         val generation = ++searchGeneration
         val scenario = ConnectivityMatrix.current()
         val useComma = ConnectivityMatrix.useCommaSearch(
@@ -228,12 +295,24 @@ class SearchScreen(
             ?: cacheAnchorDest?.latitude
         val cacheLng = NavStateManager.currentGps?.longitude
             ?: cacheAnchorDest?.longitude
-        val cached = SearchCache.lookup(
-            carContext, query, cacheLat, cacheLng, cacheScope
+        // Lookup the destination phrase, then the raw phrase: a
+        // raw-fallback hit caches under the raw text (below), so
+        // a repeat "Go To Pizza" must find it without re-spending
+        // provider searches.
+        fun cacheLookup(q: String) = SearchCache.lookup(
+            carContext, q, cacheLat, cacheLng, cacheScope
         )?.takeIf { results ->
-            !useComma ||
-                (results.isNotEmpty() && results.all { it.source == "comma" })
+            // Empty entries are misses (they fall through to the
+            // network / raw-key lookup, never block it).
+            results.isNotEmpty() &&
+                (!useComma || results.all { it.source == "comma" })
         }
+        val cached = cacheLookup(destinationQuery)
+            ?: if (destinationQuery != trimmedRaw) {
+                cacheLookup(trimmedRaw)
+            } else {
+                null
+            }
         if (cached != null && cached.isNotEmpty()) {
             // Cache hit: render instantly, no spinner, no network.
             // An EMPTY cached entry falls through instead (I-48):
@@ -242,10 +321,10 @@ class SearchScreen(
             searchResults.clear()
             searchResults.addAll(
                 SearchOrdering.mergeFavorites(
-                    query,
+                    destinationQuery,
                     VoiceChunkSearch.matchFavorites(
                         NavStateManager.commaFavorites +
-                            NavStateManager.commaRecents, query
+                            NavStateManager.commaRecents, destinationQuery
                     ),
                     cached, cacheLat, cacheLng
                 )
@@ -254,16 +333,16 @@ class SearchScreen(
                 ConnectionJournal.record(
                     ConnectionJournal.CAT_NAV,
                     "search ranking (car cache): results=${searchResults.size} " +
-                        "exact=${SearchOrdering.exactCount(query, searchResults)} " +
-                        "topTier=${SearchOrdering.tier(query, searchResults.first())}"
+                        "exact=${SearchOrdering.exactCount(destinationQuery, searchResults)} " +
+                        "topTier=${SearchOrdering.tier(destinationQuery, searchResults.first())}"
                 )
             }
             noResultsForQuery =
-                if (searchResults.isEmpty()) query else null
+                if (searchResults.isEmpty()) rawQuery else null
             lastSearchCommaError = null
             isLoading = false
             searchPending = false
-            searchSettledQuery = query
+            searchSettledQuery = rawQuery
             invalidate()
             return
         }
@@ -274,11 +353,11 @@ class SearchScreen(
         // Scenario 2 forces the comma branch below.
         if (!ConnectivityMatrix.searchAllowed(scenario)) {
             searchResults.clear()
-            noResultsForQuery = query
+            noResultsForQuery = rawQuery
             lastSearchCommaError = null
             isLoading = false
             searchPending = false
-            searchSettledQuery = query
+            searchSettledQuery = rawQuery
             invalidate()
             return
         }
@@ -325,17 +404,42 @@ class SearchScreen(
                 navManager.searchPlacesPhoton(q, lat, lng)
             }
 
-            var results: List<NavDestination> = searchOnce(query)
+            var results: List<NavDestination> = searchOnce(destinationQuery)
+            // Cache key for [results]: the destination phrase,
+            // unless the raw phrase produced them (see fallback
+            // loop) — "Go To Pizza" must not poison "Pizza".
+            var resultsQuery = destinationQuery
             // I-48: a voice phrase the whole-phrase search cannot
             // resolve is retried chunk by chunk ("Tejas", then
             // "school", then pairs) through the same provider;
             // the first chunk with results wins and the user
             // picks. Single-word queries have no fallbacks.
             if (results.isEmpty()) {
-                for (fallback in VoiceChunkSearch.fallbackQueries(query)) {
+                // Raw phrase first, then chunk fallbacks: a typed
+                // place that really starts with instruction words
+                // ("Go To Pizza") gets its exact search before
+                // single-word chunks can win with junk (and burn
+                // budget). A genuine voice instruction pays one
+                // extra miss before chunking.
+                val fallbacks =
+                    (if (destinationQuery != trimmedRaw) {
+                        listOf(trimmedRaw)
+                    } else {
+                        emptyList()
+                    }) + VoiceChunkSearch.fallbackQueries(destinationQuery)
+                for (fallback in fallbacks) {
                     if (generation != searchGeneration) break
                     results = searchOnce(fallback)
-                    if (results.isNotEmpty()) break
+                    if (results.isNotEmpty()) {
+                        // Raw-phrase hits cache under the raw text
+                        // (never poison the stripped key); chunk
+                        // hits cache under the destination phrase
+                        // so repeating it hits the cache.
+                        if (fallback == trimmedRaw) {
+                            resultsQuery = fallback
+                        }
+                        break
+                    }
                 }
             }
             // Favorites matching any chunk are offered with the
@@ -352,7 +456,7 @@ class SearchScreen(
             if (results.isNotEmpty()) {
                 val putScope = if (source == "comma") SearchCache.commaScopeForContext(carContext) else "phone"
                 SearchCache.put(
-                    carContext, query, results, source, lat, lng, putScope
+                    carContext, resultsQuery, results, source, lat, lng, putScope
                 )
                 for (d in results) {
                     if (d.hasCoordinates) {
@@ -361,10 +465,10 @@ class SearchScreen(
                 }
             }
             val favoriteMatches = VoiceChunkSearch.matchFavorites(
-                NavStateManager.commaFavorites + NavStateManager.commaRecents, query
+                NavStateManager.commaFavorites + NavStateManager.commaRecents, destinationQuery
             )
             results = SearchOrdering.mergeFavorites(
-                query, favoriteMatches, results, lat, lng
+                destinationQuery, favoriteMatches, results, lat, lng
             )
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 // A newer search superseded this one while it ran —
@@ -381,11 +485,11 @@ class SearchScreen(
                         ConnectionJournal.record(
                             ConnectionJournal.CAT_NAV,
                             "search ranking (car): results=${results.size} " +
-                                "exact=${SearchOrdering.exactCount(query, results)} " +
-                                "topTier=${SearchOrdering.tier(query, results.first())}"
+                                "exact=${SearchOrdering.exactCount(destinationQuery, results)} " +
+                                "topTier=${SearchOrdering.tier(destinationQuery, results.first())}"
                         )
                     }
-                    noResultsForQuery = if (results.isEmpty()) query else null
+                    noResultsForQuery = if (results.isEmpty()) rawQuery else null
                     lastSearchCommaError =
                         if (results.isEmpty() && source == "comma") {
                             NavigationManager.lastCommaSearchError
@@ -394,7 +498,7 @@ class SearchScreen(
                         }
                     isLoading = false
                     searchPending = false
-                    searchSettledQuery = query
+                    searchSettledQuery = rawQuery
                     invalidate()
                 }
             }
@@ -752,6 +856,17 @@ class SearchScreen(
     }
 
 
+    /** Journals the budget warning once per distinct remaining
+     *  count (onGetTemplate runs on every invalidate). */
+    private fun logBudgetWarningOnce(remaining: Int) {
+        if (budgetWarningLoggedRemaining == remaining) return
+        budgetWarningLoggedRemaining = remaining
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "car search budget warning shown: remaining=$remaining"
+        )
+    }
+
     /** The "Searching…" row shown while a typed query's network
      *  search is pending (Addendum 154, A2). */
     private fun searchingRow(): Row = Row.Builder()
@@ -761,11 +876,12 @@ class SearchScreen(
     override fun onGetTemplate(): Template {
         val listBuilder = ItemList.Builder()
 
-        // Addendum 154 (A4): the Mapbox budget meter row is GONE
-        // from the car search home. It was a dead, non-clickable
-        // row occupying the prime slot above Home/Work on every
-        // search open; the meter still lives on the phone's
-        // search bar, where it belongs.
+        // Addendum 154 (A4): the always-on Mapbox budget meter
+        // row stays GONE from the car search home — it was a dead
+        // row in the prime slot above Home/Work on every search
+        // open. Tracker idea #7 adds back only the LOW/exhausted
+        // warning (below Home/Work, home state only): healthy or
+        // unknown budget renders nothing.
 
         // Queue lock visibility (Addendum 154, A6): while a
         // destination is queued, its row — with the cancel
@@ -858,6 +974,22 @@ class SearchScreen(
                         )
                     )
                     .addText("Tap to retry")
+                    .apply {
+                        // Tracker idea #7: when the budget is out
+                        // and the comma search failed, say why —
+                        // the failure state is when the driver
+                        // wonders (still A4-clean: failure only).
+                        val warning = MapboxUsage.warningFor(
+                            NavStateManager.mapboxUsage
+                        )
+                        if (warning != null && warning.remaining == 0 &&
+                            lastSearchCommaError != null
+                        ) {
+                            // Second (last allowed) text line:
+                            // the title names the exhausted budget.
+                            addText(warning.title)
+                        }
+                    }
                     .setOnClickListener { performSearch(searchQuery) }
                     .build()
             )
@@ -944,6 +1076,26 @@ class SearchScreen(
             }
             }
 
+            // Tracker idea #7: low/exhausted comma search-budget
+            // warning. Below Home/Work (never the prime slot, A4),
+            // above the categories that would spend a search: on
+            // hosts that truncate the list tail (the pre-existing
+            // behavior saved/recents already live with), the
+            // warning outranks a quick-filter row. Non-clickable
+            // by design: it is a warning, and the remedy — saved
+            // places / cached results — is already on this screen.
+            val budgetWarning = MapboxUsage.warningFor(NavStateManager.mapboxUsage)
+            if (budgetWarning == null) budgetWarningLoggedRemaining = null
+            budgetWarning?.let { warning ->
+                logBudgetWarningOnce(warning.remaining)
+                listBuilder.addItem(
+                    Row.Builder()
+                        .setTitle(warning.title)
+                        .addText(warning.detail)
+                        .build()
+                )
+            }
+
             // Quick Filter Category Rows (I-38: shared with the
             // phone chips; EV/Parking now exist on both surfaces).
             for (category in PoiCategories.all) {
@@ -951,6 +1103,8 @@ class SearchScreen(
                     Row.Builder()
                         .setTitle(category.label)
                         .setOnClickListener {
+                            // Category query is not voice text.
+                            voiceArrival = false
                             searchQuery = category.query
                             performSearch(category.query)
                         }
@@ -999,7 +1153,10 @@ class SearchScreen(
 
         val builder = SearchTemplate.Builder(this)
             .setHeaderAction(Action.BACK)
-            .setSearchHint("Search destination...")
+            // Tracker idea #7: the host keyboard's mic is the car
+            // voice-search entry (car-app has no voice trigger of
+            // its own); the hint names it so it is discoverable.
+            .setSearchHint("Search or say a destination…")
             .setInitialSearchText(searchQuery)
 
         if (isLoading) {
