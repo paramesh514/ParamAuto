@@ -3,6 +3,7 @@ package com.parampilot.auto
 import android.app.Notification
 import android.content.ComponentName
 import android.content.Context
+import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -34,11 +35,24 @@ class MapNotificationListenerService : NotificationListenerService() {
             subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString(),
             bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
         ) ?: return
+        if (parsed.rejectedStatusDestination &&
+            ExternalMapNav.noteRejectedStatus(
+                pkg, SystemClock.elapsedRealtime()
+            )
+        ) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "external map status line rejected as destination: " +
+                    "source=${parsed.rejectedSource} pkg=$pkg " +
+                    "(ETA/arrive line, not a place)"
+            )
+        }
         val isNew = ExternalMapNav.note(parsed, pkg)
         if (isNew && parsed.destination != null) {
             ConnectionJournal.record(
                 ConnectionJournal.CAT_NAV,
-                "external map destination pending: ${parsed.destination}"
+                "external map destination pending: ${parsed.destination} " +
+                    "source=${parsed.destinationSource} pkg=$pkg"
             )
         }
     }
