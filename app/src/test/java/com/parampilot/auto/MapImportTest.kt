@@ -228,6 +228,14 @@ class MapImportTest {
             "com.google.android.apps.maps", "You have arrived",
             null, "Costco")
         assertEquals("You have arrived", arrived?.instruction)
+        // Release-118 review: metric / localized-digit distance
+        // titles keep the instruction, like "500 ft" does.
+        assertEquals("500 m", MapNotificationParser.parse(
+            "com.google.android.apps.maps", "500 m", null,
+            "Costco")?.instruction)
+        assertEquals("١١ min", MapNotificationParser.parse(
+            "com.google.android.apps.maps", "١١ min", null,
+            "Costco")?.instruction)
 
         // r5 H1/H2/M1/M2: multi-line bigText, decimal title and
         // place, original digits preserved, metric bare units.

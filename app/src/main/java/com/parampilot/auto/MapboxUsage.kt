@@ -135,5 +135,22 @@ data class MapboxUsage(
             usage: MapboxUsage?,
             nowMs: Long = System.currentTimeMillis()
         ): Warning? = usage?.warning(nowMs)
+
+        /** Warning only when comma Mapbox search is actually the
+         *  active search path. The usage snapshot is not cleared
+         *  on disconnect, so warning while standalone, on phone
+         *  search, or on comma-Google would alarm the driver
+         *  about a budget nothing is spending (and push saved
+         *  places down the AA list). */
+        fun warningForActiveSearch(
+            usage: MapboxUsage?,
+            commaSearchActive: Boolean,
+            commaUsesGoogle: Boolean,
+            nowMs: Long = System.currentTimeMillis()
+        ): Warning? = if (commaSearchActive && !commaUsesGoogle) {
+            warningFor(usage, nowMs)
+        } else {
+            null
+        }
     }
 }

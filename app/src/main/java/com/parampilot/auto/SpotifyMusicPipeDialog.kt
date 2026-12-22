@@ -519,7 +519,15 @@ object SpotifyMusicPipeDialog {
                 M3Sheet.primaryButton(activity, pal, "Done") { dialog.dismiss() }
             )
         )
-        DialogRegistry.show(dialog)
+        // Lockout can engage between opening Settings and here:
+        // DialogRegistry then refuses to show, the dismiss
+        // listener never runs, and an ungated read would leak
+        // the non-daemon executor thread + captured activity.
+        if (!DialogRegistry.show(dialog)) {
+            dismissed = true
+            executor.shutdownNow()
+            return
+        }
         request("read", false, null, null, false) { sg.fetchSpotifySetup() }
     }
 }
