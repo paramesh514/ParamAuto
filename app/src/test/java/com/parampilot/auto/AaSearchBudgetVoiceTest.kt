@@ -24,6 +24,30 @@ class AaSearchBudgetVoiceTest {
         assertNull(MapboxUsage.warningFor(null))
     }
 
+    @Test fun warningOnlyWhenCommaMapboxSearchActive() {
+        // Release-118 review: snapshot survives disconnect, so
+        // standalone / phone-search / comma-Google must not warn.
+        val exhausted = MapboxUsage(searchUsed = 495, searchLimit = 495)
+        assertTrue(
+            MapboxUsage.warningForActiveSearch(
+                exhausted, commaSearchActive = true,
+                commaUsesGoogle = false
+            ) != null
+        )
+        assertNull(
+            MapboxUsage.warningForActiveSearch(
+                exhausted, commaSearchActive = false,
+                commaUsesGoogle = false
+            )
+        )
+        assertNull(
+            MapboxUsage.warningForActiveSearch(
+                exhausted, commaSearchActive = true,
+                commaUsesGoogle = true
+            )
+        )
+    }
+
     @Test fun lowBudgetWarnsWithRemainingCount() {
         // Boundary: exactly at the low threshold warns, one above does not.
         val atThreshold = MapboxUsage(

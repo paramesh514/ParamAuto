@@ -105,14 +105,22 @@ object MapNotificationParser {
         // Google Maps: title = next maneuver, text = ETA line,
         // subText often carries the destination name alone.
         val titleLine = nTitle?.trim()?.takeIf { it.isNotEmpty() }
-        if (titleLine != null && !ETA_REGEX.containsMatchIn(titleLine) &&
+        // Normalize once (edge punctuation + non-ASCII digits)
+        // so metric/localized distance titles ("500 m",
+        // localized-digit durations) get the same instruction
+        // exemption "500 ft" already had.
+        val normTitle = titleLine?.let {
+            asciiDigits(trimEdgePunctuation(it))
+        }
+        if (titleLine != null && normTitle != null &&
+            !ETA_REGEX.containsMatchIn(titleLine) &&
+            !ETA_REGEX.containsMatchIn(normTitle) &&
             // "You have arrived" stays an instruction (r3 M2);
             // other status titles do not.
             (!isStatusLine(titleLine) ||
-                ARRIVED_REGEX.matches(trimEdgePunctuation(titleLine)) ||
-                DURATION_DISTANCE_REGEX.matches(
-                    trimEdgePunctuation(titleLine)
-                )) &&
+                ARRIVED_REGEX.matches(normTitle) ||
+                DURATION_DISTANCE_REGEX.matches(normTitle) ||
+                METRIC_BARE_REGEX.matches(normTitle)) &&
             HEADING_REGEX.find(titleLine) == null
         ) {
             instruction = titleLine

@@ -110,7 +110,47 @@ class SearchScreen(
         })
     }
 
+    /** Entry-session teardown shared by clear-to-empty and
+     *  whitespace-only clears: stop feeding phone GPS and tell
+     *  the comma the destination entry ended. */
+    private fun stopEntrySession() {
+        PhoneGpsFeeder.stopEntrySession()
+        if (NavStateManager.isSgGalaxy) {
+            val target = client.getEffectiveNavigationEndpoint()
+            if (!target.isNullOrBlank()) {
+                Thread {
+                    navManager.cancelCommaSearchSg(
+                        SgGalaxyClient.baseUrlFor(target),
+                        NavStateManager.sgRevision
+                    )
+                }.start()
+            }
+        }
+    }
+
     override fun onSearchTextChanged(searchText: String) {
+        // Whitespace-only text is a cleared box, not a query:
+        // every template branch needs length >= 2 or empty, so
+        // a single space rendered a blank list. Settle to the
+        // search home and stop the entry feeder exactly like
+        // clearing the box does below.
+        if (searchText.isNotEmpty() && searchText.isBlank()) {
+            cancelPendingAutoSearch()
+            // Supersede any in-flight search so its callback
+            // cannot repaint stale rows over the search home.
+            searchGeneration++
+            if (searchQuery.isNotEmpty()) stopEntrySession()
+            searchQuery = ""
+            searchSettledQuery = ""
+            noResultsForQuery = null
+            lastSearchCommaError = null
+            searchResults.clear()
+            isLoading = false
+            searchPending = false
+            voiceArrival = false
+            invalidate()
+            return
+        }
         // Local cached matches render instantly; the network search
         // follows automatically once the text settles (see
         // scheduleAutoSearch) — that is also what makes voice search
@@ -141,17 +181,7 @@ class SearchScreen(
             val feederEndpoint = client.commaIp ?: NavStateManager.commaIp
             if (!feederEndpoint.isNullOrBlank()) PhoneGpsFeeder.start(feederEndpoint)
         } else if (searchQuery.isNotEmpty() && searchText.isEmpty()) {
-            PhoneGpsFeeder.stopEntrySession()
-            if (NavStateManager.isSgGalaxy) {
-                val target = client.getEffectiveNavigationEndpoint()
-                if (!target.isNullOrBlank()) {
-                    Thread {
-                        navManager.cancelCommaSearchSg(
-                            SgGalaxyClient.baseUrlFor(target), NavStateManager.sgRevision
-                        )
-                    }.start()
-                }
-            }
+            stopEntrySession()
         }
         searchQuery = searchText
         noResultsForQuery = null
@@ -167,8 +197,17 @@ class SearchScreen(
             // school") offers favorites matching either word,
             // ranked by coverage — whole-phrase matching found
             // neither.
+            // Voice arrival: instant rows key on the destination
+            // phrase, same as performSearch, so cached/favorite
+            // hits show during the debounce, not after it.
+            val instantQuery = if (voiceArrival) {
+                VoiceChunkSearch.destinationPhrase(searchText)
+                    .ifBlank { searchText }
+            } else {
+                searchText
+            }
             val localMatches = VoiceChunkSearch.matchFavorites(
-                NavStateManager.commaFavorites + NavStateManager.commaRecents, searchText
+                NavStateManager.commaFavorites + NavStateManager.commaRecents, instantQuery
             )
             val instantFavorites = localMatches
             // HIGH (2026-12-12): the instant-results cache scope must
@@ -181,7 +220,7 @@ class SearchScreen(
                 ConnectivityMatrix.current(), NavStateManager.usePhoneSearch
             )
             val cached = SearchCache.filterCached(
-                carContext, searchText,
+                carContext, instantQuery,
                 scope = if (useCommaSearch) {
                     SearchCache.commaScopeForContext(carContext)
                 } else {
@@ -198,7 +237,7 @@ class SearchScreen(
             val gps = NavStateManager.currentGps
             searchResults.addAll(
                 SearchOrdering.mergeFavorites(
-                    searchText, instantFavorites, cached,
+                    instantQuery, instantFavorites, cached,
                     gps?.latitude, gps?.longitude
                 )
             )
@@ -274,7 +313,11 @@ class SearchScreen(
             lastSearchCommaError = null
             isLoading = false
             searchPending = false
-            searchSettledQuery = rawQuery
+            // Blank query settles to the search home; keeping the
+            // whitespace as searchQuery rendered a 0-row list.
+            searchQuery = ""
+            searchSettledQuery = ""
+            voiceArrival = false
             invalidate()
             return
         }
@@ -404,6 +447,10 @@ class SearchScreen(
                 navManager.searchPlacesPhoton(q, lat, lng)
             }
 
+            // Fresh error state for this search: a stale error
+            // from an earlier search must not stop fallbacks,
+            // and a fresh comma failure must (below).
+            if (useComma) NavigationManager.lastCommaSearchError = null
             var results: List<NavDestination> = searchOnce(destinationQuery)
             // Cache key for [results]: the destination phrase,
             // unless the raw phrase produced them (see fallback
@@ -429,6 +476,12 @@ class SearchScreen(
                     }) + VoiceChunkSearch.fallbackQueries(destinationQuery)
                 for (fallback in fallbacks) {
                     if (generation != searchGeneration) break
+                    // Comma already failed (budget/offline/5xx):
+                    // raw + chunk retries would only spend more
+                    // failing requests before the error row.
+                    if (source == "comma" &&
+                        NavigationManager.lastCommaSearchError != null
+                    ) break
                     results = searchOnce(fallback)
                     if (results.isNotEmpty()) {
                         // Raw-phrase hits cache under the raw text
@@ -856,6 +909,22 @@ class SearchScreen(
     }
 
 
+    /** Budget warning gated on comma Mapbox search being the
+     *  active path (not standalone / phone search / comma
+     *  Google) — the usage snapshot survives disconnect.
+     *  Place search follows routeProvider (GoogleNav
+     *  googleRoutingActive: "routing/search"), not map tiles. */
+    private fun activeBudgetWarning(): MapboxUsage.Warning? {
+        val useComma = ConnectivityMatrix.useCommaSearch(
+            ConnectivityMatrix.current(), NavStateManager.usePhoneSearch
+        )
+        val commaUsesGoogle =
+            NavStateManager.commaNavProviders?.googleRoutingActive == true
+        return MapboxUsage.warningForActiveSearch(
+            NavStateManager.mapboxUsage, useComma, commaUsesGoogle
+        )
+    }
+
     /** Journals the budget warning once per distinct remaining
      *  count (onGetTemplate runs on every invalidate). */
     private fun logBudgetWarningOnce(remaining: Int) {
@@ -979,9 +1048,7 @@ class SearchScreen(
                         // and the comma search failed, say why —
                         // the failure state is when the driver
                         // wonders (still A4-clean: failure only).
-                        val warning = MapboxUsage.warningFor(
-                            NavStateManager.mapboxUsage
-                        )
+                        val warning = activeBudgetWarning()
                         if (warning != null && warning.remaining == 0 &&
                             lastSearchCommaError != null
                         ) {
@@ -1084,7 +1151,7 @@ class SearchScreen(
             // warning outranks a quick-filter row. Non-clickable
             // by design: it is a warning, and the remedy — saved
             // places / cached results — is already on this screen.
-            val budgetWarning = MapboxUsage.warningFor(NavStateManager.mapboxUsage)
+            val budgetWarning = activeBudgetWarning()
             if (budgetWarning == null) budgetWarningLoggedRemaining = null
             budgetWarning?.let { warning ->
                 logBudgetWarningOnce(warning.remaining)
