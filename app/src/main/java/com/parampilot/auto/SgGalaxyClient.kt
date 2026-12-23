@@ -250,6 +250,14 @@ class SgGalaxyClient(
     fun postSettingsPreview(body: JSONObject): Pair<Int, JSONObject?> =
         postJson(PATH_SETTINGS_PREVIEW, body)
 
+    /**
+     * Plays one alert sound on the comma (Sounds page Test
+     * alert): POST /api/sounds/preview {key}. The web client
+     * allows 10 s — playback itself takes a moment.
+     */
+    fun postSoundPreview(key: String): Pair<Int, JSONObject?> =
+        postJson(PATH_SOUNDS_PREVIEW, SoundPacks.previewBody(key), 10_000)
+
     /** POST /api/settings/confirm — phase two; 200 carries the fresh page. */
     fun postSettingsConfirm(body: JSONObject): Pair<Int, JSONObject?> =
         postJson(PATH_SETTINGS_CONFIRM, body)
@@ -1362,8 +1370,11 @@ class SgGalaxyClient(
         const val PATH_MODELS_ACTIVE = "/api/models/active"
         const val PATH_MODELS_LABORATORY = "/api/models/laboratory"
         const val PATH_MODELS_LABORATORY_DOWNLOAD = "/api/models/laboratory/download"
+        const val PATH_MODELS_CANCEL = "/api/models/cancel"
         const val PATH_SOUNDS = "/api/sounds"
         const val PATH_SOUNDS_DOWNLOAD = "/api/sounds/download"
+        const val PATH_SOUNDS_DELETE = "/api/sounds/delete"
+        const val PATH_SOUNDS_PREVIEW = "/api/sounds/preview"
         const val PATH_NAV_SEARCH = "/api/navigation/search"
         const val PATH_GALAXY_HOTSPOT = "/api/galaxy/hotspot"
         const val PATH_GALAXY_NETWORKS = "/api/galaxy/networks"
