@@ -102,7 +102,7 @@
       return;
     }
     var status = typeof payload.status === "number" ? payload.status : 200;
-    if (status < 200 || status > 599) {
+    if (!Number.isInteger(status) || status < 200 || status > 599) {
       entry.reject(new TypeError(
         "Invalid Bluetooth response status: " + status));
       return;
@@ -136,10 +136,19 @@
     });
   };
 
-  // Known body size without buffering it, or -1 when unknown
-  // (FormData, streams): oversize known bodies 501 immediately
-  // instead of copying megabytes only to discard them.
-  function knownBodySize(init) {
+  // Oversize body size without buffering it, or -1 when not
+  // provably oversize (FormData, streams, undeclared Request
+  // bodies — those are capped after reading): oversize known
+  // bodies 501 immediately instead of copying megabytes only
+  // to discard them.
+  function provablyOversizeBytes(input, init) {
+    if (!(init && init.body != null) && isRequest(input) &&
+        input.headers) {
+      var declared = Number(input.headers.get("content-length"));
+      if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+        return declared;
+      }
+    }
     var body = init && init.body;
     if (body == null) return -1;
     if (typeof Blob !== "undefined" && body instanceof Blob) return body.size;
@@ -265,7 +274,7 @@
       if (signal && signal.aborted) {
         return Promise.reject(abortReason(signal));
       }
-      if (knownBodySize(init) > MAX_BODY_BYTES) {
+      if (provablyOversizeBytes(input, init) > MAX_BODY_BYTES) {
         return Promise.resolve(blockedResponse());
       }
       var method = ((init && init.method) ||

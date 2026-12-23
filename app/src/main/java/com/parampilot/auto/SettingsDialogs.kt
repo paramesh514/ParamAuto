@@ -7836,7 +7836,7 @@ class SettingsDialogs(private val activity: Activity) {
                         showSheetConfirm(
                             title = "Cancel download",
                             message = "Stop downloading " +
-                                "${downloadState.model.ifEmpty { "this model" }}? " +
+                                "${(allModels.firstOrNull { it.value == downloadState.model }?.displayLabel() ?: downloadState.model).ifBlank { "this model" }}? " +
                                 "You can download it again later.",
                             positiveLabel = "Cancel download",
                             negativeLabel = "Keep downloading",
@@ -8500,10 +8500,7 @@ class SettingsDialogs(private val activity: Activity) {
         }
         body.addView(statusCard)
 
-        if (snapshot.downloading &&
-            snapshot.cancelAvailable != false &&
-            snapshot.downloadJobId.isNotEmpty()
-        ) {
+        if (snapshot.canCancelDownload) {
             // Cancel the laboratory artifact download natively
             // (POST /api/models/cancel {jobId}); allowed onroad
             // upstream, behind a confirm.
@@ -8731,13 +8728,7 @@ class SettingsDialogs(private val activity: Activity) {
         }
         if (snapshot.enabled && snapshot.downloading) {
             body.addView(TextView(activity).apply {
-                text = if (snapshot.cancelAvailable != false &&
-                    snapshot.downloadJobId.isNotEmpty()
-                ) {
-                    "Wait for the model download to finish or cancel it, then tap Refresh"
-                } else {
-                    "Wait for the model download to finish, then tap Refresh"
-                }
+                text = ModelLaboratory.downloadWaitMessage(snapshot)
                 dpText(13f)
                 setTextColor(pal.textSecondary)
                 setPadding(dp(4), dp(10), dp(4), 0)
@@ -9067,6 +9058,9 @@ class SettingsDialogs(private val activity: Activity) {
             // churn/flicker); reopen once when the job ends.
             // Re-arms on transient read failure; dies with sheet.
             val handler = Handler(Looper.getMainLooper())
+            dialog.setOnDismissListener {
+                handler.removeCallbacksAndMessages(null)
+            }
             lateinit var tick: Runnable
             tick = Runnable {
                 if (!dialog.isShowing || activity.isFinishing ||
