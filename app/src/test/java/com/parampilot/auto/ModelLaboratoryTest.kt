@@ -378,11 +378,11 @@ class ModelLaboratoryTest {
     @Test fun downloadBlocksAnyConfigure() {
         val s = snapshot(downloading = true)
         assertEquals(
-            "Wait for the model download to finish, then tap Refresh",
+            "Wait for the model download to finish or cancel it, then tap Refresh",
             ModelLaboratory.configureBlocker(s, false, "small-a", "big-b")
         )
         assertEquals(
-            "Wait for the model download to finish, then tap Refresh",
+            "Wait for the model download to finish or cancel it, then tap Refresh",
             ModelLaboratory.configureBlocker(s, true, "small-a", "big-b")
         )
     }

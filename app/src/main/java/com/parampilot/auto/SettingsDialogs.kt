@@ -73,6 +73,56 @@ class SettingsDialogs(private val activity: Activity) {
     }
 
     private val modelLaboratoryLoading = AtomicBoolean(false)
+
+    /** One alert preview at a time, across both settings editors. */
+    private val soundPreviewBusy = AtomicBoolean(false)
+
+    /**
+     * Sounds page Test alert (POST /api/sounds/preview): plays
+     * [key] on the comma at its saved volume. Parked + row
+     * available only, mirroring the web row's locked state;
+     * status goes to the caller's status line, never a toast
+     * stack. [parked] is the page's own parked flag.
+     */
+    private fun testAlertSound(
+        sgClient: SgGalaxyClient,
+        row: GalaxySettings.Row,
+        parked: Boolean,
+        status: (String) -> Unit
+    ) {
+        val key = row.previewSound ?: return
+        if (!parked) {
+            status("Shift into Park to test alert sounds")
+            return
+        }
+        if (!row.available) {
+            status(row.reason.ifEmpty { "That alert sound is unavailable" })
+            return
+        }
+        if (!soundPreviewBusy.compareAndSet(false, true)) {
+            status("Playing on your comma…")
+            return
+        }
+        status("Playing ${row.label} on your comma at saved volume…")
+        Thread {
+            val res = try {
+                ModelManagerRepository(sgClient)
+                    .previewSound(key, null)
+            } finally {
+                soundPreviewBusy.set(false)
+            }
+            activity.runOnUiThread {
+                if (activity.isFinishing || activity.isDestroyed) {
+                    return@runOnUiThread
+                }
+                res.onSuccess {
+                    status("Played ${row.label} on your comma")
+                }.onFailure { e ->
+                    status(e.message ?: "The alert could not be played")
+                }
+            }
+        }.start()
+    }
     companion object {
         fun dismissActive() = DialogRegistry.dismissAll()
     }
@@ -869,9 +919,16 @@ class SettingsDialogs(private val activity: Activity) {
         danger: Boolean = false,
         content: View? = null,
         onNegative: (() -> Unit)? = null,
+        onDismissWithoutChoice: (() -> Unit)? = null,
         onPositive: () -> Unit
     ) {
         val (dialog, body, pal) = createM3Dialog(title)
+        var choiceMade = false
+        if (onDismissWithoutChoice != null) {
+            dialog.setOnDismissListener {
+                if (!choiceMade) onDismissWithoutChoice()
+            }
+        }
         if (!message.isNullOrEmpty()) {
             body.addView(TextView(activity).apply {
                 text = message
@@ -890,16 +947,19 @@ class SettingsDialogs(private val activity: Activity) {
             ).apply { setMargins(0, dp(24), 0, 0) }
         }
         row.addView(createTonalButton(negativeLabel, pal) {
+            choiceMade = true
             dialog.dismiss()
             onNegative?.invoke()
         })
         val posBtn = if (danger) {
             createDangerButton(positiveLabel, pal) {
+                choiceMade = true
                 dialog.dismiss()
                 onPositive()
             }
         } else {
             createPrimaryButton(positiveLabel, pal) {
+                choiceMade = true
                 dialog.dismiss()
                 onPositive()
             }
@@ -911,6 +971,11 @@ class SettingsDialogs(private val activity: Activity) {
         row.addView(posBtn)
         body.addView(row)
         showDialogSafely(dialog)
+        if (!dialog.isShowing && !choiceMade) {
+            // Suppressed (lockout/finishing): dismiss listener
+            // will never fire, run the cleanup now.
+            onDismissWithoutChoice?.invoke()
+        }
     }
 
     /**
@@ -5678,6 +5743,21 @@ class SettingsDialogs(private val activity: Activity) {
                 })
             }
             card.addView(stepper)
+            if (rawRow.previewSound != null) {
+                card.addView(createTonalButton("Test alert", pal) {
+                    testAlertSound(
+                        sgClient, rawRow,
+                        currentPage?.parked == true
+                    ) { statusLine.text = it }
+                }.apply {
+                    isEnabled = row.available
+                    contentDescription = "Test alert, ${row.label}"
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { setMargins(dp(12), 0, dp(12), dp(12)) }
+                })
+            }
             if (!row.available) card.alpha = 0.55f
             return card
         }
@@ -6756,6 +6836,30 @@ class SettingsDialogs(private val activity: Activity) {
                             }.apply { isEnabled = row.available })
                         }
                         card.addView(stepper)
+                        if (pageId == "sounds" &&
+                            rawRow.previewSound != null
+                        ) {
+                            card.addView(
+                                createTonalButton("Test alert", pal) {
+                                    testAlertSound(
+                                        sgClient, rawRow, page.parked
+                                    ) { statusLine.text = it }
+                                }.apply {
+                                    isEnabled = row.available
+                                    contentDescription =
+                                        "Test ${row.label} alert"
+                                    layoutParams =
+                                        LinearLayout.LayoutParams(
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                            ViewGroup.LayoutParams.WRAP_CONTENT
+                                        ).apply {
+                                            setMargins(
+                                                dp(12), 0, dp(12), dp(12)
+                                            )
+                                        }
+                                }
+                            )
+                        }
                         if (!row.available) card.alpha = 0.55f
                         content.addView(card)
                         if (rawRow.resetAvailable &&
@@ -7551,7 +7655,7 @@ class SettingsDialogs(private val activity: Activity) {
             val actives: ActiveModel.ManagerActives
             val activeModel: Pair<String, String>?
             val downloadState: ModelDownloadState?
-            val soundPacks: List<GalaxySoundPack>
+            val soundPacks: SoundPacks.Snapshot?
             val managerError: String?
             val laboratorySnapshot: ModelLaboratory.Snapshot?
             val displayModels: List<GalaxyModelItem>
@@ -7612,8 +7716,11 @@ class SettingsDialogs(private val activity: Activity) {
                     ModelManagerRepository.MODELS_READ_TIMEOUT_MS) else null
                 downloadState = repo.getDownloadState()
                 soundPacks =
-                    if (repo.managerError == null) repo.getSoundPacks()
-                    else emptyList()
+                    if (repo.managerError == null) {
+                        repo.getSoundPacksSnapshot()
+                    } else {
+                        null
+                    }
                 managerError = repo.managerError
                 // Null on a comma build without the endpoint — the pair
                 // card is then omitted, everything else unchanged.
@@ -7686,6 +7793,9 @@ class SettingsDialogs(private val activity: Activity) {
                 // happening. The value is refreshed every 3 s while
                 // the sheet stays open (see the loop after show()).
                 var downloadValueView: TextView? = null
+                // While the cancel confirm/request is in flight the
+                // 3 s poll must not dismiss/reopen under it.
+                val cancelFlowActive = AtomicBoolean(false)
                 if (downloadState != null) {
                     val dlCard = createGroupCard(pal)
                     val dlRow = LinearLayout(activity).apply {
@@ -7708,6 +7818,84 @@ class SettingsDialogs(private val activity: Activity) {
                     dlRow.addView(valueView)
                     downloadValueView = valueView
                     dlCard.addView(dlRow)
+                    // Galaxy audit 2026-12-23: cancel the running
+                    // download natively. Allowed while driving
+                    // (upstream permits cancel onroad); behind a
+                    // confirm so a stray tap can't kill a nearly
+                    // finished download.
+                    var cancelling = false
+                    if (downloadState.cancelAvailable != false) {
+                    dlCard.addView(createTonalButton(
+                        "Cancel download", pal
+                    ) {
+                        if (cancelling ||
+                            !cancelFlowActive.compareAndSet(false, true)
+                        ) {
+                            return@createTonalButton
+                        }
+                        showSheetConfirm(
+                            title = "Cancel download",
+                            message = "Stop downloading " +
+                                "${downloadState.model.ifEmpty { "this model" }}? " +
+                                "You can download it again later.",
+                            positiveLabel = "Cancel download",
+                            negativeLabel = "Keep downloading",
+                            danger = true,
+                            onNegative = {
+                                cancelFlowActive.set(false)
+                            },
+                            onDismissWithoutChoice = {
+                                cancelFlowActive.set(false)
+                            },
+                            onPositive = {
+                                if (cancelling) return@showSheetConfirm
+                                cancelling = true
+                                Toast.makeText(
+                                    activity, "Cancelling download…",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                Thread {
+                                    val res = repo.cancelManagerDownload(
+                                        downloadState.model,
+                                        downloadState.jobId
+                                    )
+                                    activity.runOnUiThread {
+                                        cancelling = false
+                                        cancelFlowActive.set(false)
+                                        if (activity.isFinishing ||
+                                            activity.isDestroyed
+                                        ) {
+                                            return@runOnUiThread
+                                        }
+                                        res.onSuccess { msg ->
+                                            Toast.makeText(
+                                                activity, msg,
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                            if (dialog.isShowing) {
+                                                dialog.dismiss()
+                                                showModelLaboratoryDialog(client)
+                                            }
+                                        }.onFailure { e ->
+                                            Toast.makeText(
+                                                activity,
+                                                "Failed: ${e.message}",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    }
+                                }.start()
+                            }
+                        )
+                    }.apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            setMargins(dp(12), 0, dp(12), dp(12))
+                        }
+                    })
+                    }
                     body.addView(dlCard)
                 }
 
@@ -7984,10 +8172,15 @@ class SettingsDialogs(private val activity: Activity) {
                     body.addView(deleteBtn)
                 }
 
-                if (soundPacks.isNotEmpty()) {
+                val soundSnapshot = soundPacks
+                if (soundSnapshot != null &&
+                    soundSnapshot.packs.isNotEmpty()
+                ) {
                     val soundBtn = createTonalButton("Audio themes", pal) {
                         dialog.dismiss()
-                        showSoundPacksDialog(repo, soundPacks, isParked)
+                        showSoundPacksDialog(
+                            repo, soundSnapshot, isParked
+                        )
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                             setMargins(0, dp(10), 0, 0)
@@ -8005,6 +8198,12 @@ class SettingsDialogs(private val activity: Activity) {
                     val refresh = object : Runnable {
                         override fun run() {
                             if (!dialog.isShowing) return
+                            if (cancelFlowActive.get()) {
+                                // Cancel confirm/request in flight:
+                                // keep polling later, touch nothing.
+                                handler.postDelayed(this, 3000L)
+                                return
+                            }
                             Thread {
                                 repo.getAllModels(force = true)
                                 val fresh = repo.getDownloadState()
@@ -8014,6 +8213,13 @@ class SettingsDialogs(private val activity: Activity) {
                                         activity.isFinishing ||
                                         activity.isDestroyed
                                     ) return@runOnUiThread
+                                    if (cancelFlowActive.get()) {
+                                        // Poll was in flight when
+                                        // cancel started: touch
+                                        // nothing, retry later.
+                                        handler.postDelayed(this, 3000L)
+                                        return@runOnUiThread
+                                    }
                                     when {
                                         fetchError != null -> {
                                             consecutiveFailures =
@@ -8024,7 +8230,13 @@ class SettingsDialogs(private val activity: Activity) {
                                                 (3000L shl consecutiveFailures).coerceAtMost(15_000L)
                                             handler.postDelayed(this, delayMs)
                                         }
-                                        fresh == null -> {
+                                        fresh == null ||
+                                            fresh.model !=
+                                                downloadState.model ||
+                                            fresh.jobId !=
+                                                downloadState.jobId ||
+                                            fresh.cancelAvailable !=
+                                                downloadState.cancelAvailable -> {
                                             dialog.dismiss()
                                             showModelLaboratoryDialog(client)
                                         }
@@ -8118,13 +8330,16 @@ class SettingsDialogs(private val activity: Activity) {
             return true
         }
 
+        lateinit var schedulePoll: (String, String) -> Unit
         fun reopenFresh(lat: String, lon: String) {
             Thread {
                 val fresh = repo.getLaboratory()
                 val parkedNow = repo.isVehicleParked(null) &&
                     fresh?.isOnroad != true
                 activity.runOnUiThread {
-                    if (activity.isFinishing || activity.isDestroyed) {
+                    if (activity.isFinishing || activity.isDestroyed ||
+                        !dialog.isShowing
+                    ) {
                         return@runOnUiThread
                     }
                     if (fresh != null) {
@@ -8140,22 +8355,26 @@ class SettingsDialogs(private val activity: Activity) {
                             "Couldn't read the Model Laboratory from the comma",
                             Toast.LENGTH_LONG
                         ).show()
-                        if (snapshot.downloading && dialog.isShowing) {
-                            val handler = Handler(Looper.getMainLooper())
-                            pollHandler = handler
-                            handler.postDelayed({
-                                if (dialog.isShowing && !busy &&
-                                    !activity.isFinishing &&
-                                    !activity.isDestroyed
-                                ) {
-                                    busy = true
-                                    reopenFresh(lat, lon)
-                                }
-                            }, 4000L)
-                        }
+                        if (dialog.isShowing) schedulePoll(lat, lon)
                     }
                 }
             }.start()
+        }
+
+        schedulePoll = { lat, lon ->
+            if (snapshot.downloading) {
+            cancelPoll()
+            val handler = Handler(Looper.getMainLooper())
+            pollHandler = handler
+            handler.postDelayed({
+                if (dialog.isShowing && !busy &&
+                    !activity.isFinishing && !activity.isDestroyed
+                ) {
+                    busy = true
+                    reopenFresh(lat, lon)
+                }
+            }, 4000L)
+            }
         }
 
         fun configure(
@@ -8280,6 +8499,77 @@ class SettingsDialogs(private val activity: Activity) {
             )
         }
         body.addView(statusCard)
+
+        if (snapshot.downloading &&
+            snapshot.cancelAvailable != false &&
+            snapshot.downloadJobId.isNotEmpty()
+        ) {
+            // Cancel the laboratory artifact download natively
+            // (POST /api/models/cancel {jobId}); allowed onroad
+            // upstream, behind a confirm.
+            body.addView(spaced(createTonalButton(
+                "Cancel download", pal
+            ) {
+                if (busy || !modalTapAllowed()) return@createTonalButton
+                cancelPoll()
+                showSheetConfirm(
+                    title = "Cancel download",
+                    message = "Stop downloading the " +
+                        "${snapshot.labelFor(snapshot.downloadModel)} " +
+                        "laboratory artifact? You can download it " +
+                        "again later.",
+                    positiveLabel = "Cancel download",
+                    negativeLabel = "Keep downloading",
+                    danger = true,
+                    onNegative = {
+                        schedulePoll(chosenLateral, chosenLongitudinal)
+                    },
+                    onDismissWithoutChoice = {
+                        schedulePoll(chosenLateral, chosenLongitudinal)
+                    },
+                    onPositive = {
+                        if (busy || !dialog.isShowing) {
+                            return@showSheetConfirm
+                        }
+                        busy = true
+                        Toast.makeText(
+                            activity, "Cancelling download…",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        Thread {
+                            val res = repo.cancelLaboratoryDownload(
+                                snapshot.downloadJobId
+                            )
+                            activity.runOnUiThread {
+                                if (activity.isFinishing ||
+                                    activity.isDestroyed
+                                ) {
+                                    return@runOnUiThread
+                                }
+                                res.onSuccess { msg ->
+                                    Toast.makeText(
+                                        activity, msg,
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    reopenFresh(
+                                        chosenLateral, chosenLongitudinal
+                                    )
+                                }.onFailure { e ->
+                                    busy = false
+                                    Toast.makeText(
+                                        activity, "Failed: ${e.message}",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                    schedulePoll(
+                                        chosenLateral, chosenLongitudinal
+                                    )
+                                }
+                            }
+                        }.start()
+                    }
+                )
+            }))
+        }
 
         fun pickRole(isLateral: Boolean) {
             if (busy || !modalTapAllowed()) return
@@ -8441,7 +8731,13 @@ class SettingsDialogs(private val activity: Activity) {
         }
         if (snapshot.enabled && snapshot.downloading) {
             body.addView(TextView(activity).apply {
-                text = "Wait for the model download to finish, then tap Refresh"
+                text = if (snapshot.cancelAvailable != false &&
+                    snapshot.downloadJobId.isNotEmpty()
+                ) {
+                    "Wait for the model download to finish or cancel it, then tap Refresh"
+                } else {
+                    "Wait for the model download to finish, then tap Refresh"
+                }
                 dpText(13f)
                 setTextColor(pal.textSecondary)
                 setPadding(dp(4), dp(10), dp(4), 0)
@@ -8476,16 +8772,7 @@ class SettingsDialogs(private val activity: Activity) {
             // Poll while a download runs so progress/completion
             // lands without a manual Refresh; cancelled on dismiss
             // and when a child modal opens.
-            val handler = Handler(Looper.getMainLooper())
-            pollHandler = handler
-            handler.postDelayed({
-                if (dialog.isShowing && !busy &&
-                    !activity.isFinishing && !activity.isDestroyed
-                ) {
-                    busy = true
-                    reopenFresh(chosenLateral, chosenLongitudinal)
-                }
-            }, 4000L)
+            schedulePoll(chosenLateral, chosenLongitudinal)
         }
     }
 
@@ -8555,44 +8842,271 @@ class SettingsDialogs(private val activity: Activity) {
         showDialogSafely(dialog)
     }
 
+    /**
+     * Audio themes: download a pack, delete an installed one
+     * (Galaxy audit 2026-12-23 — delete was web-only). Parked
+     * only; a running job shows its progress line and blocks
+     * both actions. Downloading does not select the pack (that
+     * stays on the Sounds settings page), and deleting the
+     * selected pack is refused by the comma in its own words.
+     * Every action reopens on a fresh snapshot.
+     */
     private fun showSoundPacksDialog(
         repo: ModelManagerRepository,
-        packs: List<GalaxySoundPack>,
+        snapshot: SoundPacks.Snapshot,
         isParked: Boolean
     ) {
-        val (dialog, body, pal) = createM3Dialog("Audio themes", if (isParked) "Select sound pack" else "Parked only")
-        val card = createGroupCard(pal)
-        packs.forEachIndexed { idx, p ->
+        val parked = isParked && snapshot.parked != false
+        val (dialog, body, pal) = createM3Dialog(
+            "Audio themes",
+            if (parked) {
+                "Download or delete sound packs"
+            } else {
+                "Parked only"
+            }
+        )
+        var busy = false
+        var lastModalAtMs = 0L
+        fun modalTapAllowed(): Boolean {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastModalAtMs < 700L) return false
+            lastModalAtMs = now
+            return true
+        }
+        val jobRunning = snapshot.job?.running == true
+        fun reopen(prefetched: SoundPacks.Snapshot? = null) {
+            Thread {
+                val fresh = prefetched ?: repo.getSoundPacksSnapshot()
+                val parkedNow = fresh?.parked
+                    ?: repo.isVehicleParked(null)
+                activity.runOnUiThread {
+                    if (activity.isFinishing || activity.isDestroyed ||
+                        !dialog.isShowing
+                    ) {
+                        return@runOnUiThread
+                    }
+                    if (fresh != null) {
+                        dialog.dismiss()
+                        showSoundPacksDialog(repo, fresh, parkedNow)
+                    } else {
+                        busy = false
+                        Toast.makeText(
+                            activity,
+                            "Couldn't read the sound packs from the comma",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }.start()
+        }
+        fun act(
+            busyText: String,
+            doneText: String,
+            run: () -> Result<Boolean>
+        ) {
+            if (busy) return
+            busy = true
+            Toast.makeText(activity, busyText, Toast.LENGTH_SHORT).show()
+            Thread {
+                val res = run()
+                activity.runOnUiThread {
+                    if (activity.isFinishing || activity.isDestroyed) {
+                        return@runOnUiThread
+                    }
+                    res.onSuccess {
+                        Toast.makeText(
+                            activity, doneText, Toast.LENGTH_SHORT
+                        ).show()
+                        if (dialog.isShowing) reopen()
+                    }.onFailure { e ->
+                        busy = false
+                        Toast.makeText(
+                            activity, "Failed: ${e.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }.start()
+        }
+        var jobValueView: TextView? = null
+        SoundPacks.jobLine(snapshot)?.let { line ->
+            val jobCard = createGroupCard(pal)
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), dp(12), dp(16), dp(12))
+                addView(TextView(activity).apply {
+                    text = "Sound pack"
+                    dpText(14f)
+                    setTextColor(pal.textPrimary)
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                    )
+                })
+                val value = TextView(activity).apply {
+                    text = line
+                    dpText(14f)
+                    typeface = Typeface.create(
+                        "sans-serif-medium", Typeface.BOLD
+                    )
+                    setTextColor(pal.textSecondary)
+                }
+                jobValueView = value
+                addView(value)
+            }
+            jobCard.addView(row)
+            body.addView(jobCard)
+        }
+        val card = createGroupCard(pal).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(10), 0, 0) }
+        }
+        if (snapshot.packs.isEmpty()) {
+            card.addView(
+                createKeyValueRow("Sound packs", "None reported", pal)
+            )
+        }
+        snapshot.packs.forEachIndexed { idx, pack ->
             if (idx > 0) card.addView(createDivider(pal))
             card.addView(
                 createSettingsRow(
                     iconKind = SettingsIconView.Kind.SPARK,
-                    title = p.name,
-                    subtitle = if (p.installed) "Installed on device" else "Tap to download",
-                    badgeText = if (p.installed) "Installed" else null,
-                    badgeActive = p.installed,
+                    title = pack.name,
+                    subtitle = if (pack.installed) {
+                        "Installed on device"
+                    } else {
+                        "Tap to download"
+                    },
+                    badgeText = if (pack.installed) "Installed" else null,
+                    badgeActive = pack.installed,
+                    trailingActionText = if (pack.installed) {
+                        "Delete"
+                    } else {
+                        null
+                    },
+                    onTrailingAction = {
+                        if (busy || !modalTapAllowed()) {
+                            // Double-tap guard.
+                        } else if (!parked) {
+                            Toast.makeText(
+                                activity,
+                                "Shift into Park to delete sound packs",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            showSheetConfirm(
+                                title = "Delete sound pack",
+                                message = "Delete ${pack.name} from " +
+                                    "the comma? If it is the selected " +
+                                    "pack, choose another one first. " +
+                                    "You can download it again later.",
+                                positiveLabel = "Delete",
+                                danger = true,
+                                onPositive = {
+                                    act(
+                                        "Deleting ${pack.name}…",
+                                        "Deleted: ${pack.name}"
+                                    ) {
+                                        repo.deleteSoundPack(pack.id, null)
+                                    }
+                                }
+                            )
+                        }
+                    },
+                    enabled = !jobRunning,
                     pal = pal
                 ) {
-                    if (!isParked) {
-                        Toast.makeText(activity, "Shift into Park to change audio theme", Toast.LENGTH_SHORT).show()
-                        return@createSettingsRow
-                    }
-                    dialog.dismiss()
-                    Thread {
-                        val res = repo.downloadSoundPack(p.id, null)
-                        activity.runOnUiThread {
-                            res.onSuccess {
-                                Toast.makeText(activity, "Audio theme: ${p.name}", Toast.LENGTH_SHORT).show()
-                            }.onFailure { e ->
-                                Toast.makeText(activity, "Failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    when {
+                        busy || !modalTapAllowed() -> Unit
+                        !parked -> Toast.makeText(
+                            activity,
+                            "Shift into Park to change audio theme",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        pack.installed -> Toast.makeText(
+                            activity,
+                            "${pack.name} is installed — choose it " +
+                                "on the Sounds page",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        else -> showSheetConfirm(
+                            title = "Download sound pack",
+                            message = "Download ${pack.name} to " +
+                                "the comma now?",
+                            positiveLabel = "Download",
+                            onPositive = {
+                                act(
+                                    "Downloading ${pack.name}…",
+                                    "Download started: ${pack.name}"
+                                ) {
+                                    repo.downloadSoundPack(pack.id, null)
+                                }
                             }
-                        }
-                    }.start()
+                        )
+                    }
                 }
             )
         }
         body.addView(card)
+        body.addView(createTonalButton("Refresh", pal) {
+            if (!busy && modalTapAllowed()) {
+                busy = true
+                reopen()
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(10), 0, 0) }
+        })
         showDialogSafely(dialog)
+        if (jobRunning && dialog.isShowing) {
+            // Keep the progress line current in place (no dialog
+            // churn/flicker); reopen once when the job ends.
+            // Re-arms on transient read failure; dies with sheet.
+            val handler = Handler(Looper.getMainLooper())
+            lateinit var tick: Runnable
+            tick = Runnable {
+                if (!dialog.isShowing || activity.isFinishing ||
+                    activity.isDestroyed
+                ) {
+                    return@Runnable
+                }
+                if (busy) {
+                    handler.postDelayed(tick, 2000L)
+                    return@Runnable
+                }
+                Thread {
+                    val fresh = repo.getSoundPacksSnapshot()
+                    activity.runOnUiThread {
+                        if (!dialog.isShowing ||
+                            activity.isFinishing ||
+                            activity.isDestroyed
+                        ) {
+                            return@runOnUiThread
+                        }
+                        when {
+                            fresh == null ->
+                                handler.postDelayed(tick, 2000L)
+                            fresh.job?.running == true -> {
+                                jobValueView?.text =
+                                    SoundPacks.jobLine(fresh)
+                                handler.postDelayed(tick, 2000L)
+                            }
+                            else -> {
+                                if (!busy) {
+                                    busy = true
+                                    reopen(fresh)
+                                }
+                            }
+                        }
+                    }
+                }.start()
+            }
+            handler.postDelayed(tick, 2000L)
+        }
     }
 
     /**
