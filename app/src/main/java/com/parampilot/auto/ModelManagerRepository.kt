@@ -154,26 +154,6 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
             return (dated.map { it.first } + undated).take(limit.coerceAtLeast(0))
         }
 
-        fun parseFlmStatus(json: JSONObject): GalaxyFlmStatus {
-            val training = json.optJSONObject("training")
-                ?: json.optJSONObject("current") ?: json
-            val progress = training.optJSONObject("progress") ?: training
-            return GalaxyFlmStatus(
-                status = training.optString("status", "unknown"),
-                fresh = training.optBoolean("fresh", false),
-                ageSeconds = training.optLong("ageSeconds", 0L),
-                samples = progress.optInt(
-                    "samples", training.optInt("samples", 0)
-                ),
-                blocks = progress.optInt(
-                    "blocks", training.optInt("blocks", 0)
-                ),
-                requiredBlocks = progress.optInt(
-                    "requiredBlocks",
-                    training.optInt("requiredBlocks", 8)
-                )
-            )
-        }
     }
 
     /**
@@ -317,7 +297,6 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
      */
     fun getLatestModels(limit: Int = 5): List<GalaxyModelItem> =
         latestModels(getAllModels(), limit)
-
 
     /**
      * Returns the currently active driving model identifier and label from /api/models/status.
@@ -1070,13 +1049,5 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
             )
             Result.failure(e)
         }
-    }
-
-    /**
-     * Returns Driver Monitoring (FLM) neural network calibration status from GET /api/flm/training-results.
-     */
-    fun getFlmCalibration(): GalaxyFlmStatus? {
-        val json = client.getJson(SgGalaxyClient.PATH_FLM) ?: return null
-        return parseFlmStatus(json)
     }
 }

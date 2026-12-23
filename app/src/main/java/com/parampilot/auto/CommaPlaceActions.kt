@@ -16,9 +16,9 @@ import org.json.JSONObject
  * - favoritePlace {id, searchId, label?}: save a searched suggestion;
  *   the comma retrieves the place itself. Only valid while the search
  *   session that produced the suggestion is current.
- * - removeFavorite {id} / labelFavorite {id, label} /
- *   removeRecent {id} / clearRecents {}: manage the saved lists; the
- *   id is the comma's own place id ([NavDestination.commaId]).
+ * - removeFavorite {id} / labelFavorite {id, label}: manage the
+ *   saved favorites; the id is the comma's own place id
+ *   ([NavDestination.commaId]).
  * Labels are "home" / "work" (one favorite each; the server moves
  * the label) or null to clear (labelFavorite only).
  */
@@ -68,15 +68,4 @@ object CommaPlaceActions {
             put("label", label ?: JSONObject.NULL)
             put("revision", revision)
         }
-
-    fun removeRecent(id: String, revision: String): JSONObject = JSONObject().apply {
-        put("action", "removeRecent")
-        put("id", id)
-        put("revision", revision)
-    }
-
-    fun clearRecents(revision: String): JSONObject = JSONObject().apply {
-        put("action", "clearRecents")
-        put("revision", revision)
-    }
 }
