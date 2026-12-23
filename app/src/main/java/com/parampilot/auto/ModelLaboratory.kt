@@ -120,6 +120,11 @@ object ModelLaboratory {
                     .thenBy(String.CASE_INSENSITIVE_ORDER) { it.label }
             )
 
+        /** A cancel button can actually be offered. */
+        val canCancelDownload: Boolean
+            get() = downloading && cancelAvailable != false &&
+                downloadJobId.isNotBlank()
+
         fun labelFor(value: String): String =
             model(value)?.label?.ifEmpty { value } ?: value
     }
@@ -216,6 +221,14 @@ object ModelLaboratory {
     fun downloadBody(model: String): JSONObject =
         JSONObject().put("model", model.trim())
 
+    /** The one download-wait line, shared by blocker + sheet. */
+    fun downloadWaitMessage(snapshot: Snapshot): String =
+        if (snapshot.canCancelDownload) {
+            "Wait for the model download to finish or cancel it, then tap Refresh"
+        } else {
+            "Wait for the model download to finish, then tap Refresh"
+        }
+
     /**
      * Why this pair cannot be saved as requested, or null when it
      * can. Mirrors the server's order: supported models first,
@@ -230,7 +243,7 @@ object ModelLaboratory {
         longitudinalModel: String
     ): String? {
         if (snapshot.downloading) {
-            return "Wait for the model download to finish or cancel it, then tap Refresh"
+            return downloadWaitMessage(snapshot)
         }
         val lateral = lateralModel.trim()
         val longitudinal = longitudinalModel.trim()

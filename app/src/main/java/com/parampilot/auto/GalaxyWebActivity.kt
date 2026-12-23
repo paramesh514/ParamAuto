@@ -838,7 +838,10 @@ class GalaxyWebActivity : Activity() {
         val js = fetchJs ?: return
         val guarded = "(function(){ if (window.__ppaBleFetchInstalled) " +
             "{ window.__galaxyBleEnable && window.__galaxyBleEnable(); " +
-            "return false; } window.__ppaBleFetchInstalled = true;\n$js\n" +
+            "return false; } window.__ppaBleFetchInstalled = true; " +
+            "try {\n$js\n} catch (e) { " +
+            "window.__ppaBleFetchInstalled = false; " +
+            "window.__ppaBleFetchBridge = false; throw e; } " +
             "return true; })()"
         try {
             // Journal only a real install, once — page-started +

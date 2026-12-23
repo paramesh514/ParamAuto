@@ -113,6 +113,27 @@ class ModelLaboratoryTest {
         assertEquals("Pair on: SMALL-A + BIG-B", ModelLaboratory.summaryLine(s))
     }
 
+    @Test fun canCancelDownloadNeedsJobAndCapability() {
+        // Downloading with no jobId: no cancel button, and the
+        // blocker must not point at one.
+        val noJob = snapshot(downloading = true)
+        assertFalse(noJob.canCancelDownload)
+        assertEquals(
+            "Wait for the model download to finish, then tap Refresh",
+            ModelLaboratory.configureBlocker(noJob, true, "small-a", "big-b")
+        )
+        val json = snapshotJson(downloading = true)
+        json.getJSONObject("download").put("jobId", "job-1")
+        val withJob = ModelLaboratory.parse(json)!!
+        assertTrue(withJob.canCancelDownload)
+        assertEquals(
+            "Wait for the model download to finish or cancel it, then tap Refresh",
+            ModelLaboratory.configureBlocker(withJob, true, "small-a", "big-b")
+        )
+        json.put("capabilities", JSONObject().put("cancel", false))
+        assertFalse(ModelLaboratory.parse(json)!!.canCancelDownload)
+    }
+
     @Test fun parseRejectsAbsentOrShapelessPayloads() {
         assertNull(ModelLaboratory.parse(null))
         assertNull(ModelLaboratory.parse(JSONObject("{}")))
@@ -378,11 +399,11 @@ class ModelLaboratoryTest {
     @Test fun downloadBlocksAnyConfigure() {
         val s = snapshot(downloading = true)
         assertEquals(
-            "Wait for the model download to finish or cancel it, then tap Refresh",
+            "Wait for the model download to finish, then tap Refresh",
             ModelLaboratory.configureBlocker(s, false, "small-a", "big-b")
         )
         assertEquals(
-            "Wait for the model download to finish or cancel it, then tap Refresh",
+            "Wait for the model download to finish, then tap Refresh",
             ModelLaboratory.configureBlocker(s, true, "small-a", "big-b")
         )
     }
