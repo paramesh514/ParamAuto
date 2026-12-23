@@ -1414,21 +1414,18 @@ class NavigationManager {
         }
     }
 
-    /** Shared background-clear fallback: SG typed clear first,
-     *  legacy clear if refused. Returns comma-confirmed. */
+    /** Background clear by comma generation: SG commas get only
+     *  the typed clear (current StarPilot has no legacy
+     *  DELETE /api/navigation to fall back to); pre-SG commas keep
+     *  the legacy clear. Returns comma-confirmed. */
     fun clearCommaNavigationAuto(
         endpoint: String, galaxyCookie: String?, sg: Boolean
-    ): Boolean {
-        var sgOk = false
-        var legacyOk = false
+    ): Boolean =
         if (sg) {
-            sgOk = clearCommaNavigationSg(SgGalaxyClient.baseUrlFor(endpoint))
-            if (!sgOk) legacyOk = clearCommaNavigation(endpoint, galaxyCookie)
+            clearCommaNavigationSg(SgGalaxyClient.baseUrlFor(endpoint))
         } else {
-            legacyOk = clearCommaNavigation(endpoint, galaxyCookie)
+            clearCommaNavigation(endpoint, galaxyCookie)
         }
-        return EndRouteFlow.confirmed(sg, sgOk, legacyOk)
-    }
 
     fun clearCommaNavigation(target: String, galaxyCookie: String? = null): Boolean {
         resetLastSent()
@@ -1864,20 +1861,6 @@ class NavigationManager {
             SgGalaxyClient(baseUrl), NavStateManager.sgRevision
         ) { rev -> CommaPlaceActions.labelFavorite(id, label, rev) }
         return finishCommaPlaceAction("labelFavorite", code, resp)
-    }
-
-    /** Removes one recent: {"action":"removeRecent", "id", ...}. */
-    fun removeCommaRecentSg(baseUrl: String, recent: NavDestination): Boolean =
-        commaPlaceActionSg(baseUrl, "removeRecent", recent.commaId) { rev, id ->
-            CommaPlaceActions.removeRecent(id, rev)
-        }
-
-    /** Clears the comma's recents list: {"action":"clearRecents", ...}. */
-    fun clearCommaRecentsSg(baseUrl: String): Boolean {
-        val (code, resp) = postNavActionWithRetry(
-            SgGalaxyClient(baseUrl), NavStateManager.sgRevision
-        ) { rev -> CommaPlaceActions.clearRecents(rev) }
-        return finishCommaPlaceAction("clearRecents", code, resp)
     }
 
     /** Shared tail for the id-addressed saved-place actions. */

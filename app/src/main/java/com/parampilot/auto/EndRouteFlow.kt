@@ -58,10 +58,6 @@ object EndRouteFlow {
             else -> Action.BACKGROUND
         }
 
-    /** True when any attempted clear path was confirmed by the comma. */
-    fun confirmed(attemptedSg: Boolean, sgOk: Boolean, legacyOk: Boolean): Boolean =
-        if (attemptedSg) (sgOk || legacyOk) else legacyOk
-
     /**
      * Host onStopNavigation fires for BOTH the host ETA X and
      * another nav app taking turn-by-turn (NF-5). Only treat it
