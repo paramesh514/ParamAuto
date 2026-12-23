@@ -21,7 +21,7 @@ import kotlin.math.roundToLong
  *            reason (the row's description text), page (subpage id
  *            or ""), action, confirm, repairValue, defaultValue,
  *            resetAvailable, displayScale, revision, level,
- *            id, heading, collapsed}]}
+ *            id, heading, collapsed, previewSound?}]}
  * A heading row starts a section card: the rows after it belong
  * to it until the next heading. A heading the server marks
  * collapsed starts closed — its rows stay hidden until the user
@@ -81,7 +81,14 @@ object GalaxySettings {
         /** True when this row is a section heading, not a setting. */
         val heading: Boolean = false,
         /** True when a heading's section starts closed. */
-        val collapsed: Boolean = false
+        val collapsed: Boolean = false,
+        /**
+         * Alert-preview key for sound-volume rows (server adds
+         * `previewSound` only for those); null elsewhere. The
+         * Sounds page's Test alert posts it to
+         * POST /api/sounds/preview {key} — see [SoundPacks].
+         */
+        val previewSound: String? = null
     )
 
     data class Page(
@@ -245,7 +252,13 @@ object GalaxySettings {
                         .ifEmpty { "simple" },
                     id = if (r.isNull("id")) "" else r.optString("id", ""),
                     heading = r.optBoolean("heading", false),
-                    collapsed = r.optBoolean("collapsed", false)
+                    collapsed = r.optBoolean("collapsed", false),
+                    previewSound = if (r.isNull("previewSound")) {
+                        null
+                    } else {
+                        r.optString("previewSound", "")
+                            .trim().ifEmpty { null }
+                    }
                 )
             )
         }

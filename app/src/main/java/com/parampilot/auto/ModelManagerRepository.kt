@@ -255,6 +255,14 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
      * Parses every model entry from /api/models/manager, keeping only entries
      * with a non-empty model id, in the device's own order.
      */
+    /** Fetch + read the snapshot atomically (poll threads race). */
+    private fun fetchManagerSnapshot(): ManagerSnapshot =
+        synchronized(this) {
+            fetchAllModels(force = true)
+            managerSnapshot
+        }
+
+    @Synchronized
     private fun fetchAllModels(force: Boolean = false): List<GalaxyModelItem> {
         // One fetch per sheet: installed/latest/all used to each
         // re-GET the manager (3x timeouts on a slow comma).
@@ -435,6 +443,202 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
             }
         } catch (e: Exception) {
             Log.w(TAG, "deleteModel error: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Cancels the manager model download via
+     * POST /api/models/cancel ({} + view token). Deliberately
+     * NOT parked-gated: upstream allows cancel onroad, and a
+     * download started parked must stay cancellable after
+     * driving off. [expectedModel]/[expectedJobId] are what the
+     * sheet showed the user; a fresh read that names a
+     * different download refuses instead of cancelling the new
+     * one, and one that shows nothing reports already-ended.
+     * The fresh read is best-effort: if it fails the cancel is
+     * still sent ({}), because a flaky link is exactly when the
+     * user needs it. Decision logic: [ModelDownload.cancelOutcome].
+     */
+    fun cancelManagerDownload(
+        expectedModel: String = "",
+        expectedJobId: String = ""
+    ): Result<String> {
+        val snap = fetchManagerSnapshot()
+        val state = ModelDownload.parse(snap.json)
+        var view: String? = null
+        if (snap.error == null) {
+            if (state == null) {
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_APP,
+                    "model download cancel: already ended"
+                )
+                return Result.success("Download already finished")
+            }
+            val changed = (
+                expectedModel.isNotEmpty() &&
+                    state.model.isNotEmpty() &&
+                    state.model != expectedModel
+                ) || (
+                expectedJobId.isNotEmpty() &&
+                    state.jobId.isNotEmpty() &&
+                    state.jobId != expectedJobId
+                )
+            if (changed) {
+                return Result.failure(
+                    IllegalStateException(
+                        "The download changed — reopen to cancel it"
+                    )
+                )
+            }
+            view = ModelDownload.text(snap.json, "view")
+                .ifEmpty { null }
+        }
+        val targetModel =
+            expectedModel.trim().ifEmpty { state?.model.orEmpty() }
+        val targetJobId =
+            expectedJobId.trim().ifEmpty { state?.jobId.orEmpty() }
+        return cancelDownload(
+            body = ModelDownload.cancelBody(null, view),
+            label = targetModel,
+            stillRunning = {
+                val freshSnap = fetchManagerSnapshot()
+                if (freshSnap.error != null) {
+                    null
+                } else {
+                    val fresh = ModelDownload.parse(freshSnap.json)
+                    when {
+                        fresh == null -> false
+                        targetJobId.isNotEmpty() &&
+                            fresh.jobId.isNotEmpty() ->
+                            fresh.jobId == targetJobId
+                        else -> targetModel.isEmpty() ||
+                            fresh.model.isEmpty() ||
+                            fresh.model == targetModel
+                    }
+                }
+            }
+        )
+    }
+
+    /**
+     * Cancels a laboratory artifact download via
+     * POST /api/models/cancel {jobId}. The job id is required:
+     * without it there is no safe way to name the job, and
+     * falling back to the manager cancel could stop a
+     * different download. Allowed onroad, like the manager
+     * cancel.
+     */
+    fun cancelLaboratoryDownload(jobId: String): Result<String> {
+        val job = jobId.trim()
+        if (job.isEmpty()) {
+            return Result.failure(
+                IllegalStateException(
+                    "This comma doesn't name the download job, " +
+                        "so it can't be cancelled from the app"
+                )
+            )
+        }
+        return cancelDownload(
+            body = ModelDownload.cancelBody(job, null),
+            label = "lab:$job",
+            stillRunning = {
+                val fresh = getLaboratory()
+                fresh?.let {
+                    it.downloading && it.downloadJobId == job
+                }
+            }
+        )
+    }
+
+    private fun cancelDownload(
+        body: JSONObject,
+        label: String,
+        stillRunning: () -> Boolean?
+    ): Result<String> {
+        return try {
+            val (code, response) = client.postJson(
+                SgGalaxyClient.PATH_MODELS_CANCEL, body
+            )
+            val serverError = ModelLaboratory.serverError(response)
+            // No re-read on an explicit rejection. The comma
+            // may stop the job asynchronously, so a still-running
+            // re-read gets a short bounded grace before it counts
+            // as unconfirmed.
+            var running: Boolean? = null
+            if (code in 200..299 && serverError == null ||
+                code == SgGalaxyClient.CODE_AMBIGUOUS ||
+                code >= 500
+            ) {
+                running = stillRunning()
+                var grace = 0
+                while (running == true && grace < 3) {
+                    try {
+                        Thread.sleep(600L)
+                    } catch (ie: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                    val next = stillRunning()
+                    // A failed re-read after "still running"
+                    // must not downgrade to accepted-unverified.
+                    if (next != null) running = next
+                    grace++
+                }
+            }
+            val outcome = ModelDownload.cancelOutcome(
+                code, serverError, running,
+                SgGalaxyClient.CODE_AMBIGUOUS
+            )
+            val journalLabel =
+                label.ifEmpty { null }?.let { ": $it" } ?: ""
+            when (outcome) {
+                ModelDownload.CancelOutcome.CONFIRMED -> {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_APP,
+                        "model download cancelled$journalLabel " +
+                            "confirmed by re-read"
+                    )
+                    Result.success("Download cancelled")
+                }
+                ModelDownload.CancelOutcome.ACCEPTED_UNVERIFIED -> {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_APP,
+                        "model download cancel accepted$journalLabel " +
+                            "(re-read failed)"
+                    )
+                    Result.success("Download cancelled")
+                }
+                else -> {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_APP,
+                        "model download cancel failed$journalLabel " +
+                            "code=$code outcome=$outcome"
+                    )
+                    Result.failure(
+                        Exception(
+                            serverError ?: when (code) {
+                                SgGalaxyClient.CODE_AMBIGUOUS ->
+                                    "No answer from the comma — " +
+                                        "cancel unconfirmed"
+                                404 -> "This comma build cannot " +
+                                    "cancel downloads"
+                                in 200..299 ->
+                                    "The comma didn't confirm the " +
+                                        "cancel — the download may " +
+                                        "still be running"
+                                else -> "Comma answered HTTP $code"
+                            }
+                        )
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "cancelDownload error: ${e.message}")
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_APP,
+                "model download cancel failed: ${e.message}"
+            )
             Result.failure(e)
         }
     }
@@ -668,38 +872,202 @@ class ModelManagerRepository(private val client: SgGalaxyClient) {
         }
     }
 
+    /** The /api/sounds snapshot, or null when unreadable. */
+    fun getSoundPacksSnapshot(): SoundPacks.Snapshot? =
+        SoundPacks.parse(client.getJson(SgGalaxyClient.PATH_SOUNDS))
+
     /**
-     * Returns available audio sound packs from GET /api/sounds.
+     * Parked gate for sound mutations/preview: an explicit state
+     * wins (tests), otherwise the comma's fresh device state
+     * first so a stale cached "parked" cannot authorize a
+     * change once moving (same rule as laboratory mutations).
      */
-    fun getSoundPacks(): List<GalaxySoundPack> {
-        val json = client.getJson(SgGalaxyClient.PATH_SOUNDS) ?: return emptyList()
-        val packsArr = json.optJSONArray("packs") ?: return emptyList()
-        val out = mutableListOf<GalaxySoundPack>()
-        for (i in 0 until packsArr.length()) {
-            val p = packsArr.optJSONObject(i) ?: continue
-            val id = p.optString("id", "")
-            val name = p.optString("name", id)
-            val installed = p.optBoolean("installed", false)
-            if (id.isNotEmpty()) {
-                out.add(GalaxySoundPack(id, name, installed))
-            }
-        }
-        return out
+    private fun freshParked(explicitState: String?): Boolean {
+        val state = explicitState?.lowercase()?.trim()
+            ?: fetchRemoteDeviceState()
+            ?: NavStateManager.deviceState?.lowercase()?.trim()
+        return state == "parked"
     }
 
     /**
-     * Downloads an audible sound pack via POST /api/sounds/download.
-     * Strictly locked to vehicle Parked state.
+     * Downloads a sound pack via POST /api/sounds/download.
+     * Parked-only; the fresh snapshot must show the pack
+     * uninstalled with no job running. Downloading does not
+     * select the pack.
      */
-    fun downloadSoundPack(packId: String, currentDeviceState: String? = null): Result<Boolean> {
-        if (!isVehicleParked(currentDeviceState)) {
-            return Result.failure(IllegalStateException("Vehicle must be parked to download sound packs."))
+    fun downloadSoundPack(packId: String, currentDeviceState: String? = null): Result<Boolean> =
+        mutateSoundPack(
+            packId, currentDeviceState, verb = "download",
+            path = SgGalaxyClient.PATH_SOUNDS_DOWNLOAD,
+            blocker = SoundPacks::downloadBlocker,
+            verified = { after, id ->
+                after.pack(id)?.installed == true ||
+                    (after.job?.running == true &&
+                        after.job.pack == id)
+            }
+        )
+
+    /**
+     * Deletes an installed sound pack via POST /api/sounds/delete
+     * (Galaxy audit 2026-12-23). Parked-only, no job running;
+     * deleting the selected pack is refused by the comma and
+     * its message surfaces verbatim.
+     */
+    fun deleteSoundPack(packId: String, currentDeviceState: String? = null): Result<Boolean> =
+        mutateSoundPack(
+            packId, currentDeviceState, verb = "delete",
+            path = SgGalaxyClient.PATH_SOUNDS_DELETE,
+            blocker = SoundPacks::deleteBlocker,
+            verified = { after, id ->
+                // Absent counts as removed only when the catalog
+                // itself is still listed (an empty packs array is
+                // a read failure, not a delete confirmation).
+                val pack = after.pack(id)
+                if (pack != null) {
+                    !pack.installed
+                } else {
+                    after.packs.isNotEmpty()
+                }
+            }
+        )
+
+    private fun mutateSoundPack(
+        packId: String,
+        currentDeviceState: String?,
+        verb: String,
+        path: String,
+        blocker: (SoundPacks.Snapshot, String) -> String?,
+        verified: (SoundPacks.Snapshot, String) -> Boolean
+    ): Result<Boolean> {
+        if (!freshParked(currentDeviceState)) {
+            return Result.failure(
+                IllegalStateException(
+                    "Vehicle must be parked to $verb sound packs."
+                )
+            )
+        }
+        val snapshot = getSoundPacksSnapshot() ?: return Result.failure(
+            Exception("Couldn't read the sound packs from the comma")
+        )
+        blocker(snapshot, packId)?.let {
+            return Result.failure(IllegalStateException(it))
+        }
+        val id = packId.trim()
+        return try {
+            val (code, response) = client.postJson(
+                path, SoundPacks.packBody(id)
+            )
+            val serverError = ModelLaboratory.serverError(response)
+            val after = when {
+                code in 200..299 && serverError == null ->
+                    SoundPacks.parse(response)
+                        ?: getSoundPacksSnapshot()
+                code == SgGalaxyClient.CODE_AMBIGUOUS || code >= 500 ->
+                    getSoundPacksSnapshot()
+                else -> null
+            }
+            val outcome = SoundPacks.mutateOutcome(
+                code, serverError,
+                after?.let { verified(it, id) } == true,
+                SgGalaxyClient.CODE_AMBIGUOUS
+            )
+            when (outcome) {
+                SoundPacks.MutateOutcome.CONFIRMED -> {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_APP,
+                        "sound pack $verb confirmed: $id"
+                    )
+                    Result.success(true)
+                }
+                else -> {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_APP,
+                        "sound pack $verb failed: $id code=$code " +
+                            "outcome=$outcome"
+                    )
+                    val jobError = after?.job
+                        ?.takeIf {
+                            verb == "download" && it.pack == id &&
+                                it.state == "failed" &&
+                                it.error.isNotEmpty()
+                        }?.error
+                    Result.failure(
+                        Exception(
+                            serverError ?: jobError ?: when (code) {
+                                SgGalaxyClient.CODE_AMBIGUOUS ->
+                                    "No answer from the comma — " +
+                                        "$verb unconfirmed"
+                                404 -> "This comma build cannot " +
+                                    "$verb sound packs"
+                                in 200..299 ->
+                                    "The comma didn't confirm the $verb"
+                                else -> "Comma answered HTTP $code"
+                            }
+                        )
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "mutateSoundPack $verb error: ${e.message}")
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_APP,
+                "sound pack $verb failed: $id ${e.message}"
+            )
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Plays one alert sound on the comma at its saved volume via
+     * POST /api/sounds/preview {key} — the Sounds page Test
+     * alert. [key] is a settings row's previewSound, not a pack
+     * id. Parked-only in the app (the comma enforces it too):
+     * a test alert must never compete with a real one onroad.
+     */
+    fun previewSound(key: String, currentDeviceState: String? = null): Result<Boolean> {
+        if (key.isBlank()) {
+            return Result.failure(IllegalStateException("No alert sound to test"))
+        }
+        if (!freshParked(currentDeviceState)) {
+            return Result.failure(
+                IllegalStateException("Vehicle must be parked to test alert sounds.")
+            )
         }
         return try {
-            val payload = JSONObject().put("pack", packId)
-            val (code, response) = client.postJson(SgGalaxyClient.PATH_SOUNDS_DOWNLOAD, payload)
-            Result.success(code in 200..299 && response?.optBoolean("error", false) != true)
+            val (code, response) = client.postSoundPreview(key)
+            val serverError = ModelLaboratory.serverError(response)
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_APP,
+                "sound preview: key=${key.trim()} " +
+                    when {
+                        code in 200..299 && serverError == null ->
+                            "result=ok"
+                        code == SgGalaxyClient.CODE_AMBIGUOUS ->
+                            "result=ambiguous"
+                        else -> "result=http-$code"
+                    }
+            )
+            if (code in 200..299 && serverError == null) {
+                Result.success(true)
+            } else {
+                Result.failure(
+                    Exception(
+                        serverError ?: when (code) {
+                            SgGalaxyClient.CODE_AMBIGUOUS ->
+                                "No answer from the comma — preview unconfirmed"
+                            404 -> "This comma build cannot preview alert sounds"
+                            else -> "Comma answered HTTP $code"
+                        }
+                    )
+                )
+            }
         } catch (e: Exception) {
+            Log.w(TAG, "previewSound error: ${e.message}")
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_APP,
+                "sound preview: key=${key.trim()} " +
+                    "result=error ${e.message}"
+            )
             Result.failure(e)
         }
     }

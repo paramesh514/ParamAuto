@@ -22,7 +22,15 @@ data class ModelDownloadState(
     /** downloadProgress.phase, e.g. "downloading". */
     val phase: String,
     /** downloadProgress.error; empty when there is none. */
-    val error: String
+    val error: String,
+    /**
+     * downloadProgress.jobId / download.jobId when reported.
+     * The laboratory cancel names its job; the manager cancel
+     * sends no job (web/js/models.js), so this stays "" there.
+     */
+    val jobId: String = "",
+    /** capabilities.cancel; null when an older comma omits it. */
+    val cancelAvailable: Boolean? = null
 ) {
     /** The single line the UI shows for this download. */
     fun displayText(): String = when {
@@ -54,7 +62,12 @@ object ModelDownload {
             progressText = manager.optString("progress", ""),
             percent = percent(received, total),
             phase = progress?.optString("phase", "").orEmpty(),
-            error = progress?.optString("error", "").orEmpty()
+            error = progress?.optString("error", "").orEmpty(),
+            jobId = text(progress, "jobId")
+                .ifEmpty { text(manager, "downloadJobId") },
+            cancelAvailable =
+                manager.optJSONObject("capabilities")
+                    ?.opt("cancel") as? Boolean
         )
     }
 
@@ -65,4 +78,64 @@ object ModelDownload {
         } else {
             null
         }
+
+    /** Null-safe text: JSON null/absent read as "", never "null". */
+    fun text(json: JSONObject?, key: String): String =
+        if (json == null || json.isNull(key)) ""
+        else json.optString(key, "").trim()
+
+    /**
+     * The exact POST /api/models/cancel payload. The manager
+     * cancel names no job — {} plus the manager payload's `view`
+     * token when the server sent one (web/js/models.js action());
+     * the laboratory cancel names its job as {jobId} and nothing
+     * else. Cancel is allowed onroad upstream (it is in
+     * modelActionAllowed's onroad exceptions): a download started
+     * parked must stay cancellable after driving off.
+     */
+    enum class CancelOutcome {
+        /** Server accepted (or ambiguous reply) and re-read confirms gone. */
+        CONFIRMED,
+        /** Server accepted but the re-read could not verify. */
+        ACCEPTED_UNVERIFIED,
+        /** Explicit rejection: never reconciled as success. */
+        REJECTED,
+        /** Reply lost and re-read still shows it / cannot verify. */
+        UNCONFIRMED
+    }
+
+    /**
+     * Pure cancel decision (review 2026-12-23): a 4xx or
+     * never-sent reply is a rejection even if the download
+     * coincidentally ended; only a 2xx or an ambiguous/5xx
+     * reply may be confirmed by re-read. [stillRunning] is
+     * null when the re-read itself failed.
+     */
+    fun cancelOutcome(
+        code: Int,
+        serverError: String?,
+        stillRunning: Boolean?,
+        ambiguousCode: Int
+    ): CancelOutcome = when {
+        code in 200..299 && serverError == null -> when (stillRunning) {
+            false -> CancelOutcome.CONFIRMED
+            true -> CancelOutcome.UNCONFIRMED
+            null -> CancelOutcome.ACCEPTED_UNVERIFIED
+        }
+        code == ambiguousCode || code >= 500 ->
+            if (stillRunning == false) {
+                CancelOutcome.CONFIRMED
+            } else {
+                CancelOutcome.UNCONFIRMED
+            }
+        else -> CancelOutcome.REJECTED
+    }
+
+    fun cancelBody(jobId: String?, view: String?): JSONObject {
+        val job = jobId?.trim().orEmpty()
+        if (job.isNotEmpty()) return JSONObject().put("jobId", job)
+        val body = JSONObject()
+        view?.trim()?.ifEmpty { null }?.let { body.put("view", it) }
+        return body
+    }
 }

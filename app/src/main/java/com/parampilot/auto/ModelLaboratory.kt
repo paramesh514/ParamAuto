@@ -15,7 +15,7 @@ import org.json.JSONObject
  *   chestnutReady, isOnroad, configuration {enabled, lateralModel,
  *   longitudinalModel}, configurationError, runtimeSupported,
  *   runtimeUnavailableReason, runtime {...}, download {model,
- *   progress, downloading, ...}, summary, models [...],
+ *   progress, downloading, jobId, ...}, summary, models [...],
  *   capabilities {configure, download, delete, cancel, refresh}}.
  *   Each model row carries value/label/version/small plus
  *   modelLabEligible / modelLabChestnut /
@@ -101,6 +101,10 @@ object ModelLaboratory {
         val downloading: Boolean,
         val downloadModel: String,
         val downloadProgress: String,
+        /** download.jobId — names the job a cancel must cite. */
+        val downloadJobId: String = "",
+        /** capabilities.cancel; null when omitted by older builds. */
+        val cancelAvailable: Boolean? = null,
         val models: List<LabModel>
     ) {
         private val byValue: Map<String, LabModel> =
@@ -190,6 +194,10 @@ object ModelLaboratory {
             downloading = download?.optBoolean("downloading", false) ?: false,
             downloadModel = optText(download, "model"),
             downloadProgress = optText(download, "progress"),
+            downloadJobId = optText(download, "jobId"),
+            cancelAvailable =
+                json.optJSONObject("capabilities")
+                    ?.opt("cancel") as? Boolean,
             models = models
         )
     }
@@ -222,7 +230,7 @@ object ModelLaboratory {
         longitudinalModel: String
     ): String? {
         if (snapshot.downloading) {
-            return "Wait for the model download to finish, then tap Refresh"
+            return "Wait for the model download to finish or cancel it, then tap Refresh"
         }
         val lateral = lateralModel.trim()
         val longitudinal = longitudinalModel.trim()
