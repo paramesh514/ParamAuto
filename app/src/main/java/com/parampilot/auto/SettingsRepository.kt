@@ -22,9 +22,6 @@ class SettingsRepository(private val client: SgGalaxyClient) {
     companion object {
         private const val TAG = "SettingsRepository"
         private val OFFSET_KEY_REGEX = Regex("(?i)offset([1-7])")
-
-        @Volatile
-        private var cachedFavoriteSlots: JSONObject? = null
     }
 
     /**
@@ -108,7 +105,7 @@ class SettingsRepository(private val client: SgGalaxyClient) {
         receipts: MutableList<String>
     ): Exception? {
         // 1. Fresh page: the view token and row snapshot must be current.
-        val pageData = client.getJson("/api/settings/pages/$page")
+        val pageData = client.getJson(SgGalaxyClient.PATH_SETTINGS_PAGES + page)
             ?: return Exception("Failed to fetch settings page $page")
         val view = pageData.optString("view", "").ifEmpty { null }
             ?: return Exception("Missing view token from page $page")
@@ -148,7 +145,7 @@ class SettingsRepository(private val client: SgGalaxyClient) {
             put("row", rowIndex)
             put("value", target ?: JSONObject.NULL)
         }
-        val (previewCode, preview) = client.postJson("/api/settings/preview", previewPayload)
+        val (previewCode, preview) = client.postJson(SgGalaxyClient.PATH_SETTINGS_PREVIEW, previewPayload)
         val intent = preview?.optString("intent", "")?.ifEmpty { null }
         if (previewCode !in 200..299 || intent == null) {
             val err = preview?.optString("error", "")?.ifEmpty { null } ?: "HTTP $previewCode"
@@ -162,7 +159,7 @@ class SettingsRepository(private val client: SgGalaxyClient) {
             put("confirmed", true)
             put("page", page)
         }
-        val (confirmCode, confirm) = client.postJson("/api/settings/confirm", confirmPayload)
+        val (confirmCode, confirm) = client.postJson(SgGalaxyClient.PATH_SETTINGS_CONFIRM, confirmPayload)
         if (confirmCode !in 200..299 || confirm?.optBoolean("saved", false) != true) {
             val err = confirm?.optString("error", "")?.ifEmpty { null } ?: "HTTP $confirmCode"
             Log.w(TAG, "Confirm for '$key' on page '$page' failed: $err (HTTP $confirmCode)")
@@ -187,7 +184,7 @@ class SettingsRepository(private val client: SgGalaxyClient) {
         //    live value. A mismatch is stated plainly, never dressed up as
         //    success; a failed re-read is reported as unverified.
         val pageAfter = try {
-            client.getJson("/api/settings/pages/$page")
+            client.getJson(SgGalaxyClient.PATH_SETTINGS_PAGES + page)
         } catch (_: Exception) {
             null
         }
@@ -339,7 +336,7 @@ class SettingsRepository(private val client: SgGalaxyClient) {
 
     /** Fetches the currently active personality profile name from comma settings. */
     fun getCurrentPersonalityProfile(page: String = "profiles"): String? {
-        val json = client.getJson("/api/settings/pages/$page") ?: return null
+        val json = client.getJson(SgGalaxyClient.PATH_SETTINGS_PAGES + page) ?: return null
         val profiles = listOf("Aggressive", "Standard", "Relaxed", "Traffic")
         val rows = json.optJSONArray("rows") ?: return null
 
@@ -366,36 +363,5 @@ class SettingsRepository(private val client: SgGalaxyClient) {
             }
         }
         return null
-    }
-
-    /** Fetches quick destination shortcut slots from /api/favorites/slots. */
-    fun getFavoriteSlots(forceRefresh: Boolean = false): JSONObject? {
-        if (!forceRefresh && cachedFavoriteSlots != null) {
-            return cachedFavoriteSlots
-        }
-        val slots = client.getJson(SgGalaxyClient.PATH_FAVORITES_SLOTS)
-        if (slots != null) {
-            cachedFavoriteSlots = slots
-        }
-        return slots ?: cachedFavoriteSlots
-    }
-
-    /** Saves a destination to a quick access shortcut slot on the comma device. */
-    fun saveFavoriteSlot(slotIndex: Int, dest: NavDestination): Boolean {
-        val payload = JSONObject().apply {
-            put("slot", slotIndex)
-            put("destination", JSONObject().apply {
-                put("name", dest.name)
-                put("latitude", dest.latitude)
-                put("longitude", dest.longitude)
-                put("address", dest.placeName)
-            })
-        }
-        val (code, resp) = client.postJson(SgGalaxyClient.PATH_FAVORITES_SLOTS, payload)
-        val success = code in 200..299 && resp?.optBoolean("error", false) != true
-        if (success) {
-            cachedFavoriteSlots = null
-        }
-        return success
     }
 }

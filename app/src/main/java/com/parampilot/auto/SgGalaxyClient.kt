@@ -1364,8 +1364,6 @@ class SgGalaxyClient(
         const val PATH_MODELS_LABORATORY_DOWNLOAD = "/api/models/laboratory/download"
         const val PATH_SOUNDS = "/api/sounds"
         const val PATH_SOUNDS_DOWNLOAD = "/api/sounds/download"
-        const val PATH_FLM = "/api/flm/training-results"
-        const val PATH_FAVORITES_SLOTS = "/api/favorites/slots"
         const val PATH_NAV_SEARCH = "/api/navigation/search"
         const val PATH_GALAXY_HOTSPOT = "/api/galaxy/hotspot"
         const val PATH_GALAXY_NETWORKS = "/api/galaxy/networks"

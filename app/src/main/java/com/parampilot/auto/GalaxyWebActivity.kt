@@ -35,7 +35,7 @@ import java.security.MessageDigest
  * or a pairing key is already saved (the Settings -> Galaxy Bluetooth
  * dialog) — matching the companion app, which simply tries its transports
  * and reports which one is live in the status bar. On connect,
- * assets/bluetooth-fetch.js (the official app's own script) is injected
+ * assets/bluetooth-fetch.js (ParamAuto's own fetch bridge) is injected
  * so the Galaxy UI's fetch calls route through [StarPilotBleBridge].
  * If Bluetooth is unavailable the page keeps working over LAN untouched.
  *
@@ -227,9 +227,24 @@ class GalaxyWebActivity : Activity() {
         }
 
         fetchJs = try {
+            // A blank asset once shipped here and silently left
+            // Galaxy-over-BLE untunneled; treat blank as missing
+            // and journal it instead of injecting nothing.
             assets.open("bluetooth-fetch.js").bufferedReader().use { it.readText() }
+                .takeIf { it.isNotBlank() }
+                .also {
+                    if (it == null) {
+                        ConnectionJournal.record(
+                            ConnectionJournal.CAT_BLE,
+                            "galaxy BLE fetch bridge asset blank — API stays on LAN"
+                        )
+                    }
+                }
         } catch (e: Exception) {
             Log.w(TAG, "bluetooth-fetch.js asset missing: ${e.message}")
+            ConnectionJournal.recordError(
+                ConnectionJournal.CAT_BLE, "galaxy BLE fetch bridge asset", e
+            )
             null
         }
 
@@ -709,12 +724,32 @@ class GalaxyWebActivity : Activity() {
     }
 
     private fun disableBleBridge() {
+        // Flip state first: a queued disable must not land
+        // after a fast reconnect re-enabled the bridge.
         bleActive = false
         bleReloadDone = false
         bleErrorStreak = 0
         bleConnectStarted = false
         bleAttemptGen++
         bleConnectThread?.interrupt()
+        // Settle in-flight bridged fetches instead of leaving
+        // their promises (and closures) hanging in the page.
+        // WebView calls must run on the UI thread; disable may
+        // be reached from BLE/executor callbacks.
+        if (this::webView.isInitialized && !isDestroyed && !isFinishing) {
+            webView.post {
+                if (bleActive || isDestroyed || isFinishing) return@post
+                try {
+                    webView.evaluateJavascript(
+                        "window.__galaxyBleDisable && " +
+                            "window.__galaxyBleDisable('Bluetooth bridge stopped')",
+                        null
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "fetch bridge disable failed: ${e.message}")
+                }
+            }
+        }
     }
 
     private fun startBluetooth(baseUrl: String, force: Boolean = false) {
@@ -794,19 +829,39 @@ class GalaxyWebActivity : Activity() {
     }
 
     /**
-     * Injects the official fetch override exactly once per page. The asset
-     * itself is bundled verbatim; the install flag lives in this wrapper so
+     * Injects the fetch bridge exactly once per page. The install
+     * flag lives in this wrapper so
      * a second injection (page-started + page-finished, SPA navigations)
      * can never double-wrap window.fetch.
      */
     private fun injectFetchBridge() {
         val js = fetchJs ?: return
-        val guarded = "if (!window.__ppaBleFetchInstalled) " +
-            "{ window.__ppaBleFetchInstalled = true;\n$js\n}"
+        val guarded = "(function(){ if (window.__ppaBleFetchInstalled) " +
+            "{ window.__galaxyBleEnable && window.__galaxyBleEnable(); " +
+            "return false; } window.__ppaBleFetchInstalled = true;\n$js\n" +
+            "return true; })()"
         try {
-            webView.evaluateJavascript(guarded, null)
+            // Journal only a real install, once — page-started +
+            // page-finished both call here, and evaluateJavascript
+            // returning proves nothing about the JS having run.
+            webView.evaluateJavascript(guarded) { result ->
+                when (result) {
+                    "true" -> ConnectionJournal.record(
+                        ConnectionJournal.CAT_BLE,
+                        "galaxy BLE fetch bridge injected"
+                    )
+                    "false" -> Unit
+                    else -> ConnectionJournal.record(
+                        ConnectionJournal.CAT_BLE,
+                        "galaxy BLE fetch bridge eval returned $result"
+                    )
+                }
+            }
         } catch (e: Exception) {
             Log.w(TAG, "fetch bridge injection failed: ${e.message}")
+            ConnectionJournal.recordError(
+                ConnectionJournal.CAT_BLE, "galaxy BLE fetch bridge injection", e
+            )
         }
     }
 

@@ -123,7 +123,7 @@ data class NavDestination(
     val source: String = "",
     /** The comma's own place id (Addendum 158): set only on rows parsed
      *  from the comma's favorites/recents lists ([CommaPlaces]); it is
-     *  the handle the removeFavorite / removeRecent / labelFavorite
+     *  the handle the removeFavorite / labelFavorite
      *  actions address. */
     val commaId: String? = null,
     /** The comma's favorite label (Addendum 158): "home" or "work" on
@@ -250,16 +250,6 @@ data class GalaxySoundPack(
     val id: String,
     val name: String,
     val installed: Boolean
-)
-
-/** Driver Monitoring (FLM) calibration status from /api/flm/training-results (Section 6.3). */
-data class GalaxyFlmStatus(
-    val status: String = "unknown",
-    val fresh: Boolean = false,
-    val ageSeconds: Long = 0L,
-    val samples: Int = 0,
-    val blocks: Int = 0,
-    val requiredBlocks: Int = 8
 )
 
 data class TelemetryPacket(

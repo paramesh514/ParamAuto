@@ -10,8 +10,8 @@ import java.util.concurrent.Executors
  * Native side of the StarPilot Companion app's WebView fetch bridge.
  *
  * The Galaxy web UI runs in a WebView; in Bluetooth mode the page's `fetch`
- * is overridden by assets/bluetooth-fetch.js (copied from the official
- * companion app) so same-origin /api/... calls land here instead of on the
+ * is overridden by assets/bluetooth-fetch.js (ParamAuto's own
+ * bridge script) so same-origin /api/... calls land here instead of on the
  * network. The page calls:
  *
  *   StarPilotBLE.request(id, JSON.stringify({method, path, headers, body}))
