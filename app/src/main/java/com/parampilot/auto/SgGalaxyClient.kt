@@ -291,6 +291,23 @@ class SgGalaxyClient(
         postJson(PATH_SETTINGS_MODE, body)
 
     /**
+     * GET /api/settings/restart-needs — saved settings waiting
+     * for a car/comma restart (see [RestartNeeds]). Older commas
+     * answer 404; the caller then shows no banner.
+     */
+    fun fetchRestartNeeds(): Pair<Int, JSONObject?> {
+        val (code, body) = getRaw(PATH_SETTINGS_RESTART_NEEDS)
+        val json = body?.let {
+            try { JSONObject(it) } catch (_: Exception) { null }
+        }
+        return code to json
+    }
+
+    /** POST /api/software/action restart (see [RestartNeeds.restartBody]). */
+    fun postRestartComma(): Pair<Int, JSONObject?> =
+        postJson(PATH_SOFTWARE_ACTION, RestartNeeds.restartBody())
+
+    /**
      * POST /api/galaxy/networks with one exact action body built by
      * [GalaxyNetworks]. Scan/join/connect run nmcli on the comma and
      * can take tens of seconds (the Galaxy web page allows 60 s), so
@@ -1380,6 +1397,8 @@ class SgGalaxyClient(
         const val PATH_GALAXY_NETWORKS = "/api/galaxy/networks"
         const val PATH_SETTINGS_PAGES = "/api/settings/pages/"
         const val PATH_SETTINGS_MODE = "/api/settings/mode"
+        const val PATH_SETTINGS_RESTART_NEEDS = "/api/settings/restart-needs"
+        const val PATH_SOFTWARE_ACTION = "/api/software/action"
         const val PATH_SETTINGS_PREVIEW = "/api/settings/preview"
         const val PATH_SETTINGS_CONFIRM = "/api/settings/confirm"
         const val PATH_SETTINGS_RESET_DEFAULT = "/api/settings/reset-default"

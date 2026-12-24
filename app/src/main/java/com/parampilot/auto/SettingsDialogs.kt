@@ -4736,12 +4736,294 @@ class SettingsDialogs(private val activity: Activity) {
     }
 
     /**
+     * Restart-needed banner (Galaxy restart-needs): saved
+     * settings waiting for a car/comma restart, at the top of
+     * Comma settings and of each settings editor — the web
+     * banner's native twin (see [RestartNeeds]). Polls every
+     * 15 s while the dialog shows, refreshes on demand after a
+     * save (the returned lambda), and offers Restart comma with
+     * the web confirm only when the car is confirmed off.
+     * Older commas (404) and failed reads show nothing / keep
+     * the last list without offering a restart, like the web.
+     */
+    private fun addRestartNeedsBanner(
+        body: LinearLayout,
+        dialog: Dialog,
+        pal: M3Palette,
+        sgClient: SgGalaxyClient
+    ): () -> Unit {
+        val box = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            accessibilityLiveRegion =
+                View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        body.addView(box)
+        var state: RestartNeeds.State? = null
+        var restartState = "" // "", "sending", "requested"
+        var errorNote: String? = null
+        var lastJournal: String? = null
+        var inFlight = false
+        var again = false
+        var unsupported = false
+        var lastRendered: Triple<RestartNeeds.State?, String, String?>? =
+            null
+        var restartTimeout: Runnable? = null
+        val handler = Handler(Looper.getMainLooper())
+
+        fun render() {
+            // Skip identical rebuilds: a 15 s poll must not
+            // re-announce the banner to TalkBack or drop the
+            // Restart button's focus when nothing changed.
+            val key = Triple(state, restartState, errorNote)
+            if (key == lastRendered) return
+            lastRendered = key
+            box.removeAllViews()
+            val current = state ?: return
+            for (line in RestartNeeds.lines(current)) {
+                val card = createGroupCard(pal)
+                card.background = HudOverlay.makeCardBg(
+                    activity, pal.accentAmberTonalBg, 18, pal.border, 1
+                )
+                card.setPadding(dp(14), dp(11), dp(14), dp(11))
+                card.addView(TextView(activity).apply {
+                    text = line.title
+                    dpText(14.5f)
+                    typeface = Typeface.create(
+                        "sans-serif-medium", Typeface.BOLD
+                    )
+                    setTextColor(pal.textPrimary)
+                })
+                for (item in line.items) {
+                    card.addView(TextView(activity).apply {
+                        text = "•  " + item.label
+                        dpText(13.5f)
+                        setTextColor(pal.textSecondary)
+                        setPadding(dp(4), dp(2), 0, 0)
+                    })
+                }
+                if (line.kind == "comma") {
+                    val note = when {
+                        restartState == "requested" ->
+                            "Restart requested. Galaxy will " +
+                                "reconnect when the comma is back online."
+                        errorNote != null -> errorNote
+                        else -> RestartNeeds.commaNote(current)
+                    }
+                    if (note != null) {
+                        card.addView(TextView(activity).apply {
+                            text = note
+                            dpText(13f)
+                            setTextColor(pal.textSecondary)
+                            setPadding(0, dp(6), 0, 0)
+                        })
+                    }
+                    if (restartState != "requested") {
+                        val btn = createTonalButton(
+                            if (restartState == "sending") {
+                                "Requesting restart…"
+                            } else {
+                                "Restart comma"
+                            },
+                            pal
+                        ) {
+                            if (!RestartNeeds.canRestart(current) ||
+                                restartState.isNotEmpty()
+                            ) {
+                                return@createTonalButton
+                            }
+                            showSheetConfirm(
+                                title = "Restart the comma?",
+                                message = "Galaxy will disconnect " +
+                                    "briefly. If an update is ready, " +
+                                    "it may install during the restart.",
+                                positiveLabel = "Restart comma",
+                                onPositive = {
+                                    if (!dialog.isShowing ||
+                                        restartState.isNotEmpty()
+                                    ) {
+                                        return@showSheetConfirm
+                                    }
+                                    // Re-check live state: the car
+                                    // may have turned on while the
+                                    // confirm was open.
+                                    val live = state
+                                    if (live == null ||
+                                        !RestartNeeds.canRestart(live)
+                                    ) {
+                                        errorNote =
+                                            RestartNeeds.commaNote(
+                                                live ?: current
+                                            )
+                                        render()
+                                        return@showSheetConfirm
+                                    }
+                                    restartState = "sending"
+                                    errorNote = null
+                                    render()
+                                    Thread {
+                                        val (code, resp) = try {
+                                            sgClient.postRestartComma()
+                                        } catch (_: Exception) {
+                                            -1 to null
+                                        }
+                                        activity.runOnUiThread {
+                                            if (!dialog.isShowing) {
+                                                return@runOnUiThread
+                                            }
+                                            if (code == 200 &&
+                                                RestartNeeds
+                                                    .restartAccepted(resp)
+                                            ) {
+                                                restartState = "requested"
+                                                restartTimeout?.let {
+                                                    handler.removeCallbacks(it)
+                                                }
+                                                val timeout = Runnable {
+                                                    if (dialog.isShowing &&
+                                                        restartState ==
+                                                        "requested"
+                                                    ) {
+                                                        // Still waiting
+                                                        // after 90 s:
+                                                        // offer retry
+                                                        // (web checkRestart).
+                                                        restartState = ""
+                                                        errorNote =
+                                                            "The comma has " +
+                                                                "not restarted. " +
+                                                                "Try again."
+                                                        render()
+                                                    }
+                                                }
+                                                restartTimeout = timeout
+                                                handler.postDelayed(
+                                                    timeout,
+                                                    RestartNeeds.RESTART_WAIT_MS
+                                                )
+                                                ConnectionJournal.record(
+                                                    ConnectionJournal.CAT_APP,
+                                                    "restart-needs: " +
+                                                        "comma restart requested"
+                                                )
+                                            } else {
+                                                restartState = ""
+                                                errorNote =
+                                                    RestartNeeds.errorMessage(
+                                                        code, resp
+                                                    )
+                                            }
+                                            render()
+                                        }
+                                    }.start()
+                                }
+                            )
+                        }
+                        btn.isEnabled =
+                            RestartNeeds.canRestart(current) &&
+                                restartState.isEmpty()
+                        btn.alpha = if (btn.isEnabled) 1f else 0.45f
+                        btn.layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { setMargins(0, dp(10), 0, 0) }
+                        card.addView(btn)
+                    }
+                }
+                box.addView(card)
+            }
+        }
+
+        fun refresh(force: Boolean = false) {
+            if (unsupported) return
+            // A save-forced refresh asked for while one is in
+            // flight runs again afterwards, so a save is never
+            // answered by an older read (web
+            // refreshRestartNeeds); a poll tick just skips.
+            if (inFlight) {
+                if (force) again = true
+                return
+            }
+            inFlight = true
+            Thread {
+                val (code, resp) = try {
+                    sgClient.fetchRestartNeeds()
+                } catch (_: Exception) {
+                    -1 to null
+                }
+                activity.runOnUiThread {
+                    inFlight = false
+                    if (!dialog.isShowing) return@runOnUiThread
+                    val parsed = if (code == 200) {
+                        RestartNeeds.parse(resp)
+                    } else {
+                        null
+                    }
+                    if (code == 404) unsupported = true
+                    if (parsed != null) {
+                        val changed = parsed != state
+                        state = parsed
+                        if (changed && restartState != "requested") {
+                            errorNote = null
+                        }
+                        if (!RestartNeeds.hasComma(parsed)) {
+                            restartState = ""
+                            errorNote = null
+                            restartTimeout?.let {
+                                handler.removeCallbacks(it)
+                            }
+                            restartTimeout = null
+                        }
+                        val line = RestartNeeds.journalLine(parsed)
+                        if (line != lastJournal) {
+                            lastJournal = line
+                            ConnectionJournal.record(
+                                ConnectionJournal.CAT_APP, line
+                            )
+                        }
+                    } else if (state != null) {
+                        // Keep the last list, but don't offer a
+                        // restart on stale state (web behavior).
+                        state = state!!.copy(carOn = null)
+                    }
+                    render()
+                    if (again) {
+                        again = false
+                        refresh(force = true)
+                    }
+                }
+            }.start()
+        }
+
+        val poll = object : Runnable {
+            override fun run() {
+                if (!dialog.isShowing || unsupported) return
+                refresh()
+                handler.postDelayed(this, RestartNeeds.POLL_MS)
+            }
+        }
+        // Detach, not Dialog.setOnDismissListener (single slot,
+        // would clobber / be clobbered by other cleanup).
+        box.addOnAttachStateChangeListener(
+            object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {}
+                override fun onViewDetachedFromWindow(v: View) {
+                    handler.removeCallbacksAndMessages(null)
+                }
+            }
+        )
+        refresh()
+        handler.postDelayed(poll, RestartNeeds.POLL_MS)
+        return { refresh(force = true) }
+    }
+
+    /**
      * Comma settings — the section list (Param, 2026-11-20): the
      * Galaxy settings pages, grouped the way the app's Settings
      * menu groups everything else. Each section opens as ONE
      * combined visual scene over all its pages (Addendum 152);
      * a one-page section opens that page's visual editor.
      */
+
     fun showCommaSettingsListDialog(client: CommaClient?, onUpdated: () -> Unit) {
         val (dialog, body, pal) = createM3Dialog(
             "Comma settings",
@@ -4756,6 +5038,15 @@ class SettingsDialogs(private val activity: Activity) {
             setPadding(dp(4), dp(8), dp(4), dp(4))
         }
         body.addView(intro)
+        val refreshRestartNeeds = addRestartNeedsBanner(
+            body, dialog, pal,
+            SgGalaxyClient(
+                SgGalaxyClient.baseUrlFor(
+                    client?.getEffectiveNavigationEndpoint()
+                        ?: GalaxyLinks.HOTSPOT_GATEWAY
+                )
+            )
+        )
 
         // Settings mode (Addendum 175): the comma's own Simple /
         // Advanced switch — Galaxy's SettingsAdvanced param, read
@@ -4809,6 +5100,7 @@ class SettingsDialogs(private val activity: Activity) {
                                 if (!dialog.isShowing) return@runOnUiThread
                                 if (code == 200 && saved != null) {
                                     currentMode = saved
+                                    refreshRestartNeeds()
                                     renderModeRow()
                                     renderSections?.invoke()
                                     Toast.makeText(
@@ -4962,6 +5254,8 @@ class SettingsDialogs(private val activity: Activity) {
             setPadding(dp(4), dp(12), dp(4), 0)
         }
         body.addView(statusLine)
+        val refreshRestartNeeds =
+            addRestartNeedsBanner(body, dialog, pal, sgClient)
         val content = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -5345,6 +5639,7 @@ class SettingsDialogs(private val activity: Activity) {
                             Toast.LENGTH_SHORT
                         ).show()
                         onUpdated()
+                        refreshRestartNeeds()
                         val fresh = GalaxySettings.parsePage(
                             resp.optJSONObject("page")
                         )
@@ -6053,6 +6348,8 @@ class SettingsDialogs(private val activity: Activity) {
             setPadding(dp(4), dp(12), dp(4), 0)
         }
         body.addView(statusLine)
+        val refreshRestartNeeds =
+            addRestartNeedsBanner(body, dialog, pal, sgClient)
         val sceneView = RoadSceneView(activity).apply {
             accentColor = pal.accentBlue
             layoutParams = LinearLayout.LayoutParams(
@@ -6174,6 +6471,7 @@ class SettingsDialogs(private val activity: Activity) {
                             Toast.LENGTH_SHORT
                         ).show()
                         onUpdated()
+                        refreshRestartNeeds()
                         val fresh = GalaxySettings.parsePage(
                             resp.optJSONObject("page")
                         )

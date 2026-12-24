@@ -175,6 +175,10 @@ object GalaxySettings {
         ),
         "DEVICE" to listOf(
             PageEntry("sounds", "Sounds", "Alert sounds & sound packs"),
+            PageEntry(
+                "recording", "Recording & Uploads",
+                "Microphone & cabin camera recording"
+            ),
             PageEntry("sentry", "Sentry", "Sentry mode & event recording"),
             PageEntry("pip", "Picture-in-Picture", "Projection window & layout rows"),
             PageEntry("vasm", "VASM", "On-screen annotation rows")
@@ -200,7 +204,7 @@ object GalaxySettings {
         "slc", "lane", "lane_change", "profiles", "profiles/developer",
         "personalities", "traffic", "aggressive", "standard", "relaxed",
         "curve", "torque", "torque/developer", "tuning", "torque/bluepilot",
-        "aol", "wheel", "appearance", "display", "data", "power", "sounds",
+        "aol", "wheel", "appearance", "display", "data", "recording", "power", "sounds",
         "pip", "sentry", "vasm"
     ) + setOf("traffic", "aggressive", "standard", "relaxed")
         .flatMap { name -> listOf("acceleration", "braking", "following").map { "$name/$it" } }
@@ -441,17 +445,26 @@ object GalaxySettings {
         }
     }
 
-    /** Menu visibility for any page entry (StarPort special-cased). */
+    /** Pages added upstream after older commas shipped. */
+    private val OPTIONAL_UPSTREAM_PAGES =
+        setOf("starport_options", "recording")
+
+    /** Menu visibility for any page entry. */
     fun entryVisible(
         pageId: String,
         pageLevels: Map<String, List<String>>,
         mode: String
-    ): Boolean =
-        if (pageId == "starport_options") {
-            starportEntryVisible(pageLevels, mode)
-        } else {
-            pageVisible(pageLevels[pageId] ?: emptyList(), mode)
+    ): Boolean {
+        // When the hub served a pageLevels map that omits an
+        // optional page, this comma has no such page — hide the
+        // entry instead of opening onto an HTTP 404.
+        if (pageId in OPTIONAL_UPSTREAM_PAGES &&
+            pageLevels.isNotEmpty() && pageId !in pageLevels
+        ) {
+            return false
         }
+        return pageVisible(pageLevels[pageId] ?: emptyList(), mode)
+    }
 
     /**
      * The note under a settings page for its Simple/Advanced
