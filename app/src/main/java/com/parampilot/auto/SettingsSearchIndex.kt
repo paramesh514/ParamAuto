@@ -90,7 +90,9 @@ object SettingsSearchIndex {
                 "vasm", "blind spot", "starport",
                 "experimental fixes", "fix suggestions",
                 "head-unit",
-                "tmux", "console", "sentry sensitivity"
+                "tmux", "console", "sentry sensitivity",
+                "microphone recording", "cabin camera recording",
+                "record audio", "recording uploads", "restart needed"
             )
         ),
         Entry(
