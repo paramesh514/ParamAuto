@@ -8764,8 +8764,9 @@ class SettingsDialogs(private val activity: Activity) {
                 title = "Bogala connect",
                 subtitle = "Why: shows watcher driving state " +
                     "(indicators, blind spot, lead car) and the " +
-                    "slow-lead lane suggestion on Local/Bluetooth. " +
-                    "Off = driving state never applied/displayed. " +
+                    "slow-lead lane suggestion and the My RAV4 car " +
+                    "icon/top-down popup on Local/Bluetooth. " +
+                    "Off = none of those applied/displayed. " +
                     "Speed limit reads either way.",
                 initialChecked = NavStateManager.bogalaConnectEnabled,
                 pal = pal,

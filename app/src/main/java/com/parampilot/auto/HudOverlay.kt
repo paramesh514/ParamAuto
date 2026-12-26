@@ -132,6 +132,10 @@ class HudOverlay(
 
     private lateinit var drivingStateView: TextView
 
+    private lateinit var rav4CarIconView: TextView
+    private var rav4Popup: android.app.AlertDialog? = null
+    private var rav4PopupView: Rav4TopDownView? = null
+
     private lateinit var speedCard: LinearLayout
 
     private lateinit var speedValView: TextView
@@ -697,6 +701,37 @@ class HudOverlay(
         }
         speedContainer.addView(drivingStateView)
 
+        // My RAV4 car icon (Bogala Connect only, phone): tap
+        // opens the top-down popup; hidden toggle-off. Car
+        // surface keeps host rules (no popup on AA).
+        rav4CarIconView = TextView(context).apply {
+            text = "\uD83D\uDE97 My RAV4"
+            textSize = 12f
+            typeface = Typeface.create(
+                "sans-serif-medium", Typeface.BOLD
+            )
+            setTextColor(COLOR_TEXT_MUTED)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            visibility = View.GONE
+            background = makeCardBg(
+                context, COLOR_SURFACE_DARK, 16, COLOR_BORDER_DARK, 1
+            )
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            minHeight = dp(48)
+            minWidth = dp(48)
+            contentDescription = "My RAV4 car icon, tap for top-down view"
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                setMargins(0, 0, 0, dp(8))
+            }
+            setOnClickListener { showRav4Popup() }
+        }
+        speedContainer.addView(rav4CarIconView)
+
 
 
         speedCard = LinearLayout(context).apply {
@@ -928,6 +963,70 @@ class HudOverlay(
 
 
 
+    /** Icon/popup refresh: called from updateSpeed AND
+     *  MainActivity.updateStatus (parked/toggle-off paths). */
+    fun updateRav4BodyState() {
+        if (!::rav4CarIconView.isInitialized) return
+        val body = NavStateManager.watcherBodyStateForDisplay()
+        rav4CarIconView.visibility =
+            if (body == null) View.GONE else View.VISIBLE
+        if (body == null) {
+            rav4Popup?.dismiss()
+            rav4Popup = null
+            rav4PopupView = null
+        } else {
+            rav4PopupView?.state = body
+        }
+    }
+
+    fun dismissPopups() {
+        rav4Popup?.dismiss()
+        rav4Popup = null
+        rav4PopupView = null
+    }
+
+    /** Car-icon tap: top-down popup (Bogala Connect only).
+     *  DialogRegistry: no popup during driving lockout. */
+    private fun showRav4Popup() {
+        val body = NavStateManager.watcherBodyStateForDisplay()
+            ?: return
+        if (rav4Popup?.isShowing == true) return
+        (context as? android.app.Activity)?.let {
+            if (it.isFinishing || it.isDestroyed) return
+        }
+        val view = Rav4TopDownView(
+            context, widthDp = 300f, collapsible = false
+        ).apply { state = body }
+        view.layoutParams = android.widget.FrameLayout.LayoutParams(
+            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER_HORIZONTAL
+        )
+        val scroll = android.widget.ScrollView(context).apply {
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            addView(view)
+        }
+        lateinit var dialog: android.app.AlertDialog
+        dialog = android.app.AlertDialog.Builder(context)
+            .setView(scroll)
+            .setPositiveButton("Close", null)
+            .setOnDismissListener {
+                if (rav4Popup === dialog) {
+                    rav4Popup = null
+                    rav4PopupView = null
+                }
+            }
+            .create()
+        if (DialogRegistry.show(dialog)) {
+            rav4Popup = dialog
+            rav4PopupView = view
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "watcher body: top-down popup opened (car icon)"
+            )
+        }
+    }
+
     fun updateSpeed(speedMs: Double, speedLimitMs: Double) {
 
         val rawMph = speedMs * MS_TO_MPH
@@ -965,6 +1064,8 @@ class HudOverlay(
                 drivingStateView.visibility = View.VISIBLE
             }
         }
+
+        updateRav4BodyState()
 
         updateSpeedCardAppearance()
 
@@ -1169,6 +1270,12 @@ class HudOverlay(
         statusPill.background = makeCardBg(context, cardBg, 20, borderCol, 1)
 
         statusLabelView.setTextColor(textCol)
+
+        if (::rav4CarIconView.isInitialized) {
+            rav4CarIconView.background =
+                makeCardBg(context, cardBg, 16, borderCol, 1)
+            rav4CarIconView.setTextColor(textCol)
+        }
 
         settingsBtn.applyTheme(night)
 
@@ -1448,6 +1555,10 @@ class HudOverlay(
         }
 
         refreshUnifiedStatusPill()
+        if (rav4Popup?.isShowing == true) {
+            updateRav4BodyState()
+            rav4PopupView?.invalidate()
+        }
 
     }
 

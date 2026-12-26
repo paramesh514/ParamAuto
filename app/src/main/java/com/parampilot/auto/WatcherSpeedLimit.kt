@@ -210,6 +210,9 @@ object WatcherSpeedLimit {
         return mph.takeIf { it in 1..120 }
     }
 
+    /** Shared timestamp parse for watcher body state. */
+    fun parseAtMsPublic(raw: Any?): Long? = parseAtMs(raw)
+
     /** ISO8601 UTC per contract; epoch s/ms accepted defensively. */
     private fun parseAtMs(raw: Any?): Long? = when (raw) {
         is Number -> {
@@ -814,6 +817,7 @@ class WatcherSpeedLimitPoller(
         synchronized(applyLock) {
             NavStateManager.clearWatcherSpeedLimit("client stopped")
             NavStateManager.clearWatcherDrivingState("client stopped")
+            NavStateManager.clearWatcherBodyState("client stopped")
         }
         lastDecisionKey = null
         lastGateKey = null
@@ -883,6 +887,9 @@ class WatcherSpeedLimitPoller(
                     decision.reason, now
                 )
                 NavStateManager.clearWatcherDrivingState(
+                    decision.reason
+                )
+                NavStateManager.clearWatcherBodyState(
                     decision.reason
                 )
             }
@@ -975,9 +982,15 @@ class WatcherSpeedLimitPoller(
         val applyNow = System.currentTimeMillis()
         val reading = WatcherSpeedLimit.parse(body)
         val driving = WatcherSpeedLimit.parseDriving(body)
-        if (reading == null && driving == null) {
+        val bodyState = WatcherBodyState.parse(body)
+        if (reading == null && driving == null &&
+            bodyState == null
+        ) {
+            NavStateManager.clearWatcherBodyState(
+                "8080 payload has no body fields"
+            )
             journalFailure(
-                "200 but no speed_limit/driving fields in 8080 " +
+                "200 but no speed_limit/driving/body fields in 8080 " +
                     "response (host=$usedHost)"
             )
             return
@@ -1008,12 +1021,26 @@ class WatcherSpeedLimitPoller(
                 NavStateManager.clearWatcherDrivingState(
                     drivingReason
                 )
+                NavStateManager.clearWatcherBodyState(
+                    drivingReason
+                )
             }
         }
         if (drivingAllowed && driving != null) {
             NavStateManager.applyWatcherDrivingState(
                 driving, applyNow
             )
+        }
+        // My RAV4 top-down: same Bogala Connect gate; body
+        // fields are neither applied nor displayed toggle-off.
+        if (drivingAllowed) {
+            if (bodyState != null) {
+                NavStateManager.applyWatcherBodyState(bodyState)
+            } else {
+                NavStateManager.clearWatcherBodyState(
+                    "8080 payload has no body fields"
+                )
+            }
         }
         }
     }
