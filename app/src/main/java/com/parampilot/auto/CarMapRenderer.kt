@@ -1620,7 +1620,8 @@ class CarMapRenderer {
             else SpeedLimitSource.label(
                 NavStateManager.latestPacket?.speedLimit?.source, speedLimitMph
             ),
-            speedLimitStale = speedLimitMph <= 0 && NavStateManager.lastKnownSpeedLimitMph > 0
+            speedLimitStale = speedLimitMph <= 0 && NavStateManager.lastKnownSpeedLimitMph > 0,
+            drivingLabel = NavStateManager.watcherDrivingLabel()
         )
 
         // Urgent alerts computed once: rising-edge More

@@ -8670,14 +8670,17 @@ class SettingsDialogs(private val activity: Activity) {
         speedLimitRow = createSwitchRow(
             iconKind = SettingsIconView.Kind.SPEED,
             title = "Use phone speed limit",
-            subtitle = "Why: shows the limit from Google, Mapbox, or OpenStreetMap route data, because the comma doesn't share its own. No system permission needed.",
+            subtitle = "Why: shows the limit from Google, Mapbox, or OpenStreetMap route data when the comma watcher (8080 below) has no fresh reading. No system permission needed.",
             initialChecked = NavStateManager.usePhoneSpeedLimit,
             pal = pal,
             subtitleMaxLines = 6
         ) { enabled ->
-            // No Mapbox gate: OSM fallback is key-free.
+            // No Mapbox gate: OSM fallback is key-free. A fresh
+            // watcher limit is the comma's own and stays.
             client?.setUsePhoneSpeedLimit(enabled)
-            if (!enabled) NavStateManager.speedLimitMph = 0
+            if (!enabled && !NavStateManager.watcherSpeedLimitFresh()) {
+                NavStateManager.speedLimitMph = 0
+            }
         }
         card.addView(speedLimitRow)
         card.addView(createDivider(pal))
@@ -8747,6 +8750,160 @@ class SettingsDialogs(private val activity: Activity) {
             }
         )
         body.addView(card)
+
+        // Comma watcher (Paramesh, 2026-12-26): comma:8080/api
+        // LAN-only no auth, Local/Bluetooth only — Cloud and
+        // Comma Connect keep existing behavior, no bogala.in
+        // fetch. Speed limit ungated; driving state + lead-lane
+        // suggestion gated by Bogala connect (default OFF).
+        body.addView(createSectionHeader("COMMA WATCHER (8080)", pal))
+        val watcherCard = createGroupCard(pal)
+        watcherCard.addView(
+            createSwitchRow(
+                iconKind = SettingsIconView.Kind.NAVIGATION,
+                title = "Bogala connect",
+                subtitle = "Why: shows watcher driving state " +
+                    "(indicators, blind spot, lead car) and the " +
+                    "slow-lead lane suggestion on Local/Bluetooth. " +
+                    "Off = driving state never applied/displayed. " +
+                    "Speed limit reads either way.",
+                initialChecked = NavStateManager.bogalaConnectEnabled,
+                pal = pal,
+                subtitleMaxLines = 6
+            ) { enabled ->
+                if (client == null) {
+                    Toast.makeText(
+                        activity,
+                        "Comma client unavailable — reopen Settings.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    client.setBogalaConnect(enabled)
+                }
+            }
+        )
+        watcherCard.addView(createDivider(pal))
+        fun watcherNote(text: String): TextView =
+            TextView(activity).apply {
+                this.text = text
+                dpText(13.5f)
+                setTextColor(pal.textSecondary)
+                setPadding(dp(4), dp(6), dp(4), dp(6))
+            }
+        val watcherStatus = watcherNote(
+            if (client?.hasWatcherSpeedLimitToken() == true) {
+                "Optional token saved. On Local/Bluetooth the " +
+                    "app reads comma:8080 every 10s; a fresh " +
+                    "watcher limit shows as “bogala” and wins " +
+                    "over the phone route limit."
+            } else {
+                "LAN no-auth: on Local/Bluetooth the app reads " +
+                    "comma:8080 every 10s; a fresh watcher limit " +
+                    "shows as “bogala”. Token below is optional, " +
+                    "only if the watcher re-enables auth."
+            }
+        )
+        watcherCard.addView(watcherStatus)
+        watcherStatus.accessibilityLiveRegion =
+            View.ACCESSIBILITY_LIVE_REGION_POLITE
+        val watcherInput = createInputBox(
+            "", "Watcher token", pal, isPassword = true
+        ).apply {
+            // A bearer token is not a password-manager credential.
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        watcherCard.addView(watcherInput)
+        val watcherActions = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(dp(4), dp(8), dp(4), dp(4))
+        }
+        watcherActions.addView(createTonalButton("Clear", pal) {
+            when {
+                client == null -> watcherStatus.text =
+                    "Comma client unavailable — reopen Settings."
+                client.setWatcherSpeedLimitToken(null) -> {
+                    watcherInput.setText("")
+                    watcherStatus.text =
+                        "Token cleared — 8080 polls unauthenticated (LAN)."
+                }
+                else -> watcherStatus.text =
+                    "Could not clear the token."
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, dp(8), 0) }
+        })
+        watcherActions.addView(createPrimaryButton("Save token", pal) {
+            val entered = watcherInput.text.toString().trim()
+            when {
+                entered.isEmpty() -> watcherStatus.text =
+                    "Paste the optional watcher token first — " +
+                        "or Clear to remove the saved one."
+                client == null -> watcherStatus.text =
+                    "Comma client unavailable — reopen Settings."
+                WatcherSpeedLimit.sanitizeToken(entered) == null ->
+                    watcherStatus.text =
+                        "That token has spaces/control characters " +
+                            "inside it — paste the token only."
+                client.setWatcherSpeedLimitToken(entered) -> {
+                    watcherInput.setText("")
+                    watcherStatus.text =
+                        "Token saved. Watcher limit reads on " +
+                            "Local/Bluetooth (source “bogala”)."
+                }
+                else -> watcherStatus.text =
+                    "Could not encrypt/save the token."
+            }
+        })
+        watcherCard.addView(watcherActions)
+        watcherCard.addView(createDivider(pal))
+        watcherCard.addView(watcherNote(
+            "Slow-lead lane suggestion: suggest switching lanes " +
+                "when lead speed is below limit minus this many " +
+                "mph (Bogala connect on, 60s cooldown)."
+        ))
+        val thresholdInput = createInputBox(
+            NavStateManager.leadLaneThresholdMph.toString(),
+            "Threshold mph (default 5)", pal
+        ).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        watcherCard.addView(thresholdInput)
+        val thresholdActions = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(dp(4), dp(8), dp(4), dp(4))
+        }
+        thresholdActions.addView(
+            createPrimaryButton("Save threshold", pal) {
+                val value = thresholdInput.text.toString()
+                    .trim().toIntOrNull()
+                when {
+                    client == null -> watcherStatus.text =
+                        "Comma client unavailable — reopen Settings."
+                    value == null || value !in 0..20 -> {
+                        thresholdInput.error =
+                            "Threshold must be 0–20 mph"
+                        watcherStatus.text =
+                            "Threshold must be 0–20 mph."
+                    }
+                    client.setLeadLaneThresholdMph(value) -> {
+                        thresholdInput.error = null
+                        watcherStatus.text =
+                            "Lane suggestion threshold saved: " +
+                                "${value} mph below limit."
+                    }
+                    else -> watcherStatus.text =
+                        "Could not save the threshold."
+                }
+            }
+        )
+        watcherCard.addView(thresholdActions)
+        body.addView(watcherCard)
         showDialogSafely(dialog)
     }
 

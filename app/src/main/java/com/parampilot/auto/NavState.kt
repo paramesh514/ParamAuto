@@ -386,7 +386,14 @@ data class TelemetryPacket(
             val routeAuthoritative = NavStateManager.usePhoneSpeedLimit &&
                 NavStateManager.routeLimitSeries != null
             val routeWins = routeAuthoritative && routeMph > 0
-            val effectiveLimitMs = if (routeWins) {
+            // Watcher precedence: a fresh comma:8080 reading is
+            // the comma's own and outranks route + Previous.
+            val freshWatcherMph = NavStateManager.freshWatcherMph()
+            val watcherWins = freshWatcherMph != null
+            val effectiveLimitMs = if (watcherWins) {
+                limitFromFreshSource = true
+                freshWatcherMph!! / Units.MS_TO_MPH
+            } else if (routeWins) {
                 limitFromFreshSource = true
                 routeMph / Units.MS_TO_MPH
             } else if (routeAuthoritative) {
@@ -442,7 +449,7 @@ data class TelemetryPacket(
                     // limit is "route" (it may come from Google,
                     // Mapbox, or OSM — labeling it "mapbox" was a
                     // fabrication, and "Previous" matched no label).
-                    source = if (routeWins) routeSource else if (limitMs >= 1.0) "sg" else if (effectiveLimitMs >= 1.0) "route" else "",
+                    source = if (watcherWins) WatcherSpeedLimit.SOURCE_LABEL else if (routeWins) routeSource else if (limitMs >= 1.0) "sg" else if (effectiveLimitMs >= 1.0) "route" else "",
                 ),
                 leadPresent = false,
                 leadDistanceM = 0.0,
@@ -544,8 +551,16 @@ data class TelemetryPacket(
             }
 
             var limitFromPayload = false
+            var limitFromWatcher = false
             var limitFromFreshSource = false
             val parsedLimitMs: Double = run {
+                // Watcher precedence: a fresh comma:8080 reading
+                // outranks payload/route values (see fromParams).
+                NavStateManager.freshWatcherMph()?.let { mph ->
+                    limitFromWatcher = true
+                    limitFromFreshSource = true
+                    return@run mph / Units.MS_TO_MPH
+                }
                 // The one payload-limit parse (layer 2, SpeedLimitParse);
                 // this block and NavigationManager's snapshot writer used
                 // to probe the same keys with opposite unit heuristics.
@@ -599,6 +614,8 @@ data class TelemetryPacket(
                     offsetMs = offsetMph / Units.MS_TO_MPH,
                     source = when {
                         parsedLimitMs <= 0.0 -> ""
+                        limitFromWatcher ->
+                            WatcherSpeedLimit.SOURCE_LABEL
                         limitFromPayload -> "sg"
                         else -> "route" // I-16: phone-derived, provider varies
                     },

@@ -106,7 +106,8 @@ class CarSurfaceHudDrawer {
         @Suppress("UNUSED_PARAMETER") lateralPid: Double = 0.0,
         isNight: Boolean = false,
         speedLimitSourceLabel: String? = null,
-        speedLimitStale: Boolean = false
+        speedLimitStale: Boolean = false,
+        drivingLabel: String? = null
     ) {
         val rawMph = (speedMps * Units.MS_TO_MPH).coerceAtLeast(0.0)
         val speedMph = SpeedometerSmoother.filter(rawMph)
@@ -138,6 +139,87 @@ class CarSurfaceHudDrawer {
             lateralActive = lateralActive,
             longitudinalActive = longitudinalActive
         )
+        // Watcher driving state + lane suggestion (Bogala
+        // connect): same shared label as phone, pill above the
+        // speed cards, right-aligned to the HUD column so it
+        // never covers host turn/ETA or controls.
+        if (!drivingLabel.isNullOrBlank()) {
+            val lineH = 13f
+            val padX = 8f
+            val right = speedLeft + speedBoxW
+            // Bounded pill (review r2): never grows unboundedly
+            // into host turn/ETA; long lines ellipsize, top
+            // clamps on-canvas.
+            val maxPillW = minOf(340f, right)
+            val maxTextW = (maxPillW - padX * 2).coerceAtLeast(1f)
+            // Cache wrapped lines: steady-state frames allocate
+            // nothing (review r3).
+            if (drivingLabel != cachedDrivingLabel) {
+                cachedDrivingLabel = drivingLabel
+                val ellipsisW = drivingPaint.measureText("…")
+                cachedDrivingLines = drivingLabel.split("\n")
+                    .map { line ->
+                        if (drivingPaint.measureText(line) <=
+                            maxTextW
+                        ) {
+                            line
+                        } else {
+                            val count = drivingPaint.breakText(
+                                line, true,
+                                (maxTextW - ellipsisW)
+                                    .coerceAtLeast(1f), null
+                            )
+                            line.substring(
+                                0, count.coerceAtLeast(0)
+                            ) + "…"
+                        }
+                    }
+                cachedDrivingPillW = minOf(
+                    cachedDrivingLines.maxOf {
+                        drivingPaint.measureText(it)
+                    } + padX * 2, maxPillW
+                )
+            }
+            val lines = cachedDrivingLines
+            val pillW = cachedDrivingPillW
+            val pillH = lines.size * lineH + 8f
+            val left = maxOf(0f, right - pillW)
+            // Above the sign when room; otherwise below the
+            // speed cards rather than overlapping the sign.
+            val top = if (signTop - pillH - 6f >= 2f) {
+                signTop - pillH - 6f
+            } else {
+                bottomY + 16f
+            }
+            drivingRect.set(left, top, right, top + pillH)
+            canvas.drawRoundRect(
+                drivingRect, 8f, 8f, drivingBgPaint
+            )
+            lines.forEachIndexed { i, line ->
+                canvas.drawText(
+                    line, left + padX,
+                    top + 4f + lineH * (i + 1) - 3f,
+                    drivingPaint
+                )
+            }
+        }
+    }
+
+    private val drivingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFFFFFFF.toInt()
+        textSize = 10f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        textAlign = Paint.Align.LEFT
+    }
+
+    private val drivingRect = RectF()
+    private var cachedDrivingLabel: String? = null
+    private var cachedDrivingLines: List<String> = emptyList()
+    private var cachedDrivingPillW: Float = 0f
+
+    private val drivingBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xCC202124.toInt()
+        style = Paint.Style.FILL
     }
 
     private val sourcePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

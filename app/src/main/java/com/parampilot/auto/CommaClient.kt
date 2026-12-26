@@ -170,6 +170,118 @@ class CommaClient(private val context: Context) {
     var isGalaxyCloud: Boolean = false
         private set
 
+    // Comma watcher speed limit (comma:8080, WatcherSpeedLimit):
+    // Local/Bluetooth only, Bearer token pasted in Phone data.
+    private val watcherTokenStore: WatcherTokenStore by lazy {
+        WatcherTokenStore.create(context)
+    }
+    private val watcherSpeedLimitPoller = WatcherSpeedLimitPoller(
+        snapshot = {
+            WatcherSpeedLimitPoller.Snapshot(
+                mode = getConnectionMode(),
+                transport = NavStateManager.activeTransport,
+                noComma = Onboarding.savedBranch(context) ==
+                    Onboarding.Branch.NO_COMMA,
+                // Most-current first: the live endpoint before
+                // learned/saved fallbacks; the poller tries each
+                // private host in order.
+                learnedIps = listOf(
+                    NavStateManager.commaIp,
+                    commaIp,
+                    getLearnedLocalIp(),
+                    getUserLocalIp(),
+                    getLastScannedIp()
+                ),
+                bogalaConnectOn = NavStateManager.bogalaConnectEnabled
+            )
+        },
+        token = { watcherTokenStore.token() }
+    )
+
+    /** Decrypt-valid check (cached): a corrupted blob must not
+     *  claim "Token saved" forever (review r1). */
+    fun hasWatcherSpeedLimitToken(): Boolean =
+        watcherTokenStore.token() != null
+
+    /** Transport/mode change: re-evaluate the 8080 gate now,
+     *  not up to a poll later (review r1). */
+    fun wakeWatcherSpeedLimitPoller() {
+        watcherSpeedLimitPoller.wake()
+    }
+
+    /**
+     * Bogala connect toggle (Phone data, default OFF, persisted):
+     * gates watcher driving state + lead-lane suggestion only.
+     * Speed limit stays Local/Bluetooth ungated.
+     */
+    fun setBogalaConnect(enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_BOGALA_CONNECT, enabled).apply()
+        NavStateManager.bogalaConnectEnabled = enabled
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "bogala connect toggle " +
+                if (enabled) {
+                    "ON: watcher driving state + lane suggestion " +
+                        "active on Local/Bluetooth"
+                } else {
+                    "OFF: driving state gated off (speed limit " +
+                        "still Local/Bluetooth)"
+                }
+        )
+        if (!enabled) {
+            NavStateManager.clearWatcherDrivingState(
+                "bogala connect toggle off"
+            )
+        }
+        watcherSpeedLimitPoller.wake()
+        NavStateManager.notifyChanged()
+    }
+
+    /** Lead-lane threshold mph (Phone data, default 5, 0..20). */
+    fun setLeadLaneThresholdMph(mph: Int): Boolean {
+        if (mph !in 0..20) return false
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putInt(KEY_LEAD_LANE_THRESHOLD_MPH, mph).apply()
+        NavStateManager.leadLaneThresholdMph = mph
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "lane suggestion threshold=${mph}mph below limit"
+        )
+        NavStateManager.notifyChanged()
+        return true
+    }
+
+    /**
+     * Save/clear the optional watcher Bearer token (Settings ->
+     * Phone data). LAN endpoint needs no auth now; a saved token
+     * is sent if the watcher re-enables auth. Never logged.
+     */
+    fun setWatcherSpeedLimitToken(token: String?): Boolean {
+        val saved = watcherTokenStore.setToken(token)
+        if (!saved) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "watcher speed limit: token NOT saved " +
+                    "(encryption failed)"
+            )
+            return false
+        }
+        val present = watcherTokenStore.hasToken()
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            if (present) {
+                "watcher: optional token saved, sent on 8080 polls"
+            } else {
+                "watcher: token cleared, 8080 polls unauthenticated " +
+                    "(LAN no-auth)"
+            }
+        )
+        watcherSpeedLimitPoller.wake()
+        NavStateManager.notifyChanged()
+        return true
+    }
+
     // ---- Transport layer health table (Param, 2026-11-29) ----
     // The transport layer heartbeats each of the three transports
     // separately and records the outcomes in this layer-2 table;
@@ -895,6 +1007,13 @@ class CommaClient(private val context: Context) {
         NavStateManager.usePhoneSignals = prefs.getBoolean(KEY_USE_PHONE_SIGNALS, true)
         NavStateManager.usePhoneStops = prefs.getBoolean(KEY_USE_PHONE_STOPS, true)
         NavStateManager.usePhoneVectorMap = prefs.getBoolean(KEY_USE_PHONE_VECTOR_MAP, false)
+        NavStateManager.bogalaConnectEnabled =
+            prefs.getBoolean(KEY_BOGALA_CONNECT, false)
+        NavStateManager.leadLaneThresholdMph =
+            prefs.getInt(
+                KEY_LEAD_LANE_THRESHOLD_MPH,
+                LeadLaneSuggestion.DEFAULT_THRESHOLD_MPH
+            ).coerceIn(0, 20)
         NavStateManager.connectionMode = getConnectionMode()
         Onboarding.migrateBranchIfUnknown(context)
         // Warm start (Param, 2026-11-29): reload the last transport
@@ -1198,6 +1317,7 @@ class CommaClient(private val context: Context) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs.edit().putString(KEY_CONNECTION_MODE, mode).apply()
         NavStateManager.connectionMode = mode
+        watcherSpeedLimitPoller.wake()
         ConnectionJournal.record(
             ConnectionJournal.CAT_APP,
             ConnectivityModePolicy.journalLine(
@@ -1450,13 +1570,24 @@ class CommaClient(private val context: Context) {
         prefs.edit().putBoolean(KEY_USE_PHONE_SPEED_LIMIT, enabled).apply()
         NavStateManager.usePhoneSpeedLimit = enabled
         if (!enabled) {
-            NavStateManager.speedLimitMph = 0
+            // The watcher (comma:8080) limit is the comma's own
+            // reading, not phone data: like "sg" it survives this
+            // phone toggle turning off.
+            val watcherFresh = NavStateManager.watcherSpeedLimitFresh()
+            NavStateManager.speedLimitMph =
+                if (watcherFresh) NavStateManager.watcherSpeedLimitMph
+                else 0
             NavStateManager.routeLimitSeries = null
             NavStateManager.routeLimitSource = ""
-            NavStateManager.lastKnownSpeedLimitMph = 0; NavStateManager.lastKnownSpeedLimitAtMs = 0L
-            NavStateManager.speedLimitMph = 0
+            if (!watcherFresh) {
+                NavStateManager.lastKnownSpeedLimitMph = 0
+                NavStateManager.lastKnownSpeedLimitAtMs = 0L
+            }
             NavStateManager.updateLatestPacket { cur ->
-                if (cur.speedLimit.source != "sg") {
+                if (cur.speedLimit.source != "sg" &&
+                    cur.speedLimit.source !=
+                        WatcherSpeedLimit.SOURCE_LABEL
+                ) {
                     cur.copy(speedLimit = SpeedLimitInfo())
                 } else cur
             }
@@ -1827,11 +1958,16 @@ class CommaClient(private val context: Context) {
         NavigationManager.sendRescueProvider = { failedBase, failedChannel ->
             nextHealthyEndpoint(failedBase, failedChannel)
         }
+        // Watcher poller (comma:8080): self-gating by transport;
+        // no traffic in Cloud/Comma Connect/phone-only. LAN
+        // no-auth; optional token sent when saved.
+        watcherSpeedLimitPoller.start()
         triggerStartupConnectionSequence()
     }
 
     fun stop() {
         running.set(false)
+        watcherSpeedLimitPoller.stop()
         // I-13: a stopped client must not hand the next session a
         // stale endpoint classification.
         evictAllGalaxyModes()
@@ -5756,6 +5892,9 @@ class CommaClient(private val context: Context) {
         private const val KEY_USE_PHONE_SIGNALS = "use_phone_signals"
         private const val KEY_USE_PHONE_STOPS = "use_phone_stops"
         private const val KEY_USE_PHONE_VECTOR_MAP = "use_phone_vector_map"
+        private const val KEY_BOGALA_CONNECT = "bogala_connect"
+        private const val KEY_LEAD_LANE_THRESHOLD_MPH =
+            "lead_lane_threshold_mph"
         private const val KEY_GOOGLE_API_KEY = "google_api_key"
         private const val KEY_USE_PHONE_GOOGLE_KEY = "use_phone_google_key"
         /** Set once the user (or the one-shot upgrade migration)

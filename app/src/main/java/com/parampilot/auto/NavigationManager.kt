@@ -2371,7 +2371,11 @@ class NavigationManager {
         // this block used to re-probe the same keys with the opposite
         // unit heuristic to TelemetryPacket.fromSg (audit finding 2).
         SpeedLimitParse.payloadLimitMph(json)?.let { limMph ->
-            if (NavStateManager.usePhoneSpeedLimit) {
+            // A fresh watcher (comma:8080) reading outranks this
+            // payload value, exactly as in updateTelemetry.
+            if (NavStateManager.usePhoneSpeedLimit &&
+                !NavStateManager.watcherSpeedLimitFresh()
+            ) {
                 NavStateManager.speedLimitMph = limMph
             }
         }
