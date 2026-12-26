@@ -3,24 +3,124 @@ package com.parampilot.auto
 import android.content.Context
 
 /**
- * First-run onboarding state (Param, 2026-11-20): the two-step setup
- * (connect to the comma, then map keys) is offered once, when the app
- * is first installed. Completing it, skipping it, or simply closing
- * it all count as seen — the same pages stay one tap away in Settings
- * (Wi-Fi networks, Map keys & usage), so there is never a reason to
- * nag again on the next launch.
+ * First-run setup flow (Param, 2026-12-25):
+ * 1. Do you have a comma?
+ * 5. Yes -> which one: StarPilot vs non-StarPilot
+ *    (openpilot/sunnypilot/other).
+ * 6. Non-StarPilot -> comma connect dongle ID + JWT only.
+ * 7. StarPilot -> Galaxy primary + comma connect fallback.
+ * 2-4. Provider multi-select checkboxes (OSM/Mapbox/Google, at
+ *    least one) run for BOTH branches, after comma setup when
+ *    there is a comma. Mapbox key asked only if Mapbox checked,
+ *    Google key only if Google checked, OSM needs no key.
+ * Existing configured users are never forced through on update;
+ * Settings can re-run it any time.
  */
 object Onboarding {
 
     private const val PREFS = "paramauto_setup"
     private const val KEY_DONE = "onboarding_v1_done"
+    private const val KEY_BRANCH = "setup_branch"
+    private const val KEY_PROVIDERS = "setup_providers"
 
-    fun shouldShow(context: Context): Boolean =
-        !context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_DONE, false)
+    enum class Branch { NO_COMMA, STAR_PILOT, NON_STAR_PILOT }
+
+    enum class Step {
+        HAVE_COMMA, WHICH_COMMA, COMMA_CONNECT, GALAXY,
+        PROVIDERS, PROVIDER_KEYS, DONE
+    }
+
+    /** Ordered steps for a branch; providers always run. */
+    fun stepsFor(branch: Branch): List<Step> = when (branch) {
+        Branch.NO_COMMA -> listOf(
+            Step.HAVE_COMMA, Step.PROVIDERS, Step.PROVIDER_KEYS, Step.DONE
+        )
+        Branch.NON_STAR_PILOT -> listOf(
+            Step.HAVE_COMMA, Step.WHICH_COMMA, Step.COMMA_CONNECT,
+            Step.PROVIDERS, Step.PROVIDER_KEYS, Step.DONE
+        )
+        Branch.STAR_PILOT -> listOf(
+            Step.HAVE_COMMA, Step.WHICH_COMMA, Step.GALAXY,
+            Step.COMMA_CONNECT, Step.PROVIDERS, Step.PROVIDER_KEYS,
+            Step.DONE
+        )
+    }
+
+    /** Provider fallback priority among selected: Google -> Mapbox
+     *  -> OSM (existing route-provider order). */
+    val PROVIDER_PRIORITY = listOf(
+        PhoneGoogle.SOURCE_GOOGLE,
+        PhoneGoogle.SOURCE_MAPBOX,
+        PhoneGoogle.SOURCE_OSM
+    )
+
+    fun orderedProviders(selected: Set<String>): List<String> =
+        PROVIDER_PRIORITY.filter { it in selected }
+
+    fun providersValid(selected: Set<String>): Boolean =
+        selected.isNotEmpty() &&
+            selected.all { it in PROVIDER_PRIORITY }
+
+    /** Keys to ask for, in priority order; OSM never needs one. */
+    fun keysNeeded(selected: Set<String>): List<String> =
+        orderedProviders(selected).filter { it != PhoneGoogle.SOURCE_OSM }
+
+    /**
+     * Existing-user skip: anyone with prior onboarding done, a
+     * known comma, saved provider keys, or athena setup is already
+     * configured and must not be forced through the wizard.
+     */
+    fun isExistingConfigured(
+        onboardingDone: Boolean,
+        hasComma: Boolean,
+        hasProviderKey: Boolean,
+        athenaConfigured: Boolean
+    ): Boolean =
+        onboardingDone || hasComma || hasProviderKey || athenaConfigured
+
+    fun shouldShow(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_DONE, false)) return false
+        val commaPrefs = context.getSharedPreferences(
+            "comma_client", Context.MODE_PRIVATE
+        )
+        val existing = isExistingConfigured(
+            onboardingDone = false,
+            hasComma = commaPrefs.getString("comma_ip", null) != null,
+            hasProviderKey = commaPrefs.all.keys.any {
+                it.contains("token") || it.contains("api_key")
+            },
+            athenaConfigured = AthenaNavStore.create(context).isConfigured()
+        )
+        if (existing) markDone(context)
+        return !existing
+    }
 
     fun markDone(context: Context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_DONE, true).apply()
     }
+
+    fun saveChoice(context: Context, branch: Branch, providers: Set<String>) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_BRANCH, branch.name)
+            .putStringSet(KEY_PROVIDERS, providers)
+            .putBoolean(KEY_DONE, true)
+            .apply()
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_APP,
+            "setup flow complete branch=${branch.name} " +
+                "providers=${orderedProviders(providers).joinToString(",")}"
+        )
+    }
+
+    fun savedBranch(context: Context): Branch? =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_BRANCH, null)
+            ?.let { raw -> Branch.entries.firstOrNull { it.name == raw } }
+
+    fun savedProviders(context: Context): Set<String> =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getStringSet(KEY_PROVIDERS, emptySet()) ?: emptySet()
 }

@@ -2406,6 +2406,12 @@ class MainActivity : Activity() {
      *  clear that wipes local state while the comma keeps
      *  navigating. */
     private fun onPhoneGuidanceArrived(dest: NavDestination) {
+        if (AthenaNavSender.sessionActive(this)) {
+            val (_, latch) = NavStateManager.beginBackgroundCommaClear()
+            NavStateManager.executeBackgroundCommaClear(latch) {
+                AthenaNavSender.clear(applicationContext)
+            }
+        }
         val wasQueued = NavStateManager.queuedDestination?.isSameAs(dest) == true
         if (wasQueued) {
             // Only THIS trip's queue entry dies with it.
@@ -3114,6 +3120,66 @@ class MainActivity : Activity() {
         hud.setNavActive(true); updateDestinationMarker(dest)
         updateTripInfo(dest, latestPacket)
         if (!sendToDevice) return
+        // openpilot/sunnypilot Navigation (alpha) target (Param,
+        // 2026-12-25): shared NavTargetPolicy with the car surface.
+        // Athena is destination-only, so a multi-stop trip sends its
+        // final stop and says so; local phone navigation stands
+        // either way.
+        val navResolution = AthenaNavSender.resolution(this)
+        if (navResolution.target != NavTarget.GALAXY) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "nav target=${navResolution.target} (${navResolution.reason})"
+            )
+            // Phone guidance stands either way: comma routing can
+            // still fail onroad (401/403) after a successful send.
+            refreshPhoneLocationRegistration()
+            val gpsNow = currentGps ?: NavStateManager.currentGps
+            if (gpsNow != null && gpsNow.hasFix) {
+                maybeFetchPhoneRoute(
+                    Location("athena").apply {
+                        latitude = gpsNow.latitude
+                        longitude = gpsNow.longitude
+                    }, dest
+                )
+            }
+            if (navResolution.target == null) {
+                Toast.makeText(
+                    this,
+                    "openpilot destination not set up — add JWT + dongle ID " +
+                        "in Settings → Providers → openpilot destination. " +
+                        "Navigating on phone.",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+            val plan = NavTargetPolicy.collapseDestination(
+                dest, WaypointQueue.peek(this)
+            )
+            val generation = NavStateManager.destinationGeneration
+            val appContext = applicationContext
+            Thread {
+                val result = AthenaNavSender.send(appContext, plan.sendDest,
+                    isStale = {
+                        NavStateManager.destinationGeneration != generation
+                    })
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (NavStateManager.destinationGeneration != generation) {
+                        return@runOnUiThread
+                    }
+                    Toast.makeText(
+                        this@MainActivity,
+                        plan.note?.let { "$it. ${result.userMessage}" }
+                            ?: result.userMessage,
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }.start()
+            return
+        }
+        // Galaxy/standalone trip supersedes any athena session.
+        AthenaNavSender.clearSession(this)
         if (PhoneOnlyNav.shouldNavigateStandalone(
                 commaConnected = NavStateManager.isConnected,
                 commaNetwork = NavStateManager.commaNetwork,
@@ -3274,6 +3340,13 @@ class MainActivity : Activity() {
         // note): the LOCAL branch re-read it after a possible
         // queue flush and could disagree with the decision.
         val wasQueuedEnd = NavStateManager.isActiveDestinationQueued()
+        // Athena trip: comma holds the destination in the cloud, so
+        // cancel must clear athena in the background even when no
+        // Galaxy is connected.
+        if (AthenaNavSender.sessionActive(this)) {
+            runCommaEndRoute(onEnded)
+            return
+        }
         if (EndRouteFlow.decide(
                 commaConnected = NavStateManager.isConnected,
                 isQueued = wasQueuedEnd,
@@ -3317,6 +3390,9 @@ class MainActivity : Activity() {
         val target = client?.getEffectiveNavigationEndpoint() ?: GalaxyLinks.HOTSPOT_GATEWAY
         val cookie = client?.getGalaxyCookie()
         val sg = NavStateManager.isSgGalaxy
+        // Captured once: background clear must not re-read session
+        // state another action may have changed meanwhile.
+        val isAthenaTrip = AthenaNavSender.sessionActive(this)
         // Immediate local cancel (the whole point): route, banner,
         // ETA and lockout clear before any comma round-trip.
         try {
@@ -3335,7 +3411,11 @@ class MainActivity : Activity() {
             // standalone/failed-resolve next selection still needs
             // the old comma route cleared.
             val confirmed = try {
-                navManager.clearCommaNavigationAuto(target, cookie, sg)
+                if (isAthenaTrip) {
+                    AthenaNavSender.clear(applicationContext).ok
+                } else {
+                    navManager.clearCommaNavigationAuto(target, cookie, sg)
+                }
             } catch (e: Exception) {
                 ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                     "background comma clear (phone) error: ${e.message}")

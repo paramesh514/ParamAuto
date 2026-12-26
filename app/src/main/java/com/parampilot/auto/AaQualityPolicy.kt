@@ -64,19 +64,19 @@ object AaQualityPolicy {
         ).joinToString(" · ").ifBlank { "Turn-by-turn navigation" }
 
     /**
-     * Phone Driving-mode lockout (Paramesh, 2026-12-17):
-     * ONLY while Android Auto is connected AND speed is
-     * strictly more than 5 mph. At or below 5 mph, or with
-     * Android Auto disconnected, phone controls stay usable —
-     * comma driving/engaged state and an active destination
-     * alone never lock the phone.
+     * Phone lockout, Google Maps behavior (Paramesh,
+     * 2026-12-25, supersedes AA + speed>5): phone usable
+     * when AA disconnected, and usable when AA connected
+     * but ParamAuto is not open on the car. Locked only
+     * when AA connected AND ParamAuto is open/foreground
+     * on the car screen, regardless of speed. Unknown AA
+     * state fails open.
      */
     const val LOCKOUT_SPEED_MPH = 5.0
     const val LOCKOUT_SPEED_MS = LOCKOUT_SPEED_MPH * Units.MPH_TO_MS
 
-    fun phoneLockout(aaConnected: Boolean, speedMs: Double): Boolean =
-        aaConnected && speedMs.isFinite() &&
-            speedMs > LOCKOUT_SPEED_MS
+    fun phoneLockout(aaConnected: Boolean, carAppOpen: Boolean): Boolean =
+        aaConnected && carAppOpen
 
     // Mirrors androidx.car.app.connection.CarConnection types.
     // This is the ONLY Android Auto input to the lockout: a
@@ -106,7 +106,7 @@ object AaQualityPolicy {
 
     const val LOCKOUT_TITLE = "Driving mode"
     const val LOCKOUT_MESSAGE =
-        "Phone controls are disabled while driving. " +
+        "ParamAuto is open on your car screen. " +
             "Use Android Auto. Only look at your phone when it is safe to do so."
 
     /** Bucket distance so 1 Hz template rebuilds do not spam notify(). */
@@ -115,80 +115,6 @@ object AaQualityPolicy {
         meters < 200 -> (meters / 10).toLong() * 10
         meters < 1000 -> (meters / 50).toLong() * 50
         else -> (meters / 100).toLong() * 100
-    }
-}
-
-/**
- * Anti-flicker gate around [AaQualityPolicy.phoneLockout]
- * (shared phone/car business layer; clock-injected for tests).
- *
- * Locking requires the AA-connected + >5 mph condition to
- * persist for [lockHoldMs], so a brief speed spike across the
- * boundary never flashes the lockout. Unlocking is immediate:
- * the moment Android Auto disconnects or speed falls to
- * <=5 mph the phone is usable again, exactly as specified —
- * hysteresis therefore delays only locking, never unlocking.
- */
-class PhoneLockoutGate(
-    private val lockHoldMs: Long = LOCK_HOLD_MS
-) {
-    init { require(lockHoldMs >= 0) }
-    private var locked = false
-    private var pendingSinceMs = 0L
-    private var pendingFirstReadingMs = 0L
-    private var hasPending = false
-
-    @Synchronized
-    fun update(
-        carSessionActive: Boolean,
-        speedMs: Double,
-        nowMs: Long,
-        readingMonoAtMs: Long = nowMs
-    ): Boolean {
-        if (!AaQualityPolicy.phoneLockout(carSessionActive, speedMs)) {
-            locked = false
-            hasPending = false
-            return false
-        }
-        if (locked) return true
-        if (!hasPending || nowMs < pendingSinceMs ||
-            readingMonoAtMs < pendingFirstReadingMs) {
-            pendingSinceMs = nowMs
-            pendingFirstReadingMs = readingMonoAtMs
-            hasPending = true
-            if (lockHoldMs == 0L) {
-                locked = true
-                hasPending = false
-            }
-            return locked
-        }
-        // Both wall time AND reading timestamps must span the
-        // hold: one spike then silence stays "fresh" 3 s and
-        // the 1 Hz ticker would otherwise lock at 2 s from
-        // that single reading (review r2 HIGH).
-        if (nowMs - pendingSinceMs >= lockHoldMs &&
-            readingMonoAtMs - pendingFirstReadingMs >= lockHoldMs) {
-            locked = true
-            hasPending = false
-            return true
-        }
-        return false
-    }
-
-    @Synchronized
-    fun reset() {
-        locked = false
-        hasPending = false
-    }
-
-    companion object {
-        /**
-         * >5 mph must persist this long before locking. 2 s
-         * (was 1 s): a Bluetooth/AA connect at speed 0 must
-         * never flash lockout from a brief GPS speed spike
-         * (Paramesh, 2026-12-17).
-         */
-        const val LOCK_HOLD_MS = 2_000L
     }
 }
 
@@ -202,7 +128,7 @@ data class SpeedReading(val speedMs: Double, val monoAtMs: Long)
 
 /**
  * Shared-layer coordinator: freshest-source speed selection +
- * [PhoneLockoutGate] + once-per-transition journal line.
+ * once-per-transition journal line.
  * Pure and clock-injected; [NavStateManager] only supplies
  * live readings and records the returned line.
  *
@@ -215,9 +141,7 @@ data class SpeedReading(val speedMs: Double, val monoAtMs: Long)
  * (speedless network fixes, usePhoneSpeed-off zeroing,
  * cached last-known locations) never feeds the lockout.
  */
-class PhoneLockoutCoordinator(
-    private val gate: PhoneLockoutGate = PhoneLockoutGate()
-) {
+class PhoneLockoutCoordinator {
     data class Sample(
         val carSessionActive: Boolean,
         val packet: SpeedReading?,
@@ -265,13 +189,10 @@ class PhoneLockoutCoordinator(
     private var lastDisplayLine = ""
     private var lastReason = ""
 
-    /** AA transition: clear gate only. lastLocked is kept so
-     *  the next update() journals the real transition with
-     *  actual aa/aaType/session/bluetooth/speed inputs. */
+    /** AA transition hook kept for callers; lastLocked is
+     *  kept so next update journals the real transition. */
     @Synchronized
-    fun reset() {
-        gate.reset()
-    }
+    fun reset() {}
 
     @Synchronized
     fun update(sample: Sample, nowMonoMs: Long): Result {
@@ -287,45 +208,12 @@ class PhoneLockoutCoordinator(
         // neither alone locks. Bluetooth/comma state never lock.
         val sessionLive = sample.carSessionActive &&
             sample.sessionCount > 0
-        // Fail open parked: a fresh comma "parked" heartbeat
-        // vetoes lockout even if a speed source erroneously
-        // reports >5 mph parked (GPS multipath / stale packet
-        // re-stamped at receipt). Comma state still never
-        // LOCKS; "parked" only unlocks. Stale parked (age
-        // unknown or past window) does not veto, so a lost
-        // heartbeat cannot disable lockout while driving.
-        // Veto is bounded (review r4 H1): never at highway
-        // speed, and never when the comma's own fresh packet
-        // speed corroborates moving >5 mph — a contradictory
-        // "parked" heartbeat must not unlock driving. It
-        // covers the parked glitch: packet 0/absent, phone
-        // GPS multipath >5 mph.
-        val packetFresh = pickFresher(
-            null, sample.packet, nowMonoMs)
-        val parkedVeto = sample.commaState?.trim()
-            ?.equals("parked", ignoreCase = true) == true &&
-            sample.commaStateAgeMs in 0 until PARKED_VETO_MS &&
-            speedMs <= PARKED_VETO_MAX_MS &&
-            (packetFresh == null || packetFresh.speedMs <=
-                AaQualityPolicy.LOCKOUT_SPEED_MS)
-        val locked = gate.update(
-            aa && sessionLive && !parkedVeto, speedMs, nowMonoMs,
-            readingMonoAtMs = picked?.first?.monoAtMs ?: nowMonoMs)
+        val parkedVeto = false
+        val locked = AaQualityPolicy.phoneLockout(aa, sessionLive)
         val reason = when {
-            locked -> "aa+session+speed>5"
+            locked -> "aa+car-app-open"
             !aa -> "aa-off"
-            // Only when veto actually suppressed a would-be
-            // lock; parked at 0 mph reports speed<=5 (r4 H2).
-            parkedVeto && sessionLive && speedMs >
-                AaQualityPolicy.LOCKOUT_SPEED_MS ->
-                "comma-parked"
-            !sessionLive && speedMs >
-                AaQualityPolicy.LOCKOUT_SPEED_MS -> "aa-no-session"
-            !sessionLive -> "session-off"
-            picked == null -> "no-fresh-speed"
-            speedMs <= AaQualityPolicy.LOCKOUT_SPEED_MS ->
-                "speed<=5"
-            else -> "pending-lock"
+            else -> "car-app-closed"
         }
         val transition = locked != lastLocked
         // Unlocked steady state: no formatting hot path;
@@ -365,22 +253,15 @@ class PhoneLockoutCoordinator(
             "session=${sample.sessionCount}/${sample.carSessionActive} " +
             "speed=$speedMph mph\n" +
             debug.replace(" ", "\n")
-        val prevReason = lastReason
         lastDebugLine = debug
         lastDisplayLine = display
         lastReason = reason
-        val vetoOverride = reason == "comma-parked" &&
-            prevReason != "comma-parked"
         val line = when {
             transition -> {
                 lastLocked = locked
                 "driving-mode phone lockout: " +
                     "${if (locked) "on" else "off"} ($debug)"
             }
-            // Evidence for root cause (r4 H2): journal every
-            // veto that suppresses a fresh >5 mph speed.
-            vetoOverride ->
-                "driving-mode lockout vetoed parked ($debug)"
             else -> null
         }
         return Result(locked, speedMs, line, debug, reason,

@@ -1,0 +1,400 @@
+package com.parampilot.auto
+
+import android.content.Context
+import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * Stock openpilot/sunnypilot Navigation-alpha destination client
+ * (Param, 2026-12-25).
+ *
+ * Wire contract (athena JSON-RPC): POST https://athena.comma.ai/<dongle_id>
+ * with `Authorization: JWT <token>` and a JSON-RPC 2.0 body.
+ * setNavDestination takes ONLY latitude/longitude — the device
+ * dispatcher rejects extra params. clearNavDestination takes none.
+ * The JWT is never logged; journal lines carry the dongle suffix only.
+ */
+class AthenaNavClient(
+    private val transport: Transport = HttpTransport,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L }
+) {
+    fun interface Transport {
+        /** Blocking POST. Throws IOException when offline/unreachable. */
+        fun post(url: String, authorization: String, body: String): Response
+    }
+
+    data class Response(val httpCode: Int, val body: String)
+
+    data class Result(
+        val ok: Boolean,
+        val method: String,
+        val httpCode: Int?,
+        /** Short, toast-safe. */
+        val userMessage: String,
+        val latencyMs: Long,
+        /** Full guidance for Settings status; defaults to short. */
+        val detail: String = userMessage,
+        val methodNotFound: Boolean = false
+    ) {
+        fun journalLine(dongleId: String): String =
+            "athena $method dongle=…${dongleId.takeLast(4)} " +
+                "result=${if (ok) "ok" else "fail"} http=${httpCode ?: "-"} " +
+                "latencyMs=$latencyMs"
+    }
+
+    fun setDestination(
+        dongleId: String, jwt: String, latitude: Double, longitude: Double
+    ): Result {
+        if (!validCoordinates(latitude, longitude)) {
+            return failure(METHOD_SET, null, 0,
+                "Destination has no valid coordinates to send")
+        }
+        val params = JSONObject()
+            .put("latitude", latitude)
+            .put("longitude", longitude)
+        return call(dongleId, jwt, METHOD_SET, params)
+    }
+
+    fun clearDestination(dongleId: String, jwt: String): Result =
+        call(dongleId, jwt, METHOD_CLEAR, JSONObject())
+
+    /**
+     * Optional fork-only token push (cristianku nav-alpha /
+     * sunny-nav-alpha). Stock openpilot/sunnypilot have NO external
+     * token-receive API — method-not-found is expected there and
+     * must degrade gracefully, never block the destination send.
+     * Param name follows the fork's documented method; unverified
+     * against a live fork build.
+     */
+    fun setMapboxToken(dongleId: String, jwt: String, token: String): Result {
+        if (!token.trim().startsWith("pk.")) {
+            return failure(METHOD_MAPBOX, null, 0,
+                "Mapbox token should be a public pk.… token")
+        }
+        return call(dongleId, jwt, METHOD_MAPBOX,
+            JSONObject().put("token", token.trim()))
+    }
+
+    private fun call(
+        dongleId: String, jwt: String, method: String, params: JSONObject
+    ): Result {
+        val dongle = dongleId.trim()
+        if (!validDongleId(dongle)) {
+            return failure(method, null, 0,
+                "Dongle ID looks wrong — check Settings → Providers → openpilot")
+        }
+        if (jwt.trim().any { it.code !in 0x21..0x7E }) {
+            return failure(method, null, 0,
+                "Comma JWT has spaces/line breaks — paste it again as one line")
+        }
+        if (jwt.isBlank()) {
+            return failure(method, null, 0,
+                "Comma JWT not set — paste one from jwt.comma.ai in " +
+                    "Settings → Providers → openpilot")
+        }
+        val body = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("id", 1)
+            .put("method", method)
+            .put("params", params)
+            .toString()
+        val started = clockMs()
+        val response = try {
+            transport.post("$ATHENA_HOST/$dongle", "JWT ${jwt.trim()}", body)
+        } catch (e: IOException) {
+            return failure(method, null, clockMs() - started,
+                "Comma unreachable over athena (offline?) — destination not sent")
+        } catch (e: Exception) {
+            return failure(method, null, clockMs() - started,
+                "Athena send failed: ${e.javaClass.simpleName}")
+        }
+        val latency = clockMs() - started
+        return interpret(method, response, latency)
+    }
+
+    private fun interpret(method: String, response: Response, latency: Long): Result {
+        val code = response.httpCode
+        if (code == 401 || code == 403) {
+            return failure(method, code, latency,
+                "Athena refused the JWT (HTTP $code) — paste a fresh token " +
+                    "from jwt.comma.ai for the account this comma is paired to")
+        }
+        if (code == 404) {
+            val offline = response.body.contains("offline", true) ||
+                response.body.contains("not online", true)
+            return failure(method, code, latency,
+                if (offline) {
+                    "Comma is offline/asleep — destination not sent"
+                } else {
+                    "Athena doesn't know that dongle ID (HTTP 404) — " +
+                        "check the ID and that the comma is paired to " +
+                        "your account"
+                })
+        }
+        if (code !in 200..299) {
+            return failure(method, code, latency,
+                "Athena answered HTTP $code — destination not sent")
+        }
+        val json = try {
+            JSONObject(response.body)
+        } catch (e: Exception) {
+            return failure(method, code, latency,
+                "Athena answered something unreadable — destination unconfirmed")
+        }
+        if (json.has("error") && !json.isNull("error")) {
+            val errorObj = json.optJSONObject("error")
+            val rpcCode = errorObj?.optInt("code", 0) ?: 0
+            val message = errorObj?.optString("message")
+                ?.ifBlank { null }
+                ?: json.optString("error").ifBlank { "unknown error" }
+            return failure(method, code, latency, when {
+                rpcCode == -32601 && method == METHOD_MAPBOX ->
+                    "This comma can't receive a Mapbox token (stock " +
+                        "openpilot/sunnypilot have no token API). Guidance " +
+                        "needs comma prime, a valid MAPBOX_TOKEN on the " +
+                        "device, or a nav-alpha fork build."
+                rpcCode == -32601 ->
+                    "Comma doesn't know $method — update openpilot/" +
+                        "sunnypilot and turn Navigation (alpha) On"
+                message.contains("offline", ignoreCase = true) ||
+                    message.contains("not online", ignoreCase = true) ->
+                    "Comma is offline/asleep — destination not sent"
+                else -> "Comma refused $method: $message"
+            }, methodNotFound = rpcCode == -32601)
+        }
+        // Fail closed: only an explicit success counts. Result may be
+        // nested under "result" or be the body itself; device returns
+        // {"success": 1} (boolean true tolerated).
+        val result = json.optJSONObject("result") ?: json
+        val rawSuccess = result.opt("success")
+        val accepted = rawSuccess == true ||
+            (rawSuccess as? Number)?.toInt() == 1
+        if (!accepted) {
+            val why = result.optString("error").ifBlank { "not accepted" }
+            val noun = when (method) {
+                METHOD_SET -> "destination"
+                METHOD_CLEAR -> "clear"
+                else -> "Mapbox token"
+            }
+            return failure(method, code, latency,
+                "Comma did not accept the $noun: $why")
+        }
+        return Result(true, method, code, successMessage(method), latency,
+            detail = successDetail(method))
+    }
+
+    private fun successMessage(method: String): String = when (method) {
+        METHOD_SET -> "Sent to comma — guidance starts while driving"
+        METHOD_CLEAR -> "Comma destination cleared"
+        else -> "Mapbox token sent to comma"
+    }
+
+    private fun successDetail(method: String): String =
+        if (method == METHOD_SET) {
+            "Destination sent to comma — that alone doesn't mean guidance " +
+                "works. Guidance shows while driving with Navigation " +
+                "(alpha) On; it clears when parked/offroad. No route on " +
+                "the comma means its own routing failed: 403 = comma API " +
+                "denied (no entitlement), 401 = its Mapbox token is " +
+                "invalid/revoked, or it has no Mapbox token at all. " +
+                "Stock navd reads only its own MAPBOX_TOKEN, not a " +
+                "Galaxy/StarPilot token."
+        } else successMessage(method)
+
+    private fun failure(
+        method: String, httpCode: Int?, latency: Long, message: String,
+        methodNotFound: Boolean = false
+    ) = Result(false, method, httpCode, message, latency,
+        methodNotFound = methodNotFound)
+
+    companion object {
+        const val ATHENA_HOST = "https://athena.comma.ai"
+        const val METHOD_SET = "setNavDestination"
+        const val METHOD_CLEAR = "clearNavDestination"
+        const val METHOD_MAPBOX = "setMapboxToken"
+
+        fun validCoordinates(latitude: Double, longitude: Double): Boolean =
+            latitude in -90.0..90.0 && longitude in -180.0..180.0 &&
+                !(latitude == 0.0 && longitude == 0.0)
+
+        /** Dongle IDs are short alphanumeric; reject anything that
+         *  could break out of the URL path. */
+        fun validDongleId(dongleId: String): Boolean =
+            dongleId.length in 8..32 &&
+                dongleId.all {
+                    it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z'
+                }
+
+        object HttpTransport : Transport {
+            override fun post(
+                url: String, authorization: String, body: String
+            ): Response {
+                val conn = URL(url).openConnection() as HttpURLConnection
+                try {
+                    conn.requestMethod = "POST"
+                    conn.connectTimeout = 15_000
+                    conn.readTimeout = 20_000
+                    conn.doOutput = true
+                    conn.instanceFollowRedirects = false
+                    conn.setRequestProperty("Authorization", authorization)
+                    conn.setRequestProperty("Content-Type", "application/json")
+                    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    val code = conn.responseCode
+                    val stream = if (code in 200..299) conn.inputStream
+                        else conn.errorStream
+                    val text = stream?.bufferedReader(Charsets.UTF_8)
+                        ?.use { reader ->
+                            val sb = StringBuilder(256)
+                            val buf = CharArray(1024)
+                            while (sb.length < 8192) {
+                                val n = reader.read(
+                                    buf, 0,
+                                    minOf(buf.size, 8192 - sb.length)
+                                )
+                                if (n <= 0) break
+                                sb.append(buf, 0, n)
+                            }
+                            sb.toString()
+                        } ?: ""
+                    return Response(code, text)
+                } finally {
+                    conn.disconnect()
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Shared phone/car athena send+clear: resolves the target, journals
+ * (dongle suffix only, never the JWT), tracks the athena session so
+ * cancel X clears the right place. Blocking — call off the UI thread.
+ */
+object AthenaNavSender {
+
+    /** Serializes athena calls so rapid selections/cancel cannot
+     *  land out of order on the comma. */
+    private val lock = Any()
+
+    /** Dongle ID that answered method-not-found for
+     *  setMapboxToken; skip the doomed push until setup changes. */
+    @Volatile private var mapboxUnsupportedFor: String? = null
+
+    /** Setup changed: forget cached fork capability. */
+    fun resetCapabilities() {
+        synchronized(lock) { mapboxUnsupportedFor = null }
+    }
+
+    fun resolution(context: Context): NavTargetPolicy.Resolution {
+        val store = AthenaNavStore.create(context)
+        return NavTargetPolicy.resolve(
+            preference = store.preference(),
+            galaxyFresh = NavStateManager.isConnected,
+            athenaConfigured = store.isConfigured(),
+            starPilotGalaxyPrimary =
+                Onboarding.savedBranch(context) ==
+                    Onboarding.Branch.STAR_PILOT
+        )
+    }
+
+    fun sessionActive(context: Context): Boolean =
+        AthenaNavStore.create(context).sessionActive()
+
+    /** A Galaxy/standalone trip supersedes any athena session so
+     *  cancel X clears the right place. */
+    fun clearSession(context: Context) {
+        AthenaNavStore.create(context).setSessionActive(false)
+    }
+
+    /**
+     * Send [dest] (already collapsed to the final stop by caller
+     * when multi-stop). Destination goes first; the optional
+     * Mapbox token push is best-effort afterwards and never blocks
+     * or fails the destination. [markSession] is false for the
+     * Settings test send so it cannot poison a later cancel X.
+     */
+    fun send(
+        context: Context, dest: NavDestination, markSession: Boolean = true,
+        isStale: () -> Boolean = { false }
+    ): AthenaNavClient.Result {
+        // A queued background clear (cancel X) must land before
+        // this send, else it wipes the new destination.
+        NavStateManager.awaitBackgroundCommaClear()
+        return synchronized(lock) {
+        if (isStale()) {
+            return AthenaNavClient.Result(
+                false, AthenaNavClient.METHOD_SET, null,
+                "Destination superseded — not sent", 0
+            )
+        }
+        val store = AthenaNavStore.create(context)
+        val dongle = store.dongleId().orEmpty()
+        val jwt = store.jwt().orEmpty()
+        val client = AthenaNavClient()
+        val sent = client.setDestination(
+            dongle, jwt, dest.latitude, dest.longitude
+        )
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV, sent.journalLine(dongle)
+        )
+        if (!sent.ok && markSession) store.setSessionActive(false)
+        if (sent.ok && markSession && !isStale()) {
+            store.setSessionActive(true)
+        } else if (sent.ok && markSession && isStale()) {
+            // Cancelled/superseded while sending: undo on comma.
+            client.clearDestination(dongle, jwt)
+            store.setSessionActive(false)
+            return sent.copy(
+                ok = false,
+                userMessage = "Destination superseded — cleared"
+            )
+        }
+        var result = sent
+        val token = store.mapboxToken()
+        if (sent.ok && !isStale() && token != null &&
+            mapboxUnsupportedFor != dongle
+        ) {
+            val tokenResult = client.setMapboxToken(dongle, jwt, token)
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV, tokenResult.journalLine(dongle)
+            )
+            if (!tokenResult.ok) {
+                if (tokenResult.methodNotFound) {
+                    mapboxUnsupportedFor = dongle
+                }
+                result = sent.copy(
+                    detail = sent.detail + " " + tokenResult.userMessage
+                )
+            }
+        }
+        result
+        }
+    }
+
+    /** Background clear for cancel X. Clears the session flag only
+     *  on success so a failed clear can be retried by the next X. */
+    fun clear(context: Context): AthenaNavClient.Result = synchronized(lock) {
+        val store = AthenaNavStore.create(context)
+        val dongle = store.dongleId().orEmpty()
+        val result = AthenaNavClient().clearDestination(
+            dongle, store.jwt().orEmpty()
+        )
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV, result.journalLine(dongle)
+        )
+        val permanent = !store.isConfigured() || result.methodNotFound ||
+            result.httpCode == 401 || result.httpCode == 403 ||
+            (result.httpCode == 404 &&
+                !result.userMessage.contains("offline", ignoreCase = true))
+        if (result.ok || !store.isConfigured() || permanent) {
+            // Permanent failure: don't wedge cancel X retrying
+            // athena forever. Transient network/5xx keeps session.
+            store.setSessionActive(false)
+        }
+        // Permanent clear failure settles locally (no STUCK
+        // retry that would fall through to Galaxy).
+        if (!result.ok && permanent) result.copy(ok = true) else result
+    }
+}

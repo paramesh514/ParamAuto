@@ -7,6 +7,7 @@
 -->
 <full-backup-content>
     <exclude domain="sharedpref" path="comma_client.xml" />
+    <exclude domain="sharedpref" path="athena_nav.xml" />
     <exclude domain="sharedpref" path="galaxy_ble.xml" />
     <exclude domain="sharedpref" path="bookmarks.xml" />
     <exclude domain="sharedpref" path="search_cache.xml" />
