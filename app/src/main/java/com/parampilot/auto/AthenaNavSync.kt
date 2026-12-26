@@ -25,11 +25,13 @@ import org.json.JSONObject
  */
 object AthenaNavSyncPolicy {
 
-    enum class Phase { WAITING, ROUTING, CLEARED, OFFROAD, STOPPED }
+    enum class Phase { IDLE, WAITING, ROUTING, CLEARED, OFFROAD, STOPPED }
 
     data class Snapshot(
         val phase: Phase = Phase.WAITING,
         val maneuverText: String = "",
+        val maneuverSecondaryText: String = "",
+        val maneuverType: String = "",
         val maneuverModifier: String = "",
         val maneuverDistanceM: Double? = null,
         val distanceRemainingM: Double? = null,
@@ -39,7 +41,13 @@ object AthenaNavSyncPolicy {
         /** Internal reroute signature; never journaled raw. */
         val routeSignature: Int = 0,
         val gpsWarning: String? = null,
-        val gpsSource: String? = null
+        val gpsSource: String? = null,
+        /** Comma route polyline (internal only, never journaled). */
+        val routeCoordinates: List<GpsPosition> = emptyList(),
+        /** Latest comma GPS; last-known kept when fix is lost. */
+        val commaGps: GpsPosition? = null,
+        val gpsFix: Boolean = false,
+        val updatedAtMs: Long = 0L
     ) {
         val terminal: Boolean
             get() = phase == Phase.CLEARED || phase == Phase.OFFROAD ||
@@ -55,12 +63,21 @@ object AthenaNavSyncPolicy {
                 val eta = timeRemainingS?.takeIf { it > 0 }?.let {
                     " · ${formatDuration(it)} left"
                 } ?: ""
-                "$turn$dist$eta (comma)" +
+                val remain = distanceRemainingM?.takeIf { it > 0 }?.let {
+                    " · ${formatDistance(it)} remaining"
+                } ?: ""
+                val road = maneuverSecondaryText.takeIf { it.isNotBlank() }
+                    ?.let { " · $it" } ?: ""
+                "$turn$dist$road$remain$eta (Comma Connect)" +
                     (gpsWarning?.let { " · ⚠ $it" } ?: "")
             }
+            Phase.IDLE -> if (gpsFix)
+                "Comma Connect — location live, no destination"
+            else "Comma Connect — comma GPS no fix, waiting"
             Phase.WAITING ->
-                "Sent to comma — waiting for guidance" +
-                    (destinationName?.let { " to $it" } ?: "")
+                "Comma Connect — waiting for guidance" +
+                    (destinationName?.let { " to $it" } ?: "") +
+                    if (!gpsFix) " · comma GPS no fix" else ""
             Phase.CLEARED -> "Comma navigation ended"
             Phase.OFFROAD -> "Comma parked — navigation cleared"
             Phase.STOPPED -> "Comma sync stopped"
@@ -70,13 +87,19 @@ object AthenaNavSyncPolicy {
     data class Poll(
         val instructionValid: Boolean,
         val maneuverText: String = "",
+        val maneuverSecondaryText: String = "",
+        val maneuverType: String = "",
         val maneuverModifier: String = "",
         val maneuverDistanceM: Double? = null,
         val distanceRemainingM: Double? = null,
         val timeRemainingS: Double? = null,
         val routePoints: Int = 0,
         val routeSignature: Int = 0,
-        val started: Boolean? = null
+        val started: Boolean? = null,
+        val routeCoordinates: List<GpsPosition> = emptyList(),
+        val commaGps: GpsPosition? = null,
+        val sessionActive: Boolean = true,
+        val nowMs: Long = 0L
     )
 
     data class Transition(
@@ -95,7 +118,16 @@ object AthenaNavSyncPolicy {
     fun reduce(prev: Snapshot, poll: Poll, hadRouting: Boolean): Transition {
         if (poll.started == false) {
             val next = prev.copy(
-                phase = Phase.OFFROAD, started = false, routePoints = 0
+                maneuverText = "", maneuverSecondaryText = "",
+                maneuverType = "", maneuverModifier = "",
+                maneuverDistanceM = null, distanceRemainingM = null,
+                timeRemainingS = null, routeSignature = 0,
+                gpsWarning = null,
+                phase = Phase.OFFROAD, started = false, routePoints = 0,
+                routeCoordinates = emptyList(),
+                commaGps = poll.commaGps?.takeIf { it.hasFix } ?: prev.commaGps,
+                gpsFix = poll.commaGps?.hasFix == true,
+                updatedAtMs = poll.nowMs
             )
             return Transition(next,
                 if (prev.phase != Phase.OFFROAD)
@@ -116,13 +148,19 @@ object AthenaNavSyncPolicy {
             val next = Snapshot(
                 phase = Phase.ROUTING,
                 maneuverText = poll.maneuverText,
+                maneuverSecondaryText = poll.maneuverSecondaryText,
+                maneuverType = poll.maneuverType,
                 maneuverModifier = poll.maneuverModifier,
                 maneuverDistanceM = poll.maneuverDistanceM,
                 distanceRemainingM = poll.distanceRemainingM,
                 timeRemainingS = poll.timeRemainingS,
                 routePoints = poll.routePoints,
                 started = poll.started,
-                routeSignature = poll.routeSignature
+                routeSignature = poll.routeSignature,
+                routeCoordinates = poll.routeCoordinates,
+                commaGps = poll.commaGps?.takeIf { it.hasFix } ?: prev.commaGps,
+                gpsFix = poll.commaGps?.hasFix == true,
+                updatedAtMs = poll.nowMs
             )
             return Transition(next, when {
                 prev.phase != Phase.ROUTING ->
@@ -144,7 +182,18 @@ object AthenaNavSyncPolicy {
         if (hadRouting) {
             val arrived = (prev.distanceRemainingM ?: Double.MAX_VALUE) <=
                 ARRIVAL_REMAINING_M
-            val next = prev.copy(phase = Phase.CLEARED, routePoints = 0)
+            val next = prev.copy(
+                maneuverText = "", maneuverSecondaryText = "",
+                maneuverType = "", maneuverModifier = "",
+                maneuverDistanceM = null, distanceRemainingM = null,
+                timeRemainingS = null, routeSignature = 0,
+                gpsWarning = null,
+                phase = Phase.CLEARED, routePoints = 0,
+                routeCoordinates = emptyList(),
+                commaGps = poll.commaGps?.takeIf { it.hasFix } ?: prev.commaGps,
+                gpsFix = poll.commaGps?.hasFix == true,
+                updatedAtMs = poll.nowMs
+            )
             return Transition(next,
                 if (prev.phase != Phase.CLEARED)
                     "athena sync: comma " +
@@ -152,13 +201,24 @@ object AthenaNavSyncPolicy {
                         else "cleared destination (cancel/restart)"
                 else null)
         }
+        val phase = if (poll.sessionActive) Phase.WAITING else Phase.IDLE
         val next = prev.copy(
-            phase = Phase.WAITING, started = poll.started,
-            routePoints = poll.routePoints
+            maneuverText = "", maneuverSecondaryText = "",
+            maneuverType = "", maneuverModifier = "",
+            maneuverDistanceM = null, distanceRemainingM = null,
+            timeRemainingS = null, routeSignature = 0,
+            gpsWarning = null,
+            phase = phase, started = poll.started,
+            routePoints = poll.routePoints,
+            routeCoordinates = poll.routeCoordinates,
+            commaGps = poll.commaGps?.takeIf { it.hasFix } ?: prev.commaGps,
+            gpsFix = poll.commaGps?.hasFix == true,
+            updatedAtMs = poll.nowMs
         )
         return Transition(next,
-            if (prev.phase != Phase.WAITING)
-                "athena sync: waiting for comma guidance (sent, no route yet)"
+            if (prev.phase != phase)
+                "athena sync: ${phase.name.lowercase()} " +
+                    "gpsFix=${next.gpsFix} routePoints=${poll.routePoints}"
             else null)
     }
 
@@ -167,9 +227,14 @@ object AthenaNavSyncPolicy {
         if (errorStreak <= 0) BASE_POLL_MS
         else minOf(MAX_POLL_MS, BASE_POLL_MS shl minOf(errorStreak, 4))
 
-    /** Auth/method errors never heal by polling: stop. */
-    fun isPermanentError(httpCode: Int?, methodNotFound: Boolean): Boolean =
-        methodNotFound || httpCode == 401 || httpCode == 403
+    /** Auth/method/unknown-dongle errors never heal by polling:
+     *  stop. 404-offline (comma asleep) is transient. */
+    fun isPermanentError(
+        httpCode: Int?, methodNotFound: Boolean,
+        unknownDongle: Boolean = false
+    ): Boolean =
+        methodNotFound || unknownDongle ||
+            httpCode == 401 || httpCode == 403
 
     fun formatDistance(meters: Double): String =
         if (meters < 160) {
@@ -201,7 +266,8 @@ object AthenaNavSyncPolicy {
 
     fun parsePoll(
         instruction: JSONObject?, route: JSONObject?,
-        device: JSONObject?
+        device: JSONObject?, gps: JSONObject? = null,
+        sessionActive: Boolean = true, nowMs: Long = 0L
     ): Poll {
         val ins = serviceObject(instruction, "navInstruction")
         val rte = serviceObject(route, "navRoute")
@@ -222,12 +288,36 @@ object AthenaNavSyncPolicy {
                 ((last?.optDouble("longitude", 0.0) ?: 0.0) * 1e5).toInt()
             if (signature == 0) signature = 1
         }
+        // Decimate to a bounded polyline: navRoute can carry
+        // thousands of points; 1000 is plenty to draw.
+        val routeCoordinates = if (coords == null || points == 0) {
+            emptyList()
+        } else {
+            val step = maxOf(1, (points + 999) / 1000)
+            buildList {
+                var i = 0
+                while (i < points) {
+                    coords.optJSONObject(i)?.let { c ->
+                        GpsPosition.fromJson(c, 0.0)?.let { add(it) }
+                    }
+                    i += step
+                }
+                if ((points - 1) % step != 0) {
+                    coords.optJSONObject(points - 1)?.let { c ->
+                        GpsPosition.fromJson(c, 0.0)?.let { add(it) }
+                    }
+                }
+            }
+        }
         fun num(obj: JSONObject?, key: String): Double? =
             obj?.takeIf { it.has(key) && !it.isNull(key) }
                 ?.optDouble(key)?.takeIf { it.isFinite() }
         return Poll(
             instructionValid = messageValid(instruction) && ins != null,
             maneuverText = ins?.optString("maneuverPrimaryText").orEmpty(),
+            maneuverSecondaryText =
+                ins?.optString("maneuverSecondaryText").orEmpty(),
+            maneuverType = ins?.optString("maneuverType").orEmpty(),
             maneuverModifier = ins?.optString("maneuverModifier").orEmpty(),
             maneuverDistanceM = num(ins, "maneuverDistance"),
             distanceRemainingM = num(ins, "distanceRemaining"),
@@ -235,7 +325,11 @@ object AthenaNavSyncPolicy {
             routePoints = points,
             routeSignature = if (points > 0) signature else 0,
             started = dev?.takeIf { it.has("started") }
-                ?.optBoolean("started")
+                ?.optBoolean("started"),
+            routeCoordinates = routeCoordinates,
+            commaGps = gps?.let { AthenaGpsSyncPolicy.parseCommaGps(it) },
+            sessionActive = sessionActive,
+            nowMs = nowMs
         )
     }
 }
@@ -370,7 +464,29 @@ object AthenaNavSync {
     @Volatile private var lastPhoneGps: GpsPosition? = null
     @Volatile private var lastPhoneGpsAtMs = 0L
 
+    /** Always-on read-back in Comma Connect mode (Param,
+     *  2026-12-25): location + directions display even when the
+     *  destination was set on the comma / connect app, not by
+     *  ParamAuto. Idempotent. */
+    fun startIfCommaConnect(context: Context) {
+        if (NavStateManager.connectionMode !=
+            CommaClient.MODE_COMMA_CONNECT) return
+        if (Onboarding.savedBranch(context) ==
+            Onboarding.Branch.NO_COMMA) return
+        if (!AthenaNavStore.create(context).isConfigured()) return
+        start(context)
+    }
+
     fun start(context: Context) {
+        val gate = AthenaNavSender.gate(context)
+        if (!gate.allowed) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "athena sync: not starting (${gate.reason})"
+            )
+            return
+        }
+        synchronized(lock) { if (thread?.isAlive == true) return }
         val appContext = context.applicationContext
         val gen: Long
         val previous: Thread?
@@ -399,9 +515,9 @@ object AthenaNavSync {
         val toInterrupt: Thread?
         synchronized(lock) {
             generation++
-            snapshot = snapshot.copy(
-                phase = AthenaNavSyncPolicy.Phase.STOPPED
-            )
+            snapshot = AthenaNavSyncPolicy.Snapshot(
+                phase = AthenaNavSyncPolicy.Phase.STOPPED)
+            NavStateManager.setCommaConnectDisplay(snapshot)
             lastPhoneGps = null
             lastPhoneGpsAtMs = 0L
             toInterrupt = thread
@@ -418,9 +534,9 @@ object AthenaNavSync {
         synchronized(lock) {
             if (generation != gen) return false
             generation++
-            snapshot = snapshot.copy(
-                phase = AthenaNavSyncPolicy.Phase.STOPPED
-            )
+            snapshot = AthenaNavSyncPolicy.Snapshot(
+                phase = AthenaNavSyncPolicy.Phase.STOPPED)
+            NavStateManager.setCommaConnectDisplay(snapshot)
             lastPhoneGps = null
             lastPhoneGpsAtMs = 0L
             toInterrupt = thread
@@ -440,13 +556,28 @@ object AthenaNavSync {
         var gpsSustained = 0
         while (gen == generation) {
             val store = AthenaNavStore.create(context)
-            if (!store.sessionActive() || !store.isConfigured()) {
+            val commaConnectMode = NavStateManager.connectionMode ==
+                CommaClient.MODE_COMMA_CONNECT
+            if (!store.isConfigured() ||
+                Onboarding.savedBranch(context) ==
+                Onboarding.Branch.NO_COMMA ||
+                (!store.sessionActive() && !commaConnectMode)) {
                 stopIfCurrent(gen, "session ended")
                 return
             }
             // Galaxy fresh = StarPilot primary owns navigation;
-            // never double-drive with athena polling.
-            if (AthenaNavSender.resolution(context).target !=
+            // never double-drive with athena polling. Comma
+            // Connect mode is athena by definition.
+            val gate = AthenaNavSender.gate(context)
+            if (!gate.allowed) {
+                // Transport switch (e.g. to Bluetooth) stops
+                // athena polling immediately; destination on the
+                // comma is left untouched, only polling/toast end.
+                stopIfCurrent(gen, "athena gated: ${gate.reason}")
+                return
+            }
+            if (!commaConnectMode &&
+                AthenaNavSender.resolution(context).target !=
                 NavTarget.ATHENA
             ) {
                 stopIfCurrent(gen, "not athena engine")
@@ -462,7 +593,8 @@ object AthenaNavSync {
             val failure = listOf(instruction).firstOrNull { !it.ok }
             if (failure != null) {
                 if (AthenaNavSyncPolicy.isPermanentError(
-                        failure.httpCode, failure.methodNotFound
+                        failure.httpCode, failure.methodNotFound,
+                        failure.unknownDongle
                     )
                 ) {
                     ConnectionJournal.record(
@@ -510,7 +642,8 @@ object AthenaNavSync {
                 // comma cleared the destination.
                 if (AthenaNavSyncPolicy.isPermanentError(
                         partialFailure.httpCode,
-                        partialFailure.methodNotFound
+                        partialFailure.methodNotFound,
+                        partialFailure.unknownDongle
                     )
                 ) {
                     stopIfCurrent(gen, "permanent error")
@@ -521,8 +654,11 @@ object AthenaNavSync {
                 continue
             }
             errorStreak = 0
+            NavStateManager.noteAthenaContact()
             val poll = AthenaNavSyncPolicy.parsePoll(
-                instruction.payload, route.payload, device.payload
+                instruction.payload, route.payload, device.payload,
+                gps.payload, sessionActive = store.sessionActive(),
+                nowMs = System.currentTimeMillis()
             )
             val transition = AthenaNavSyncPolicy.reduce(
                 snapshot, poll, hadRouting
@@ -556,6 +692,17 @@ object AthenaNavSync {
                     // Display only: phone GPS never feeds navd.
                     NavStateManager.currentGps = gpsResult.best
                 }
+                // Shared phone+car: comma route polyline +
+                // location for map/marker even with phone data
+                // removed. No coordinates journaled.
+                NavStateManager.setCommaConnectDisplay(snapshot)
+                snapshot.commaGps?.takeIf { snapshot.gpsFix && it.hasFix }?.let {
+                    CommaLocationStore.record(context, it,
+                        System.currentTimeMillis())
+                    if (NavStateManager.lastPhoneLocation == null) {
+                        NavStateManager.currentGps = it
+                    }
+                }
             }
             gpsResult.journal?.let {
                 ConnectionJournal.record(ConnectionJournal.CAT_NAV, it)
@@ -576,10 +723,17 @@ object AthenaNavSync {
                             .setSessionActive(false)
                     }
                 }
-                stopIfCurrent(
-                    gen, transition.snapshot.phase.name.lowercase()
-                )
-                return
+                if (NavStateManager.connectionMode !=
+                    CommaClient.MODE_COMMA_CONNECT) {
+                    stopIfCurrent(
+                        gen, transition.snapshot.phase.name.lowercase()
+                    )
+                    return
+                }
+                // Comma Connect read-back stays on: next
+                // destination set anywhere must appear, parked
+                // location keeps updating.
+                hadRouting = false
             }
             sleep(AthenaNavSyncPolicy.BASE_POLL_MS)
         }

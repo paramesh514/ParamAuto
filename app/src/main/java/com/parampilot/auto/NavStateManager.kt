@@ -1584,9 +1584,45 @@ object NavStateManager {
      *  comma supplies them, else phone route + its alternates.
      *  Shared by phone map and car renderer. Cached list identity
      *  keeps draw fast-paths working. */
+    /** Comma Connect read-back route (athena navRoute), shared
+     *  phone+car. Null when comma is not routing. */
+    @Volatile var commaConnectRoute: RouteOption? = null
+        private set
+
+    fun setCommaConnectDisplay(
+        snap: AthenaNavSyncPolicy.Snapshot
+    ) {
+        commaConnectRoute = if (
+            snap.phase == AthenaNavSyncPolicy.Phase.ROUTING &&
+            snap.routeCoordinates.size >= 2
+        ) {
+            routeOptionFromApi(
+                id = COMMA_CONNECT_ROUTE_ID,
+                points = snap.routeCoordinates.map {
+                    org.maplibre.android.geometry.LatLng(
+                        it.latitude, it.longitude)
+                },
+                durationSec = snap.timeRemainingS ?: 0.0,
+                distanceM = snap.distanceRemainingM ?: 0.0,
+                summary = "Comma Connect"
+            ).copy(steps = listOf(RouteStep(
+                maneuverType = snap.maneuverType.ifBlank { "turn" },
+                maneuverModifier = snap.maneuverModifier,
+                street = snap.maneuverSecondaryText,
+                instruction = snap.maneuverText,
+                distanceM = snap.maneuverDistanceM ?: 0.0,
+                durationSec = snap.timeRemainingS ?: 0.0
+            )))
+        } else null
+    }
+    const val COMMA_CONNECT_ROUTE_ID = -1002
+
     fun displayRoutes(): List<RouteOption> {
         val comma = commaRoutesForActiveTrip()
         if (comma.isNotEmpty()) return comma
+        if (connectionMode == CommaClient.MODE_COMMA_CONNECT) {
+            commaConnectRoute?.let { return listOf(it) }
+        }
         val sel = phoneGuidanceRoute() ?: return emptyList()
         return withStateLock {
             val dest = activeDestination ?: queuedDestination
@@ -1602,8 +1638,9 @@ object NavStateManager {
 
     fun effectiveSelectedRouteId(): Int =
         commaSelectedRouteForActiveTrip()?.id
-            ?: phoneGuidanceRoute()?.id
-            ?: selectedRouteId
+            ?: if (connectionMode == CommaClient.MODE_COMMA_CONNECT &&
+                commaConnectRoute != null) COMMA_CONNECT_ROUTE_ID
+            else phoneGuidanceRoute()?.id ?: selectedRouteId
 
     /** Serialized phone-trip post (latest route wins): all
      *  callers share one executor so posts cannot complete out
@@ -1800,6 +1837,7 @@ object NavStateManager {
     @Volatile
     var speedLimitMph: Int = 0
 
+
     /** Last known limit for dimmed+age display when current unknown. */
     @Volatile var lastKnownSpeedLimitMph: Int = 0
     @Volatile var lastKnownSpeedLimitAtMs: Long = 0L
@@ -1905,6 +1943,12 @@ object NavStateManager {
     @Volatile
     var phoneMapSource: String = PhoneGoogle.SOURCE_MAPBOX
 
+    /** Phone directions providers checked in Providers sheet;
+     *  priority Google -> Mapbox -> OSM, at least one. */
+    @Volatile
+    var phoneDirectionProviders: Set<PhoneSourceOrder.Source> =
+        PhoneSourceOrder.ORDER.toSet()
+
     /** True while any of the comma's Google free limits is at/over
      *  the 95% switch threshold (Param, 2026-11-18): the phone then
      *  stops using its own Google key too and everything runs on
@@ -1939,6 +1983,26 @@ object NavStateManager {
     private var lastCommaPresent: Boolean = false
 
     private val presenceLock = Any()
+
+    /** Athena (Comma Connect) contact: send/sync/getMessage
+     *  success is fresh comma contact in comma_connect mode
+     *  (Param, 2026-12-25: athena ok 200 but UI said standalone
+     *  because presence was Galaxy-heartbeat only). */
+    @Volatile private var lastAthenaContactAtMs = 0L
+    fun noteAthenaContact() {
+        val now = System.currentTimeMillis()
+        val wasStale = lastAthenaContactAtMs == 0L || now - lastAthenaContactAtMs > ATHENA_FRESH_MS
+        lastAthenaContactAtMs = now
+        if (connectionMode == CommaClient.MODE_COMMA_CONNECT) commaFound = true
+        if (wasStale) ConnectionJournal.record(ConnectionJournal.CAT_TRANSPORT,
+            "comma present: fresh contact source=athena")
+        refreshCommaPresence()
+    }
+    const val ATHENA_FRESH_MS = 60_000L
+    val athenaPresent: Boolean
+        get() = connectionMode == CommaClient.MODE_COMMA_CONNECT &&
+            lastAthenaContactAtMs > 0 &&
+            System.currentTimeMillis() - lastAthenaContactAtMs <= ATHENA_FRESH_MS
 
     fun noteCommaContact(transport: TransportType) {
         stampCommaContact(transport)
@@ -2026,7 +2090,7 @@ object NavStateManager {
 
     /** Fresh presence, not a saved endpoint / stale found flag. */
     val isConnected: Boolean
-        get() = CommaPresence.isPresent(
+        get() = athenaPresent || CommaPresence.isPresent(
             simulating = SimulationEngine.isSimulating,
             bleConnected = isBleConnected,
             hasEndpoint = !commaIp.isNullOrBlank(),
@@ -2344,9 +2408,11 @@ object NavStateManager {
      *  guidance. Fetch trigger and publish check must agree or
      *  they ping-pong the series to "--". */
     fun displayedRoute(): RouteOption? =
-        if (routeSyncOutOfSync) phoneRouteForActiveTrip()
+        (if (routeSyncOutOfSync) phoneRouteForActiveTrip()
             ?: commaSelectedRouteForActiveTrip()
-        else commaSelectedRouteForActiveTrip() ?: phoneGuidanceRoute()
+        else commaSelectedRouteForActiveTrip() ?: phoneGuidanceRoute())
+            ?: if (connectionMode == CommaClient.MODE_COMMA_CONNECT)
+                commaConnectRoute else null
 
     fun displayedRouteForLimits(): RouteOption? = displayedRoute()
 

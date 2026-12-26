@@ -1562,7 +1562,8 @@ class CarMapRenderer {
         val phoneLoc = NavStateManager.lastPhoneLocation
         val markerDecision = LocationMarkersPolicy.decide(
             phoneLoc, commaRecord, markerNow,
-            NavStateManager.deviceState, NavStateManager.isConnected)
+            NavStateManager.deviceState, NavStateManager.isConnected,
+            commaConnectLive = NavStateManager.connectionMode == CommaClient.MODE_COMMA_CONNECT && AthenaNavSync.snapshot.gpsFix)
         val markerMode = markerDecision.mode
         val anchorIsComma = gps != null && commaRecord != null &&
             LocationMarkersPolicy.distanceM(gps, commaRecord.gps) <=
@@ -2392,10 +2393,15 @@ class CarMapRenderer {
             built
         } else hitState
 
-        val transportLabel = when (NavStateManager.activeTransport) {
-            NavStateManager.TransportType.BLUETOOTH -> "BT"
-            NavStateManager.TransportType.CLOUD -> "Cloud"
-            else -> "Local"
+        val transportLabel = when (NavStateManager.connectionMode) {
+            CommaClient.MODE_COMMA_CONNECT -> "Comma Connect"
+            SunnyBle.MODE -> "Bluetooth"
+            "phone_only", "none" -> "Phone only"
+            else -> when (NavStateManager.activeTransport) {
+                NavStateManager.TransportType.BLUETOOTH -> "Bluetooth"
+                NavStateManager.TransportType.CLOUD -> "Galaxy Cloud"
+                else -> "Local"
+            }
         }
         val transportOk = NavStateManager.isConnected
         val gpsOk = PhoneGpsFeeder.isSharingNow

@@ -1440,7 +1440,10 @@ class HudOverlay(
 
                 },
 
-                bleLinkUp = NavStateManager.isBleConnected
+                bleLinkUp = NavStateManager.isBleConnected,
+                stockEngineActive = mode == "auto" &&
+                    AthenaNavStore.create(context).preference() ==
+                    NavTargetPreference.ATHENA
 
             )
 

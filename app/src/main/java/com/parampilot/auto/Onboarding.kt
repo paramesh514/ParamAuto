@@ -23,7 +23,7 @@ object Onboarding {
     private const val KEY_BRANCH = "setup_branch"
     private const val KEY_PROVIDERS = "setup_providers"
 
-    enum class Branch { NO_COMMA, STAR_PILOT, SUNNYPILOT, OPENPILOT, NON_STAR_PILOT }
+    enum class Branch { NO_COMMA, STAR_PILOT, SUNNYPILOT, OPENPILOT, OTHER, NON_STAR_PILOT }
 
     enum class Step {
         HAVE_COMMA, WHICH_COMMA, NAV_ENGINE, COMMA_CONNECT, GALAXY,
@@ -35,7 +35,7 @@ object Onboarding {
         Branch.NO_COMMA -> listOf(
             Step.HAVE_COMMA, Step.PROVIDERS, Step.PROVIDER_KEYS, Step.DONE
         )
-        Branch.SUNNYPILOT, Branch.OPENPILOT,
+        Branch.SUNNYPILOT, Branch.OPENPILOT, Branch.OTHER,
         Branch.NON_STAR_PILOT -> listOf(
             Step.HAVE_COMMA, Step.WHICH_COMMA, Step.COMMA_CONNECT,
             Step.PROVIDERS, Step.PROVIDER_KEYS, Step.DONE
@@ -134,6 +134,34 @@ object Onboarding {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY_BRANCH, null)
             ?.let { raw -> Branch.entries.firstOrNull { it.name == raw } }
+
+    private const val KEY_OTHER_NAME = "setup_other_software_name"
+
+    /** Software-type selector (Param, 2026-12-25): first
+     *  Connectivity setting. Other carries a custom name. */
+    fun saveSoftwareType(context: Context, branch: Branch, otherName: String = "") {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_BRANCH, branch.name)
+            .putString(KEY_OTHER_NAME, otherName.trim())
+            .putBoolean(KEY_DONE, true).apply()
+        ConnectionJournal.record(ConnectionJournal.CAT_APP,
+            "comma software type=${branch.name}" +
+                if (branch == Branch.OTHER && otherName.isNotBlank())
+                    " other=${otherName.trim()}" else "")
+    }
+    fun otherSoftwareName(context: Context): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_OTHER_NAME, "").orEmpty()
+    fun softwareLabel(context: Context): String =
+        when (savedBranch(context)) {
+            Branch.NO_COMMA -> "No comma"
+            Branch.STAR_PILOT -> "StarPilot"
+            Branch.OPENPILOT -> "OpenPilot"
+            Branch.SUNNYPILOT -> "SunnyPilot"
+            Branch.OTHER, Branch.NON_STAR_PILOT ->
+                otherSoftwareName(context).ifBlank { "Other" }
+            null -> "Not selected"
+        }
 
     fun savedProviders(context: Context): Set<String> =
         (context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

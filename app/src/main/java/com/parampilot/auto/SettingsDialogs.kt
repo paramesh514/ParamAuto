@@ -1441,9 +1441,11 @@ class SettingsDialogs(private val activity: Activity) {
 
         val modeText = when (client?.getConnectionMode()) {
             CommaClient.MODE_BLUETOOTH -> "Bluetooth"
-            CommaClient.MODE_CLOUD -> "Cloud"
+            CommaClient.MODE_CLOUD -> "Galaxy Cloud"
+            SunnyBle.MODE -> "Bluetooth"
             CommaClient.MODE_LOCAL -> client.commaIp ?: "Local IP"
             CommaClient.MODE_COMMA_CONNECT -> "Comma Connect"
+            CommaClient.MODE_PHONE_ONLY -> "Phone only"
             else -> "Auto"
         }
         val isConnected = NavStateManager.isConnected
@@ -1471,6 +1473,27 @@ class SettingsDialogs(private val activity: Activity) {
             else -> "Offline"
         }
 
+        // FIRST Connectivity setting (Param, 2026-12-25):
+        // comma software type, before connectivity mode.
+        // Modes below rebuild from this selection.
+        connCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.HUB,
+                title = "Comma software type",
+                subtitle = Onboarding.softwareLabel(activity) +
+                    if (Onboarding.savedBranch(activity) ==
+                        Onboarding.Branch.NO_COMMA)
+                        " — phone-only, no comma connection"
+                    else " — connectivity options for this software",
+                badgeText = Onboarding.softwareLabel(activity),
+                badgeActive = Onboarding.savedBranch(activity) != null,
+                pal = pal
+            ) {
+                host.dismiss()
+                showSoftwareTypeDialog(client, onStatusRefresh)
+            }
+        )
+        connCard.addView(createDivider(pal))
         connCard.addView(
             createSettingsRow(
                 iconKind = SettingsIconView.Kind.HUB,
@@ -1548,9 +1571,12 @@ class SettingsDialogs(private val activity: Activity) {
             createSettingsRow(
                 iconKind = SettingsIconView.Kind.NAVIGATION,
                 title = "Comma Connect / openpilot destination",
-                subtitle = if (athenaStore.isConfigured()) {
-                    "Athena set up — dongle …" +
-                        athenaStore.dongleId().orEmpty().takeLast(4)
+                subtitle = if (athenaStore.isConfigured() &&
+                    NavStateManager.connectionMode ==
+                    CommaClient.MODE_COMMA_CONNECT) {
+                    CommaConnectStatus.snapshot.detailLines().take(3).joinToString(" · ")
+                } else if (athenaStore.isConfigured()) {
+                    "Set up — inactive in current transport mode"
                 } else {
                     "Stock openpilot/sunnypilot, no Galaxy needed"
                 },
@@ -2421,7 +2447,174 @@ class SettingsDialogs(private val activity: Activity) {
         }.start()
     }
 
+
+    /** Comma software type selector: No comma / StarPilot /
+     *  OpenPilot / SunnyPilot / Other (text box). Changing
+     *  rebuilds visible connectivity modes and activates only
+     *  that software's transports. */
+    fun showSoftwareTypeDialog(client: CommaClient?, onUpdated: () -> Unit) {
+        activity.runOnUiThread {
+            val (dialog, body, pal) = createM3Dialog(
+                "Comma software type",
+                "First setting — connectivity modes follow this")
+            var selected = Onboarding.savedBranch(activity)
+                ?: Onboarding.Branch.STAR_PILOT
+            if (selected == Onboarding.Branch.NON_STAR_PILOT) {
+                selected = Onboarding.Branch.OTHER
+            }
+            val options = listOf(
+                Onboarding.Branch.NO_COMMA to
+                    ("No comma" to "Phone-only — do not connect to any comma"),
+                Onboarding.Branch.STAR_PILOT to
+                    ("StarPilot" to "Galaxy Bluetooth/Local/Cloud + Comma Connect"),
+                Onboarding.Branch.OPENPILOT to
+                    ("OpenPilot" to "Comma Connect"),
+                Onboarding.Branch.SUNNYPILOT to
+                    ("SunnyPilot" to "Comma Connect + Sunny BLE (dev, when proven)"),
+                Onboarding.Branch.OTHER to
+                    ("Other" to "Comma Connect; name your software below")
+            )
+            val card = createGroupCard(pal)
+            val badges = mutableMapOf<Onboarding.Branch, TextView>()
+            val otherInput = createInputBox(
+                Onboarding.otherSoftwareName(activity),
+                "Custom software name", pal)
+            otherInput.visibility =
+                if (selected == Onboarding.Branch.OTHER)
+                    View.VISIBLE else View.GONE
+            fun refresh() {
+                badges.forEach { (b, badge) ->
+                    badge.text = if (b == selected) "Selected" else ""
+                    badge.visibility =
+                        if (b == selected) View.VISIBLE else View.GONE
+                }
+                otherInput.visibility =
+                    if (selected == Onboarding.Branch.OTHER)
+                        View.VISIBLE else View.GONE
+            }
+            options.forEachIndexed { idx, (branch, labels) ->
+                if (idx > 0) card.addView(createDivider(pal))
+                val row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(16), dp(14), dp(16), dp(14))
+                    isClickable = true; isFocusable = true
+                }
+                val col = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                col.addView(TextView(activity).apply {
+                    text = labels.first; dpText(15f)
+                    setTextColor(pal.textPrimary)
+                })
+                col.addView(TextView(activity).apply {
+                    text = labels.second; dpText(12.5f)
+                    setTextColor(pal.textSecondary)
+                })
+                row.addView(col)
+                val badge = TextView(activity).apply {
+                    text = "Selected"; dpText(11.5f)
+                    setTextColor(pal.accentBlue)
+                    setPadding(dp(10), dp(4), dp(10), dp(4))
+                }
+                badges[branch] = badge
+                row.addView(badge)
+                row.setOnClickListener { selected = branch; refresh() }
+                card.addView(row)
+            }
+            body.addView(card)
+            body.addView(otherInput)
+            refresh()
+            val actions = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, dp(16), 0, 0)
+            }
+            actions.addView(createTonalButton("Cancel", pal) {
+                dialog.dismiss()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(-2, -2)
+                    .apply { setMargins(0, 0, dp(10), 0) }
+            })
+            actions.addView(createPrimaryButton("Apply", pal) {
+                val branch = selected
+                val otherName = otherInput.text.toString().trim()
+                dialog.dismiss()
+                Thread({
+                    Onboarding.saveSoftwareType(activity, branch, otherName)
+                    ConnectionJournal.record(ConnectionJournal.CAT_APP,
+                        TransportActivation.journalLine(branch,
+                            SunnyBle.gateOpen(activity)))
+                    when (branch) {
+                        Onboarding.Branch.NO_COMMA -> {
+                            // Phone-only: all comma transports
+                            // off, mode itself phone_only so pill
+                            // + car show Phone only, Galaxy loop
+                            // gated by branch/mode.
+                            if (client != null) {
+                                client.setConnectionMode(
+                                    CommaClient.MODE_PHONE_ONLY)
+                            } else {
+                                NavStateManager.connectionMode =
+                                    CommaClient.MODE_PHONE_ONLY
+                                BleBridgeClient.stopMaintainer()
+                                AthenaNavSync.stop("no comma selected")
+                                CommaConnectStatus.stop()
+                                NavStateManager.commaFound = false
+                            }
+                        }
+                        Onboarding.Branch.STAR_PILOT -> {
+                            val curMode = client?.getConnectionMode()
+                            if (curMode == CommaClient.MODE_PHONE_ONLY ||
+                                curMode == SunnyBle.MODE) {
+                                client?.setConnectionMode(
+                                    CommaClient.MODE_AUTO)
+                            }
+                            CommaConnectStatus.start(activity)
+                            AthenaNavSync.startIfCommaConnect(activity)
+                            if (BleBridgeClient.hasPairingKey(activity)) {
+                                BleBridgeClient.startIfPaired(activity)
+                            }
+                        }
+                        else -> {
+                            // OpenPilot/SunnyPilot/Other: Comma
+                            // Connect (+ Sunny BLE dev gate),
+                            // Galaxy transports off.
+                            BleBridgeClient.stopMaintainer()
+                            // Unconditional: a leftover Galaxy mode
+                            // must not keep Galaxy transports alive
+                            // for non-Star software, configured or
+                            // not (setup prompt shows in mode).
+                            if (client != null) {
+                                client.setConnectionMode(
+                                    CommaClient.MODE_COMMA_CONNECT)
+                            } else {
+                                NavStateManager.connectionMode =
+                                    CommaClient.MODE_COMMA_CONNECT
+                            }
+                            CommaConnectStatus.start(activity)
+                            AthenaNavSync.startIfCommaConnect(activity)
+                        }
+                    }
+                    activity.runOnUiThread { onUpdated() }
+                }, "apply-software-type").start()
+            })
+            body.addView(actions)
+            showDialogSafely(dialog)
+        }
+    }
+
     fun showConnectionModeDialog(client: CommaClient?, onUpdated: () -> Unit) {
+        if (Onboarding.savedBranch(activity) ==
+            Onboarding.Branch.NO_COMMA) {
+            android.widget.Toast.makeText(activity,
+                "No comma — phone only. Change comma software type " +
+                    "first to connect a comma.",
+                android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
         activity.runOnUiThread {
             val (dialog, body, pal) = createM3Dialog("Connection mode", "Mode, Bluetooth bridge & Galaxy — one window")
             val currentMode = client?.getConnectionMode() ?: CommaClient.MODE_AUTO
@@ -4738,10 +4931,13 @@ class SettingsDialogs(private val activity: Activity) {
             // Connectivity modes (Param, 2026-12-25): other
             // software is Comma Connect only; StarPilot keeps Auto
             // (all modes available in Settings).
-            if (chosenBranch != Onboarding.Branch.STAR_PILOT &&
-                chosenBranch != Onboarding.Branch.NO_COMMA
-            ) {
-                client?.setConnectionMode(CommaClient.MODE_COMMA_CONNECT)
+            when (chosenBranch) {
+                Onboarding.Branch.NO_COMMA ->
+                    client?.setConnectionMode(
+                        CommaClient.MODE_PHONE_ONLY)
+                Onboarding.Branch.STAR_PILOT -> Unit
+                else -> client?.setConnectionMode(
+                    CommaClient.MODE_COMMA_CONNECT)
             }
             advancing = true
             dialog.dismiss()
@@ -4965,7 +5161,8 @@ class SettingsDialogs(private val activity: Activity) {
                                     "Test destination", "Test destination",
                                     gps.latitude, gps.longitude
                                 ),
-                                markSession = false
+                                markSession = false,
+                                explicitTest = true
                             )
                         } else {
                             AthenaNavSender.clear(
@@ -7828,6 +8025,47 @@ class SettingsDialogs(private val activity: Activity) {
                 }
             }
         )
+        // Phone directions (Param, 2026-12-25): multi-select
+        // checkboxes beside Phone maps, priority Google ->
+        // Mapbox -> OSM, at least one, unchecked skipped in
+        // phone route fetch + background feed.
+        providerCard.addView(createDivider(pal))
+        val dirEnabled = NavStateManager.phoneDirectionProviders
+        providerCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.ROUTES,
+                title = "Phone directions",
+                subtitle = "Routes on this phone — tap to toggle, priority Google → Mapbox → OSM",
+                badgeText = PhoneSourceOrder.ORDER.filter { it in dirEnabled }
+                    .joinToString("+") { it.name.lowercase().replaceFirstChar { c -> c.uppercase() } },
+                badgeActive = true,
+                pal = pal
+            ) { }
+        )
+        for (src in PhoneSourceOrder.ORDER) {
+            val checked = src in dirEnabled
+            providerCard.addView(
+                createSettingsRow(
+                    iconKind = SettingsIconView.Kind.NAVIGATION,
+                    title = "  ${if (checked) "☑" else "☐"} ${when (src) { PhoneSourceOrder.Source.OSM -> "OSM"; PhoneSourceOrder.Source.GOOGLE -> "Google"; PhoneSourceOrder.Source.MAPBOX -> "Mapbox" }}",
+                    subtitle = if (checked) "Used for phone directions" else "Skipped for phone directions",
+                    badgeText = if (checked) "On" else "Off",
+                    badgeActive = checked,
+                    pal = pal
+                ) {
+                    val next = if (checked) dirEnabled - src else dirEnabled + src
+                    if (next.isEmpty()) {
+                        Toast.makeText(activity,
+                            "Keep at least one phone directions provider",
+                            Toast.LENGTH_SHORT).show()
+                    } else {
+                        client?.setPhoneDirectionProviders(next)
+                        dialog.dismiss()
+                        showProvidersDialog(client)
+                    }
+                }
+            )
+        }
         body.addView(providerCard)
 
         // Status (Param, 2026-11-18: "Show status"): which source is
@@ -8189,7 +8427,8 @@ class SettingsDialogs(private val activity: Activity) {
                                     "Test destination", "Test destination",
                                     gps!!.latitude, gps.longitude
                                 ),
-                                markSession = false
+                                markSession = false,
+                                explicitTest = true
                             )
                         } else {
                             AthenaNavSender.clear(activity.applicationContext)

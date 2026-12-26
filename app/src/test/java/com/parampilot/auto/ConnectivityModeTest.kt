@@ -404,4 +404,75 @@ class TransportActivationTest {
         assertTrue(TransportKind.GALAXY_BLE in teardown)
         assertTrue(TransportKind.SUNNY_BLE in activate)
     }
+
+    @Test fun otherSoftwareCommaConnectOnly() {
+        assertEquals(
+            listOf(ConnectivityMode.AUTO, ConnectivityMode.COMMA_CONNECT),
+            ConnectivityModePolicy.visibleModes(Onboarding.Branch.OTHER))
+        assertEquals(setOf(TransportKind.COMMA_CONNECT),
+            TransportActivation.activeTransports(Onboarding.Branch.OTHER))
+    }
+    @Test fun noCommaPhoneOnlyNoTransports() {
+        assertTrue(ConnectivityModePolicy.visibleModes(
+            Onboarding.Branch.NO_COMMA).isEmpty())
+        assertTrue(TransportActivation.activeTransports(
+            Onboarding.Branch.NO_COMMA).isEmpty())
+        assertFalse(TransportActivation.galaxyActive(
+            Onboarding.Branch.NO_COMMA))
+    }
+
+    @Test fun athenaGatedWhileBluetoothTransport() {
+        // Screenshot case: Bluetooth transport + stored Stock
+        // preference/session -> no athena call/toast.
+        for (mode in listOf(
+            ConnectivityMode.GALAXY_BLUETOOTH,
+            ConnectivityMode.GALAXY_LAN,
+            ConnectivityMode.GALAXY_CLOUD,
+            ConnectivityMode.SUNNY_BLE
+        )) {
+            assertFalse(mode.stored, ConnectivityModePolicy.athenaGate(
+                mode, Onboarding.Branch.STAR_PILOT,
+                NavTargetPreference.ATHENA, galaxyFresh = true
+            ).allowed)
+        }
+        // Auto + Galaxy fresh + Star engine: gated.
+        assertFalse(ConnectivityModePolicy.athenaGate(
+            ConnectivityMode.AUTO, Onboarding.Branch.STAR_PILOT,
+            NavTargetPreference.AUTO, galaxyFresh = true).allowed)
+        // Auto + Galaxy fresh + explicit Stock: allowed, pill
+        // shows Stock nav (visibly active).
+        assertTrue(ConnectivityModePolicy.athenaGate(
+            ConnectivityMode.AUTO, Onboarding.Branch.STAR_PILOT,
+            NavTargetPreference.ATHENA, galaxyFresh = true).allowed)
+        // Comma Connect: allowed. No comma: never, even test.
+        assertTrue(ConnectivityModePolicy.athenaGate(
+            ConnectivityMode.COMMA_CONNECT,
+            Onboarding.Branch.OPENPILOT,
+            NavTargetPreference.AUTO, galaxyFresh = false).allowed)
+        assertFalse(ConnectivityModePolicy.athenaGate(
+            ConnectivityMode.COMMA_CONNECT,
+            Onboarding.Branch.NO_COMMA,
+            NavTargetPreference.ATHENA, galaxyFresh = false,
+            explicitTest = true).allowed)
+        // Explicit Settings test allowed in Bluetooth mode.
+        assertTrue(ConnectivityModePolicy.athenaGate(
+            ConnectivityMode.GALAXY_BLUETOOTH,
+            Onboarding.Branch.STAR_PILOT,
+            NavTargetPreference.AUTO, galaxyFresh = true,
+            explicitTest = true).allowed)
+    }
+
+    @Test fun dongleLearnSuffixConflictKept() {
+        // Full ID from another comma (suffix mismatch) rejected.
+        assertEquals(DongleLearn.Outcome.CONFLICT_KEPT_USER,
+            DongleLearn.decide(null, "0123456789abcdef",
+                knownSuffix = "9999"))
+        assertEquals(DongleLearn.Outcome.POPULATED,
+            DongleLearn.decide(null, "0123456789abcdef",
+                knownSuffix = "cdef"))
+        // Unverified replacement of existing learned ID kept out.
+        assertEquals(DongleLearn.Outcome.CONFLICT_KEPT_USER,
+            DongleLearn.decide(null, "0123456789abcdef",
+                existingLearned = "fedcba9876543210"))
+    }
 }

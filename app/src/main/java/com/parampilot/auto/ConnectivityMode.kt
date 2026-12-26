@@ -53,6 +53,7 @@ object ConnectivityModePolicy {
             add(ConnectivityMode.COMMA_CONNECT)
         }
         Onboarding.Branch.OPENPILOT,
+        Onboarding.Branch.OTHER,
         Onboarding.Branch.NON_STAR_PILOT -> listOf(
             ConnectivityMode.AUTO, ConnectivityMode.COMMA_CONNECT
         )
@@ -141,6 +142,45 @@ object ConnectivityModePolicy {
         )
     }
 
+    data class AthenaGate(val allowed: Boolean, val reason: String)
+
+    /**
+     * Athena (Comma Connect) activity gate (Param, 2026-12-25:
+     * "Why Athena error coming while Bluetooth transport").
+     * A forced Galaxy/Sunny transport mode means athena send +
+     * polling are OFF, whatever stale Stock preference/session
+     * is stored — the transport the user picked owns navigation.
+     * AUTO with a fresh Galaxy transport allows athena only for
+     * an explicit Stock engine choice, which the status pill
+     * shows as "· Stock nav" so it is visibly active. Comma
+     * Connect mode is athena by definition. No comma: never.
+     * [explicitTest] is the Settings Comma Connect test button —
+     * a deliberate user tap, allowed except No comma.
+     */
+    fun athenaGate(
+        mode: ConnectivityMode,
+        branch: Onboarding.Branch?,
+        preference: NavTargetPreference,
+        galaxyFresh: Boolean,
+        explicitTest: Boolean = false
+    ): AthenaGate = when {
+        branch == Onboarding.Branch.NO_COMMA ->
+            AthenaGate(false, "no comma selected (phone-only)")
+        explicitTest -> AthenaGate(true, "explicit Settings test")
+        mode == ConnectivityMode.COMMA_CONNECT ->
+            AthenaGate(true, "comma_connect mode")
+        mode.isGalaxy ->
+            AthenaGate(false, "Galaxy transport mode ${mode.stored} active")
+        mode == ConnectivityMode.SUNNY_BLE ->
+            AthenaGate(false, "Sunny BLE transport active")
+        galaxyFresh && branch == Onboarding.Branch.STAR_PILOT &&
+            preference != NavTargetPreference.ATHENA ->
+            AthenaGate(false, "Galaxy transport fresh, Star engine")
+        galaxyFresh && branch == Onboarding.Branch.STAR_PILOT ->
+            AthenaGate(true, "auto + explicit Stock engine (pill shows Stock nav)")
+        else -> AthenaGate(true, "auto, no Galaxy transport")
+    }
+
     /** Journal line for a mode pick; carries no secrets. */
     fun journalLine(mode: ConnectivityMode, branch: Onboarding.Branch?): String =
         "connectivity mode=${mode.stored} branch=${branch?.name ?: "unknown"}"
@@ -170,6 +210,7 @@ object TransportActivation {
             add(TransportKind.COMMA_CONNECT)
         }
         Onboarding.Branch.OPENPILOT,
+        Onboarding.Branch.OTHER,
         Onboarding.Branch.NON_STAR_PILOT ->
             setOf(TransportKind.COMMA_CONNECT)
         Onboarding.Branch.NO_COMMA, null -> emptySet()

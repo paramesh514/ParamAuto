@@ -39,13 +39,19 @@ object PhoneSourceOrder {
     fun plan(
         googleUsable: Boolean,
         mapboxUsable: Boolean,
-        phoneDataAllowed: Boolean
+        phoneDataAllowed: Boolean,
+        enabled: Set<Source> = ORDER.toSet()
     ): List<Source> {
         if (!phoneDataAllowed) return emptyList()
+        // Phone directions checkboxes (Param, 2026-12-25):
+        // unchecked providers are skipped entirely, priority
+        // Google -> Mapbox -> OSM among checked. Empty set is
+        // invalid UI state; treat as all (never no-route).
+        val allowed = enabled.ifEmpty { ORDER.toSet() }
         val out = ArrayList<Source>(ORDER.size)
-        if (googleUsable) out.add(Source.GOOGLE)
-        if (mapboxUsable) out.add(Source.MAPBOX)
-        out.add(Source.OSM)
+        if (googleUsable && Source.GOOGLE in allowed) out.add(Source.GOOGLE)
+        if (mapboxUsable && Source.MAPBOX in allowed) out.add(Source.MAPBOX)
+        if (Source.OSM in allowed) out.add(Source.OSM)
         return out
     }
 
@@ -60,10 +66,11 @@ object PhoneSourceOrder {
         commaGuiding: Boolean,
         googleUsable: Boolean,
         mapboxUsable: Boolean,
-        phoneDataAllowed: Boolean
+        phoneDataAllowed: Boolean,
+        enabled: Set<Source> = ORDER.toSet()
     ): List<Source> {
         if (commaGuiding) return emptyList()
-        return plan(googleUsable, mapboxUsable, phoneDataAllowed)
+        return plan(googleUsable, mapboxUsable, phoneDataAllowed, enabled)
     }
 
     /** The provenance string NavStateManager.routeLimitSource carries for a series from [source]. */

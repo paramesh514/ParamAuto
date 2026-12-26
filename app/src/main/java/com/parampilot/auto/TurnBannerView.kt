@@ -497,6 +497,29 @@ class TurnBannerView(
         }
     }
 
+    /** Comma Connect directions cue (no local destination
+     *  needed: destination may be set on comma/connect app). */
+    fun updateCommaConnect(snap: AthenaNavSyncPolicy.Snapshot) {
+        if (showingEndState != null || isSuppressed) return
+        when (snap.phase) {
+            AthenaNavSyncPolicy.Phase.ROUTING,
+            AthenaNavSyncPolicy.Phase.WAITING -> {
+                root.visibility = View.VISIBLE
+                icon.visibility =
+                    if (snap.phase == AthenaNavSyncPolicy.Phase.IDLE)
+                        View.GONE else View.VISIBLE
+                icon.setManeuver(
+                    snap.maneuverType.ifBlank { "straight" },
+                    snap.maneuverModifier)
+                distTv.textSize = 20f
+                distTv.text = snap.cue(null)
+                streetTv.visibility = View.GONE
+                laneRow.visibility = View.GONE
+            }
+            else -> root.visibility = View.GONE
+        }
+    }
+
     fun show() { if (!isSuppressed) root.visibility = View.VISIBLE }
     fun hide() {
         // The banner is gone: an end state it was showing is gone with

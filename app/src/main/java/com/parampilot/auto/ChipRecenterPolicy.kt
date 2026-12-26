@@ -18,17 +18,20 @@ object CommaChipPolicy {
     /** Transport-only label for the collapsed chip. */
     fun collapsed(connectionText: String): String {
         val t = connectionText.trim()
-        return when {
+        val stock = if (t.contains("· Stock nav")) " · Stock nav" else ""
+        return stock.let { suffix -> when {
             t.isEmpty() -> "Offline"
             IP_LIKE.matches(t) -> if (t.contains("Offline")) "Local (Offline)" else "Local"
+            t.startsWith("Comma Connect") -> if (t.contains("Offline")) "Comma Connect (Offline)" else "Comma Connect"
             t.startsWith("Bluetooth") -> if (t.contains("Offline")) "Bluetooth (Offline)" else "Bluetooth"
-            t.contains("Config Error") -> "Cloud (Config Error)"
-            t.startsWith("Cloud") ->
-                if (t.contains("Offline")) "Cloud (Offline)" else "Cloud"
+            t.startsWith("Phone only") -> "Phone only"
+            t.contains("Config Error") -> "Galaxy Cloud (Config Error)"
+            t.startsWith("Galaxy Cloud") || t.startsWith("Cloud") ->
+                if (t.contains("Offline")) "Galaxy Cloud (Offline)" else "Galaxy Cloud"
             t.startsWith("Local") || t.startsWith("Connected") ->
                 if (t.contains("Offline")) "Local (Offline)" else "Local"
             else -> t.substringBefore(" ·").substringBefore(" (")
-        }
+        } + suffix }
     }
 
     /** Expanded detail: transport · internet · GPS · heartbeat. */
