@@ -2043,6 +2043,69 @@ object NavStateManager {
     var watcherDrivingState: WatcherSpeedLimit.DrivingState? = null
         private set
 
+    /** My RAV4 top-down body state (Bogala Connect only). */
+    @Volatile
+    var watcherBodyState: WatcherBodyState.State? = null
+        private set
+
+    fun applyWatcherBodyState(state: WatcherBodyState.State) =
+        synchronized(drivingLock) {
+            applyWatcherBodyStateLocked(state)
+        }
+
+    private fun applyWatcherBodyStateLocked(
+        state: WatcherBodyState.State
+    ) {
+        if (!bogalaConnectEnabled) {
+            clearWatcherBodyStateLocked("bogala connect toggle off")
+            return
+        }
+        val prev = watcherBodyState
+        watcherBodyState = state
+        // captured_at ticks every poll; only notify on real
+        // display-content change (popup age ticks separately).
+        if (prev != null &&
+            prev.copy(capturedAtMs = state.capturedAtMs) == state
+        ) {
+            return
+        }
+        if (prev == null || prev.allClosed != state.allClosed ||
+            prev.lockState != state.lockState ||
+            prev.gear != state.gear ||
+            prev.ignition != state.ignition
+        ) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "watcher body: doorsClosed=${state.allClosed} " +
+                    "lock=${state.lockState} gear=${state.gear} " +
+                    "ignition=${state.ignition} " +
+                    "odo=${state.odometerMiles} " +
+                    "age=${state.ageLabel(System.currentTimeMillis())}"
+            )
+        }
+        notifyChanged()
+    }
+
+    fun clearWatcherBodyState(reason: String) =
+        synchronized(drivingLock) {
+            clearWatcherBodyStateLocked(reason)
+        }
+
+    private fun clearWatcherBodyStateLocked(reason: String) {
+        if (watcherBodyState != null) {
+            watcherBodyState = null
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "watcher body: cleared ($reason), top-down hidden"
+            )
+            notifyChanged()
+        }
+    }
+
+    /** Top-down view data: null unless Bogala Connect ON. */
+    fun watcherBodyStateForDisplay(): WatcherBodyState.State? =
+        if (bogalaConnectEnabled) watcherBodyState else null
+
     /** Serializes driving apply/clear/expire/evaluate so a
      *  toggle-off clear cannot interleave with a poller apply
      *  (review r2). */

@@ -1628,6 +1628,7 @@ class MainActivity : Activity() {
         externalNavDialog?.dismiss(); externalNavDialog = null
         multiStopDialog?.dismiss(); multiStopDialog = null
         sharedDestinationDialog?.dismiss(); sharedDestinationDialog = null
+        if (::hud.isInitialized) hud.dismissPopups()
         mapView?.onDestroy()
         super.onDestroy()
     }
@@ -1918,6 +1919,7 @@ class MainActivity : Activity() {
             isScanning = client?.isScanningNow() ?: false
         )
         hud.setCommaPresent(NavStateManager.isConnected)
+        hud.updateRav4BodyState()
         // Phone-only: no comma packet drives the HUD sign; push
         // the route-derived limit directly.
         if ((latestPacket?.speedLimit?.limitMs ?: 0.0) <= 0.0) {

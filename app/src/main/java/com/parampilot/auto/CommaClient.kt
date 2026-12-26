@@ -222,8 +222,8 @@ class CommaClient(private val context: Context) {
             ConnectionJournal.CAT_NAV,
             "bogala connect toggle " +
                 if (enabled) {
-                    "ON: watcher driving state + lane suggestion " +
-                        "active on Local/Bluetooth"
+                    "ON: watcher driving state + lane suggestion + " +
+                        "My RAV4 top-down active on Local/Bluetooth"
                 } else {
                     "OFF: driving state gated off (speed limit " +
                         "still Local/Bluetooth)"
@@ -231,6 +231,9 @@ class CommaClient(private val context: Context) {
         )
         if (!enabled) {
             NavStateManager.clearWatcherDrivingState(
+                "bogala connect toggle off"
+            )
+            NavStateManager.clearWatcherBodyState(
                 "bogala connect toggle off"
             )
         }
