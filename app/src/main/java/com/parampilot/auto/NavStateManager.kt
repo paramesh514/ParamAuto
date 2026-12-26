@@ -1618,11 +1618,11 @@ object NavStateManager {
     const val COMMA_CONNECT_ROUTE_ID = -1002
 
     fun displayRoutes(): List<RouteOption> {
-        val comma = commaRoutesForActiveTrip()
-        if (comma.isNotEmpty()) return comma
         if (connectionMode == CommaClient.MODE_COMMA_CONNECT) {
             commaConnectRoute?.let { return listOf(it) }
         }
+        val comma = commaRoutesForActiveTrip()
+        if (comma.isNotEmpty()) return comma
         val sel = phoneGuidanceRoute() ?: return emptyList()
         return withStateLock {
             val dest = activeDestination ?: queuedDestination
@@ -1998,11 +1998,16 @@ object NavStateManager {
             "comma present: fresh contact source=athena")
         refreshCommaPresence()
     }
-    const val ATHENA_FRESH_MS = 60_000L
+    const val ATHENA_FRESH_MS = 180_000L
     val athenaPresent: Boolean
         get() = connectionMode == CommaClient.MODE_COMMA_CONNECT &&
             lastAthenaContactAtMs > 0 &&
             System.currentTimeMillis() - lastAthenaContactAtMs <= ATHENA_FRESH_MS
+
+    val commaConnectLive: Boolean
+        get() = CommaConnectDisplayPolicy.decide(
+            connectionMode, AthenaNavSync.snapshot,
+            activeDestination != null, athenaPresent).carMarkerLive
 
     fun noteCommaContact(transport: TransportType) {
         stampCommaContact(transport)
@@ -2030,7 +2035,9 @@ object NavStateManager {
 
     /** Endpoint changed / explicit disconnect: prior contact proves
      *  nothing about the new endpoint. */
+    fun clearAthenaContact() { lastAthenaContactAtMs = 0L; refreshCommaPresence() }
     fun clearCommaContact() {
+        lastAthenaContactAtMs = 0L
         synchronized(presenceLock) {
             lastCommaContactAtMs.clear()
             clearCommaInternetReportsLocked()
@@ -2408,11 +2415,11 @@ object NavStateManager {
      *  guidance. Fetch trigger and publish check must agree or
      *  they ping-pong the series to "--". */
     fun displayedRoute(): RouteOption? =
-        (if (routeSyncOutOfSync) phoneRouteForActiveTrip()
+        if (connectionMode == CommaClient.MODE_COMMA_CONNECT)
+            commaConnectRoute ?: phoneGuidanceRoute()
+        else if (routeSyncOutOfSync) phoneRouteForActiveTrip()
             ?: commaSelectedRouteForActiveTrip()
-        else commaSelectedRouteForActiveTrip() ?: phoneGuidanceRoute())
-            ?: if (connectionMode == CommaClient.MODE_COMMA_CONNECT)
-                commaConnectRoute else null
+        else commaSelectedRouteForActiveTrip() ?: phoneGuidanceRoute()
 
     fun displayedRouteForLimits(): RouteOption? = displayedRoute()
 
@@ -2925,6 +2932,19 @@ object NavStateManager {
     }
 
     fun getEffectiveManeuver(pkt: TelemetryPacket? = null): NavManeuver {
+        val ccSnap = AthenaNavSync.snapshot
+        if (!(navClearedByUser && activeDestination == null) &&
+            CommaConnectDisplayPolicy.decide(connectionMode, ccSnap,
+                activeDestination != null, athenaPresent).showBanner &&
+            ccSnap.phase == AthenaNavSyncPolicy.Phase.ROUTING) {
+            return NavManeuver(valid = true,
+                type = ccSnap.maneuverType.ifBlank { "straight" },
+                modifier = ccSnap.maneuverModifier,
+                distanceM = ccSnap.maneuverDistanceM ?: 0.0,
+                remainingDistanceM = ccSnap.distanceRemainingM ?: 0.0,
+                remainingDurationSec = ccSnap.timeRemainingS ?: 0.0,
+                street = ccSnap.maneuverSecondaryText.ifBlank { ccSnap.maneuverText })
+        }
         if (navClearedByUser && activeDestination == null) {
             return NavManeuver(valid = false)
         }

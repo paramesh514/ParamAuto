@@ -172,7 +172,7 @@ object CommaConnectStatus {
                 if (AthenaNavSyncPolicy.isPermanentError(device.httpCode, device.methodNotFound, device.unknownDongle)) {
                     ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                         "comma connect status: permanent error http=${device.httpCode ?: "-"}, stopping")
-                    return
+                    NavStateManager.clearAthenaContact(); return
                 }
                 sleep(AthenaNavSyncPolicy.pollDelayMs(errors)); continue
             }

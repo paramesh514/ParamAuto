@@ -184,7 +184,7 @@ object LocationMarkersPolicy {
                 if (commaPresent) Mode.ARROW_ONLY else Mode.NONE
             phone == null -> Mode.CAR_ONLY
             commaGps == null -> Mode.ARROW_ONLY
-            d != null && d <= NEAR_M -> Mode.SINGLE_ARROW
+            d != null && d <= NEAR_M && !commaConnectLive -> Mode.SINGLE_ARROW
             else -> Mode.ARROW_PLUS_CAR
         }
         return Decision(mode, d, state,
