@@ -34,10 +34,40 @@ object CommaConnectDisplayPolicy {
         val routing = snap.phase == AthenaNavSyncPolicy.Phase.ROUTING
         return Decision(
             showRoute = cc && routing && snap.routeCoordinates.size >= 2,
-            showBanner = cc && (routing || snap.phase == AthenaNavSyncPolicy.Phase.WAITING),
+            // Live bug 124 (2026-12-26): WAITING/IDLE must never
+            // raise the maneuver banner. It anchored at the same
+            // top offset as search and covered the search bar +
+            // Home/Work chips on phone, and on car it flipped the
+            // template to navigating, hiding Search/Home/Work.
+            // Waiting is compact status (chip/pill), not a banner;
+            // only real ROUTING guidance earns the banner.
+            showBanner = cc && routing,
             carMarkerLive = cc && athenaPresent && (snap.gpsFix || routing || snap.commaGps != null)
         )
     }
+
+    /** Banner top margin (px): below the measured search stack
+     *  (search + chips + any open results) when search is on
+     *  screen, else the default top offset. Search stays
+     *  reachable even for an external comma destination where
+     *  no local destination hides the search bar. */
+    fun bannerTopOffsetPx(searchBottomPx: Int, defaultPx: Int, gapPx: Int): Int =
+        if (searchBottomPx > 0) searchBottomPx + gapPx else defaultPx
+}
+
+/** Paramesh rule (2026-12-26): "If comma connect is online
+ *  don't use phone routing. Because we can't push from phone
+ *  to comma." Online = Comma Connect mode with fresh athena
+ *  contact. Then destination goes only via athena and
+ *  route/TBT/ETA come only from comma getMessage; no phone
+ *  route fetch/display/guidance. Phone routing only when
+ *  Comma Connect is offline, no comma, or phone-only. */
+object CommaConnectRoutingPolicy {
+    fun commaConnectOnline(mode: String, athenaPresent: Boolean): Boolean =
+        mode == CommaClient.MODE_COMMA_CONNECT && athenaPresent
+
+    fun phoneRoutingAllowed(mode: String, athenaPresent: Boolean): Boolean =
+        !commaConnectOnline(mode, athenaPresent)
 }
 
 object AthenaNavSyncPolicy {
@@ -69,6 +99,35 @@ object AthenaNavSyncPolicy {
         val terminal: Boolean
             get() = phase == Phase.CLEARED || phase == Phase.OFFROAD ||
                 phase == Phase.STOPPED
+
+        /** Banner line 1 (ROUTING only): maneuver + distance.
+         *  Structured lines wrap instead of truncating the old
+         *  single cue line to "Comma Connect — wa…" (124). */
+        fun bannerTitle(): String {
+            val turn = maneuverText.ifBlank { "Continue" }
+            val dist = maneuverDistanceM?.takeIf { it > 0 }?.let {
+                " in ${formatDistance(it)}"
+            } ?: ""
+            return "$turn$dist"
+        }
+
+        /** Banner line 2 (ROUTING only): road · remaining · ETA. */
+        fun bannerSubtitle(): String? {
+            val parts = mutableListOf<String>()
+            // Warning first: 2-line ellipsize must not hide it.
+            gpsWarning?.takeIf { it.isNotBlank() }
+                ?.let { parts += "⚠ $it" }
+            maneuverSecondaryText.takeIf { it.isNotBlank() }
+                ?.let { parts += it }
+            distanceRemainingM?.takeIf { it > 0 }?.let {
+                parts += "${formatDistance(it)} remaining"
+            }
+            timeRemainingS?.takeIf { it > 0 }?.let {
+                parts += "${formatDuration(it)} left"
+            }
+            return parts.takeIf { it.isNotEmpty() }
+                ?.joinToString(" · ")
+        }
 
         /** Shared phone/car cue line. */
         fun cue(destinationName: String?): String = when (phase) {

@@ -449,6 +449,14 @@ object AthenaNavSender {
         ConnectionJournal.record(
             ConnectionJournal.CAT_NAV, sent.journalLine(dongle)
         )
+        // Central gate (review r1): send success = Comma
+        // Connect online (phone routing off); send failure =
+        // offline case (phone routing allowed). Every caller
+        // gets this, no screen can forget.
+        if (markSession && !isStale()) {
+            if (sent.ok) NavStateManager.noteAthenaContact()
+            else NavStateManager.clearAthenaContact()
+        }
         if (!sent.ok && markSession) store.setSessionActive(false)
         if (sent.ok && markSession && !isStale()) {
             store.setSessionActive(true)

@@ -93,6 +93,7 @@ object BackgroundRouteFeed {
     @Volatile private var lastLimitTriggerFp: String? = null
     @Volatile private var lastLimitRouteRef: RouteOption? = null
     @Volatile private var lastLimitGateJournaled: String? = null
+    @Volatile private var lastCcGateJournaledKey: String? = null
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
@@ -198,6 +199,19 @@ object BackgroundRouteFeed {
                 lastRerouteAtMs = lastAttemptAtMs
 )
         } else false
+        // Comma Connect online: no phone route fetch/feed
+        // (Paramesh 2026-12-26); speed-limit trigger above for
+        // the comma displayed route still runs.
+        if (!NavStateManager.phoneRoutingAllowed) {
+            if (lastCcGateJournaledKey != key) {
+                lastCcGateJournaledKey = key
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "phone routing gate: comma connect online, " +
+                        "bg phone route feed off dest=${dest.name}")
+            }
+            return
+        }
+        lastCcGateJournaledKey = null
         val selectedAt = NavStateManager.destinationSelectedAtMs
         val action = BackgroundRouteFeedPolicy.decide(
             hasDestination = true,

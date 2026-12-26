@@ -417,9 +417,19 @@ class TurnBannerView(
     }
 
     fun update(@Suppress("UNUSED_PARAMETER") nav: NavManeuver, dest: NavDestination? = null) {
-        // An end state owns the banner while it shows — the maneuver
-        // belongs to a route that is ending or ended.
+        if (!::root.isInitialized) return
+        // An end state owns the banner while it shows. Guard
+        // first: resets must not mutate the end-state banner.
         if (showingEndState != null) return
+        // Normal guidance owns the top slot: undo CC offset/wrap.
+        setTopOffsetPx(null)
+        if (::distTv.isInitialized) {
+            distTv.textSize = 24f
+            distTv.maxLines = 1
+            distTv.ellipsize = TextUtils.TruncateAt.END
+            streetTv.maxLines = 1
+            streetTv.ellipsize = TextUtils.TruncateAt.END
+        }
         if (isSuppressed) {
             root.visibility = View.GONE
             return
@@ -497,27 +507,66 @@ class TurnBannerView(
         }
     }
 
+    /** Move the banner below the search stack (px from parent
+     *  top), or back to the default top offset with null. */
+    fun setTopOffsetPx(px: Int?) {
+        if (!::root.isInitialized) return
+        val lp = root.layoutParams as? FrameLayout.LayoutParams ?: return
+        val target = px ?: dp(42)
+        if (lp.topMargin != target) {
+            lp.topMargin = target
+            root.layoutParams = lp
+        }
+    }
+
     /** Comma Connect directions cue (no local destination
-     *  needed: destination may be set on comma/connect app). */
-    fun updateCommaConnect(snap: AthenaNavSyncPolicy.Snapshot) {
-        if (showingEndState != null || isSuppressed) return
+     *  needed: destination may be set on comma/connect app).
+     *  ROUTING only: WAITING/IDLE hide the banner so search +
+     *  chips stay reachable (live bug 124). Caller sets the top
+     *  offset below search via [setTopOffsetPx]. */
+    fun updateCommaConnect(
+        snap: AthenaNavSyncPolicy.Snapshot, topOffsetPx: Int? = null
+    ) {
+        if (!::root.isInitialized) return
+        if (showingEndState != null) return
+        if (isSuppressed) {
+            root.visibility = View.GONE
+            return
+        }
         when (snap.phase) {
-            AthenaNavSyncPolicy.Phase.ROUTING,
-            AthenaNavSyncPolicy.Phase.WAITING -> {
+            AthenaNavSyncPolicy.Phase.ROUTING -> {
+                setTopOffsetPx(topOffsetPx)
                 root.visibility = View.VISIBLE
-                icon.visibility =
-                    if (snap.phase == AthenaNavSyncPolicy.Phase.IDLE)
-                        View.GONE else View.VISIBLE
+                icon.visibility = View.VISIBLE
                 icon.setManeuver(
                     snap.maneuverType.ifBlank { "straight" },
                     snap.maneuverModifier)
+                // Wrap to 2 lines; ellipsize only beyond that.
+                distTv.maxLines = 2
+                distTv.ellipsize = TextUtils.TruncateAt.END
                 distTv.textSize = 20f
-                distTv.text = snap.cue(null)
-                streetTv.visibility = View.GONE
+                distTv.text = snap.bannerTitle()
+                val sub = snap.bannerSubtitle()
+                streetTv.maxLines = 2
+                streetTv.ellipsize = TextUtils.TruncateAt.END
+                if (sub != null) {
+                    streetTv.text = sub
+                    streetTv.visibility = View.VISIBLE
+                } else {
+                    streetTv.visibility = View.GONE
+                }
                 laneRow.visibility = View.GONE
             }
-            else -> root.visibility = View.GONE
+            else -> {
+                root.visibility = View.GONE
+                setTopOffsetPx(null)
+            }
         }
+    }
+
+    /** Hide for expanded search without touching end state. */
+    fun hideForSearch() {
+        if (::root.isInitialized) root.visibility = View.GONE
     }
 
     fun show() { if (!isSuppressed) root.visibility = View.VISIBLE }

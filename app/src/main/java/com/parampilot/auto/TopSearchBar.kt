@@ -75,6 +75,10 @@ class TopSearchBar(
 
     private var lastRenderedResults: List<NavDestination> = emptyList()
 
+    /** Fired when the search stack bounds/visibility change so
+     *  overlays below search can reposition (live bug 124). */
+    var onBoundsChanged: (() -> Unit)? = null
+
     /** The destination the bar currently stands for (via [setDestination] or a [collapse] that restored one); closing the search restores its name in the field. */
     private var currentDest: NavDestination? = null
 
@@ -353,6 +357,13 @@ class TopSearchBar(
         }
         rootContainer.addView(resultsCard)
 
+        rootContainer.addOnLayoutChangeListener { v, _, top, _, bottom,
+                _, oldTop, _, oldBottom ->
+            if (top != oldTop || bottom != oldBottom) {
+                // Post: sibling layout must not mutate mid-pass.
+                v.post { onBoundsChanged?.invoke() }
+            }
+        }
         root.addView(rootContainer)
     }
 
@@ -999,8 +1010,22 @@ class TopSearchBar(
     }
 
     fun setVisible(vis: Boolean) {
-        rootContainer.visibility = if (vis) View.VISIBLE else View.GONE
+        val target = if (vis) View.VISIBLE else View.GONE
+        if (rootContainer.visibility == target) return
+        rootContainer.visibility = target
+        onBoundsChanged?.invoke()
     }
+
+    fun isBarVisible(): Boolean =
+        ::rootContainer.isInitialized &&
+            rootContainer.visibility == View.VISIBLE
+
+    /** Bottom edge (px, parent coords) of the whole search stack
+     *  — search bar + queued row + chips + open results — so an
+     *  overlay banner can sit below it instead of covering
+     *  search (live bug 124). 0 when hidden/not laid out yet. */
+    fun occupiedBottomPx(): Int =
+        if (isBarVisible()) rootContainer.bottom else 0
 
     /**
      * Runs a query that arrived from outside the bar (Feature 11 share):

@@ -88,6 +88,55 @@ class MainActivity : Activity() {
     private var lastCommaCarStale: Boolean? = null
     private var lastMarkerJournal: LocationMarkersPolicy.JournalKey? = null
     private var lastMarkerGate: List<Any?>? = null
+    private var lastCcBannerPhase: AthenaNavSyncPolicy.Phase? = null
+    private var lastCcFetchGateKey: String? = null
+    private val searchStackEstimateDp = 134
+
+    /** Comma Connect banner below search (live bug 124): the
+     *  waiting banner covered search/chips. WAITING/IDLE hide
+     *  inside updateCommaConnect; ROUTING sits below the
+     *  measured search stack when search is visible (external
+     *  destination), default top slot when it is hidden. */
+    private fun updateCommaConnectBanner(
+        snap: AthenaNavSyncPolicy.Snapshot
+    ) {
+        if (!::turnBanner.isInitialized) return
+        val density = resources.displayMetrics.density
+        val searchBottom = if (::topBar.isInitialized) {
+            topBar.occupiedBottomPx()
+        } else 0
+        // Visible but not laid out yet: estimate search+chips;
+        // layout listener repositions on first real bounds.
+        val effectiveBottom = when {
+            searchBottom > 0 -> searchBottom
+            ::topBar.isInitialized && topBar.isBarVisible() ->
+                (searchStackEstimateDp * density).toInt()
+            else -> 0
+        }
+        // Expanded search results own the screen: suppress the
+        // banner instead of pushing it into bottom HUD.
+        val screenH = resources.displayMetrics.heightPixels
+        val suppressedBySearch =
+            snap.phase == AthenaNavSyncPolicy.Phase.ROUTING &&
+                effectiveBottom > screenH * 0.55f
+        if (snap.phase != lastCcBannerPhase) {
+            lastCcBannerPhase = snap.phase
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "comma connect banner: phase=${snap.phase} " +
+                    "searchVisible=${effectiveBottom > 0} " +
+                    "belowSearch=${effectiveBottom > 0 && !suppressedBySearch} " +
+                    "suppressedBySearch=$suppressedBySearch")
+        }
+        if (suppressedBySearch) {
+            turnBanner.hideForSearch()
+            return
+        }
+        turnBanner.updateCommaConnect(snap,
+            CommaConnectDisplayPolicy.bannerTopOffsetPx(
+                effectiveBottom, (42 * density).toInt(),
+                (8 * density).toInt()))
+    }
     /** Shared business-layer smooth location (glitch filter +
      *  speed/heading prediction), same component as car. */
     private val smoothLocation = SmoothLocationTracker()
@@ -564,6 +613,11 @@ class MainActivity : Activity() {
             onStarDestinationClicked = { toggleStarDestination(it) },
             onVoiceSearchRequested = { startVoiceSearch() }
         )
+        topBar.onBoundsChanged = {
+            if (NavStateManager.commaConnectOnline) {
+                updateCommaConnectBanner(AthenaNavSync.snapshot)
+            }
+        }
         turnBanner = TurnBannerView(this, onEndRouteClick = { endRouteByUser() })
         tripInfoBar = TripInfoBar(this, onCloseClick = { endRouteByUser() }, onShareClick = { shareEta() })
         arrivalCard = ArrivalCardView(this, onDoneClick = { arrivalCard.hide() })
@@ -1138,8 +1192,9 @@ class MainActivity : Activity() {
                     }
                 }
                 if (::turnBanner.isInitialized) {
-                    turnBanner.updateCommaConnect(snap)
+                    updateCommaConnectBanner(snap)
                 }
+                updateTripInfo(activeDestination, latestPacket)
                 val ccRoute = NavStateManager.commaConnectRoute
                 if (ccRoute != null) {
                     if (activeRoutes != listOf(ccRoute)) {
@@ -1174,7 +1229,7 @@ class MainActivity : Activity() {
                     tripInfoBar.hide()
                 }
                 if (::turnBanner.isInitialized) {
-                    turnBanner.updateCommaConnect(
+                    updateCommaConnectBanner(
                         AthenaNavSyncPolicy.Snapshot(
                             phase = AthenaNavSyncPolicy.Phase.STOPPED))
                 }
@@ -1916,10 +1971,9 @@ class MainActivity : Activity() {
         // the Phone Data toggles are off, where the guidance
         // driver never runs). With no destination active the raw
         // update still runs so a stale banner can clear.
-        if (CommaConnectDisplayPolicy.decide(
-                NavStateManager.connectionMode, AthenaNavSync.snapshot,
-                activeDestination != null, NavStateManager.athenaPresent).showBanner) {
-            turnBanner.updateCommaConnect(AthenaNavSync.snapshot)
+        if (NavStateManager.commaConnectOnline) {
+            // Routing banner below search; waiting hides it.
+            updateCommaConnectBanner(AthenaNavSync.snapshot)
         } else if (pkt.nav.valid || activeDestination == null) {
             turnBanner.update(pkt.nav, activeDestination)
         } else {
@@ -2054,10 +2108,8 @@ class MainActivity : Activity() {
      * location thread; UI work is posted.
      */
     private fun maybeRunPhoneGuidance(loc: Location) {
+        if (!NavStateManager.phoneRoutingAllowed) return
         val dest = activeDestination ?: return
-        if (CommaConnectDisplayPolicy.decide(
-                NavStateManager.connectionMode, AthenaNavSync.snapshot,
-                true, NavStateManager.athenaPresent).showRoute) return
         val commaGuiding = PhoneGuidance.commaIsGuiding(
             NavStateManager.lastPacketReceivedAtMs,
             NavStateManager.latestPacket?.nav?.valid == true,
@@ -2098,11 +2150,13 @@ class MainActivity : Activity() {
             // while this fix was in flight; re-check before drawing.
             if (activeDestination?.isSameAs(dest) != true) return@runOnUiThread
             if (!isRoutesOverviewActive) updateMapPosition(gps, animate = true)
-            if (CommaConnectDisplayPolicy.decide(
-                    NavStateManager.connectionMode, AthenaNavSync.snapshot,
-                    true, NavStateManager.athenaPresent).showBanner) {
-                turnBanner.updateCommaConnect(AthenaNavSync.snapshot)
-            } else if (maneuver.valid) turnBanner.update(maneuver, dest)
+            if (NavStateManager.commaConnectOnline) {
+                // Became online while posted: comma guidance only.
+                updateCommaConnectBanner(AthenaNavSync.snapshot)
+                updateTripInfo(dest, null)
+                return@runOnUiThread
+            }
+            if (maneuver.valid) turnBanner.update(maneuver, dest)
             updateTripInfo(dest, null)
             if (PhoneGuidance.isArrival(maneuver)) onPhoneGuidanceArrived(dest)
         }
@@ -2353,6 +2407,20 @@ class MainActivity : Activity() {
     private fun maybeFetchPhoneRoute(
         loc: Location, dest: NavDestination, allowReroute: Boolean = true
     ) {
+        // Paramesh 2026-12-26: Comma Connect online => no phone
+        // routing; destination via athena, guidance from comma.
+        if (!NavStateManager.phoneRoutingAllowed) {
+            NavStateManager.journalCcGateTransition()
+            val gateKey = "${dest.name}|${dest.latitude}|${dest.longitude}"
+            if (lastCcFetchGateKey != gateKey) {
+                lastCcFetchGateKey = gateKey
+                ConnectionJournal.record(ConnectionJournal.CAT_HTTP,
+                    "phone route gate: comma connect online, " +
+                        "phone routing off dest=${dest.name}")
+            }
+            return
+        }
+        lastCcFetchGateKey = null
         if (!dest.hasCoordinates) {
             ConnectionJournal.record(ConnectionJournal.CAT_HTTP,
                 "phone route gate: no coordinates for ${dest.name}")
@@ -2460,13 +2528,15 @@ class MainActivity : Activity() {
                         NavStateManager.activeDestination?.isSameAs(dest) == true ||
                         activeDestination?.isSameAs(dest) == true ||
                         NavStateManager.queuedDestination?.isSameAs(dest) == true
-                    if (!stillCurrent || commaGuiding) {
+                    val ccOnline = NavStateManager.commaConnectOnline
+                    if (!stillCurrent || commaGuiding || ccOnline) {
                         ConnectionJournal.record(
                             ConnectionJournal.CAT_HTTP,
-                            "phone route discarded: stillCurrent=$stillCurrent commaGuiding=$commaGuiding"
+                            "phone route discarded: stillCurrent=$stillCurrent " +
+                                "commaGuiding=$commaGuiding commaConnectOnline=$ccOnline"
                         )
                     }
-                    if (stillCurrent &&
+                    if (stillCurrent && !ccOnline &&
                         (!commaGuiding || NavStateManager.routeSyncOutOfSync)
                     ) {
                         ConnectionJournal.record(ConnectionJournal.CAT_HTTP,
@@ -2562,10 +2632,13 @@ class MainActivity : Activity() {
         val progress = if (chosenRoute != null && gps != null && chosenRoute.points.isNotEmpty()) {
             RouteProgress.compute(chosenRoute.points, gps.latitude, gps.longitude)
         } else null
+        val effNav = if (NavStateManager.commaConnectOnline) {
+            NavStateManager.getEffectiveManeuver(pkt)
+        } else pkt?.nav
         return GuidanceMath.compute(
             GuidanceMath.Input.fromState(
-                effNav = pkt?.nav,
-                nav = pkt?.nav,
+                effNav = effNav,
+                nav = effNav,
                 route = chosenRoute,
                 dest = dest,
                 gps = gps,
@@ -2576,6 +2649,25 @@ class MainActivity : Activity() {
     }
 
     private fun updateTripInfo(dest: NavDestination?, pkt: TelemetryPacket?) {
+        if (NavStateManager.commaConnectOnline) {
+            // ETA/distance only from comma getMessage, even
+            // with no local dest / no 2-point polyline yet.
+            val snap = AthenaNavSync.snapshot
+            val remainM = snap.distanceRemainingM
+            val remainS = snap.timeRemainingS
+            if (snap.phase == AthenaNavSyncPolicy.Phase.ROUTING &&
+                remainM != null && remainM > 0 &&
+                remainS != null && remainS > 0) {
+                tripInfoBar.update(
+                    maxOf(1, (remainS / 60).toInt()),
+                    remainM * Units.METERS_TO_MILES)
+            } else if (dest != null) {
+                tripInfoBar.showNoEta()
+            } else {
+                tripInfoBar.hide()
+            }
+            return
+        }
         if (dest == null || isNavClearedByUser) {
             tripInfoBar.hide()
             return
@@ -3206,10 +3298,16 @@ class MainActivity : Activity() {
             NavStateManager.activeDestination = dest
             // A destination the app accepts supersedes any end state.
             NavStateManager.noteNewDestination()
-            NavStateManager.activeTurnCue = "Head toward ${dest.name}"
+            if (!NavStateManager.commaConnectOnline) {
+                NavStateManager.activeTurnCue = "Head toward ${dest.name}"
+            }
             NavStateManager.notifyChanged()
         }
-        turnBanner.update(NavManeuver(), dest)
+        if (NavStateManager.commaConnectOnline) {
+            updateCommaConnectBanner(AthenaNavSync.snapshot)
+        } else {
+            turnBanner.update(NavManeuver(), dest)
+        }
         hud.setNavActive(true); updateDestinationMarker(dest)
         updateTripInfo(dest, latestPacket)
         if (!sendToDevice) return
@@ -3224,8 +3322,9 @@ class MainActivity : Activity() {
                 ConnectionJournal.CAT_NAV,
                 "nav target=${navResolution.target} (${navResolution.reason})"
             )
-            // Phone guidance stands either way: comma routing can
-            // still fail onroad (401/403) after a successful send.
+            // Phone route fetch only if Comma Connect offline
+            // (gate inside maybeFetchPhoneRoute journals it);
+            // online, guidance comes only from the comma.
             refreshPhoneLocationRegistration()
             val gpsNow = currentGps ?: NavStateManager.currentGps
             if (gpsNow != null && gpsNow.hasFix) {
@@ -3267,6 +3366,39 @@ class MainActivity : Activity() {
                             ?: result.userMessage,
                         Toast.LENGTH_LONG
                     ).show()
+                    if (result.ok &&
+                        activeDestination?.isSameAs(dest) == true &&
+                        !isNavClearedByUser &&
+                        NavStateManager.commaConnectOnline) {
+                        // Became online on send success: drop phone
+                        // banner/cue, comma guidance only.
+                        NavStateManager.activeTurnCue = null
+                        updateCommaConnectBanner(AthenaNavSync.snapshot)
+                        updateTripInfo(dest, latestPacket)
+                        refreshPhoneLocationRegistration()
+                    }
+                    if (!result.ok &&
+                        activeDestination?.isSameAs(dest) == true &&
+                        !isNavClearedByUser &&
+                        !NavStateManager.commaConnectOnline) {
+                        // Send failure cleared athena contact in
+                        // AthenaNavSender: offline case, phone
+                        // routing allowed again (review r1).
+                        NavStateManager.activeTurnCue =
+                            "Head toward ${dest.name}"
+                        turnBanner.update(NavManeuver(), dest)
+                        updateTripInfo(dest, latestPacket)
+                        val gps = currentGps
+                            ?: NavStateManager.currentGps
+                        if (gps != null && gps.hasFix) {
+                            maybeFetchPhoneRoute(
+                                Location("athena-fallback").apply {
+                                    latitude = gps.latitude
+                                    longitude = gps.longitude
+                                }, dest)
+                        }
+                        refreshPhoneLocationRegistration()
+                    }
                 }
             }.start()
             return
