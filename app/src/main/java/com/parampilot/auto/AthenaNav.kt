@@ -128,7 +128,9 @@ class AthenaNavClient(
                 "Athena send failed: ${e.javaClass.simpleName}")
         }
         val latency = clockMs() - started
-        return interpret(method, response, latency)
+        val result = interpret(method, response, latency)
+        if (result.ok) NavStateManager.noteAthenaContact()
+        return result
     }
 
     private fun interpret(method: String, response: Response, latency: Long): Result {

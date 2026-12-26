@@ -865,6 +865,11 @@ class CommaClient(private val context: Context) {
         NavStateManager.phoneMapSource = PhoneGoogle.sanitizeMapSource(
             prefs.getString(KEY_PHONE_MAP_SOURCE, null)
         )
+        NavStateManager.phoneDirectionProviders =
+            (prefs.getStringSet(KEY_PHONE_DIRECTION_PROVIDERS, null)
+                ?.mapNotNull { runCatching { PhoneSourceOrder.Source.valueOf(it) }.getOrNull() }
+                ?.toSet()?.takeIf { it.isNotEmpty() }
+                ?: PhoneSourceOrder.ORDER.toSet())
         NavStateManager.usePhoneSpeed = prefs.getBoolean(KEY_USE_PHONE_SPEED, false)
         NavStateManager.usePhoneLocation = prefs.getBoolean(KEY_USE_PHONE_LOCATION, false)
         NavStateManager.usePhoneLocationToComma = prefs.getBoolean(KEY_USE_PHONE_LOCATION_TO_COMMA, false)
@@ -1399,6 +1404,16 @@ class CommaClient(private val context: Context) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs.edit().putString(KEY_PHONE_MAP_SOURCE, clean).apply()
         NavStateManager.phoneMapSource = clean
+        NavStateManager.notifyChanged()
+    }
+
+    fun setPhoneDirectionProviders(providers: Set<PhoneSourceOrder.Source>) {
+        val clean = providers.ifEmpty { PhoneSourceOrder.ORDER.toSet() }
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putStringSet(KEY_PHONE_DIRECTION_PROVIDERS, clean.map { it.name }.toSet()).apply()
+        NavStateManager.phoneDirectionProviders = clean
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "phone directions providers=${PhoneSourceOrder.ORDER.filter { it in clean }}")
         NavStateManager.notifyChanged()
     }
 
@@ -5721,6 +5736,7 @@ class CommaClient(private val context: Context) {
         private const val KEY_USE_PHONE_GOOGLE_KEY_EXPLICIT =
             "use_phone_google_key_explicit"
         private const val KEY_PHONE_MAP_SOURCE = "phone_map_source"
+        private const val KEY_PHONE_DIRECTION_PROVIDERS = "phone_direction_providers"
         /** Warm start: the persisted TransportHealth table (Param, 2026-11-29). */
         private const val KEY_TRANSPORT_TABLE = "transport_table"
         /** Per-path transport beat timeout: a dying path must fail

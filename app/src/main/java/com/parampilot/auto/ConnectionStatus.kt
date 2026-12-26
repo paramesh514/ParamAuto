@@ -27,6 +27,11 @@ object ConnectionStatus {
         CLOUD_CONNECTED,
         CLOUD_CONFIG_ERROR,
         CLOUD_OFFLINE,
+        COMMA_CONNECT_CONNECTED,
+        COMMA_CONNECT_OFFLINE,
+        SUNNY_BLE_CONNECTED,
+        SUNNY_BLE_OFFLINE,
+        PHONE_ONLY,
         OFFLINE
     }
 
@@ -51,7 +56,7 @@ object ConnectionStatus {
     // The connected results recur across the explicit-mode and
     // auto branches (builders extracted 2026-11-08).
     private fun bluetoothConnected() = Result("Bluetooth", Dot.BLUE, Kind.BLUETOOTH_CONNECTED)
-    private fun cloudConnected() = Result("Cloud", Dot.BLUE, Kind.CLOUD_CONNECTED)
+    private fun cloudConnected() = Result("Galaxy Cloud", Dot.BLUE, Kind.CLOUD_CONNECTED)
     private fun localConnected(label: String) = Result(label, Dot.GREEN, Kind.LOCAL_CONNECTED)
 
     fun resolve(input: Input): Result {
@@ -62,12 +67,12 @@ object ConnectionStatus {
 
         fun cloudResult(): Result = when {
             input.commaFound -> cloudConnected()
-            cloudError -> Result("Cloud (Config Error)", Dot.RED, Kind.CLOUD_CONFIG_ERROR)
+            cloudError -> Result("Galaxy Cloud (Config Error)", Dot.RED, Kind.CLOUD_CONFIG_ERROR)
             // The heartbeat identified Cloud as the serving transport:
             // the state IS cloud, even while `found` lags a beat behind.
             input.transportKey == "cloud" ->
-                Result("Cloud (Offline)", Dot.MUTED, Kind.CLOUD_CONNECTED)
-            else -> Result("Cloud (Offline)", Dot.MUTED, Kind.CLOUD_OFFLINE)
+                Result("Galaxy Cloud (Offline)", Dot.MUTED, Kind.CLOUD_CONNECTED)
+            else -> Result("Galaxy Cloud (Offline)", Dot.MUTED, Kind.CLOUD_OFFLINE)
         }
 
         return when (input.mode) {
@@ -87,6 +92,16 @@ object ConnectionStatus {
                 Result("Bluetooth (Offline)", Dot.MUTED, Kind.BLUETOOTH_OFFLINE)
             }
             "cloud" -> cloudResult()
+            // Transport label follows connectivity mode (Param,
+            // 2026-12-25): comma_connect is "Comma Connect",
+            // never Local/Bluetooth/Cloud Galaxy labels.
+            CommaClient.MODE_COMMA_CONNECT -> if (input.commaFound)
+                Result("Comma Connect", Dot.GREEN, Kind.COMMA_CONNECT_CONNECTED)
+            else Result("Comma Connect (Offline)", Dot.MUTED, Kind.COMMA_CONNECT_OFFLINE)
+            SunnyBle.MODE -> if (input.commaFound)
+                Result("Bluetooth", Dot.BLUE, Kind.SUNNY_BLE_CONNECTED)
+            else Result("Bluetooth (Offline)", Dot.MUTED, Kind.SUNNY_BLE_OFFLINE)
+            "phone_only", "none" -> Result("Phone only", Dot.MUTED, Kind.PHONE_ONLY)
             else -> when (input.transportKey) { // "auto": follow the identified transport
                 "bluetooth" -> bluetoothConnected()
                 "ip" -> localConnected(input.commaIp ?: "Connected")
@@ -101,7 +116,7 @@ object ConnectionStatus {
                     when {
                         isBle -> bluetoothConnected()
                         isCloud && !input.commaFound && cloudError ->
-                            Result("Cloud (Config Error)", Dot.RED, Kind.CLOUD_CONFIG_ERROR)
+                            Result("Galaxy Cloud (Config Error)", Dot.RED, Kind.CLOUD_CONFIG_ERROR)
                         isCloud && input.commaFound ->
                             cloudConnected()
                         input.commaFound && input.commaIp != null ->

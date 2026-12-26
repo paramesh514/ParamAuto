@@ -13,10 +13,10 @@ class ChipRecenterPolicyTest {
         assertEquals("Local (Offline)", CommaChipPolicy.collapsed("192.168.68.14 (Offline)"))
         assertEquals("Bluetooth", CommaChipPolicy.collapsed("Bluetooth"))
         assertEquals("Bluetooth (Offline)", CommaChipPolicy.collapsed("Bluetooth (Offline)"))
-        assertEquals("Cloud", CommaChipPolicy.collapsed("Cloud"))
+        assertEquals("Galaxy Cloud", CommaChipPolicy.collapsed("Cloud"))
         assertEquals("Local", CommaChipPolicy.collapsed("Local"))
         assertEquals("Offline", CommaChipPolicy.collapsed(""))
-        assertEquals("Cloud (Config Error)", CommaChipPolicy.collapsed("Cloud (Config Error)"))
+        assertEquals("Galaxy Cloud (Config Error)", CommaChipPolicy.collapsed("Cloud (Config Error)"))
         assertEquals("Scanning…", CommaChipPolicy.collapsed("Scanning…"))
     }
 

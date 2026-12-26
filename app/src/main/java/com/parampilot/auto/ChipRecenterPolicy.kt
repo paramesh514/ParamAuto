@@ -21,10 +21,12 @@ object CommaChipPolicy {
         return when {
             t.isEmpty() -> "Offline"
             IP_LIKE.matches(t) -> if (t.contains("Offline")) "Local (Offline)" else "Local"
+            t.startsWith("Comma Connect") -> if (t.contains("Offline")) "Comma Connect (Offline)" else "Comma Connect"
             t.startsWith("Bluetooth") -> if (t.contains("Offline")) "Bluetooth (Offline)" else "Bluetooth"
-            t.contains("Config Error") -> "Cloud (Config Error)"
-            t.startsWith("Cloud") ->
-                if (t.contains("Offline")) "Cloud (Offline)" else "Cloud"
+            t.startsWith("Phone only") -> "Phone only"
+            t.contains("Config Error") -> "Galaxy Cloud (Config Error)"
+            t.startsWith("Galaxy Cloud") || t.startsWith("Cloud") ->
+                if (t.contains("Offline")) "Galaxy Cloud (Offline)" else "Galaxy Cloud"
             t.startsWith("Local") || t.startsWith("Connected") ->
                 if (t.contains("Offline")) "Local (Offline)" else "Local"
             else -> t.substringBefore(" ·").substringBefore(" (")

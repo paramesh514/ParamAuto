@@ -1441,7 +1441,8 @@ class SettingsDialogs(private val activity: Activity) {
 
         val modeText = when (client?.getConnectionMode()) {
             CommaClient.MODE_BLUETOOTH -> "Bluetooth"
-            CommaClient.MODE_CLOUD -> "Cloud"
+            CommaClient.MODE_CLOUD -> "Galaxy Cloud"
+            SunnyBle.MODE -> "Bluetooth"
             CommaClient.MODE_LOCAL -> client.commaIp ?: "Local IP"
             CommaClient.MODE_COMMA_CONNECT -> "Comma Connect"
             else -> "Auto"
@@ -1549,8 +1550,7 @@ class SettingsDialogs(private val activity: Activity) {
                 iconKind = SettingsIconView.Kind.NAVIGATION,
                 title = "Comma Connect / openpilot destination",
                 subtitle = if (athenaStore.isConfigured()) {
-                    "Athena set up — dongle …" +
-                        athenaStore.dongleId().orEmpty().takeLast(4)
+                    CommaConnectStatus.snapshot.detailLines().take(3).joinToString(" · ")
                 } else {
                     "Stock openpilot/sunnypilot, no Galaxy needed"
                 },
@@ -7828,6 +7828,47 @@ class SettingsDialogs(private val activity: Activity) {
                 }
             }
         )
+        // Phone directions (Param, 2026-12-25): multi-select
+        // checkboxes beside Phone maps, priority Google ->
+        // Mapbox -> OSM, at least one, unchecked skipped in
+        // phone route fetch + background feed.
+        providerCard.addView(createDivider(pal))
+        val dirEnabled = NavStateManager.phoneDirectionProviders
+        providerCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.ROUTES,
+                title = "Phone directions",
+                subtitle = "Routes on this phone — tap to toggle, priority Google → Mapbox → OSM",
+                badgeText = PhoneSourceOrder.ORDER.filter { it in dirEnabled }
+                    .joinToString("+") { it.name.lowercase().replaceFirstChar { c -> c.uppercase() } },
+                badgeActive = true,
+                pal = pal
+            ) { }
+        )
+        for (src in PhoneSourceOrder.ORDER) {
+            val checked = src in dirEnabled
+            providerCard.addView(
+                createSettingsRow(
+                    iconKind = SettingsIconView.Kind.NAVIGATION,
+                    title = "  ${if (checked) "☑" else "☐"} ${when (src) { PhoneSourceOrder.Source.OSM -> "OSM"; PhoneSourceOrder.Source.GOOGLE -> "Google"; PhoneSourceOrder.Source.MAPBOX -> "Mapbox" }}",
+                    subtitle = if (checked) "Used for phone directions" else "Skipped for phone directions",
+                    badgeText = if (checked) "On" else "Off",
+                    badgeActive = checked,
+                    pal = pal
+                ) {
+                    val next = if (checked) dirEnabled - src else dirEnabled + src
+                    if (next.isEmpty()) {
+                        Toast.makeText(activity,
+                            "Keep at least one phone directions provider",
+                            Toast.LENGTH_SHORT).show()
+                    } else {
+                        client?.setPhoneDirectionProviders(next)
+                        dialog.dismiss()
+                        showProvidersDialog(client)
+                    }
+                }
+            )
+        }
         body.addView(providerCard)
 
         // Status (Param, 2026-11-18: "Show status"): which source is

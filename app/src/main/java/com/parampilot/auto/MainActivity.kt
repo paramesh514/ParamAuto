@@ -632,6 +632,9 @@ class MainActivity : Activity() {
         installTileHttpClient()
         vehicleIcon = try { IconFactory.getInstance(this).fromBitmap(VehicleChevron(this).createBitmap()) } catch (_: Exception) { null }
         createMapView(savedInstanceState)
+        MapSourceChoice.effectiveMapboxToken()?.let { tok ->
+            MapTileHealth.probeAsync(tok) { runOnUiThread { if (!isDestroyed) applyCurrentTheme() } }
+        }
         // I-59: render-from-state on cold start. addListener does
         // not replay, so a trip already live in shared state
         // (started from the car/comma before the phone opened)
@@ -1381,6 +1384,7 @@ class MainActivity : Activity() {
         // waiting for a fresh GPS fix indoors left ETA unavailable
         // with no route line indefinitely.
         ensureInitialPhoneRoute()
+        CommaConnectStatus.start(this)
         updateStatus(); hud.updateVoltage(NavStateManager.latestPower)
         // BLE configure runs AFTER the first frame (2026-11-08
         // startup debug): adapter checks + bonding prefs sat on the
@@ -1781,7 +1785,7 @@ class MainActivity : Activity() {
         val currentIp = client?.commaIp ?: NavStateManager.commaIp
         hud.updateStatus(
             commaIp = currentIp,
-            commaFound = client?.commaFound ?: NavStateManager.commaFound,
+            commaFound = NavStateManager.isConnected || (client?.commaFound ?: NavStateManager.commaFound),
             isGalaxyCloud = client?.isGalaxyCloud ?: NavStateManager.isGalaxyCloud,
             isScanning = client?.isScanningNow() ?: false
         )
@@ -1797,7 +1801,10 @@ class MainActivity : Activity() {
                 limitMs
             )
         }
-        hud.updateDeviceState(NavStateManager.deviceState)
+        hud.updateDeviceState(
+            CommaConnectStatus.snapshot.takeIf { it.updatedAtMs > 0 && NavStateManager.connectionMode == CommaClient.MODE_COMMA_CONNECT && android.os.SystemClock.elapsedRealtime() - it.updatedAtMs <= NavStateManager.ATHENA_FRESH_MS }
+                ?.let { if (it.engaged == true) "engaged" else if (it.started == true) "driving" else "parked" }
+                ?: NavStateManager.deviceState)
         hud.updateVoltage(NavStateManager.latestPower)
         hud.updateGpu(GpuStatus.parse(NavStateManager.lastSystemMonitor))
         hud.setUpdateReady(NavStateManager.softwareUpdateReady)
@@ -2325,7 +2332,8 @@ class MainActivity : Activity() {
             // Phone routing is the phone's own navigation — allowed
             // on every transport (Addendum 176); the Cloud rule
             // gates only data sent TO the comma.
-            phoneDataAllowed = true
+            phoneDataAllowed = true,
+            enabled = NavStateManager.phoneDirectionProviders
         )
         if (plan.isEmpty()) {
             PhoneGoogle.journalGateReason("route", googleGateReason)

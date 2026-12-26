@@ -521,6 +521,7 @@ object AthenaNavSync {
                 continue
             }
             errorStreak = 0
+            NavStateManager.noteAthenaContact()
             val poll = AthenaNavSyncPolicy.parsePoll(
                 instruction.payload, route.payload, device.payload
             )

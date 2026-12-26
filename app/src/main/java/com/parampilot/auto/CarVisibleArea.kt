@@ -101,7 +101,7 @@ object CarControlRail {
     /** Label drawn under each primary/panel button. */
     const val LABEL_H = 14f
     const val STATUS_PILL_H = 48f
-    const val STATUS_PILL_W = 204f
+    const val STATUS_PILL_W = 300f
     /** Narrow-gap status pill floor (3 x 48px segments). */
     const val STATUS_PILL_MIN_W = 144f
     /** Minimum readable side-slot width (transient/ribbon). */

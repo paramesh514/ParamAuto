@@ -1905,6 +1905,12 @@ object NavStateManager {
     @Volatile
     var phoneMapSource: String = PhoneGoogle.SOURCE_MAPBOX
 
+    /** Phone directions providers checked in Providers sheet;
+     *  priority Google -> Mapbox -> OSM, at least one. */
+    @Volatile
+    var phoneDirectionProviders: Set<PhoneSourceOrder.Source> =
+        PhoneSourceOrder.ORDER.toSet()
+
     /** True while any of the comma's Google free limits is at/over
      *  the 95% switch threshold (Param, 2026-11-18): the phone then
      *  stops using its own Google key too and everything runs on
@@ -1939,6 +1945,26 @@ object NavStateManager {
     private var lastCommaPresent: Boolean = false
 
     private val presenceLock = Any()
+
+    /** Athena (Comma Connect) contact: send/sync/getMessage
+     *  success is fresh comma contact in comma_connect mode
+     *  (Param, 2026-12-25: athena ok 200 but UI said standalone
+     *  because presence was Galaxy-heartbeat only). */
+    @Volatile private var lastAthenaContactAtMs = 0L
+    fun noteAthenaContact() {
+        val now = System.currentTimeMillis()
+        val wasStale = lastAthenaContactAtMs == 0L || now - lastAthenaContactAtMs > ATHENA_FRESH_MS
+        lastAthenaContactAtMs = now
+        if (connectionMode == CommaClient.MODE_COMMA_CONNECT) commaFound = true
+        if (wasStale) ConnectionJournal.record(ConnectionJournal.CAT_TRANSPORT,
+            "comma present: fresh contact source=athena")
+        refreshCommaPresence()
+    }
+    const val ATHENA_FRESH_MS = 60_000L
+    val athenaPresent: Boolean
+        get() = connectionMode == CommaClient.MODE_COMMA_CONNECT &&
+            lastAthenaContactAtMs > 0 &&
+            System.currentTimeMillis() - lastAthenaContactAtMs <= ATHENA_FRESH_MS
 
     fun noteCommaContact(transport: TransportType) {
         stampCommaContact(transport)
@@ -2026,7 +2052,7 @@ object NavStateManager {
 
     /** Fresh presence, not a saved endpoint / stale found flag. */
     val isConnected: Boolean
-        get() = CommaPresence.isPresent(
+        get() = athenaPresent || CommaPresence.isPresent(
             simulating = SimulationEngine.isSimulating,
             bleConnected = isBleConnected,
             hasEndpoint = !commaIp.isNullOrBlank(),
