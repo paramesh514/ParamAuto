@@ -1563,7 +1563,7 @@ class CarMapRenderer {
         val markerDecision = LocationMarkersPolicy.decide(
             phoneLoc, commaRecord, markerNow,
             NavStateManager.deviceState, NavStateManager.isConnected,
-            commaConnectLive = NavStateManager.connectionMode == CommaClient.MODE_COMMA_CONNECT && AthenaNavSync.snapshot.gpsFix)
+            commaConnectLive = NavStateManager.commaConnectLive)
         val markerMode = markerDecision.mode
         val anchorIsComma = gps != null && commaRecord != null &&
             LocationMarkersPolicy.distanceM(gps, commaRecord.gps) <=

@@ -80,8 +80,8 @@ object GuidanceMath {
                 rawSpeedMs = rawSpeedMs,
                 progressRemainingM = progress?.remainingM,
                 progressFractionRemaining = progress?.fractionRemaining,
-                commaRemainingM = nav?.remainingDistanceM ?: 0.0,
-                commaRemainingSec = nav?.remainingDurationSec ?: 0.0
+                commaRemainingM = nav?.remainingDistanceM?.takeIf { it > 0 } ?: effNav?.remainingDistanceM ?: 0.0,
+                commaRemainingSec = nav?.remainingDurationSec?.takeIf { it > 0 } ?: effNav?.remainingDurationSec ?: 0.0
             )
         }
     }

@@ -2463,7 +2463,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val route = NavStateManager.displayedRoute()
         val nav = pkt?.nav ?: NavManeuver()
 
-        val hasNav = dest != null
+        val hasNav = dest != null ||
+            CommaConnectDisplayPolicy.decide(
+                NavStateManager.connectionMode, AthenaNavSync.snapshot,
+                false, NavStateManager.athenaPresent).showBanner
         // Compact/off-screen (Param, 2026-12-12): hide ALL
         // controls — APP_ICON strip only; keep smaller
         // maneuver bar (surface), smaller ETA (surface pill),

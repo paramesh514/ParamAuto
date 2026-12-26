@@ -1141,13 +1141,14 @@ class MainActivity : Activity() {
                     turnBanner.updateCommaConnect(snap)
                 }
                 val ccRoute = NavStateManager.commaConnectRoute
-                if (ccRoute != null &&
-                    NavStateManager.activeDestination == null) {
+                if (ccRoute != null) {
                     if (activeRoutes != listOf(ccRoute)) {
                         activeRoutes = listOf(ccRoute)
                         selectedRouteId = ccRoute.id
                         drawRoutesOnMap(activeRoutes, ccRoute.id)
-                        tripInfoBar.update(
+                        if (ccRoute.durationMin <= 0 && ccRoute.distanceMiles <= 0.0)
+                            tripInfoBar.showNoEta()
+                        else tripInfoBar.update(
                             ccRoute.durationMin, ccRoute.distanceMiles)
                     }
                 } else if (ccRoute == null &&
@@ -1250,7 +1251,10 @@ class MainActivity : Activity() {
                     null
                 }
                 val phoneRoute = if (commaRoutes.isEmpty()) NavStateManager.phoneGuidanceRoute() else null
+                val ccRoute = NavStateManager.commaConnectRoute
+                    ?.takeIf { NavStateManager.connectionMode == CommaClient.MODE_COMMA_CONNECT }
                 val sharedRoutes = when {
+                    ccRoute != null -> listOf(ccRoute)
                     syncPhone != null && syncComma != null -> listOf(
                         syncPhone.copy(id = RouteSync.PHONE_ROUTE_DISPLAY_ID),
                         syncComma
@@ -1260,6 +1264,7 @@ class MainActivity : Activity() {
                     else -> commaRoutes
                 }
                 val sharedSel = when {
+                    ccRoute != null -> ccRoute.id
                     syncPhone != null && syncComma != null ->
                         RouteSync.PHONE_ROUTE_DISPLAY_ID
                     phoneRoute != null -> phoneRoute.id
@@ -1280,7 +1285,7 @@ class MainActivity : Activity() {
                             sharedRoutes, sharedSel,
                             commaSyncRouteId = syncComma?.id
                         )
-                        val chosen = syncPhone
+                        val chosen = ccRoute ?: syncPhone
                             ?: NavStateManager.commaSelectedRouteForActiveTrip() ?: phoneRoute
                         if (chosen != null) {
                             if (chosen.durationMin <= 0 && chosen.distanceMiles <= 0.0) {
@@ -1911,7 +1916,11 @@ class MainActivity : Activity() {
         // the Phone Data toggles are off, where the guidance
         // driver never runs). With no destination active the raw
         // update still runs so a stale banner can clear.
-        if (pkt.nav.valid || activeDestination == null) {
+        if (CommaConnectDisplayPolicy.decide(
+                NavStateManager.connectionMode, AthenaNavSync.snapshot,
+                activeDestination != null, NavStateManager.athenaPresent).showBanner) {
+            turnBanner.updateCommaConnect(AthenaNavSync.snapshot)
+        } else if (pkt.nav.valid || activeDestination == null) {
             turnBanner.update(pkt.nav, activeDestination)
         } else {
             turnBanner.update(
@@ -2046,6 +2055,9 @@ class MainActivity : Activity() {
      */
     private fun maybeRunPhoneGuidance(loc: Location) {
         val dest = activeDestination ?: return
+        if (CommaConnectDisplayPolicy.decide(
+                NavStateManager.connectionMode, AthenaNavSync.snapshot,
+                true, NavStateManager.athenaPresent).showRoute) return
         val commaGuiding = PhoneGuidance.commaIsGuiding(
             NavStateManager.lastPacketReceivedAtMs,
             NavStateManager.latestPacket?.nav?.valid == true,
@@ -2086,7 +2098,11 @@ class MainActivity : Activity() {
             // while this fix was in flight; re-check before drawing.
             if (activeDestination?.isSameAs(dest) != true) return@runOnUiThread
             if (!isRoutesOverviewActive) updateMapPosition(gps, animate = true)
-            if (maneuver.valid) turnBanner.update(maneuver, dest)
+            if (CommaConnectDisplayPolicy.decide(
+                    NavStateManager.connectionMode, AthenaNavSync.snapshot,
+                    true, NavStateManager.athenaPresent).showBanner) {
+                turnBanner.updateCommaConnect(AthenaNavSync.snapshot)
+            } else if (maneuver.valid) turnBanner.update(maneuver, dest)
             updateTripInfo(dest, null)
             if (PhoneGuidance.isArrival(maneuver)) onPhoneGuidanceArrived(dest)
         }
@@ -2541,8 +2557,7 @@ class MainActivity : Activity() {
         dest: NavDestination,
         pkt: TelemetryPacket?
     ): GuidanceMath.Result {
-        val chosenRoute = NavStateManager.commaSelectedRouteForActiveTrip()
-            ?: NavStateManager.phoneGuidanceRoute()
+        val chosenRoute = NavStateManager.displayedRoute()
         val gps = currentGps ?: pkt?.gps ?: NavStateManager.currentGps
         val progress = if (chosenRoute != null && gps != null && chosenRoute.points.isNotEmpty()) {
             RouteProgress.compute(chosenRoute.points, gps.latitude, gps.longitude)
@@ -2573,8 +2588,7 @@ class MainActivity : Activity() {
         // comma remaining* > live route progress > route totals >
         // straight-line distance at the REAL current speed; null
         // when nothing real backs a number — hide, don't fabricate.
-        val chosenRoute = NavStateManager.commaSelectedRouteForActiveTrip()
-            ?: NavStateManager.phoneGuidanceRoute()
+        val chosenRoute = NavStateManager.displayedRoute()
         val g = tripGuidance(dest, pkt)
         val remainingDistMiles = g.totalDistanceMiles
             ?: (g.totalDistanceM?.let { it * Units.METERS_TO_MILES } ?: 0.0)
@@ -4265,7 +4279,7 @@ class MainActivity : Activity() {
         val decision = decisionIn ?: LocationMarkersPolicy.decide(
             NavStateManager.lastPhoneLocation, comma, now,
             NavStateManager.deviceState, NavStateManager.isConnected,
-            commaConnectLive = NavStateManager.connectionMode == CommaClient.MODE_COMMA_CONNECT && AthenaNavSync.snapshot.gpsFix)
+            commaConnectLive = NavStateManager.commaConnectLive)
         val key = LocationMarkersPolicy.journalKey(decision)
         if (key != lastMarkerJournal) {
             lastMarkerJournal = key
@@ -4281,11 +4295,13 @@ class MainActivity : Activity() {
             return
         }
         val pos = LatLng(comma!!.gps.latitude, comma.gps.longitude)
-        val stale = CommaLocationStore.freshness(comma.atMs, now) !=
+        val ccLive = NavStateManager.commaConnectLive
+        val stale = !ccLive && (CommaLocationStore.freshness(comma.atMs, now) !=
             CommaLocationStore.Freshness.FRESH ||
-            !BleBridgeClient.isSharedClientConnected()
-        val title = "🚗 Comma (car) · Parked · " +
-            CommaLocationStore.ageLabel(comma.atMs, now)
+            !BleBridgeClient.isSharedClientConnected())
+        val title = if (ccLive) "🚗 Comma (car) · Comma Connect"
+            else "🚗 Comma (car) · Parked · " +
+                CommaLocationStore.ageLabel(comma.atMs, now)
         fun carIcon(): Icon? {
             val cached = if (stale) commaCarIconStale else commaCarIcon
             if (cached != null) return cached
@@ -4354,7 +4370,7 @@ class MainActivity : Activity() {
         val markerDecision = LocationMarkersPolicy.decide(
             phoneLoc, commaRecord, markerNow,
             NavStateManager.deviceState, NavStateManager.isConnected,
-            commaConnectLive = NavStateManager.connectionMode == CommaClient.MODE_COMMA_CONNECT && AthenaNavSync.snapshot.gpsFix)
+            commaConnectLive = NavStateManager.commaConnectLive)
         val markerPos = if (markerDecision.mode ==
                 LocationMarkersPolicy.Mode.ARROW_PLUS_CAR && phoneLoc != null)
             LatLng(phoneLoc.latitude, phoneLoc.longitude) else pos

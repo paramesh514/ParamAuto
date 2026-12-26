@@ -23,6 +23,23 @@ import org.json.JSONObject
  * StarPilot Galaxy sync stays primary: this poller runs only for
  * an athena session (manual override / non-StarPilot auto).
  */
+/** Display authority in Comma Connect mode (live bug 123,
+ *  2026-12-25): athena routing drives route/banner/marker even
+ *  when a local destination exists and the phone route was
+ *  discarded. Local destination presence must not gate it. */
+object CommaConnectDisplayPolicy {
+    data class Decision(val showRoute: Boolean, val showBanner: Boolean, val carMarkerLive: Boolean)
+    fun decide(mode: String, snap: AthenaNavSyncPolicy.Snapshot, hasLocalDestination: Boolean, athenaPresent: Boolean): Decision {
+        val cc = mode == CommaClient.MODE_COMMA_CONNECT
+        val routing = snap.phase == AthenaNavSyncPolicy.Phase.ROUTING
+        return Decision(
+            showRoute = cc && routing && snap.routeCoordinates.size >= 2,
+            showBanner = cc && (routing || snap.phase == AthenaNavSyncPolicy.Phase.WAITING),
+            carMarkerLive = cc && athenaPresent && (snap.gpsFix || routing || snap.commaGps != null)
+        )
+    }
+}
+
 object AthenaNavSyncPolicy {
 
     enum class Phase { IDLE, WAITING, ROUTING, CLEARED, OFFROAD, STOPPED }
@@ -603,7 +620,7 @@ object AthenaNavSync {
                             "http=${failure.httpCode ?: "-"} " +
                             "methodNotFound=${failure.methodNotFound}, stopping"
                     )
-                    stopIfCurrent(gen, "permanent error")
+                    NavStateManager.clearAthenaContact(); stopIfCurrent(gen, "permanent error")
                     return
                 }
                 errorStreak++
@@ -646,7 +663,7 @@ object AthenaNavSync {
                         partialFailure.unknownDongle
                     )
                 ) {
-                    stopIfCurrent(gen, "permanent error")
+                    NavStateManager.clearAthenaContact(); stopIfCurrent(gen, "permanent error")
                     return
                 }
                 errorStreak++

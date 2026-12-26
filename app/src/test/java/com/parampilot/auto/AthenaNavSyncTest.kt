@@ -371,3 +371,37 @@ class AthenaNavSyncTest {
         assertFalse(t.snapshot.gpsFix)
     }
 }
+
+class CommaConnectDisplay123Test {
+    @Test fun manualAthenaRoutingShowsRouteBannerMarkerDespiteLocalDest() {
+        // Live 123: phone route discarded, athena routing 4894m/482s.
+        val snap = AthenaNavSyncPolicy.Snapshot(
+            phase = AthenaNavSyncPolicy.Phase.ROUTING,
+            maneuverText = "Turn right", maneuverDistanceM = 400.0,
+            distanceRemainingM = 4894.0, timeRemainingS = 482.0,
+            routeCoordinates = listOf(
+                GpsPosition(33.66, -112.12, hasFix = true),
+                GpsPosition(33.68, -112.09, hasFix = true)),
+            commaGps = GpsPosition(33.66, -112.12, hasFix = true),
+            gpsFix = true)
+        val d = CommaConnectDisplayPolicy.decide(
+            CommaClient.MODE_COMMA_CONNECT, snap,
+            hasLocalDestination = true, athenaPresent = true)
+        assertTrue(d.showRoute); assertTrue(d.showBanner); assertTrue(d.carMarkerLive)
+        assertTrue(snap.cue("Office").contains("Turn right"))
+        val marker = LocationMarkersPolicy.decide(
+            GpsPosition(33.66, -112.12, hasFix = true),
+            CommaLocationStore.Record(snap.commaGps!!, 1000L), 2000L,
+            "driving", commaPresent = true, commaConnectLive = d.carMarkerLive)
+        assertTrue(marker.carMarkerVisible)
+    }
+    @Test fun branchUnknownMigration() {
+        assertEquals(Onboarding.Branch.STAR_PILOT,
+            Onboarding.migratedBranch(true, true, CommaClient.MODE_COMMA_CONNECT))
+        assertEquals(Onboarding.Branch.OPENPILOT,
+            Onboarding.migratedBranch(false, true, CommaClient.MODE_COMMA_CONNECT))
+    }
+    @Test fun athenaPresenceWindowCoversPollCycle() {
+        assertTrue(NavStateManager.ATHENA_FRESH_MS >= 180_000L)
+    }
+}

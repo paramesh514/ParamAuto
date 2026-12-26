@@ -896,6 +896,7 @@ class CommaClient(private val context: Context) {
         NavStateManager.usePhoneStops = prefs.getBoolean(KEY_USE_PHONE_STOPS, true)
         NavStateManager.usePhoneVectorMap = prefs.getBoolean(KEY_USE_PHONE_VECTOR_MAP, false)
         NavStateManager.connectionMode = getConnectionMode()
+        Onboarding.migrateBranchIfUnknown(context)
         // Warm start (Param, 2026-11-29): reload the last transport
         // health table — configured flags, last outcomes and the
         // learned Local address — so this run starts from the last

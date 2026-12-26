@@ -130,6 +130,36 @@ object Onboarding {
         )
     }
 
+    /** Existing-user migration (live bug 123): branch unknown
+     *  must not persist. Galaxy/comma IP evidence = StarPilot;
+     *  athena-only in comma_connect = OpenPilot; else StarPilot
+     *  (historic default). Pure decision for tests. */
+    fun migratedBranch(galaxyKnown: Boolean, athenaConfigured: Boolean, mode: String): Branch = when {
+        galaxyKnown -> Branch.STAR_PILOT
+        mode == CommaClient.MODE_PHONE_ONLY -> Branch.NO_COMMA
+        athenaConfigured && mode == CommaClient.MODE_COMMA_CONNECT -> Branch.OPENPILOT
+        else -> Branch.STAR_PILOT
+    }
+
+    fun migrateBranchIfUnknown(context: Context): Branch? {
+        savedBranch(context)?.let { return it }
+        val commaPrefs = context.getSharedPreferences("comma_client", Context.MODE_PRIVATE)
+        val galaxyKnown = !commaPrefs.getString("comma_ip", null).isNullOrBlank() ||
+            !commaPrefs.getString("user_local_ip", null).isNullOrBlank() ||
+            !commaPrefs.getString("last_scanned_ip", null).isNullOrBlank() ||
+            BleBridgeClient.hasPairingKey(context) ||
+            GalaxyCloudSession.hasPassword()
+        val athena = AthenaNavStore.create(context).isConfigured()
+        if (!galaxyKnown && !athena) return null
+        val branch = migratedBranch(galaxyKnown, athena,
+            commaPrefs.getString("connection_mode", null).orEmpty())
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_BRANCH, branch.name).putBoolean(KEY_DONE, true).apply()
+        ConnectionJournal.record(ConnectionJournal.CAT_APP,
+            "comma software type migrated branch=${branch.name} (was unknown)")
+        return branch
+    }
+
     fun savedBranch(context: Context): Branch? =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY_BRANCH, null)
