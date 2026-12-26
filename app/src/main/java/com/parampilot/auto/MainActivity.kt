@@ -2674,9 +2674,12 @@ class MainActivity : Activity() {
             val snap = AthenaNavSync.snapshot
             val remainM = snap.distanceRemainingM
             val remainS = snap.timeRemainingS
+            // >= 0: at the arrival boundary (0 m / 0 s)
+            // keep showing ETA instead of flickering back
+            // to "route not ready" (re-review LOW 6).
             if (snap.phase == AthenaNavSyncPolicy.Phase.ROUTING &&
-                remainM != null && remainM > 0 &&
-                remainS != null && remainS > 0) {
+                remainM != null && remainM >= 0 &&
+                remainS != null && remainS >= 0) {
                 tripInfoBar.update(
                     maxOf(1, (remainS / 60).toInt()),
                     remainM * Units.METERS_TO_MILES)

@@ -1988,11 +1988,14 @@ object NavStateManager {
      *  success is fresh comma contact in comma_connect mode
      *  (Param, 2026-12-25: athena ok 200 but UI said standalone
      *  because presence was Galaxy-heartbeat only). */
-    @Volatile private var lastAthenaContactAtMs = 0L
+    /** elapsedRealtime base: wall-clock/NTP jumps must not
+     *  hold or drop athena presence (re-review LOW 5). */
+    @Volatile private var lastAthenaContactElapsedMs = 0L
     fun noteAthenaContact() {
-        val now = System.currentTimeMillis()
-        val wasStale = lastAthenaContactAtMs == 0L || now - lastAthenaContactAtMs > ATHENA_FRESH_MS
-        lastAthenaContactAtMs = now
+        val now = monoNowMs()
+        val wasStale = lastAthenaContactElapsedMs == 0L ||
+            now - lastAthenaContactElapsedMs > ATHENA_FRESH_MS
+        lastAthenaContactElapsedMs = now
         if (connectionMode == CommaClient.MODE_COMMA_CONNECT) commaFound = true
         if (wasStale) {
             ConnectionJournal.record(ConnectionJournal.CAT_TRANSPORT,
@@ -2002,9 +2005,12 @@ object NavStateManager {
     }
     const val ATHENA_FRESH_MS = 180_000L
     val athenaPresent: Boolean
-        get() = connectionMode == CommaClient.MODE_COMMA_CONNECT &&
-            lastAthenaContactAtMs > 0 &&
-            System.currentTimeMillis() - lastAthenaContactAtMs <= ATHENA_FRESH_MS
+        get() {
+            val last = lastAthenaContactElapsedMs
+            val ageMs = monoNowMs() - last
+            return connectionMode == CommaClient.MODE_COMMA_CONNECT &&
+                last > 0 && ageMs in 0..ATHENA_FRESH_MS
+        }
 
     /** Routing authority: mode alone. Presence expiry inside
      *  Comma Connect must never resurrect phone routing. */
@@ -2052,7 +2058,7 @@ object NavStateManager {
     /** Endpoint changed / explicit disconnect: prior contact proves
      *  nothing about the new endpoint. */
     fun clearAthenaContact() {
-        lastAthenaContactAtMs = 0L
+        lastAthenaContactElapsedMs = 0L
         refreshCommaPresence()
     }
 
@@ -2081,7 +2087,7 @@ object NavStateManager {
         return true
     }
     fun clearCommaContact() {
-        lastAthenaContactAtMs = 0L
+        lastAthenaContactElapsedMs = 0L
         journalCcGateTransition()
         synchronized(presenceLock) {
             lastCommaContactAtMs.clear()

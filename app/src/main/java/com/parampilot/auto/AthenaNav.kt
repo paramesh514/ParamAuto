@@ -63,7 +63,8 @@ class AthenaNavClient(
         fun journalLine(dongleId: String): String =
             "athena $method dongle=…${dongleId.takeLast(4)} " +
                 "result=${if (ok) "ok" else "fail"} http=${httpCode ?: "-"} " +
-                "latencyMs=$latencyMs"
+                "latencyMs=$latencyMs" +
+                (sanitizedRpcMessage()?.let { " rpc=$it" } ?: "")
     }
 
     fun setDestination(

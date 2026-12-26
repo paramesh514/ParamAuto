@@ -18,7 +18,7 @@ class CommaConnectStatusTest {
         assertEquals(12.6, snap.voltageV!!, 0.001)
         assertEquals(true, snap.started); assertEquals(true, snap.engaged)
         assertEquals(30.0, snap.cpuPercent!!, 0.001)
-        assertTrue(snap.chipText(6000).contains("12.6V"))
+        assertTrue(snap.chipText(nowElapsedMs = 6000).contains("12.6V"))
         assertTrue(snap.detailLines().any { it.contains("Voltage: 12.60 V") })
         assertTrue(snap.detailLines().any { it.contains("Free space: 62%") })
     }
@@ -107,5 +107,23 @@ class CommaConnectStatusTest {
             useVectorMap = true, phoneMapSource = PhoneGoogle.SOURCE_GOOGLE,
             hasGoogleSession = false)
         assertEquals(MapSourceChoice.PhoneStyle.OPEN_FREE_MAP, style)
+    }
+
+    @Test fun gpuNegativeZeroNeverPrintsMinusZero() {
+        // Re-review LOW 6: -0.4C rounds to "-0" with %.0f.
+        for (t in listOf(-0.4, -0.0, 0.0)) {
+            assertEquals("GPU 0°C",
+                CommaConnectStatusPolicy.gpuPillText(
+                    CommaConnectStatusPolicy.Snapshot(
+                        gpuTempC = t)))
+        }
+        assertEquals("GPU -5°C",
+            CommaConnectStatusPolicy.gpuPillText(
+                CommaConnectStatusPolicy.Snapshot(
+                    gpuTempC = -5.0)))
+        val detail = CommaConnectStatusPolicy.Snapshot(
+            gpuTempC = -0.2, maxTempC = -0.2).detailLines()
+        assertTrue(detail.any { it == "GPU temp: 0°C" })
+        assertTrue(detail.any { it == "Max temp: 0°C" })
     }
 }

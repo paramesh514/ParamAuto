@@ -151,7 +151,13 @@ object AthenaNavSyncPolicy {
             // destination" / "GPS no fix" while the first poll
             // is still out, the prior trip is CLEARED, or the
             // comma is offline/unconfigured (review HIGH 1).
-            if (hasDestination && !athenaOnline)
+            // Comma-originated trip: no local destination,
+            // but WAITING/ROUTING proves one exists on the
+            // comma — offline must not read as GPS/route
+            // not ready (re-review MED 2).
+            if (!athenaOnline && (hasDestination ||
+                    phase == Phase.WAITING ||
+                    phase == Phase.ROUTING))
                 return "Waiting for comma" to
                     "Comma offline or not yet responding"
             if (hasDestination &&
@@ -221,7 +227,14 @@ object AthenaNavSyncPolicy {
         val routeCoordinates: List<GpsPosition> = emptyList(),
         val commaGps: GpsPosition? = null,
         val sessionActive: Boolean = true,
-        val nowMs: Long = 0L
+        val nowMs: Long = 0L,
+        /** navRoute answered TimeoutError (not publishing):
+         *  payload is absent, NOT an empty route — preserve
+         *  the previous polyline (re-review MED 3). */
+        val routeStale: Boolean = false,
+        /** deviceState not publishing: preserve previous
+         *  started instead of reading unknown/offroad. */
+        val deviceStale: Boolean = false
     )
 
     data class Transition(
@@ -238,7 +251,13 @@ object AthenaNavSyncPolicy {
      * commas stay WAITING, never fake ROUTING).
      */
     fun reduce(prev: Snapshot, poll: Poll, hadRouting: Boolean): Transition {
-        if (poll.started == false) {
+        // Not-publishing sub-polls preserve, never clear:
+        // deviceState timeout keeps prior started (no fake
+        // OFFROAD), navRoute timeout keeps prior polyline
+        // (no flicker / fake arrival).
+        val effectiveStarted =
+            if (poll.deviceStale) prev.started else poll.started
+        if (effectiveStarted == false) {
             val next = prev.copy(
                 maneuverText = "", maneuverSecondaryText = "",
                 maneuverType = "", maneuverModifier = "",
@@ -256,7 +275,10 @@ object AthenaNavSyncPolicy {
                     "athena sync: offroad, comma cleared destination"
                 else null)
         }
-        val routing = poll.instructionValid && poll.routePoints > 0 &&
+        val effectiveRoutePoints = if (poll.routeStale)
+            prev.routePoints else poll.routePoints
+        val routing = poll.instructionValid &&
+            effectiveRoutePoints > 0 &&
             (poll.maneuverText.isNotBlank() ||
                 (poll.distanceRemainingM ?: 0.0) > 0.0)
         if (routing) {
@@ -276,10 +298,12 @@ object AthenaNavSyncPolicy {
                 maneuverDistanceM = poll.maneuverDistanceM,
                 distanceRemainingM = poll.distanceRemainingM,
                 timeRemainingS = poll.timeRemainingS,
-                routePoints = poll.routePoints,
-                started = poll.started,
-                routeSignature = poll.routeSignature,
-                routeCoordinates = poll.routeCoordinates,
+                routePoints = effectiveRoutePoints,
+                started = effectiveStarted,
+                routeSignature = if (poll.routeStale)
+                    prev.routeSignature else poll.routeSignature,
+                routeCoordinates = if (poll.routeStale)
+                    prev.routeCoordinates else poll.routeCoordinates,
                 commaGps = poll.commaGps?.takeIf { it.hasFix } ?: prev.commaGps,
                 gpsFix = poll.commaGps?.hasFix == true,
                 updatedAtMs = poll.nowMs
@@ -293,8 +317,10 @@ object AthenaNavSyncPolicy {
                 else -> null
             }, rerouted = rerouted)
         }
+        // A stale (not-publishing) route is unknown, not
+        // empty: it cannot prove arrival/cancel.
         val bothEmpty = !poll.instructionValid &&
-            poll.routePoints == 0
+            !poll.routeStale && poll.routePoints == 0
         if (hadRouting && !bothEmpty) {
             // Half-empty poll (one service timed out) is not
             // arrival/cancel: keep routing state. CLEARED only
@@ -328,11 +354,14 @@ object AthenaNavSyncPolicy {
             maneuverText = "", maneuverSecondaryText = "",
             maneuverType = "", maneuverModifier = "",
             maneuverDistanceM = null, distanceRemainingM = null,
-            timeRemainingS = null, routeSignature = 0,
+            timeRemainingS = null,
+            routeSignature = if (poll.routeStale)
+                prev.routeSignature else 0,
             gpsWarning = null,
-            phase = phase, started = poll.started,
-            routePoints = poll.routePoints,
-            routeCoordinates = poll.routeCoordinates,
+            phase = phase, started = effectiveStarted,
+            routePoints = effectiveRoutePoints,
+            routeCoordinates = if (poll.routeStale)
+                prev.routeCoordinates else poll.routeCoordinates,
             commaGps = poll.commaGps?.takeIf { it.hasFix } ?: prev.commaGps,
             gpsFix = poll.commaGps?.hasFix == true,
             updatedAtMs = poll.nowMs
@@ -389,7 +418,9 @@ object AthenaNavSyncPolicy {
     fun parsePoll(
         instruction: JSONObject?, route: JSONObject?,
         device: JSONObject?, gps: JSONObject? = null,
-        sessionActive: Boolean = true, nowMs: Long = 0L
+        sessionActive: Boolean = true, nowMs: Long = 0L,
+        routeStale: Boolean = false,
+        deviceStale: Boolean = false
     ): Poll {
         val ins = serviceObject(instruction, "navInstruction")
         val rte = serviceObject(route, "navRoute")
@@ -451,7 +482,9 @@ object AthenaNavSyncPolicy {
             routeCoordinates = routeCoordinates,
             commaGps = gps?.let { AthenaGpsSyncPolicy.parseCommaGps(it) },
             sessionActive = sessionActive,
-            nowMs = nowMs
+            nowMs = nowMs,
+            routeStale = routeStale,
+            deviceStale = deviceStale
         )
     }
 }
@@ -676,6 +709,7 @@ object AthenaNavSync {
         var hadRouting = false
         var errorStreak = 0
         var journaledNotPublishing = false
+        var journaledSubPollStale = false
         var gpsSustained = 0
         while (gen == generation) {
             val store = AthenaNavStore.create(context)
@@ -790,11 +824,27 @@ object AthenaNavSync {
             } else {
                 journaledNotPublishing = false
             }
+            if (route.serviceNotPublishing ||
+                device.serviceNotPublishing) {
+                if (!journaledSubPollStale) {
+                    journaledSubPollStale = true
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "athena sync: sub-poll not publishing " +
+                            "route=${route.serviceNotPublishing} " +
+                            "device=${device.serviceNotPublishing}, " +
+                            "preserving previous route/started")
+                }
+            } else {
+                journaledSubPollStale = false
+            }
             NavStateManager.noteAthenaContact()
             val poll = AthenaNavSyncPolicy.parsePoll(
                 instruction.payload, route.payload, device.payload,
                 gps.payload, sessionActive = store.sessionActive(),
-                nowMs = System.currentTimeMillis()
+                nowMs = System.currentTimeMillis(),
+                routeStale = route.serviceNotPublishing,
+                deviceStale = device.serviceNotPublishing
             )
             val transition = AthenaNavSyncPolicy.reduce(
                 snapshot, poll, hadRouting

@@ -370,6 +370,61 @@ class AthenaNavSyncTest {
         assertEquals(fix, t.snapshot.commaGps)
         assertFalse(t.snapshot.gpsFix)
     }
+
+    @Test fun etaWaitingTextOfflineNoLocalDestination() {
+        // Re-review MED 2: comma-originated trip (no local
+        // dest) going offline must not read GPS/route.
+        for (phase in listOf(AthenaNavSyncPolicy.Phase.WAITING,
+                AthenaNavSyncPolicy.Phase.ROUTING)) {
+            val s = AthenaNavSyncPolicy.Snapshot(
+                phase = phase, gpsFix = false)
+            assertEquals("Comma offline or not yet responding",
+                s.etaWaitingText(hasDestination = false,
+                    athenaOnline = false).second)
+        }
+    }
+    @Test fun staleRouteAndDevicePreserveRouting() {
+        // Re-review MED 3: navRoute/deviceState
+        // TimeoutError while ROUTING preserves polyline
+        // and started — no flicker, no fake OFFROAD.
+        val coords = listOf(
+            GpsPosition(33.66, -112.12, hasFix = true),
+            GpsPosition(33.68, -112.09, hasFix = true))
+        val prev = AthenaNavSyncPolicy.reduce(
+            AthenaNavSyncPolicy.Snapshot(),
+            AthenaNavSyncPolicy.Poll(
+                instructionValid = true,
+                maneuverText = "Turn right",
+                distanceRemainingM = 5000.0,
+                timeRemainingS = 600.0, routePoints = 120,
+                routeSignature = 42, started = true,
+                routeCoordinates = coords),
+            false).snapshot
+        val stale = AthenaNavSyncPolicy.parsePoll(
+            JSONObject("{\"valid\":true,\"navInstruction\":{\"maneuverPrimaryText\":\"Turn left\",\"distanceRemaining\":4000,\"timeRemaining\":500}}"),
+            null, null,
+            routeStale = true, deviceStale = true)
+        val t = AthenaNavSyncPolicy.reduce(prev, stale, true)
+        assertEquals(AthenaNavSyncPolicy.Phase.ROUTING,
+            t.snapshot.phase)
+        assertEquals("Turn left", t.snapshot.maneuverText)
+        assertEquals(prev.routePoints, t.snapshot.routePoints)
+        assertEquals(coords, t.snapshot.routeCoordinates)
+        assertEquals(prev.routeSignature,
+            t.snapshot.routeSignature)
+        assertEquals(true, t.snapshot.started)
+        // Instruction empty + route stale cannot prove
+        // arrival/cancel either.
+        val emptyStale = AthenaNavSyncPolicy.Poll(
+            instructionValid = false, routePoints = 0,
+            started = null, routeStale = true,
+            deviceStale = true)
+        val kept = AthenaNavSyncPolicy.reduce(
+            prev, emptyStale, hadRouting = true)
+        assertEquals(AthenaNavSyncPolicy.Phase.ROUTING,
+            kept.snapshot.phase)
+        assertEquals(coords, kept.snapshot.routeCoordinates)
+    }
 }
 
 class CommaConnectDisplay123Test {
@@ -577,4 +632,6 @@ class CommaConnectRoutingPolicyTest {
             assertFalse(body, r.serviceNotPublishing)
         }
     }
+
+
 }

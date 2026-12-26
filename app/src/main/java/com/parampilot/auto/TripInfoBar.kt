@@ -76,6 +76,7 @@ class TripInfoBar(
             setTextColor(COLOR_GMAPS_TIME_DARK)
             includeFontPadding = false
             setSingleLine(true)
+            maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         infoCol.addView(primaryTimeText)
@@ -87,6 +88,7 @@ class TripInfoBar(
             setTextColor(HudOverlay.COLOR_TEXT_MUTED)
             includeFontPadding = false
             setSingleLine(true)
+            maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setPadding(0, dp(2), 0, 0)
         }
@@ -134,6 +136,10 @@ class TripInfoBar(
 
     /** Updates the trip info display with route duration and distance. */
     fun update(durationMin: Int, distanceMiles: Double) {
+        // ETA ticks must not chatter via live region;
+        // the throttled announce below owns this state.
+        container.accessibilityLiveRegion =
+            View.ACCESSIBILITY_LIVE_REGION_NONE
         container.visibility = View.VISIBLE
         shareBtn?.visibility = View.VISIBLE
 
@@ -173,12 +179,19 @@ class TripInfoBar(
             primaryTimeText.text != primary ||
             secondaryMetaText.text != secondary
         if (!changed) return
+        // Polite live region (set before the text change)
+        // announces the transition natively; replaces the
+        // deprecated announceForAccessibility call. The
+        // info column is weight-1 with single-line
+        // ellipsized texts, so long waiting text can
+        // never squeeze the fixed-size exit button.
+        container.accessibilityLiveRegion =
+            View.ACCESSIBILITY_LIVE_REGION_POLITE
         container.visibility = View.VISIBLE
         shareBtn?.visibility = View.GONE
         primaryTimeText.text = primary
         secondaryMetaText.text = secondary
         container.contentDescription = "$primary. $secondary"
-        container.announceForAccessibility("$primary. $secondary")
     }
 
     fun show() { container.visibility = View.VISIBLE }

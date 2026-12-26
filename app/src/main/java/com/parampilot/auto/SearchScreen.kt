@@ -719,7 +719,13 @@ class SearchScreen(
                 resolvedCandidate.mapboxId != null && resolvedCandidate.sessionToken != null && !resolvedCandidate.hasCoordinates
             val resolved: NavDestination
             val sendOk: Boolean
+            // standalone means ONLY phone routing. The
+            // Comma Connect unconfigured case is its own
+            // outcome: no phone route, no Galaxy send, and
+            // no second "waiting for guidance" toast
+            // (re-review HIGH 1).
             var standalone = false
+            var commaConnectUnconfigured = false
             if (isCommaSuggestion) {
                 resolved = resolvedCandidate
                 sendOk = navManager.selectCommaPlaceSg(
@@ -835,7 +841,7 @@ class SearchScreen(
                                 "route. Add JWT + dongle in phone Settings.",
                             CarToast.LENGTH_LONG).show()
                     }
-                    standalone = true
+                    commaConnectUnconfigured = true
                     ok = true
                 }
                 if (ok == null) {
@@ -852,10 +858,14 @@ class SearchScreen(
                 resolved = res
                 sendOk = ok == true
             }
-            if (sendOk && !standalone && !target.isNullOrBlank()) {
+            if (sendOk && !standalone && !commaConnectUnconfigured &&
+                !target.isNullOrBlank()) {
                 PhoneGpsFeeder.startNavigationSession(target)
-            } else if (standalone) {
-                PhoneGpsFeeder.stopEntrySession("standalone phone navigation")
+            } else if (standalone || commaConnectUnconfigured) {
+                PhoneGpsFeeder.stopEntrySession(
+                    if (commaConnectUnconfigured)
+                        "comma connect not set up"
+                    else "standalone phone navigation")
             } else if (!sendOk) {
                 PhoneGpsFeeder.stopIfNothingNeedsSharing("car search send failed", includeEntry = true)
             }
@@ -881,7 +891,7 @@ class SearchScreen(
                         else "Head toward ${resolved.name}"
                     NavStateManager.notifyChanged()
 
-                    if (!standalone) {
+                    if (!standalone && !commaConnectUnconfigured) {
                         NavigationManager.startNavigationRefresh { client.getEffectiveNavigationEndpoint() }
                     }
                     try {
@@ -890,14 +900,20 @@ class SearchScreen(
                     } catch (e: Exception) {
                         Log.w("SearchScreen", "Failed to start car navigation: ${e.message}")
                     }
-                    CarToast.makeText(
-                        carContext,
-                        if (NavStateManager.commaConnectMode)
-                            "Waiting for comma guidance to ${resolved.name}"
-                        else if (standalone) "Navigating on phone to ${resolved.name}"
-                        else "Navigating to ${resolved.name}",
-                        CarToast.LENGTH_SHORT
-                    ).show()
+                    // Unconfigured Comma Connect already
+                    // toasted the setup problem; a second
+                    // "waiting for guidance" toast would
+                    // promise guidance that cannot arrive.
+                    if (!commaConnectUnconfigured) {
+                        CarToast.makeText(
+                            carContext,
+                            if (NavStateManager.commaConnectMode)
+                                "Waiting for comma guidance to ${resolved.name}"
+                            else if (standalone) "Navigating on phone to ${resolved.name}"
+                            else "Navigating to ${resolved.name}",
+                            CarToast.LENGTH_SHORT
+                        ).show()
+                    }
                     popSelf()
                 } else {
                     // Addendum 122/123: queue on ANY send failure —

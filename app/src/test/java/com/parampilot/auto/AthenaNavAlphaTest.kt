@@ -297,4 +297,24 @@ class AthenaNavAlphaTest {
         val store = AthenaNavStore(FakePrefs(), reversingCipher)
         assertEquals(NavTargetPreference.AUTO, store.preference())
     }
+
+    @Test fun journalLineCarriesSanitizedRpcMessage() {
+        // Re-review LOW 5: HTTP-200 RPC failures must
+        // journal rpc=..., sanitized (printable, capped).
+        val result = AthenaNavClient.Result(
+            ok = false, method = "setNavDestination",
+            httpCode = 200, userMessage = "failed",
+            latencyMs = 12,
+            rpcMessage = "TimeoutError\u0001\u00e9 " +
+                "x".repeat(200))
+        val line = result.journalLine("0123456789abcdef")
+        assertTrue(line.contains(" rpc=TimeoutError "))
+        assertFalse(line.contains("\u0001"))
+        assertFalse(line.contains("\u00e9"))
+        assertTrue(result.sanitizedRpcMessage()!!.length <= 80)
+        // No rpc message: no dangling rpc= token.
+        val ok = result.copy(ok = true, rpcMessage = null)
+        assertFalse(ok.journalLine("0123456789abcdef")
+            .contains("rpc="))
+    }
 }
