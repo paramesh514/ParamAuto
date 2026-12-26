@@ -12,7 +12,7 @@ package com.parampilot.auto
  */
 enum class NavTarget { GALAXY, ATHENA }
 
-/** User override in Settings → Providers. */
+/** User override in Settings → Connectivity. */
 enum class NavTargetPreference(val label: String) {
     AUTO("Auto (Star on StarPilot)"),
     GALAXY("Star navigation (Galaxy)"),

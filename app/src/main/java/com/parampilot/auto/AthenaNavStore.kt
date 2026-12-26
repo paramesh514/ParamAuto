@@ -34,8 +34,34 @@ class AthenaNavStore(
         prefs.edit().putString(KEY_PREFERENCE, preference.name).apply()
     }
 
-    fun dongleId(): String? =
+    /** User-entered dongle only (learned value never overwrites). */
+    fun manualDongleId(): String? =
         prefs.getString(KEY_DONGLE, null)?.trim()?.ifEmpty { null }
+
+    /** Effective dongle: user-entered, else Galaxy-learned. */
+    fun dongleId(): String? = manualDongleId() ?: learnedDongleId()
+
+    fun learnedDongleId(): String? =
+        prefs.getString(KEY_LEARNED_DONGLE, null)?.trim()?.ifEmpty { null }
+
+    fun setLearnedDongleId(dongleId: String?) {
+        val clean = dongleId?.trim()?.ifEmpty { null }
+        prefs.edit().apply {
+            if (clean == null) remove(KEY_LEARNED_DONGLE)
+            else putString(KEY_LEARNED_DONGLE, clean)
+        }.apply()
+    }
+
+    fun learnedDongleSuffix(): String? =
+        prefs.getString(KEY_LEARNED_SUFFIX, null)?.trim()?.ifEmpty { null }
+
+    fun setLearnedDongleSuffix(suffix: String?) {
+        val clean = suffix?.trim()?.lowercase()?.ifEmpty { null }
+        prefs.edit().apply {
+            if (clean == null) remove(KEY_LEARNED_SUFFIX)
+            else putString(KEY_LEARNED_SUFFIX, clean)
+        }.apply()
+    }
 
     fun setDongleId(dongleId: String?) {
         val clean = dongleId?.trim()?.ifEmpty { null }
@@ -128,6 +154,8 @@ class AthenaNavStore(
             .remove(KEY_MAPBOX)
             .remove(KEY_PREFERENCE)
             .remove(KEY_SESSION)
+            .remove(KEY_LEARNED_DONGLE)
+            .remove(KEY_LEARNED_SUFFIX)
             .apply()
     }
 
@@ -138,6 +166,8 @@ class AthenaNavStore(
         private const val KEY_JWT = "jwt_encrypted"
         private const val KEY_MAPBOX = "mapbox_encrypted"
         private const val KEY_SESSION = "athena_session_active"
+        private const val KEY_LEARNED_DONGLE = "learned_dongle_id"
+        private const val KEY_LEARNED_SUFFIX = "learned_dongle_suffix"
 
         fun create(context: Context): AthenaNavStore = AthenaNavStore(
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE),

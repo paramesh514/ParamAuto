@@ -231,6 +231,14 @@ class SgGalaxyClient(
      * (see [GalaxyNetworks]). */
     fun fetchNetworks(): JSONObject? = getJson(PATH_GALAXY_NETWORKS)
 
+    /** GET /api/drive-state/status (see ForceOffroadPolicy). */
+    fun fetchDriveStateStatus(): JSONObject? =
+        getJson("/api/drive-state/status")
+
+    /** POST /api/drive-state/action {mode, revision}. */
+    fun postDriveStateAction(body: JSONObject): Pair<Int, JSONObject?> =
+        postJson("/api/drive-state/action", body)
+
     /**
      * GET /api/settings/pages/<page> with the HTTP code preserved
      * (see [GalaxySettings]): settings need a local/Bluetooth Galaxy

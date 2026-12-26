@@ -100,7 +100,7 @@ class AthenaNavClient(
         val dongle = dongleId.trim()
         if (!validDongleId(dongle)) {
             return failure(method, null, 0,
-                "Dongle ID looks wrong — check Settings → Providers → openpilot")
+                "Dongle ID looks wrong — check Settings → Connectivity → Comma Connect")
         }
         if (jwt.trim().any { it.code !in 0x21..0x7E }) {
             return failure(method, null, 0,
@@ -109,7 +109,7 @@ class AthenaNavClient(
         if (jwt.isBlank()) {
             return failure(method, null, 0,
                 "Comma JWT not set — paste one from jwt.comma.ai in " +
-                    "Settings → Providers → openpilot")
+                    "Settings → Connectivity → Comma Connect")
         }
         val body = JSONObject()
             .put("jsonrpc", "2.0")
@@ -312,15 +312,21 @@ object AthenaNavSender {
 
     fun resolution(context: Context): NavTargetPolicy.Resolution {
         val store = AthenaNavStore.create(context)
-        return NavTargetPolicy.resolve(
+        val mode = ConnectivityMode.parse(
+            context.getSharedPreferences("comma_client", Context.MODE_PRIVATE)
+                .getString(CommaClient.KEY_CONNECTION_MODE, null)
+        )
+        return ConnectivityModePolicy.resolveTarget(
+            mode = mode,
             preference = store.preference(),
             galaxyFresh = NavStateManager.isConnected,
             athenaConfigured = store.isConfigured(),
             starPilotGalaxyPrimary =
                 // Existing users predate branch saving: default
                 // Star, only explicit non-StarPilot auto-athena.
-                Onboarding.savedBranch(context) !=
-                    Onboarding.Branch.NON_STAR_PILOT
+                Onboarding.savedBranch(context).let {
+                    it == null || it == Onboarding.Branch.STAR_PILOT
+                }
         )
     }
 
@@ -451,5 +457,154 @@ object AthenaNavSender {
         // Permanent clear failure settles locally (no STUCK
         // retry that would fall through to Galaxy).
         if (!result.ok && permanent) result.copy(ok = true) else result
+    }
+}
+
+/**
+ * Comma Connect device discovery (Param, 2026-12-25): the
+ * connect API device list, GET https://api.commadotai.com/v1/me/devices/
+ * with `Authorization: JWT <token>` (same JWT as athena). Lets the
+ * user pick their comma instead of typing a dongle ID; manual
+ * entry stays as fallback. JWT never logged.
+ */
+class CommaConnectClient(
+    private val get: GetTransport = HttpGetTransport
+) {
+    fun interface GetTransport {
+        fun get(url: String, authorization: String): AthenaNavClient.Response
+    }
+
+    data class Device(
+        val dongleId: String,
+        val alias: String?,
+        val online: Boolean?,
+        val prime: Boolean?
+    ) {
+        val label: String
+            get() = buildString {
+                append(alias?.takeIf { it.isNotBlank() } ?: "comma")
+                append(" (…").append(dongleId.takeLast(4)).append(")")
+                online?.let { append(if (it) " · online" else " · offline") }
+                if (prime == true) append(" · prime")
+            }
+    }
+
+    data class DevicesResult(
+        val ok: Boolean,
+        val devices: List<Device>,
+        val userMessage: String
+    )
+
+    fun listDevices(jwt: String): DevicesResult {
+        val token = jwt.trim()
+        if (token.isEmpty() || token.any { it.code !in 0x21..0x7E }) {
+            return DevicesResult(false, emptyList(),
+                "Paste a comma JWT first, then find devices")
+        }
+        val response = try {
+            get.get(DEVICES_URL, "JWT $token")
+        } catch (e: IOException) {
+            return DevicesResult(false, emptyList(),
+                "Comma connect unreachable (offline?) — dongle ID can " +
+                    "still be typed manually")
+        } catch (e: Exception) {
+            return DevicesResult(false, emptyList(),
+                "Device lookup failed: ${e.javaClass.simpleName}")
+        }
+        if (response.httpCode == 401 || response.httpCode == 403) {
+            return DevicesResult(false, emptyList(),
+                "Comma connect refused the JWT (HTTP " +
+                    "${response.httpCode}) — paste a fresh token from " +
+                    "jwt.comma.ai")
+        }
+        if (response.httpCode !in 200..299) {
+            return DevicesResult(false, emptyList(),
+                "Comma connect answered HTTP ${response.httpCode}")
+        }
+        val devices = parseDevices(response.body)
+        return if (devices.isEmpty()) {
+            DevicesResult(false, emptyList(),
+                "No devices on this comma account — check the JWT " +
+                    "account, or type the dongle ID manually")
+        } else {
+            DevicesResult(true, devices,
+                "Found ${devices.size} device(s) on comma connect")
+        }
+    }
+
+    companion object {
+        const val DEVICES_URL = "https://api.commadotai.com/v1/me/devices/"
+
+        /** Tolerant parse: bare array or {"devices": [...]}. */
+        fun parseDevices(body: String): List<Device> {
+            val array = try {
+                org.json.JSONArray(body)
+            } catch (_: Exception) {
+                try {
+                    JSONObject(body).optJSONArray("devices")
+                } catch (_: Exception) {
+                    null
+                }
+            } ?: return emptyList()
+            val out = ArrayList<Device>()
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val dongle = obj.optString("dongle_id").trim()
+                if (!AthenaNavClient.validDongleId(dongle)) continue
+                out.add(
+                    Device(
+                        dongleId = dongle,
+                        alias = if (obj.isNull("alias")) null else
+                            obj.optString("alias").trim()
+                                .ifEmpty { null }
+                                .takeIf { it != "null" },
+                        online = when {
+                            obj.has("is_online") ->
+                                obj.optBoolean("is_online")
+                            obj.has("online") -> obj.optBoolean("online")
+                            else -> null
+                        },
+                        prime = when {
+                            obj.has("is_prime") -> obj.optBoolean("is_prime")
+                            obj.has("prime") -> obj.optBoolean("prime")
+                            else -> null
+                        }
+                    )
+                )
+            }
+            return out.distinctBy { it.dongleId }
+        }
+
+        object HttpGetTransport : GetTransport {
+            override fun get(
+                url: String, authorization: String
+            ): AthenaNavClient.Response {
+                val conn = URL(url).openConnection() as HttpURLConnection
+                try {
+                    conn.requestMethod = "GET"
+                    conn.connectTimeout = 15_000
+                    conn.readTimeout = 20_000
+                    conn.instanceFollowRedirects = false
+                    conn.setRequestProperty("Authorization", authorization)
+                    val code = conn.responseCode
+                    val stream = if (code in 200..299) conn.inputStream
+                        else conn.errorStream
+                    val text = stream?.bufferedReader(Charsets.UTF_8)
+                        ?.use { reader ->
+                            val sb = StringBuilder()
+                            val buf = CharArray(8192)
+                            while (sb.length < 65_536) {
+                                val n = reader.read(buf)
+                                if (n <= 0) break
+                                sb.append(buf, 0, n)
+                            }
+                            sb.toString()
+                        } ?: ""
+                    return AthenaNavClient.Response(code, text)
+                } finally {
+                    conn.disconnect()
+                }
+            }
+        }
     }
 }

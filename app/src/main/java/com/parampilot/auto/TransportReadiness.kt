@@ -49,10 +49,13 @@ object TransportReadiness {
         mode: String,
         hasPairingKey: Boolean,
         hasGalaxyUrl: Boolean,
-        hasPassword: Boolean
+        hasPassword: Boolean,
+        commaConnectReady: Boolean = true
     ): Boolean = when (mode) {
         CommaClient.MODE_BLUETOOTH -> bluetoothReady(hasPairingKey)
         CommaClient.MODE_CLOUD -> cloudReady(hasGalaxyUrl, hasPassword)
+        CommaClient.MODE_COMMA_CONNECT -> commaConnectReady
+        SunnyBle.MODE -> false // CPace/Noise client pending
         else -> true // Auto and Local are always selectable.
     }
 
@@ -65,8 +68,12 @@ object TransportReadiness {
         mode: String,
         hasPairingKey: Boolean,
         hasGalaxyUrl: Boolean,
-        hasPassword: Boolean
+        hasPassword: Boolean,
+        commaConnectReady: Boolean = true
     ): String? = when (mode) {
+        CommaClient.MODE_COMMA_CONNECT ->
+            if (commaConnectReady) null
+            else "Not set up — add comma JWT + dongle in Settings → Connectivity → Comma Connect."
         CommaClient.MODE_BLUETOOTH ->
             if (hasPairingKey) null
             else "Not set up — needs the Bluetooth pairing key. Connect over Local once and the app fetches it."
@@ -102,6 +109,7 @@ object TransportReadiness {
         CommaClient.MODE_LOCAL -> "Local"
         CommaClient.MODE_BLUETOOTH -> "Bluetooth"
         CommaClient.MODE_CLOUD -> "Galaxy"
+        CommaClient.MODE_COMMA_CONNECT -> "Comma Connect"
         else -> mode
     }
 

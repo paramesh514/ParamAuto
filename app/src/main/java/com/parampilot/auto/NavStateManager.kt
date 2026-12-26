@@ -2040,6 +2040,10 @@ object NavStateManager {
     @Volatile
     var connectionMode: String = "auto"
 
+    /** Forced offroad active (drive-state mode=offroad): center
+     *  map clear button shows on phone + car. */
+    @Volatile var forcedOffroad: Boolean = false
+
     enum class TransportType {
         BLUETOOTH, IP, CLOUD, NONE
     }

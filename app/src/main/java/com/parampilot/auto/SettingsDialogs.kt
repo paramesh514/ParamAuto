@@ -1443,6 +1443,7 @@ class SettingsDialogs(private val activity: Activity) {
             CommaClient.MODE_BLUETOOTH -> "Bluetooth"
             CommaClient.MODE_CLOUD -> "Cloud"
             CommaClient.MODE_LOCAL -> client.commaIp ?: "Local IP"
+            CommaClient.MODE_COMMA_CONNECT -> "Comma Connect"
             else -> "Auto"
         }
         val isConnected = NavStateManager.isConnected
@@ -1464,6 +1465,8 @@ class SettingsDialogs(private val activity: Activity) {
         val hasAuthError = !GalaxyCloudSession.hasPassword() || GalaxyCloudSession.authFailed
         val badgeLabel = when {
             connMode == CommaClient.MODE_CLOUD && hasAuthError -> "Config Error"
+            connMode == CommaClient.MODE_COMMA_CONNECT ->
+                if (AthenaNavStore.create(activity).isConfigured()) "Stock" else "Not set up"
             isConnected -> "Online"
             else -> "Offline"
         }
@@ -1536,6 +1539,45 @@ class SettingsDialogs(private val activity: Activity) {
                 }
             )
         }
+        // Comma Connect is connectivity, not a provider (Param,
+        // 2026-12-25): dongle/JWT/engine live here, values preserved
+        // from the #138 Providers placement (same store).
+        val athenaStore = AthenaNavStore.create(activity)
+        connCard.addView(createDivider(pal))
+        connCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.NAVIGATION,
+                title = "Comma Connect / openpilot destination",
+                subtitle = if (athenaStore.isConfigured()) {
+                    "Athena set up — dongle …" +
+                        athenaStore.dongleId().orEmpty().takeLast(4)
+                } else {
+                    "Stock openpilot/sunnypilot, no Galaxy needed"
+                },
+                badgeText = athenaStore.preference().label,
+                badgeActive = athenaStore.isConfigured(),
+                pal = pal
+            ) {
+                host.dismiss()
+                showAthenaNavDialog(client)
+            }
+        )
+        connCard.addView(createDivider(pal))
+        connCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.NAVIGATION,
+                title = "Setup flow",
+                subtitle = "Redo comma + provider setup",
+                badgeText = Onboarding.savedBranch(activity)?.name
+                    ?.replace('_', ' ')?.lowercase()
+                    ?.replaceFirstChar { it.uppercase() },
+                badgeActive = Onboarding.savedBranch(activity) != null,
+                pal = pal
+            ) {
+                host.dismiss()
+                showOnboardingDialog(client, onStatusRefresh)
+            }
+        )
         body.addView(connCard)
 
     }
@@ -2314,6 +2356,71 @@ class SettingsDialogs(private val activity: Activity) {
         if (dialog.isShowing) wbRequest(null)
     }
 
+
+    /**
+     * Parked-gated request intercept (Param, 2026-12-25): onroad
+     * at fresh <5 mph, prompt to force offroad; yes forces,
+     * confirms, retries [retry] once. No/stale/>=5 keeps the
+     * existing parked message via [onDeclined].
+     */
+    fun promptForceOffroad(
+        client: CommaClient?, actionName: String,
+        onDeclined: () -> Unit, retry: () -> Unit
+    ) {
+        val endpoint = client?.commaIp
+        if (endpoint.isNullOrBlank()) { onDeclined(); return }
+        Thread {
+            val sg = SgGalaxyClient(SgGalaxyClient.baseUrlFor(endpoint))
+            val status = ForceOffroadPolicy.parseStatus(
+                sg.fetchDriveStateStatus()
+            )
+            val speedMph = NavStateManager.latestPacket?.speedMs
+                ?.times(Units.MS_TO_MPH)
+            val ageMs = System.currentTimeMillis() -
+                NavStateManager.lastPacketReceivedAtMs
+            val prompt = ForceOffroadPolicy.shouldPrompt(
+                status, NavStateManager.deviceState, speedMph, ageMs
+            )
+            activity.runOnUiThread {
+                if (!prompt || speedMph == null) {
+                    onDeclined(); return@runOnUiThread
+                }
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_APP,
+                    "force offroad prompt action=$actionName " +
+                        "speedMph=${"%.1f".format(speedMph)}"
+                )
+                android.app.AlertDialog.Builder(activity)
+                    .setTitle("Force offroad?")
+                    .setMessage(
+                        ForceOffroadPolicy.promptText(actionName, speedMph)
+                    )
+                    .setNegativeButton("No") { _, _ ->
+                        ConnectionJournal.record(
+                            ConnectionJournal.CAT_APP,
+                            "force offroad declined action=$actionName"
+                        )
+                        onDeclined()
+                    }
+                    .setPositiveButton("Force offroad") { _, _ ->
+                        Thread {
+                            val outcome = ForceOffroadFlow.forceOffroad(
+                                sg, actionName
+                            )
+                            activity.runOnUiThread {
+                                Toast.makeText(
+                                    activity, outcome.message,
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                if (outcome.ok) retry() else onDeclined()
+                            }
+                        }.start()
+                    }
+                    .create().also { DialogRegistry.show(it) }
+            }
+        }.start()
+    }
+
     fun showConnectionModeDialog(client: CommaClient?, onUpdated: () -> Unit) {
         activity.runOnUiThread {
             val (dialog, body, pal) = createM3Dialog("Connection mode", "Mode, Bluetooth bridge & Galaxy — one window")
@@ -2326,7 +2433,7 @@ class SettingsDialogs(private val activity: Activity) {
             var hasGalaxyUrl = client?.hasDedicatedGalaxyUrl() ?: false
             var hasGalaxyPassword = GalaxyCloudSession.hasPassword()
             var selectedMode = currentMode
-            if (!TransportReadiness.modeSelectable(selectedMode, hasBleKey, hasGalaxyUrl, hasGalaxyPassword)) {
+            if (!TransportReadiness.modeSelectable(selectedMode, hasBleKey, hasGalaxyUrl, hasGalaxyPassword, AthenaNavStore.create(activity).isConfigured())) {
                 // The stored mode is not set up yet — preselect Auto in
                 // this dialog; the stored mode's row shows what is missing.
                 selectedMode = CommaClient.MODE_AUTO
@@ -2340,7 +2447,21 @@ class SettingsDialogs(private val activity: Activity) {
                 ?: client?.getSavedIp()?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
                 ?: GalaxyLinks.HOTSPOT_GATEWAY
 
-            val modes = listOf(
+            // Param, 2026-12-25: StarPilot shows all connectivity
+            // modes, other software Comma Connect only.
+            val branch = ConnectivityModePolicy.inferBranch(
+                saved = Onboarding.savedBranch(activity),
+                galaxyKnown = NavStateManager.isConnected ||
+                    hasBleKey || hasGalaxyUrl,
+                athenaConfigured = AthenaNavStore.create(activity)
+                    .isConfigured()
+            )
+            val visibleModes = ConnectivityModePolicy.visibleModes(
+                branch, SunnyBle.gateOpen(activity)
+            )
+            val commaConnectReady =
+                AthenaNavStore.create(activity).isConfigured()
+            val allModes = listOf(
                 Triple(CommaClient.MODE_AUTO, "Automatic", "Priority: " + TransportReadiness.autoOrderText(hasBleKey, hasGalaxyUrl, hasGalaxyPassword)),
                 Triple(CommaClient.MODE_BLUETOOTH, "Bluetooth (BLE)", "Direct low-energy bridge"),
                 Triple(CommaClient.MODE_LOCAL, "Local Wi-Fi / IP", "Auto-scan LAN (:8082) or use custom IP"),
@@ -2350,8 +2471,30 @@ class SettingsDialogs(private val activity: Activity) {
                     if (!GalaxyCloudSession.hasPassword()) "Remote access (Not paired - connect locally once)"
                     else if (GalaxyCloudSession.authFailed) "Remote access (Pairing expired - reconnect locally to re-pair)"
                     else "Remote access via galaxy.firestar.link"
+                ),
+                Triple(
+                    SunnyBle.MODE,
+                    "Sunny BLE (dev)",
+                    "Local Connect BLE — sunnypilot dev only"
+                ),
+                Triple(
+                    CommaClient.MODE_COMMA_CONNECT,
+                    "Comma Connect",
+                    if (commaConnectReady) {
+                        "Stock navigation + sync via comma connect; " +
+                            "Galaxy features unavailable"
+                    } else {
+                        "Not set up — JWT + dongle in Settings → Connectivity → Comma Connect"
+                    }
                 )
             )
+            val modes = allModes.filter { (key, _, _) ->
+                visibleModes.any { it.stored == key }
+            }
+            if (modes.none { it.first == selectedMode }) {
+                selectedMode = modes.firstOrNull()?.first
+                    ?: CommaClient.MODE_AUTO
+            }
 
             val ipSection = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -2490,7 +2633,8 @@ class SettingsDialogs(private val activity: Activity) {
             refreshModeRows = {
                 modes.forEach { (modeKey, _, _) ->
                     val selectable = TransportReadiness.modeSelectable(
-                        modeKey, hasBleKey, hasGalaxyUrl, hasGalaxyPassword
+                        modeKey, hasBleKey, hasGalaxyUrl, hasGalaxyPassword,
+                        commaConnectReady
                     )
                     rowViews[modeKey]?.let { rowView ->
                         rowView.alpha = if (selectable) 1.0f else 0.45f
@@ -2506,6 +2650,12 @@ class SettingsDialogs(private val activity: Activity) {
                                 TransportReadiness.modeBlockedReason(
                                     modeKey, hasBleKey, hasGalaxyUrl, hasGalaxyPassword
                                 ) ?: "Direct low-energy bridge"
+                            CommaClient.MODE_COMMA_CONNECT ->
+                                TransportReadiness.modeBlockedReason(
+                                    modeKey, hasBleKey, hasGalaxyUrl,
+                                    hasGalaxyPassword, commaConnectReady
+                                ) ?: "Stock navigation + sync via comma " +
+                                    "connect; Galaxy unavailable"
                             CommaClient.MODE_CLOUD ->
                                 TransportReadiness.modeBlockedReason(
                                     modeKey, hasBleKey, hasGalaxyUrl, hasGalaxyPassword
@@ -2659,6 +2809,10 @@ class SettingsDialogs(private val activity: Activity) {
                                 CommaClient.MODE_LOCAL -> {
                                     client?.setConnectionMode(CommaClient.MODE_LOCAL, enteredIp)
                                 }
+                                CommaClient.MODE_COMMA_CONNECT ->
+                                    client?.setConnectionMode(
+                                        CommaClient.MODE_COMMA_CONNECT
+                                    )
                                 CommaClient.MODE_CLOUD -> {
                                     if (enteredUrl.isNotEmpty()) {
                                         client?.saveGalaxyCloudBase(enteredUrl)
@@ -3373,6 +3527,15 @@ class SettingsDialogs(private val activity: Activity) {
                             "here stays viewable."
                     )
                 )
+                content.addView(createTonalButton(
+                    "Force offroad to edit", pal
+                ) {
+                    promptForceOffroad(
+                        client, "change network settings",
+                        onDeclined = {},
+                        retry = { refresh(true) }
+                    )
+                })
             }
 
             state.lastJoin?.let { join ->
@@ -4526,7 +4689,7 @@ class SettingsDialogs(private val activity: Activity) {
      * dongle+JWT -> provider multi-select checkboxes (OSM/Mapbox/
      * Google) for BOTH branches -> keys only for checked providers.
      * Existing configured users never see it on update
-     * ([Onboarding.shouldShow]); Settings → Providers re-runs it.
+     * ([Onboarding.shouldShow]); Settings → Connectivity re-runs it.
      */
     fun showOnboardingDialog(
         client: CommaClient?,
@@ -4572,6 +4735,14 @@ class SettingsDialogs(private val activity: Activity) {
                 client?.setPhoneMapSource(it)
             }
             Onboarding.saveChoice(activity, chosenBranch, selected)
+            // Connectivity modes (Param, 2026-12-25): other
+            // software is Comma Connect only; StarPilot keeps Auto
+            // (all modes available in Settings).
+            if (chosenBranch != Onboarding.Branch.STAR_PILOT &&
+                chosenBranch != Onboarding.Branch.NO_COMMA
+            ) {
+                client?.setConnectionMode(CommaClient.MODE_COMMA_CONNECT)
+            }
             advancing = true
             dialog.dismiss()
             Toast.makeText(
@@ -4610,7 +4781,8 @@ class SettingsDialogs(private val activity: Activity) {
                 card.addView(createSettingsRow(
                     iconKind = SettingsIconView.Kind.NAVIGATION,
                     title = "StarPilot",
-                    subtitle = "Galaxy: exact route, multi-stop, offline",
+                    subtitle = "All connectivity modes: Auto, Galaxy " +
+                        "Bluetooth/LAN/Cloud, Comma Connect",
                     pal = pal
                 ) {
                     go(Onboarding.Step.NAV_ENGINE, Onboarding.Branch.STAR_PILOT)
@@ -4618,13 +4790,27 @@ class SettingsDialogs(private val activity: Activity) {
                 card.addView(createDivider(pal))
                 card.addView(createSettingsRow(
                     iconKind = SettingsIconView.Kind.NAVIGATION,
-                    title = "openpilot / sunnypilot / other",
-                    subtitle = "Comma connect destination (Navigation alpha)",
+                    title = "sunnypilot",
+                    subtitle = "Auto, Sunny BLE (dev-gated), " +
+                        "Comma Connect — no Galaxy modes",
                     pal = pal
                 ) {
                     go(
                         Onboarding.Step.COMMA_CONNECT,
-                        Onboarding.Branch.NON_STAR_PILOT
+                        Onboarding.Branch.SUNNYPILOT
+                    )
+                })
+                card.addView(createDivider(pal))
+                card.addView(createSettingsRow(
+                    iconKind = SettingsIconView.Kind.NAVIGATION,
+                    title = "openpilot / other",
+                    subtitle = "Comma Connect mode only " +
+                        "(Navigation alpha destination + sync)",
+                    pal = pal
+                ) {
+                    go(
+                        Onboarding.Step.COMMA_CONNECT,
+                        Onboarding.Branch.OPENPILOT
                     )
                 })
                 body.addView(card)
@@ -4643,7 +4829,7 @@ class SettingsDialogs(private val activity: Activity) {
                         "navigation uses openpilot Navigation " +
                         "(alpha) via comma connect, with live " +
                         "sync back to ParamAuto. Change any time " +
-                        "in Settings → Providers."
+                        "in Settings → Connectivity."
                 ))
                 body.addView(createPrimaryButton(
                     "Star navigation (Galaxy) — recommended", pal
@@ -7642,45 +7828,6 @@ class SettingsDialogs(private val activity: Activity) {
                 }
             }
         )
-        // openpilot/sunnypilot Navigation (alpha) target (Param,
-        // 2026-12-25): destination-only over comma athena for stock
-        // forks with no Galaxy. Auto keeps Galaxy when present.
-        val athenaStore = AthenaNavStore.create(activity)
-        providerCard.addView(createDivider(pal))
-        providerCard.addView(
-            createSettingsRow(
-                iconKind = SettingsIconView.Kind.NAVIGATION,
-                title = "openpilot destination",
-                subtitle = if (athenaStore.isConfigured()) {
-                    "Athena set up — dongle …" +
-                        athenaStore.dongleId().orEmpty().takeLast(4)
-                } else {
-                    "Stock openpilot/sunnypilot, no Galaxy needed"
-                },
-                badgeText = athenaStore.preference().label,
-                badgeActive = athenaStore.isConfigured(),
-                pal = pal
-            ) {
-                dialog.dismiss()
-                showAthenaNavDialog(client)
-            }
-        )
-        providerCard.addView(createDivider(pal))
-        providerCard.addView(
-            createSettingsRow(
-                iconKind = SettingsIconView.Kind.NAVIGATION,
-                title = "Setup flow",
-                subtitle = "Redo comma + provider setup",
-                badgeText = Onboarding.savedBranch(activity)?.name
-                    ?.replace('_', ' ')?.lowercase()
-                    ?.replaceFirstChar { it.uppercase() },
-                badgeActive = Onboarding.savedBranch(activity) != null,
-                pal = pal
-            ) {
-                dialog.dismiss()
-                showOnboardingDialog(client, onStatusRefresh = {})
-            }
-        )
         body.addView(providerCard)
 
         // Status (Param, 2026-11-18: "Show status"): which source is
@@ -7759,7 +7906,7 @@ class SettingsDialogs(private val activity: Activity) {
         val store = AthenaNavStore.create(activity)
         val (dialog, body, pal) = createM3Dialog(
             "openpilot destination",
-            "Stock openpilot/sunnypilot via comma athena"
+            "Stock openpilot/sunnypilot via comma connect"
         )
         fun note(text: String) = TextView(activity).apply {
             this.text = text
@@ -7841,6 +7988,76 @@ class SettingsDialogs(private val activity: Activity) {
             "Stored encrypted (Android Keystore), never logged. Use the " +
                 "account this comma is paired to."
         ))
+        body.addView(createTonalButton(
+            "Find my comma on comma connect", pal
+        ) {
+            if (!saveInputsRef()) return@createTonalButton
+            val jwt = store.jwt().orEmpty()
+            if (jwt.isBlank()) {
+                Toast.makeText(activity, "Paste the JWT first, then find devices", Toast.LENGTH_SHORT).show()
+                return@createTonalButton
+            }
+            Toast.makeText(activity, "Asking comma connect…", Toast.LENGTH_SHORT).show()
+            Thread {
+                val result = CommaConnectClient().listDevices(jwt)
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "comma connect devices ok=${result.ok} " +
+                        "count=${result.devices.size}"
+                )
+                activity.runOnUiThread {
+                    if (activity.isFinishing || activity.isDestroyed) {
+                        return@runOnUiThread
+                    }
+                    Toast.makeText(activity, result.userMessage, Toast.LENGTH_LONG).show()
+                    // Galaxy-learned suffix uniquely matching an
+                    // account device auto-populates the dongle.
+                    val suffixMatch = if (result.ok) {
+                        DongleLearn.matchBySuffix(
+                            result.devices,
+                            store.learnedDongleSuffix()
+                        )
+                    } else null
+                    if (suffixMatch != null &&
+                        store.manualDongleId() == null
+                    ) {
+                        DongleLearn.learnFull(
+                            activity, suffixMatch.dongleId,
+                            "comma-connect-suffix-match"
+                        )
+                        dongleInput.setText(suffixMatch.dongleId)
+                        if (saveInputsRef()) {
+                            Toast.makeText(
+                                activity,
+                                "Dongle auto-populated from Galaxy " +
+                                    "suffix match",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    } else if (result.ok) {
+                        showSheetListPicker(
+                            "Pick your comma",
+                            result.devices.map { it.dongleId },
+                            store.dongleId() ?: "",
+                            { id ->
+                                result.devices.firstOrNull {
+                                    it.dongleId == id
+                                }?.label ?: id
+                            }
+                        ) { picked ->
+                            dongleInput.setText(picked)
+                            if (saveInputsRef()) {
+                                Toast.makeText(
+                                    activity,
+                                    "Dongle saved from comma connect",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
+                }
+            }.start()
+        })
         body.addView(label("Mapbox token (optional, pk.…)"))
         val mapboxInput = createInputBox(
             "", if (store.hasMapboxToken()) "Saved — paste to replace"
