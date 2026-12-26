@@ -86,6 +86,10 @@ class AthenaNavSyncTest {
         assertTrue(AthenaNavSyncPolicy.isPermanentError(403, false))
         assertTrue(AthenaNavSyncPolicy.isPermanentError(200, true))
         assertFalse(AthenaNavSyncPolicy.isPermanentError(404, false))
+        // 404 unknown-dongle (body not offline) is permanent;
+        // 404-offline above stays transient.
+        assertTrue(AthenaNavSyncPolicy.isPermanentError(
+            404, false, unknownDongle = true))
         assertFalse(AthenaNavSyncPolicy.isPermanentError(null, false))
     }
 
@@ -320,5 +324,50 @@ class AthenaNavSyncTest {
         assertEquals(
             AthenaNavSyncPolicy.Phase.ROUTING, tr.snapshot.phase
         )
+    }
+
+    @Test fun externalDestinationRoutingWithCoordsAndGps() {
+        val instruction = JSONObject(
+            "{\"valid\":true,\"navInstruction\":{\"maneuverPrimaryText\":\"Turn right\",\"maneuverSecondaryText\":\"W Bell Rd\",\"maneuverType\":\"turn\",\"maneuverModifier\":\"right\",\"maneuverDistance\":400.0,\"distanceRemaining\":5000.0,\"timeRemaining\":600.0}}"
+        )
+        val route = JSONObject(
+            "{\"valid\":true,\"navRoute\":{\"coordinates\":[{\"latitude\":33.6,\"longitude\":-112.1},{\"latitude\":33.61,\"longitude\":-112.1}]}}"
+        )
+        val gps = JSONObject(
+            "{\"valid\":true,\"gpsLocationExternal\":{\"latitude\":33.6,\"longitude\":-112.1,\"hasFix\":true,\"accuracy\":3.0,\"speed\":10.0,\"bearing\":90.0}}"
+        )
+        val poll = AthenaNavSyncPolicy.parsePoll(
+            instruction, route, JSONObject("{\"valid\":true,\"deviceState\":{\"started\":true}}"),
+            gps, sessionActive = false, nowMs = 1234L)
+        assertEquals(2, poll.routeCoordinates.size)
+        assertEquals(true, poll.commaGps?.hasFix)
+        val t = AthenaNavSyncPolicy.reduce(
+            AthenaNavSyncPolicy.Snapshot(), poll, hadRouting = false)
+        assertEquals(AthenaNavSyncPolicy.Phase.ROUTING, t.snapshot.phase)
+        assertTrue(t.snapshot.cue(null).contains("W Bell Rd"))
+        assertTrue(t.snapshot.cue(null).contains("Comma Connect"))
+        assertEquals(1234L, t.snapshot.updatedAtMs)
+    }
+
+    @Test fun idleNoDestinationAndNoFixHonest() {
+        val poll = AthenaNavSyncPolicy.Poll(
+            instructionValid = false, routePoints = 0, started = true,
+            sessionActive = false)
+        val t = AthenaNavSyncPolicy.reduce(
+            AthenaNavSyncPolicy.Snapshot(), poll, hadRouting = false)
+        assertEquals(AthenaNavSyncPolicy.Phase.IDLE, t.snapshot.phase)
+        assertTrue(t.snapshot.cue(null).contains("no fix"))
+    }
+
+    @Test fun lastKnownGpsKeptWhenFixLost() {
+        val fix = GpsPosition(33.6, -112.1, hasFix = true)
+        val prev = AthenaNavSyncPolicy.Snapshot(commaGps = fix, gpsFix = true)
+        val t = AthenaNavSyncPolicy.reduce(prev,
+            AthenaNavSyncPolicy.Poll(instructionValid = false,
+                routePoints = 0, started = true, sessionActive = false,
+                commaGps = GpsPosition(0.0, 0.0, hasFix = false)),
+            hadRouting = false)
+        assertEquals(fix, t.snapshot.commaGps)
+        assertFalse(t.snapshot.gpsFix)
     }
 }

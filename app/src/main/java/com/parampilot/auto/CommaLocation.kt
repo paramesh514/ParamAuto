@@ -159,12 +159,16 @@ object LocationMarkersPolicy {
         comma: CommaLocationStore.Record?,
         nowMs: Long,
         commaState: String?,
-        commaPresent: Boolean
+        commaPresent: Boolean,
+        /** Comma Connect live GPS: car marker shows driving
+         *  too, not parked-only (2026-12-25 read-back). */
+        commaConnectLive: Boolean = false
     ): Decision {
         val state = if (commaPresent)
             commaState?.trim()?.lowercase(java.util.Locale.ROOT)?.ifEmpty { null } ?: "unknown"
         else "unknown"
-        val parkedGate = showCarMarker(state, commaPresent)
+        val parkedGate = showCarMarker(state, commaPresent) ||
+            (commaConnectLive && commaPresent)
         val commaGps = comma?.takeIf {
             CommaLocationStore.freshness(it.atMs, nowMs) !=
                 CommaLocationStore.Freshness.EXPIRED

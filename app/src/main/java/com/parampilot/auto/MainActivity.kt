@@ -1122,6 +1122,62 @@ class MainActivity : Activity() {
                     }
                 }
             }
+            // Comma Connect read-back (2026-12-25): location +
+            // directions from comma even when destination was
+            // set on comma/connect app and phone data removed.
+            if (NavStateManager.connectionMode ==
+                CommaClient.MODE_COMMA_CONNECT) {
+                val snap = AthenaNavSync.snapshot
+                snap.commaGps?.takeIf { it.hasFix }?.let { g ->
+                    // Only move camera on a NEW comma fix; a
+                    // status tick must not undo user pan/zoom.
+                    if (NavStateManager.lastPhoneLocation == null &&
+                        g != currentGps) {
+                        currentGps = g
+                        updateMapPosition(g, animate = false)
+                    }
+                }
+                if (::turnBanner.isInitialized) {
+                    turnBanner.updateCommaConnect(snap)
+                }
+                val ccRoute = NavStateManager.commaConnectRoute
+                if (ccRoute != null &&
+                    NavStateManager.activeDestination == null) {
+                    if (activeRoutes != listOf(ccRoute)) {
+                        activeRoutes = listOf(ccRoute)
+                        selectedRouteId = ccRoute.id
+                        drawRoutesOnMap(activeRoutes, ccRoute.id)
+                        tripInfoBar.update(
+                            ccRoute.durationMin, ccRoute.distanceMiles)
+                    }
+                } else if (ccRoute == null &&
+                    NavStateManager.activeDestination == null &&
+                    activeRoutes.any {
+                        it.id == NavStateManager.COMMA_CONNECT_ROUTE_ID
+                    }) {
+                    activeRoutes = emptyList()
+                    drawRoutesOnMap(emptyList(), -1)
+                    tripInfoBar.hide()
+                }
+            }
+            // Cleanup outside the mode guard: switching away
+            // from Comma Connect must not leave its route/banner.
+            if (NavStateManager.connectionMode !=
+                CommaClient.MODE_COMMA_CONNECT &&
+                NavStateManager.activeDestination == null) {
+                if (activeRoutes.any {
+                        it.id == NavStateManager.COMMA_CONNECT_ROUTE_ID
+                    }) {
+                    activeRoutes = emptyList()
+                    drawRoutesOnMap(emptyList(), -1)
+                    tripInfoBar.hide()
+                }
+                if (::turnBanner.isInitialized) {
+                    turnBanner.updateCommaConnect(
+                        AthenaNavSyncPolicy.Snapshot(
+                            phase = AthenaNavSyncPolicy.Phase.STOPPED))
+                }
+            }
             if (isSyncingNavState) return@runOnUiThread
             val dest = NavStateManager.activeDestination
             val cur = activeDestination
@@ -1260,7 +1316,12 @@ class MainActivity : Activity() {
             }
 
             // Invariant: If there is no active destination anywhere, ensure no route polylines linger
-            if (NavStateManager.activeDestination == null && activeDestination == null &&
+            val hasCommaConnectRoute =
+                NavStateManager.connectionMode ==
+                    CommaClient.MODE_COMMA_CONNECT &&
+                    NavStateManager.commaConnectRoute != null
+            if (!hasCommaConnectRoute &&
+                NavStateManager.activeDestination == null && activeDestination == null &&
                 (routePolylines.isNotEmpty() || altRouteMarkers.isNotEmpty() || activeRoutes.isNotEmpty())
             ) {
                 activeRoutes = emptyList()
@@ -1385,6 +1446,7 @@ class MainActivity : Activity() {
         // with no route line indefinitely.
         ensureInitialPhoneRoute()
         CommaConnectStatus.start(this)
+        AthenaNavSync.startIfCommaConnect(this)
         updateStatus(); hud.updateVoltage(NavStateManager.latestPower)
         // BLE configure runs AFTER the first frame (2026-11-08
         // startup debug): adapter checks + bonding prefs sat on the
@@ -1785,7 +1847,13 @@ class MainActivity : Activity() {
         val currentIp = client?.commaIp ?: NavStateManager.commaIp
         hud.updateStatus(
             commaIp = currentIp,
-            commaFound = NavStateManager.isConnected || (client?.commaFound ?: NavStateManager.commaFound),
+            commaFound = when (NavStateManager.connectionMode) {
+                CommaClient.MODE_COMMA_CONNECT ->
+                    NavStateManager.athenaPresent
+                CommaClient.MODE_PHONE_ONLY -> false
+                else -> NavStateManager.isConnected ||
+                    (client?.commaFound ?: NavStateManager.commaFound)
+            },
             isGalaxyCloud = client?.isGalaxyCloud ?: NavStateManager.isGalaxyCloud,
             isScanning = client?.isScanningNow() ?: false
         )
@@ -4196,7 +4264,8 @@ class MainActivity : Activity() {
         val comma = commaIn ?: CommaLocationStore.last
         val decision = decisionIn ?: LocationMarkersPolicy.decide(
             NavStateManager.lastPhoneLocation, comma, now,
-            NavStateManager.deviceState, NavStateManager.isConnected)
+            NavStateManager.deviceState, NavStateManager.isConnected,
+            commaConnectLive = NavStateManager.connectionMode == CommaClient.MODE_COMMA_CONNECT && AthenaNavSync.snapshot.gpsFix)
         val key = LocationMarkersPolicy.journalKey(decision)
         if (key != lastMarkerJournal) {
             lastMarkerJournal = key
@@ -4284,7 +4353,8 @@ class MainActivity : Activity() {
         val phoneLoc = NavStateManager.lastPhoneLocation
         val markerDecision = LocationMarkersPolicy.decide(
             phoneLoc, commaRecord, markerNow,
-            NavStateManager.deviceState, NavStateManager.isConnected)
+            NavStateManager.deviceState, NavStateManager.isConnected,
+            commaConnectLive = NavStateManager.connectionMode == CommaClient.MODE_COMMA_CONNECT && AthenaNavSync.snapshot.gpsFix)
         val markerPos = if (markerDecision.mode ==
                 LocationMarkersPolicy.Mode.ARROW_PLUS_CAR && phoneLoc != null)
             LatLng(phoneLoc.latitude, phoneLoc.longitude) else pos

@@ -60,9 +60,27 @@ object DongleLearn {
      * Pure precedence decision. [userDongle] is the manually
      * entered value, [learned] the Galaxy-learned full ID.
      */
-    fun decide(userDongle: String?, learned: String?): Outcome = when {
+    fun decide(
+        userDongle: String?, learned: String?,
+        knownSuffix: String? = null,
+        existingLearned: String? = null
+    ): Outcome = when {
         learned == null || !AthenaNavClient.validDongleId(learned) ->
             Outcome.INVALID
+        // A full ID whose suffix disagrees with the hotspot-
+        // learned suffix is a different comma (e.g. imported
+        // recordings): never let it become the athena dongle —
+        // that is exactly how a 404 unknown-dongle happens.
+        knownSuffix != null &&
+            !learned.takeLast(4).equals(knownSuffix, ignoreCase = true) ->
+            Outcome.CONFLICT_KEPT_USER
+        userDongle.isNullOrBlank() &&
+            !existingLearned.isNullOrBlank() &&
+            !existingLearned.equals(learned, ignoreCase = true) &&
+            knownSuffix == null ->
+            // Replacing one learned ID with another unverified
+            // one: keep existing until suffix/discovery proves it.
+            Outcome.CONFLICT_KEPT_USER
         userDongle.isNullOrBlank() -> Outcome.POPULATED
         userDongle.equals(learned, ignoreCase = true) ->
             Outcome.ALREADY_KNOWN
@@ -83,7 +101,8 @@ object DongleLearn {
     /** Learn a full dongle ID; persists + journals suffix only. */
     fun learnFull(context: Context, learned: String?, source: String): Outcome {
         val store = AthenaNavStore.create(context)
-        val outcome = decide(store.manualDongleId(), learned)
+        val outcome = decide(store.manualDongleId(), learned,
+            store.learnedDongleSuffix(), store.learnedDongleId())
         when (outcome) {
             Outcome.POPULATED, Outcome.ALREADY_KNOWN -> {
                 store.setLearnedDongleId(learned)
@@ -110,7 +129,19 @@ object DongleLearn {
         val clean = suffix?.trim()?.lowercase()
             ?.takeIf { it.length == 4 } ?: return
         val store = AthenaNavStore.create(context)
-        if (store.learnedDongleSuffix() == clean) return
+        val existing = store.learnedDongleSuffix()
+            ?: store.manualDongleId()?.takeLast(4)?.lowercase()
+            ?: store.learnedDongleId()?.takeLast(4)?.lowercase()
+        if (existing == clean) return
+        if (existing != null) {
+            // Different comma's hotspot must not retarget athena.
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "dongle suffix conflict source=$source " +
+                    "suffix=…$clean kept existing"
+            )
+            return
+        }
         store.setLearnedDongleSuffix(clean)
         ConnectionJournal.record(
             ConnectionJournal.CAT_NAV,

@@ -131,6 +131,8 @@ object CommaConnectStatus {
 
     fun start(context: Context) {
         val app = context.applicationContext
+        if (Onboarding.savedBranch(app) ==
+            Onboarding.Branch.NO_COMMA) return
         val store = AthenaNavStore.create(app)
         if (!store.isConfigured()) return
         synchronized(lock) {
@@ -142,12 +144,23 @@ object CommaConnectStatus {
     }
 
     fun stop() {
-        synchronized(lock) { generation++; thread?.interrupt(); thread = null }
+        synchronized(lock) {
+            generation++; thread?.interrupt(); thread = null
+            snapshot = CommaConnectStatusPolicy.Snapshot()
+        }
+        NavStateManager.latestPower = null
     }
 
     private fun loop(context: Context, gen: Long) {
         var errors = 0
         while (gen == generation) {
+            // Athena polling only in Comma Connect mode: a
+            // Galaxy/Bluetooth transport must never see athena
+            // errors (Param, 2026-12-25).
+            if (NavStateManager.connectionMode !=
+                CommaClient.MODE_COMMA_CONNECT) return
+            if (Onboarding.savedBranch(context) ==
+                Onboarding.Branch.NO_COMMA) return
             val store = AthenaNavStore.create(context)
             if (!store.isConfigured()) return
             val dongle = store.dongleId().orEmpty(); val jwt = store.jwt().orEmpty()
@@ -156,7 +169,7 @@ object CommaConnectStatus {
             if (gen != generation) return
             if (!device.ok) {
                 errors++
-                if (AthenaNavSyncPolicy.isPermanentError(device.httpCode, device.methodNotFound)) {
+                if (AthenaNavSyncPolicy.isPermanentError(device.httpCode, device.methodNotFound, device.unknownDongle)) {
                     ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                         "comma connect status: permanent error http=${device.httpCode ?: "-"}, stopping")
                     return
@@ -169,12 +182,23 @@ object CommaConnectStatus {
             val selfdrive = client.getMessage(dongle, jwt, "selfdriveState", 2000)
             val gps = client.getMessage(dongle, jwt, "gpsLocationExternal", 2000)
             if (gen != generation) return
+            val secondaryPermanent = listOf(peripheral, selfdrive, gps)
+                .firstOrNull { !it.ok && AthenaNavSyncPolicy.isPermanentError(
+                    it.httpCode, it.methodNotFound, it.unknownDongle) }
+            if (secondaryPermanent != null) {
+                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                    "comma connect status: permanent error http=${secondaryPermanent.httpCode ?: "-"}, stopping")
+                return
+            }
             val next = CommaConnectStatusPolicy.parse(
                 device.payload, peripheral.payload, selfdrive.payload, gps.payload,
                 dongle.takeLast(4), android.os.SystemClock.elapsedRealtime()
             )
             val first = snapshot.updatedAtMs == 0L
-            snapshot = next
+            synchronized(lock) {
+                if (gen != generation) return
+                snapshot = next
+            }
             if (first) ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                 "comma connect status: voltage=${next.voltageV?.let { "%.1fV".format(Locale.US, it) } ?: "?"} started=${next.started} network=${next.networkType}")
             if (NavStateManager.connectionMode == CommaClient.MODE_COMMA_CONNECT) next.voltageV?.let { NavStateManager.latestPower = PowerState(it, (next.currentMa ?: 0.0)/1000.0) }

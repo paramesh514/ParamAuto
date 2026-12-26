@@ -18,7 +18,8 @@ object CommaChipPolicy {
     /** Transport-only label for the collapsed chip. */
     fun collapsed(connectionText: String): String {
         val t = connectionText.trim()
-        return when {
+        val stock = if (t.contains("· Stock nav")) " · Stock nav" else ""
+        return stock.let { suffix -> when {
             t.isEmpty() -> "Offline"
             IP_LIKE.matches(t) -> if (t.contains("Offline")) "Local (Offline)" else "Local"
             t.startsWith("Comma Connect") -> if (t.contains("Offline")) "Comma Connect (Offline)" else "Comma Connect"
@@ -30,7 +31,7 @@ object CommaChipPolicy {
             t.startsWith("Local") || t.startsWith("Connected") ->
                 if (t.contains("Offline")) "Local (Offline)" else "Local"
             else -> t.substringBefore(" ·").substringBefore(" (")
-        }
+        } + suffix }
     }
 
     /** Expanded detail: transport · internet · GPS · heartbeat. */

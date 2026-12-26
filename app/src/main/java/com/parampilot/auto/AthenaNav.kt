@@ -38,7 +38,12 @@ class AthenaNavClient(
         val detail: String = userMessage,
         val methodNotFound: Boolean = false,
         /** getMessage cereal payload (result envelope), else null. */
-        val payload: JSONObject? = null
+        val payload: JSONObject? = null,
+        /** HTTP 404 whose body does NOT say offline: athena has
+         *  no such dongle (wrong ID / unpaired). Permanent —
+         *  polling must stop, not retry-toast. 404-offline is
+         *  transient (comma asleep). */
+        val unknownDongle: Boolean = false
     ) {
         fun journalLine(dongleId: String): String =
             "athena $method dongle=…${dongleId.takeLast(4)} " +
@@ -150,7 +155,7 @@ class AthenaNavClient(
                     "Athena doesn't know that dongle ID (HTTP 404) — " +
                         "check the ID and that the comma is paired to " +
                         "your account"
-                })
+                }, unknownDongle = !offline)
         }
         if (code !in 200..299) {
             return failure(method, code, latency,
@@ -228,9 +233,9 @@ class AthenaNavClient(
 
     private fun failure(
         method: String, httpCode: Int?, latency: Long, message: String,
-        methodNotFound: Boolean = false
+        methodNotFound: Boolean = false, unknownDongle: Boolean = false
     ) = Result(false, method, httpCode, message, latency,
-        methodNotFound = methodNotFound)
+        methodNotFound = methodNotFound, unknownDongle = unknownDongle)
 
     companion object {
         const val ATHENA_HOST = "https://athena.comma.ai"
@@ -312,12 +317,44 @@ object AthenaNavSender {
         synchronized(lock) { mapboxUnsupportedFor = null }
     }
 
+    /** Athena activity gate for the current mode/software/engine. */
+    fun gate(
+        context: Context, explicitTest: Boolean = false
+    ): ConnectivityModePolicy.AthenaGate {
+        val store = AthenaNavStore.create(context)
+        val mode = ConnectivityMode.parse(
+            context.getSharedPreferences("comma_client", Context.MODE_PRIVATE)
+                .getString(CommaClient.KEY_CONNECTION_MODE, null)
+        )
+        return ConnectivityModePolicy.athenaGate(
+            mode = mode,
+            branch = Onboarding.savedBranch(context),
+            preference = store.preference(),
+            galaxyFresh = NavStateManager.isConnected &&
+                NavStateManager.activeTransport !=
+                NavStateManager.TransportType.NONE,
+            explicitTest = explicitTest
+        )
+    }
+
     fun resolution(context: Context): NavTargetPolicy.Resolution {
         val store = AthenaNavStore.create(context)
         val mode = ConnectivityMode.parse(
             context.getSharedPreferences("comma_client", Context.MODE_PRIVATE)
                 .getString(CommaClient.KEY_CONNECTION_MODE, null)
         )
+        val gate = gate(context)
+        if (!gate.allowed) {
+            // Galaxy/Sunny/No-comma transport owns navigation;
+            // a stale Stock preference/session must not route a
+            // destination (or its error toast) through athena.
+            // GALAXY here means the existing Galaxy/standalone/
+            // phone-only flow (NavTargetPolicy semantics), not
+            // a claim a Galaxy comma is present.
+            return NavTargetPolicy.Resolution(
+                NavTarget.GALAXY, "athena gated: ${gate.reason}"
+            )
+        }
         return ConnectivityModePolicy.resolveTarget(
             mode = mode,
             preference = store.preference(),
@@ -377,6 +414,7 @@ object AthenaNavSender {
      */
     fun send(
         context: Context, dest: NavDestination, markSession: Boolean = true,
+        explicitTest: Boolean = false,
         isStale: () -> Boolean = { false }
     ): AthenaNavClient.Result {
         // A queued background clear (cancel X) must land before
@@ -390,6 +428,18 @@ object AthenaNavSender {
             )
         }
         val store = AthenaNavStore.create(context)
+        val gate = gate(context, explicitTest = explicitTest)
+        if (!gate.allowed) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "athena send blocked: ${gate.reason}"
+            )
+            return AthenaNavClient.Result(
+                false, AthenaNavClient.METHOD_SET, null,
+                "Comma Connect not active (${gate.reason}) — " +
+                    "destination not sent via athena", 0
+            )
+        }
         val dongle = store.dongleId().orEmpty()
         val jwt = store.jwt().orEmpty()
         val client = AthenaNavClient()
@@ -438,6 +488,17 @@ object AthenaNavSender {
     /** Background clear for cancel X. Clears the session flag only
      *  on success so a failed clear can be retried by the next X. */
     fun clear(context: Context): AthenaNavClient.Result = synchronized(lock) {
+        val gate = gate(context)
+        if (!gate.allowed) {
+            // Transport owns navigation: no athena HTTP/toast.
+            // Session flag + comma destination preserved.
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "athena clear skipped: ${gate.reason}")
+            return AthenaNavClient.Result(
+                true, AthenaNavClient.METHOD_CLEAR, null,
+                "Comma Connect not active — nothing cleared", 0)
+        }
         AthenaNavSync.stop("local cancel")
         val store = AthenaNavStore.create(context)
         val dongle = store.dongleId().orEmpty()

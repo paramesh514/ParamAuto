@@ -50,7 +50,11 @@ object ConnectionStatus {
         /** "bluetooth" | "ip" | "cloud" | "none" — the heartbeat-identified transport. */
         val transportKey: String,
         /** NavStateManager.isBleConnected, for the AUTO/NONE heuristic. */
-        val bleLinkUp: Boolean
+        val bleLinkUp: Boolean,
+        /** Explicit Stock (athena) engine in AUTO while a Galaxy
+         *  transport serves data: pill must show it, else an
+         *  athena error while "Bluetooth" looks like a bug. */
+        val stockEngineActive: Boolean = false
     )
 
     // The connected results recur across the explicit-mode and
@@ -75,7 +79,7 @@ object ConnectionStatus {
             else -> Result("Galaxy Cloud (Offline)", Dot.MUTED, Kind.CLOUD_OFFLINE)
         }
 
-        return when (input.mode) {
+        val base = when (input.mode) {
             "local" -> when {
                 input.commaFound ->
                     localConnected(displayIp ?: "Local")
@@ -126,5 +130,11 @@ object ConnectionStatus {
                 }
             }
         }
+        return if (input.stockEngineActive &&
+            base.kind in setOf(
+                Kind.BLUETOOTH_CONNECTED, Kind.LOCAL_CONNECTED,
+                Kind.CLOUD_CONNECTED
+            )
+        ) base.copy(text = base.text + " · Stock nav") else base
     }
 }

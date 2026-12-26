@@ -1189,7 +1189,7 @@ class CommaClient(private val context: Context) {
         val saved = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY_CONNECTION_MODE, null)
         return saved?.takeIf {
-            it in setOf(MODE_AUTO, MODE_BLUETOOTH, MODE_LOCAL, MODE_CLOUD, MODE_COMMA_CONNECT, SunnyBle.MODE)
+            it in setOf(MODE_AUTO, MODE_BLUETOOTH, MODE_LOCAL, MODE_CLOUD, MODE_COMMA_CONNECT, MODE_PHONE_ONLY, SunnyBle.MODE)
         } ?: MODE_AUTO
     }
 
@@ -1211,8 +1211,29 @@ class CommaClient(private val context: Context) {
             NavStateManager.forcedOffroad = false
         }
 
+        if (mode in setOf(MODE_BLUETOOTH, MODE_LOCAL, MODE_CLOUD, SunnyBle.MODE)) {
+            // Switching transport away from Comma Connect stops
+            // athena polling/toasts now; comma destination kept.
+            AthenaNavSync.stop("transport mode $mode")
+            CommaConnectStatus.stop()
+        }
         when (mode) {
+            MODE_PHONE_ONLY -> {
+                // No comma: every comma transport off, no scan/
+                // poll/athena/Galaxy/BLE (Param, 2026-12-25).
+                BleBridgeClient.stopMaintainer()
+                AthenaNavSync.stop("phone-only mode")
+                CommaConnectStatus.stop()
+                isGalaxyCloud = false
+                commaFound = false
+                NavStateManager.commaFound = false
+                NavStateManager.setActiveTransport(
+                    NavStateManager.TransportType.NONE,
+                    TransportArbiter.Source.MANUAL)
+                thread?.interrupt()
+            }
             MODE_AUTO -> {
+                CommaConnectStatus.stop()
                 setCloudPinnedByUser(false)
                 setManualIp("")
                 if (BleBridgeClient.hasPairingKey(context)) {
@@ -1267,10 +1288,16 @@ class CommaClient(private val context: Context) {
                 setCloudPinnedByUser(false)
                 isGalaxyCloud = false
                 commaFound = false
+                NavStateManager.commaFound = false
+                NavStateManager.setActiveTransport(
+                    NavStateManager.TransportType.NONE,
+                    TransportArbiter.Source.MANUAL)
                 notifyDiagnostic(
                     "Comma Connect mode — Galaxy unavailable, " +
                         "destination/sync via comma connect"
                 )
+                CommaConnectStatus.start(context)
+                AthenaNavSync.startIfCommaConnect(context)
                 thread?.interrupt()
             }
             MODE_CLOUD -> {
@@ -5752,6 +5779,7 @@ class CommaClient(private val context: Context) {
         const val MODE_LOCAL = "local"
         const val MODE_CLOUD = "cloud"
         const val MODE_COMMA_CONNECT = "comma_connect"
+        const val MODE_PHONE_ONLY = "phone_only"
         const val DEFAULT_GALAXY_URL = NetworkScanner.GALAXY_URL
         const val DEFAULT_GALAXY_COOKIE =
             ""
