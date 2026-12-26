@@ -1618,11 +1618,8 @@ object NavStateManager {
     const val COMMA_CONNECT_ROUTE_ID = -1002
 
     fun displayRoutes(): List<RouteOption> {
-        if (connectionMode == CommaClient.MODE_COMMA_CONNECT) {
-            commaConnectRoute?.let { return listOf(it) }
-            // Online: comma route only, never a phone route.
-            if (commaConnectOnline) return emptyList()
-        }
+        // Comma Connect mode: comma route only, never phone.
+        if (commaConnectMode) return listOfNotNull(commaConnectRoute)
         val comma = commaRoutesForActiveTrip()
         if (comma.isNotEmpty()) return comma
         val sel = phoneGuidanceRoute() ?: return emptyList()
@@ -1991,11 +1988,14 @@ object NavStateManager {
      *  success is fresh comma contact in comma_connect mode
      *  (Param, 2026-12-25: athena ok 200 but UI said standalone
      *  because presence was Galaxy-heartbeat only). */
-    @Volatile private var lastAthenaContactAtMs = 0L
+    /** elapsedRealtime base: wall-clock/NTP jumps must not
+     *  hold or drop athena presence (re-review LOW 5). */
+    @Volatile private var lastAthenaContactElapsedMs = 0L
     fun noteAthenaContact() {
-        val now = System.currentTimeMillis()
-        val wasStale = lastAthenaContactAtMs == 0L || now - lastAthenaContactAtMs > ATHENA_FRESH_MS
-        lastAthenaContactAtMs = now
+        val now = monoNowMs()
+        val wasStale = lastAthenaContactElapsedMs == 0L ||
+            now - lastAthenaContactElapsedMs > ATHENA_FRESH_MS
+        lastAthenaContactElapsedMs = now
         if (connectionMode == CommaClient.MODE_COMMA_CONNECT) commaFound = true
         if (wasStale) {
             ConnectionJournal.record(ConnectionJournal.CAT_TRANSPORT,
@@ -2005,20 +2005,26 @@ object NavStateManager {
     }
     const val ATHENA_FRESH_MS = 180_000L
     val athenaPresent: Boolean
-        get() = connectionMode == CommaClient.MODE_COMMA_CONNECT &&
-            lastAthenaContactAtMs > 0 &&
-            System.currentTimeMillis() - lastAthenaContactAtMs <= ATHENA_FRESH_MS
+        get() {
+            val last = lastAthenaContactElapsedMs
+            val ageMs = monoNowMs() - last
+            return connectionMode == CommaClient.MODE_COMMA_CONNECT &&
+                last > 0 && ageMs in 0..ATHENA_FRESH_MS
+        }
 
-    /** Comma Connect online (fresh athena contact): phone
-     *  routing is OFF, guidance only from comma getMessage
-     *  (Paramesh, 2026-12-26). */
+    /** Routing authority: mode alone. Presence expiry inside
+     *  Comma Connect must never resurrect phone routing. */
+    val commaConnectMode: Boolean
+        get() = CommaConnectRoutingPolicy.commaConnectMode(connectionMode)
+
+    /** Status only (fresh athena contact); not authority. */
     val commaConnectOnline: Boolean
         get() = CommaConnectRoutingPolicy.commaConnectOnline(
             connectionMode, athenaPresent)
 
     val phoneRoutingAllowed: Boolean
         get() = CommaConnectRoutingPolicy.phoneRoutingAllowed(
-            connectionMode, athenaPresent)
+            connectionMode)
 
     val commaConnectLive: Boolean
         get() = CommaConnectDisplayPolicy.decide(
@@ -2052,7 +2058,7 @@ object NavStateManager {
     /** Endpoint changed / explicit disconnect: prior contact proves
      *  nothing about the new endpoint. */
     fun clearAthenaContact() {
-        lastAthenaContactAtMs = 0L
+        lastAthenaContactElapsedMs = 0L
         refreshCommaPresence()
     }
 
@@ -2073,12 +2079,15 @@ object NavStateManager {
         ConnectionJournal.record(ConnectionJournal.CAT_NAV,
             if (online) "phone routing gate: comma connect online, " +
                 "phone routing off (comma getMessage only)"
-            else "phone routing gate: comma connect offline, " +
+            else if (commaConnectMode)
+                "phone routing gate: comma connect presence stale, " +
+                    "phone routing still off (comma_connect mode)"
+            else "phone routing gate: not comma connect mode, " +
                 "phone routing allowed")
         return true
     }
     fun clearCommaContact() {
-        lastAthenaContactAtMs = 0L
+        lastAthenaContactElapsedMs = 0L
         journalCcGateTransition()
         synchronized(presenceLock) {
             lastCommaContactAtMs.clear()
@@ -2996,10 +3005,10 @@ object NavStateManager {
         if (navClearedByUser && activeDestination == null) {
             return NavManeuver(valid = false)
         }
-        // Comma Connect online: TBT only from comma getMessage
+        // Comma Connect mode: TBT only from comma getMessage
         // (ROUTING branch above). No phone-route derivation, no
         // straight-line fallback while waiting.
-        if (commaConnectOnline) return NavManeuver(valid = false)
+        if (commaConnectMode) return NavManeuver(valid = false)
         val dest = activeDestination ?: (if (!navClearedByUser) (pkt?.destination ?: latestPacket?.destination) else null)
         val car = currentGps ?: pkt?.gps ?: latestPacket?.gps
         // Route precedence (agy review of Addendum 182): the

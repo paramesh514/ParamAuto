@@ -124,6 +124,7 @@ class RouteSyncStandaloneTest {
     @Test fun standaloneWithoutComma() {
         assertTrue(
             PhoneOnlyNav.shouldNavigateStandalone(
+                connectionMode = "auto",
                 commaConnected = false, commaNetwork = null, phoneInternet = true, commaLink = null
             )
         )
@@ -131,27 +132,32 @@ class RouteSyncStandaloneTest {
         // a standalone destination would silently get no route.
         assertFalse(
             PhoneOnlyNav.shouldNavigateStandalone(
+                connectionMode = "auto",
                 commaConnected = false, commaNetwork = null, phoneInternet = false, commaLink = null
             )
         )
         assertTrue(
             PhoneOnlyNav.shouldNavigateStandalone(
+                connectionMode = "auto",
                 commaConnected = true, commaNetwork = "offline", phoneInternet = true, commaLink = null
             )
         )
         assertFalse(
             PhoneOnlyNav.shouldNavigateStandalone(
+                connectionMode = "auto",
                 commaConnected = true, commaNetwork = "online", phoneInternet = true, commaLink = null
             )
         )
         assertTrue(
             PhoneOnlyNav.shouldNavigateStandalone(
+                connectionMode = "auto",
                 commaConnected = true, commaNetwork = "unknown",
                 phoneInternet = true, commaLink = "none"
             )
         )
         assertFalse(
             PhoneOnlyNav.shouldNavigateStandalone(
+                connectionMode = "auto",
                 commaConnected = false, commaNetwork = null,
                 phoneInternet = true, simulating = true, commaLink = null
             )

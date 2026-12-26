@@ -24,12 +24,17 @@ object PhoneOnlyNav {
      * send path, so it never counts as standalone.
      */
     fun shouldNavigateStandalone(
+        connectionMode: String,
         commaConnected: Boolean,
         commaNetwork: String?,
         commaLink: String?,
         phoneInternet: Boolean,
         simulating: Boolean = false
-    ): Boolean = !simulating && phoneInternet &&
+    ): Boolean =
+        // The one Comma Connect gate: never phone-route in
+        // comma_connect mode, whatever presence says.
+        CommaConnectRoutingPolicy.phoneRoutingAllowed(connectionMode) &&
+        !simulating && phoneInternet &&
         (!commaConnected ||
             ConnectivityMatrix.isCommaOffline(commaLink, commaNetwork))
 

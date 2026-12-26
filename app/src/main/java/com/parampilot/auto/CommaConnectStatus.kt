@@ -32,6 +32,7 @@ object CommaConnectStatusPolicy {
         val freeSpacePercent: Double? = null,
         val memoryPercent: Double? = null,
         val gpuPercent: Double? = null,
+        val gpuTempC: Double? = null,
         val cpuPercent: Double? = null,
         val powerDrawW: Double? = null,
         val carBatteryCapacityWh: Double? = null,
@@ -42,9 +43,19 @@ object CommaConnectStatusPolicy {
         val gpsFix: Boolean? = null,
         val gpsAccuracyM: Double? = null,
         val dongleSuffix: String? = null,
+        /** SystemClock.elapsedRealtime() base (monotonic),
+         *  set by the poller; freshness compares against
+         *  elapsedRealtime, never wall clock (review 3). */
         val updatedAtMs: Long = 0L
     ) {
-        fun chipText(nowMs: Long): String {
+        /** Fresh within [windowMs] of [nowElapsedMs]
+         *  (elapsedRealtime). Future/zero stamps are stale. */
+        fun isFresh(nowElapsedMs: Long, windowMs: Long): Boolean =
+            updatedAtMs > 0 && nowElapsedMs >= updatedAtMs &&
+                nowElapsedMs - updatedAtMs <= windowMs
+        /** [nowElapsedMs] is elapsedRealtime, matching
+         *  [updatedAtMs] — never wall clock. */
+        fun chipText(nowElapsedMs: Long): String {
             val v = voltageV?.let { "%.1fV".format(Locale.US, it) } ?: "--V"
             val state = when {
                 engaged == true -> "engaged"
@@ -52,7 +63,7 @@ object CommaConnectStatusPolicy {
                 started == false -> "parked"
                 else -> "comma"
             }
-            val age = if (updatedAtMs > 0) " · ${(nowMs - updatedAtMs) / 1000}s" else ""
+            val age = if (updatedAtMs > 0) " · ${((nowElapsedMs - updatedAtMs).coerceAtLeast(0L)) / 1000}s" else ""
             return "Comma Connect $v · $state$age"
         }
         fun detailLines(): List<String> = listOfNotNull(
@@ -65,7 +76,8 @@ object CommaConnectStatusPolicy {
             memoryPercent?.let { "Memory: %.0f%%".format(Locale.US, it) },
             cpuPercent?.let { "CPU: %.0f%%".format(Locale.US, it) },
             gpuPercent?.let { "GPU: %.0f%%".format(Locale.US, it) },
-            maxTempC?.let { "Max temp: %.0f°C".format(Locale.US, it) + (thermalStatus?.let { s -> " ($s)" } ?: "") },
+            gpuTempC?.let { "GPU temp: ${CommaConnectStatusPolicy.tempText(it)}°C" },
+            maxTempC?.let { "Max temp: ${CommaConnectStatusPolicy.tempText(it)}°C" + (thermalStatus?.let { s -> " ($s)" } ?: "") },
             fanPercent?.let { "Fan: %.0f%%".format(Locale.US, it) },
             powerDrawW?.let { "Power draw: %.1f W".format(Locale.US, it) },
             carBatteryCapacityWh?.let { "Car battery capacity: %.0f Wh".format(Locale.US, it) },
@@ -75,6 +87,20 @@ object CommaConnectStatusPolicy {
         ).ifEmpty { listOf("No Comma Connect status yet — check dongle/JWT and comma online") }
     }
 
+    /** HUD pill in Comma Connect mode: deviceState GPU usage
+     *  (hardwared gpuUsagePercent) / temp. Null = hide pill;
+     *  never "GPU —" for a Galaxy monitor that does not exist
+     *  in this mode (live 125). */
+    fun gpuPillText(s: Snapshot): String? =
+        s.gpuPercent?.let { "GPU %.0f%%".format(Locale.US, it) }
+            ?: s.gpuTempC?.let { "GPU ${tempText(it)}°C" }
+
+    /** %.0f of -0.4 / -0.0 reads "-0°C"; normalize the
+     *  rounding-to-zero band to plain 0 (re-review LOW 6). */
+    internal fun tempText(t: Double): String =
+        "%.0f".format(Locale.US,
+            if (t > -0.5 && t <= 0.0) 0.0 else t)
+
     private fun num(o: JSONObject?, k: String): Double? =
         o?.takeIf { it.has(k) && !it.isNull(k) }?.optDouble(k)?.takeIf { it.isFinite() }
     private fun bool(o: JSONObject?, k: String): Boolean? =
@@ -82,19 +108,56 @@ object CommaConnectStatusPolicy {
     private fun str(o: JSONObject?, k: String): String? =
         o?.takeIf { it.has(k) && !it.isNull(k) }?.optString(k)?.takeIf { it.isNotBlank() && it != "null" }
 
+    /** Sub-poll not-publishing/failed: keep the previous
+     *  section's fields instead of flickering them to null
+     *  (review HIGH 2). Device section is preserved whole
+     *  by the poller skipping the cycle. */
+    fun withPreserved(
+        next: Snapshot, prev: Snapshot,
+        peripheralStale: Boolean, selfdriveStale: Boolean,
+        gpsStale: Boolean
+    ): Snapshot = next.copy(
+        voltageV = if (peripheralStale) prev.voltageV else next.voltageV,
+        currentMa = if (peripheralStale) prev.currentMa else next.currentMa,
+        engaged = if (selfdriveStale) prev.engaged else next.engaged,
+        gpsFix = if (gpsStale) prev.gpsFix else next.gpsFix,
+        gpsAccuracyM = if (gpsStale) prev.gpsAccuracyM else next.gpsAccuracyM
+    )
+
+    // Primitive loops: no intermediate List<Double> per poll.
+    private fun maxTempC(a: org.json.JSONArray?): Double? {
+        if (a == null) return null
+        var best: Double? = null
+        for (i in 0 until a.length()) {
+            val v = a.optDouble(i)
+            // <=0C is a real parked-in-winter reading.
+            if (v.isFinite() && v > -273.15 &&
+                (best == null || v > best)) best = v
+        }
+        return best
+    }
+    private fun avgArrayDouble(a: org.json.JSONArray?): Double? {
+        if (a == null) return null
+        var sum = 0.0; var n = 0
+        for (i in 0 until a.length()) {
+            val v = a.optDouble(i)
+            if (v.isFinite()) { sum += v; n++ }
+        }
+        return if (n == 0) null else sum / n
+    }
+
     fun parse(
         device: JSONObject?, peripheral: JSONObject?,
         selfdrive: JSONObject?, gps: JSONObject?,
-        dongleSuffix: String?, nowMs: Long
+        dongleSuffix: String?, nowElapsedMs: Long
     ): Snapshot {
         val dev = AthenaNavSyncPolicy.serviceObject(device, "deviceState")
         val per = AthenaNavSyncPolicy.serviceObject(peripheral, "peripheralState")
         val sd = AthenaNavSyncPolicy.serviceObject(selfdrive, "selfdriveState")
         val g = AthenaNavSyncPolicy.serviceObject(gps, "gpsLocationExternal")
             ?: AthenaNavSyncPolicy.serviceObject(gps, "gpsLocation")
-        val cpu = dev?.optJSONArray("cpuUsagePercent")?.let { a ->
-            val vals=(0 until a.length()).map{a.optDouble(it)}.filter{it.isFinite()}; if(vals.isEmpty()) null else vals.sum()/vals.size
-        }
+        val gpuTemp = maxTempC(dev?.optJSONArray("gpuTempC"))
+        val cpu = avgArrayDouble(dev?.optJSONArray("cpuUsagePercent"))
         return Snapshot(
             voltageV = num(per, "voltage")?.takeIf { it > 1000 }?.div(1000.0),
             currentMa = num(per, "current"),
@@ -106,6 +169,7 @@ object CommaConnectStatusPolicy {
             freeSpacePercent = num(dev, "freeSpacePercent"),
             memoryPercent = num(dev, "memoryUsagePercent"),
             gpuPercent = num(dev, "gpuUsagePercent"),
+            gpuTempC = gpuTemp,
             cpuPercent = cpu,
             powerDrawW = num(dev, "powerDrawW"),
             carBatteryCapacityWh = num(dev, "carBatteryCapacityUwh")?.div(1_000_000.0),
@@ -116,7 +180,7 @@ object CommaConnectStatusPolicy {
             gpsFix = bool(g, "hasFix"),
             gpsAccuracyM = num(g, "accuracy"),
             dongleSuffix = dongleSuffix,
-            updatedAtMs = nowMs
+            updatedAtMs = nowElapsedMs
         )
     }
 }
@@ -178,6 +242,10 @@ object CommaConnectStatus {
             }
             errors = 0
             NavStateManager.noteAthenaContact()
+            if (device.serviceNotPublishing) {
+                // Comma answered; keep last status, retry soon.
+                sleep(5_000); continue
+            }
             val peripheral = client.getMessage(dongle, jwt, "peripheralState", 2000)
             val selfdrive = client.getMessage(dongle, jwt, "selfdriveState", 2000)
             val gps = client.getMessage(dongle, jwt, "gpsLocationExternal", 2000)
@@ -190,14 +258,24 @@ object CommaConnectStatus {
                     "comma connect status: permanent error http=${secondaryPermanent.httpCode ?: "-"}, stopping")
                 return
             }
-            val next = CommaConnectStatusPolicy.parse(
+            val parsed = CommaConnectStatusPolicy.parse(
                 device.payload, peripheral.payload, selfdrive.payload, gps.payload,
                 dongle.takeLast(4), android.os.SystemClock.elapsedRealtime()
             )
-            val first = snapshot.updatedAtMs == 0L
-            synchronized(lock) {
+            // Read-merge-write under lock: a stop()/reset
+            // between reading prev and writing next must
+            // not resurrect stale fields (re-review MED 4).
+            val (next, first) = synchronized(lock) {
                 if (gen != generation) return
-                snapshot = next
+                val prev = snapshot
+                val merged = CommaConnectStatusPolicy.withPreserved(
+                    parsed, prev,
+                    peripheralStale = peripheral.serviceNotPublishing || !peripheral.ok,
+                    selfdriveStale = selfdrive.serviceNotPublishing || !selfdrive.ok,
+                    gpsStale = gps.serviceNotPublishing || !gps.ok
+                )
+                snapshot = merged
+                merged to (prev.updatedAtMs == 0L)
             }
             if (first) ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                 "comma connect status: voltage=${next.voltageV?.let { "%.1fV".format(Locale.US, it) } ?: "?"} started=${next.started} network=${next.networkType}")

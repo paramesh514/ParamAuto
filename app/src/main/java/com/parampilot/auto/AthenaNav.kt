@@ -43,12 +43,28 @@ class AthenaNavClient(
          *  no such dongle (wrong ID / unpaired). Permanent —
          *  polling must stop, not retry-toast. 404-offline is
          *  transient (comma asleep). */
-        val unknownDongle: Boolean = false
+        val unknownDongle: Boolean = false,
+        /** JSON-RPC error message (http 200 can still carry
+         *  one); journaled sanitized so "poll failed http=200"
+         *  is never a mystery again (live 125). */
+        val rpcMessage: String? = null,
+        /** getMessage only: comma answered, service is not
+         *  publishing (athenad TimeoutError, e.g. navd off
+         *  while parked). Contact is fresh; payload is empty
+         *  WAITING, not a poll failure / backoff. */
+        val serviceNotPublishing: Boolean = false
     ) {
+        /** Printable-ASCII, length-capped rpcMessage for
+         *  journals; the one sanitizer every caller uses. */
+        fun sanitizedRpcMessage(): String? =
+            rpcMessage?.filter { it.code in 32..126 }
+                ?.take(80)?.ifBlank { null }
+
         fun journalLine(dongleId: String): String =
             "athena $method dongle=…${dongleId.takeLast(4)} " +
                 "result=${if (ok) "ok" else "fail"} http=${httpCode ?: "-"} " +
-                "latencyMs=$latencyMs"
+                "latencyMs=$latencyMs" +
+                (sanitizedRpcMessage()?.let { " rpc=$it" } ?: "")
     }
 
     fun setDestination(
@@ -173,6 +189,19 @@ class AthenaNavClient(
             val message = errorObj?.optString("message")
                 ?.ifBlank { null }
                 ?: json.optString("error").ifBlank { "unknown error" }
+            // Exact athenad not-publishing signal only
+            // (code -32000 + "TimeoutError", live 125): a
+            // generic bridge/server timeout must stay a
+            // failure, not fake fresh contact (review 4).
+            if (method == METHOD_GET_MESSAGE &&
+                rpcCode == -32000 &&
+                message.trim().equals("TimeoutError", ignoreCase = true)
+            ) {
+                return Result(true, method, code,
+                    "Comma online, service not publishing yet",
+                    latency, rpcMessage = message,
+                    serviceNotPublishing = true)
+            }
             return failure(method, code, latency, when {
                 rpcCode == -32601 && method == METHOD_MAPBOX ->
                     "This comma can't receive a Mapbox token (stock " +
@@ -186,7 +215,8 @@ class AthenaNavClient(
                     message.contains("not online", ignoreCase = true) ->
                     "Comma is offline/asleep — destination not sent"
                 else -> "Comma refused $method: $message"
-            }, methodNotFound = rpcCode == -32601)
+            }, methodNotFound = rpcCode == -32601,
+                rpcMessage = message)
         }
         if (method == METHOD_GET_MESSAGE) {
             return Result(true, method, code, "Comma state received",
@@ -233,9 +263,11 @@ class AthenaNavClient(
 
     private fun failure(
         method: String, httpCode: Int?, latency: Long, message: String,
-        methodNotFound: Boolean = false, unknownDongle: Boolean = false
+        methodNotFound: Boolean = false, unknownDongle: Boolean = false,
+        rpcMessage: String? = null
     ) = Result(false, method, httpCode, message, latency,
-        methodNotFound = methodNotFound, unknownDongle = unknownDongle)
+        methodNotFound = methodNotFound, unknownDongle = unknownDongle,
+        rpcMessage = rpcMessage)
 
     companion object {
         const val ATHENA_HOST = "https://athena.comma.ai"
@@ -449,10 +481,9 @@ object AthenaNavSender {
         ConnectionJournal.record(
             ConnectionJournal.CAT_NAV, sent.journalLine(dongle)
         )
-        // Central gate (review r1): send success = Comma
-        // Connect online (phone routing off); send failure =
-        // offline case (phone routing allowed). Every caller
-        // gets this, no screen can forget.
+        // Presence only: send success = fresh athena contact,
+        // failure = stale. Routing authority is the mode
+        // (comma_connect never phone-routes), not presence.
         if (markSession && !isStale()) {
             if (sent.ok) NavStateManager.noteAthenaContact()
             else NavStateManager.clearAthenaContact()

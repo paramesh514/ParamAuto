@@ -199,14 +199,14 @@ object BackgroundRouteFeed {
                 lastRerouteAtMs = lastAttemptAtMs
 )
         } else false
-        // Comma Connect online: no phone route fetch/feed
+        // Comma Connect mode: no phone route fetch/feed
         // (Paramesh 2026-12-26); speed-limit trigger above for
         // the comma displayed route still runs.
         if (!NavStateManager.phoneRoutingAllowed) {
             if (lastCcGateJournaledKey != key) {
                 lastCcGateJournaledKey = key
                 ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-                    "phone routing gate: comma connect online, " +
+                    "phone routing gate: comma connect mode, " +
                         "bg phone route feed off dest=${dest.name}")
             }
             return
