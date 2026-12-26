@@ -162,21 +162,23 @@ class TripInfoBar(
      * control stays reachable — hiding the bar for missing data
      * also hid the only way out of the navigation.
      */
-    fun showNoEta() {
-        container.visibility = View.VISIBLE
-        // Nothing to share yet: an ETA-less "I'm on my way" helps no one.
-        shareBtn?.visibility = View.GONE
-        primaryTimeText.text = "ETA —"
-        secondaryMetaText.text = "Arrival time unavailable"
-    }
+    fun showNoEta() = showWaiting("ETA —", "Arrival time unavailable")
 
     /** Waiting state with reason (Comma Connect parked /
-     *  no-fix / route not ready): honest, exit stays. */
+     *  no-fix / route not ready): honest, exit stays.
+     *  Nothing to share yet. No-op when unchanged; TalkBack
+     *  announces only on transition, never per tick. */
     fun showWaiting(primary: String, secondary: String) {
+        val changed = container.visibility != View.VISIBLE ||
+            primaryTimeText.text != primary ||
+            secondaryMetaText.text != secondary
+        if (!changed) return
         container.visibility = View.VISIBLE
         shareBtn?.visibility = View.GONE
         primaryTimeText.text = primary
         secondaryMetaText.text = secondary
+        container.contentDescription = "$primary. $secondary"
+        container.announceForAccessibility("$primary. $secondary")
     }
 
     fun show() { container.visibility = View.VISIBLE }

@@ -95,4 +95,16 @@ class PhoneOnlyNavTest {
         assertTrue(PhoneOnlyNav.shouldUsePhoneOnly("unknown", true, "none"))
         assertFalse(PhoneOnlyNav.shouldUsePhoneOnly("unknown", true, "wifi"))
     }
+    @Test fun commaConnectModeNeverStandalone() {
+        // Central gate (review 6): no comma + phone online
+        // would standalone in auto, never in comma_connect.
+        assertTrue(PhoneOnlyNav.shouldNavigateStandalone(
+            connectionMode = "auto", commaConnected = false,
+            commaNetwork = null, commaLink = null,
+            phoneInternet = true))
+        assertFalse(PhoneOnlyNav.shouldNavigateStandalone(
+            connectionMode = CommaClient.MODE_COMMA_CONNECT,
+            commaConnected = false, commaNetwork = null,
+            commaLink = null, phoneInternet = true))
+    }
 }

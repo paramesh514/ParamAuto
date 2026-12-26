@@ -1340,8 +1340,10 @@ class HudOverlay(
      *  rule as the voltage pill's low-voltage amber). */
     fun updateGpu(gpu: GpuStatus?) {
         if (!::gpuPill.isInitialized) return
-        gpuPill.visibility = View.VISIBLE
-        gpuPill.text = gpu?.pillText() ?: "GPU —"
+        if (gpuPill.visibility != View.VISIBLE)
+            gpuPill.visibility = View.VISIBLE
+        val pillText = gpu?.pillText() ?: "GPU —"
+        if (gpuPill.text != pillText) gpuPill.text = pillText
         // The pill's surface is the dark card color in BOTH themes, so
         // its text stays white — the light theme's dark primary text
         // on that dark pill was unreadable (found on-device
@@ -1357,11 +1359,14 @@ class HudOverlay(
     fun updateGpuCommaConnect(text: String?) {
         if (!::gpuPill.isInitialized) return
         if (text == null) {
-            gpuPill.visibility = View.GONE
+            if (gpuPill.visibility != View.GONE)
+                gpuPill.visibility = View.GONE
         } else {
-            gpuPill.visibility = View.VISIBLE
-            gpuPill.text = text
-            gpuPill.setTextColor(Color.WHITE)
+            if (gpuPill.visibility != View.VISIBLE)
+                gpuPill.visibility = View.VISIBLE
+            if (gpuPill.text != text) gpuPill.text = text
+            if (gpuPill.currentTextColor != Color.WHITE)
+                gpuPill.setTextColor(Color.WHITE)
         }
     }
 

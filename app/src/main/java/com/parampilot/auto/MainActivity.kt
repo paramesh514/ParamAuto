@@ -1930,7 +1930,7 @@ class MainActivity : Activity() {
             )
         }
         hud.updateDeviceState(
-            CommaConnectStatus.snapshot.takeIf { it.updatedAtMs > 0 && NavStateManager.connectionMode == CommaClient.MODE_COMMA_CONNECT && android.os.SystemClock.elapsedRealtime() - it.updatedAtMs <= NavStateManager.ATHENA_FRESH_MS }
+            CommaConnectStatus.snapshot.takeIf { NavStateManager.connectionMode == CommaClient.MODE_COMMA_CONNECT && it.isFresh(android.os.SystemClock.elapsedRealtime(), NavStateManager.ATHENA_FRESH_MS) }
                 ?.let { if (it.engaged == true) "engaged" else if (it.started == true) "driving" else "parked" }
                 ?: NavStateManager.deviceState)
         hud.updateVoltage(NavStateManager.latestPower)
@@ -1952,9 +1952,10 @@ class MainActivity : Activity() {
     private fun updateGpuPill() {
         if (NavStateManager.commaConnectMode) {
             val snap = CommaConnectStatus.snapshot
-            val fresh = snap.updatedAtMs > 0 &&
-                android.os.SystemClock.elapsedRealtime() - snap.updatedAtMs <=
-                    NavStateManager.ATHENA_FRESH_MS
+            // updatedAtMs is elapsedRealtime-based (poller).
+            val fresh = snap.isFresh(
+                android.os.SystemClock.elapsedRealtime(),
+                NavStateManager.ATHENA_FRESH_MS)
             hud.updateGpuCommaConnect(
                 if (fresh) CommaConnectStatusPolicy.gpuPillText(snap)
                 else null)
@@ -2681,8 +2682,12 @@ class MainActivity : Activity() {
                     remainM * Units.METERS_TO_MILES)
             } else if (dest != null ||
                 snap.phase == AthenaNavSyncPolicy.Phase.WAITING ||
-                snap.phase == AthenaNavSyncPolicy.Phase.OFFROAD) {
-                val (primary, secondary) = snap.etaWaitingText()
+                snap.phase == AthenaNavSyncPolicy.Phase.ROUTING) {
+                // OFFROAD alone (no dest) shows no bar; ROUTING
+                // without remaining totals still shows waiting.
+                val (primary, secondary) = snap.etaWaitingText(
+                    hasDestination = dest != null,
+                    athenaOnline = NavStateManager.athenaPresent)
                 tripInfoBar.showWaiting(primary, secondary)
             } else {
                 tripInfoBar.hide()
@@ -3430,6 +3435,7 @@ class MainActivity : Activity() {
         // Galaxy/standalone trip supersedes any athena session.
         AthenaNavSender.clearSession(this)
         if (PhoneOnlyNav.shouldNavigateStandalone(
+                connectionMode = NavStateManager.connectionMode,
                 commaConnected = NavStateManager.isConnected,
                 commaNetwork = NavStateManager.commaNetwork,
                 commaLink = NavStateManager.commaNetworks?.link,

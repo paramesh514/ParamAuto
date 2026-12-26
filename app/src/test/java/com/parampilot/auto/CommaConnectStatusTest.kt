@@ -35,6 +35,51 @@ class CommaConnectStatusTest {
         assertNull(CommaConnectStatusPolicy.gpuPillText(
             CommaConnectStatusPolicy.Snapshot()))
     }
+    @Test fun gpuPillTempFallbackAndSubZero() {
+        // Review 7/10: temp fallback carries °C; <=0C is real.
+        val cold = CommaConnectStatusPolicy.parse(
+            JSONObject("{\"valid\":true,\"deviceState\":{\"gpuTempC\":[-5.0,0.0]}}"),
+            null, null, null, "ec34", 1000L)
+        assertEquals(0.0, cold.gpuTempC!!, 0.001)
+        assertEquals("GPU 0°C",
+            CommaConnectStatusPolicy.gpuPillText(cold))
+        val subZero = CommaConnectStatusPolicy.parse(
+            JSONObject("{\"valid\":true,\"deviceState\":{\"gpuTempC\":[-12.0,-5.0]}}"),
+            null, null, null, "ec34", 1000L)
+        assertEquals(-5.0, subZero.gpuTempC!!, 0.001)
+        assertEquals("GPU -5°C",
+            CommaConnectStatusPolicy.gpuPillText(subZero))
+    }
+    @Test fun subPollNotPublishingPreservesFields() {
+        // Review HIGH 2: transient peripheral/selfdrive/gps
+        // timeout must not flicker cached fields to null.
+        val prev = CommaConnectStatusPolicy.Snapshot(
+            voltageV = 12.6, currentMa = 800.0, engaged = true,
+            gpsFix = true, gpsAccuracyM = 3.0, gpuPercent = 17.0)
+        val next = CommaConnectStatusPolicy.Snapshot(gpuPercent = 20.0)
+        val merged = CommaConnectStatusPolicy.withPreserved(
+            next, prev, peripheralStale = true,
+            selfdriveStale = true, gpsStale = true)
+        assertEquals(12.6, merged.voltageV!!, 0.001)
+        assertEquals(true, merged.engaged)
+        assertEquals(true, merged.gpsFix)
+        assertEquals(20.0, merged.gpuPercent!!, 0.001)
+        // Fresh sub-polls overwrite normally.
+        val fresh = CommaConnectStatusPolicy.withPreserved(
+            next.copy(voltageV = 12.4, engaged = false),
+            prev, false, false, false)
+        assertEquals(12.4, fresh.voltageV!!, 0.001)
+        assertEquals(false, fresh.engaged)
+    }
+    @Test fun freshnessUsesElapsedWindow() {
+        // Review 3: updatedAtMs is elapsedRealtime-based.
+        val s = CommaConnectStatusPolicy.Snapshot(updatedAtMs = 1000L)
+        assertTrue(s.isFresh(1000L + 180_000L, 180_000L))
+        assertTrue(!s.isFresh(1000L + 180_001L, 180_000L))
+        assertTrue(!s.isFresh(999L, 180_000L))
+        assertTrue(!CommaConnectStatusPolicy.Snapshot()
+            .isFresh(1000L, 180_000L))
+    }
     @Test fun missingFieldsDegrade() {
         val snap = CommaConnectStatusPolicy.parse(null, null, null, null, null, 0)
         assertEquals(null, snap.voltageV)

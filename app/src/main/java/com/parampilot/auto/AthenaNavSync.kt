@@ -75,7 +75,7 @@ object CommaConnectRoutingPolicy {
     fun commaConnectOnline(mode: String, athenaPresent: Boolean): Boolean =
         commaConnectMode(mode) && athenaPresent
 
-    fun phoneRoutingAllowed(mode: String, athenaPresent: Boolean): Boolean =
+    fun phoneRoutingAllowed(mode: String): Boolean =
         !commaConnectMode(mode)
 }
 
@@ -143,20 +143,36 @@ object AthenaNavSyncPolicy {
          *  hid that the comma was simply parked / navd off).
          *  Never a fabricated ETA, never phone ETA in
          *  Comma Connect mode. */
-        fun etaWaitingText(): Pair<String, String> = when (phase) {
-            Phase.OFFROAD -> "Waiting for comma guidance" to
-                "Comma parked — guidance starts when driving"
-            Phase.WAITING -> "Waiting for comma guidance" to
-                if (!gpsFix) "Comma GPS no fix yet"
-                else "Comma route not ready yet"
-            Phase.IDLE -> "Comma Connect" to
-                if (gpsFix) "Location live, no destination"
-                else "Comma GPS no fix yet"
-            Phase.CLEARED -> "Comma navigation ended" to
-                "Destination cleared on comma"
-            Phase.STOPPED -> "Comma Connect" to "Sync stopped"
-            Phase.ROUTING -> "Waiting for comma guidance" to
-                "Comma route not ready yet"
+        fun etaWaitingText(
+            hasDestination: Boolean,
+            athenaOnline: Boolean
+        ): Pair<String, String> {
+            // A just-tapped destination must never read "no
+            // destination" / "GPS no fix" while the first poll
+            // is still out, the prior trip is CLEARED, or the
+            // comma is offline/unconfigured (review HIGH 1).
+            if (hasDestination && !athenaOnline)
+                return "Waiting for comma" to
+                    "Comma offline or not yet responding"
+            if (hasDestination &&
+                (phase == Phase.IDLE || phase == Phase.CLEARED))
+                return "Waiting for comma guidance" to
+                    "Sending destination to comma…"
+            return when (phase) {
+                Phase.OFFROAD -> "Waiting for comma guidance" to
+                    "Comma parked — guidance starts when driving"
+                Phase.WAITING -> "Waiting for comma guidance" to
+                    if (!gpsFix) "Comma GPS no fix yet"
+                    else "Comma route not ready yet"
+                Phase.IDLE -> "Comma Connect" to
+                    if (gpsFix) "Location live, no destination"
+                    else "Comma GPS no fix yet"
+                Phase.CLEARED -> "Comma navigation ended" to
+                    "Destination cleared on comma"
+                Phase.STOPPED -> "Comma Connect" to "Sync stopped"
+                Phase.ROUTING -> "Waiting for comma guidance" to
+                    "Comma route not ready yet"
+            }
         }
 
         /** Shared phone/car cue line. */
@@ -719,7 +735,7 @@ object AthenaNavSync {
                         ConnectionJournal.CAT_NAV,
                         "athena sync: poll failed http=" +
                             "${failure.httpCode ?: "-"} rpc=" +
-                            "${failure.rpcMessage?.filter { it.code in 32..126 }?.take(80) ?: "-"}, backing off"
+                            "${failure.sanitizedRpcMessage() ?: "-"}, backing off"
                     )
                 }
                 sleep(AthenaNavSyncPolicy.pollDelayMs(errorStreak))

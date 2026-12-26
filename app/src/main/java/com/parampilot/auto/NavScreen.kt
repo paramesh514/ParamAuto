@@ -2178,7 +2178,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 carContext,
                 if (resolution.target == null) {
                     "openpilot destination not set up — phone Settings → " +
-                        "Connectivity → Comma Connect"
+                        "Connectivity → Comma Connect" +
+                        if (NavStateManager.commaConnectMode)
+                            ". No phone route in Comma Connect."
+                        else ""
                 } else {
                     "Destination has no coordinates to send to comma"
                 },
@@ -2238,7 +2241,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                         carContext,
                         CarScreenNotice.capForCar(
                             result.userMessage + if (NavStateManager.commaConnectMode)
-                                " Waiting for comma guidance — no phone route in Comma Connect mode."
+                                " Waiting for comma (no phone route)."
                             else " Navigating on phone."
                         ),
                         CarToast.LENGTH_LONG
@@ -2255,27 +2258,31 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
      *  phone route until comma connect works): keep the
      *  destination waiting for comma guidance, read-back sync
      *  stays on, no phone cue/route/ETA. */
+    private fun applyFallbackDestination(
+        dest: NavDestination, phoneOnly: Boolean, cue: String?
+    ) {
+        NavStateManager.markDestinationSelected(dest)
+        NavStateManager.isPhoneOnlyNav = phoneOnly
+        NavStateManager.activeDestination = dest
+        NavStateManager.setNavClearedByUser(false)
+        NavStateManager.activeTurnCue = cue
+        NavStateManager.notifyChanged()
+    }
+
     private fun startStandaloneFallback(dest: NavDestination) {
         if (NavStateManager.commaConnectMode) {
+            // Callers toast the reason (setup missing / send
+            // failure + no phone route); dest waits here.
             ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                 "phone routing gate: comma connect mode, " +
                     "standalone phone fallback suppressed dest=${dest.name}")
-            NavStateManager.markDestinationSelected(dest)
-            NavStateManager.isPhoneOnlyNav = false
-            NavStateManager.activeDestination = dest
-            NavStateManager.setNavClearedByUser(false)
-            NavStateManager.activeTurnCue = null
-            NavStateManager.notifyChanged()
+            applyFallbackDestination(dest, phoneOnly = false, cue = null)
             return
         }
         NavStateManager.clearAthenaContact()
         AthenaNavSender.clearSession(carContext)
-        NavStateManager.markDestinationSelected(dest)
-        NavStateManager.isPhoneOnlyNav = true
-        NavStateManager.activeDestination = dest
-        NavStateManager.setNavClearedByUser(false)
-        NavStateManager.activeTurnCue = "Head toward ${dest.name}"
-        NavStateManager.notifyChanged()
+        applyFallbackDestination(
+            dest, phoneOnly = true, cue = "Head toward ${dest.name}")
         try {
             val carNavManager = carContext.getCarService(
                 androidx.car.app.navigation.NavigationManager::class.java
@@ -2301,6 +2308,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             return false
         }
         if (!dest.hasCoordinates || !PhoneOnlyNav.shouldNavigateStandalone(
+                connectionMode = NavStateManager.connectionMode,
                 commaConnected = NavStateManager.isConnected,
                 commaNetwork = NavStateManager.commaNetwork,
                 commaLink = NavStateManager.commaNetworks?.link,

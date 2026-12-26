@@ -797,8 +797,8 @@ class SearchScreen(
                     ok = true
                 }
                 if (ok == null && res.hasCoordinates &&
-                    !NavStateManager.commaConnectMode &&
                     PhoneOnlyNav.shouldNavigateStandalone(
+                        connectionMode = NavStateManager.connectionMode,
                         commaConnected = NavStateManager.isConnected,
                         commaNetwork = NavStateManager.commaNetwork,
                         commaLink = NavStateManager.commaNetworks?.link,
@@ -813,6 +813,29 @@ class SearchScreen(
                         ConnectionJournal.CAT_NAV,
                         "standalone car search navigation to '${res.name}'"
                     )
+                    ok = true
+                }
+                if (ok == null && res.hasCoordinates &&
+                    NavStateManager.commaConnectMode
+                ) {
+                    // Athena not attempted (unconfigured) and
+                    // phone routing is suppressed in Comma
+                    // Connect mode: say so, keep dest waiting
+                    // for comma guidance, never Galaxy-send.
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "car search: comma connect not set up, " +
+                            "phone fallback suppressed dest=${res.name}"
+                    )
+                    NavStateManager.isPhoneOnlyNav = false
+                    android.os.Handler(
+                        android.os.Looper.getMainLooper()).post {
+                        CarToast.makeText(carContext,
+                            "Comma Connect not set up — no phone " +
+                                "route. Add JWT + dongle in phone Settings.",
+                            CarToast.LENGTH_LONG).show()
+                    }
+                    standalone = true
                     ok = true
                 }
                 if (ok == null) {
@@ -853,7 +876,9 @@ class SearchScreen(
                     }
                     NavStateManager.activeDestination = resolved
                     NavStateManager.setNavClearedByUser(false)
-                    NavStateManager.activeTurnCue = "Head toward ${resolved.name}"
+                    NavStateManager.activeTurnCue =
+                        if (NavStateManager.commaConnectMode) null
+                        else "Head toward ${resolved.name}"
                     NavStateManager.notifyChanged()
 
                     if (!standalone) {
@@ -867,7 +892,9 @@ class SearchScreen(
                     }
                     CarToast.makeText(
                         carContext,
-                        if (standalone) "Navigating on phone to ${resolved.name}"
+                        if (NavStateManager.commaConnectMode)
+                            "Waiting for comma guidance to ${resolved.name}"
+                        else if (standalone) "Navigating on phone to ${resolved.name}"
                         else "Navigating to ${resolved.name}",
                         CarToast.LENGTH_SHORT
                     ).show()

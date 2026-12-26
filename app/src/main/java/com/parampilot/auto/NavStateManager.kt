@@ -1618,11 +1618,8 @@ object NavStateManager {
     const val COMMA_CONNECT_ROUTE_ID = -1002
 
     fun displayRoutes(): List<RouteOption> {
-        if (connectionMode == CommaClient.MODE_COMMA_CONNECT) {
-            commaConnectRoute?.let { return listOf(it) }
-            // Online: comma route only, never a phone route.
-            if (commaConnectMode) return emptyList()
-        }
+        // Comma Connect mode: comma route only, never phone.
+        if (commaConnectMode) return listOfNotNull(commaConnectRoute)
         val comma = commaRoutesForActiveTrip()
         if (comma.isNotEmpty()) return comma
         val sel = phoneGuidanceRoute() ?: return emptyList()
@@ -2009,9 +2006,6 @@ object NavStateManager {
             lastAthenaContactAtMs > 0 &&
             System.currentTimeMillis() - lastAthenaContactAtMs <= ATHENA_FRESH_MS
 
-    /** Comma Connect online (fresh athena contact): phone
-     *  routing is OFF, guidance only from comma getMessage
-     *  (Paramesh, 2026-12-26). */
     /** Routing authority: mode alone. Presence expiry inside
      *  Comma Connect must never resurrect phone routing. */
     val commaConnectMode: Boolean
@@ -2024,7 +2018,7 @@ object NavStateManager {
 
     val phoneRoutingAllowed: Boolean
         get() = CommaConnectRoutingPolicy.phoneRoutingAllowed(
-            connectionMode, athenaPresent)
+            connectionMode)
 
     val commaConnectLive: Boolean
         get() = CommaConnectDisplayPolicy.decide(
@@ -3005,7 +2999,7 @@ object NavStateManager {
         if (navClearedByUser && activeDestination == null) {
             return NavManeuver(valid = false)
         }
-        // Comma Connect online: TBT only from comma getMessage
+        // Comma Connect mode: TBT only from comma getMessage
         // (ROUTING branch above). No phone-route derivation, no
         // straight-line fallback while waiting.
         if (commaConnectMode) return NavManeuver(valid = false)

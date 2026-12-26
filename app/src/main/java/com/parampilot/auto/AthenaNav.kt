@@ -54,6 +54,12 @@ class AthenaNavClient(
          *  WAITING, not a poll failure / backoff. */
         val serviceNotPublishing: Boolean = false
     ) {
+        /** Printable-ASCII, length-capped rpcMessage for
+         *  journals; the one sanitizer every caller uses. */
+        fun sanitizedRpcMessage(): String? =
+            rpcMessage?.filter { it.code in 32..126 }
+                ?.take(80)?.ifBlank { null }
+
         fun journalLine(dongleId: String): String =
             "athena $method dongle=…${dongleId.takeLast(4)} " +
                 "result=${if (ok) "ok" else "fail"} http=${httpCode ?: "-"} " +
@@ -182,9 +188,13 @@ class AthenaNavClient(
             val message = errorObj?.optString("message")
                 ?.ifBlank { null }
                 ?: json.optString("error").ifBlank { "unknown error" }
+            // Exact athenad not-publishing signal only
+            // (code -32000 + "TimeoutError", live 125): a
+            // generic bridge/server timeout must stay a
+            // failure, not fake fresh contact (review 4).
             if (method == METHOD_GET_MESSAGE &&
-                (message.contains("timeout", ignoreCase = true) ||
-                    message.contains("timed out", ignoreCase = true))
+                rpcCode == -32000 &&
+                message.trim().equals("TimeoutError", ignoreCase = true)
             ) {
                 return Result(true, method, code,
                     "Comma online, service not publishing yet",
