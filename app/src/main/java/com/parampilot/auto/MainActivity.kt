@@ -1201,10 +1201,10 @@ class MainActivity : Activity() {
                         activeRoutes = listOf(ccRoute)
                         selectedRouteId = ccRoute.id
                         drawRoutesOnMap(activeRoutes, ccRoute.id)
-                        if (ccRoute.durationMin <= 0 && ccRoute.distanceMiles <= 0.0)
-                            tripInfoBar.showNoEta()
-                        else tripInfoBar.update(
-                            ccRoute.durationMin, ccRoute.distanceMiles)
+                        // ETA bar owned by updateTripInfo above
+                        // (comma remaining / honest waiting);
+                        // route object 0/0 must not overwrite it
+                        // with "Arrival time unavailable".
                     }
                 } else if (ccRoute == null &&
                     NavStateManager.activeDestination == null &&
@@ -1934,7 +1934,7 @@ class MainActivity : Activity() {
                 ?.let { if (it.engaged == true) "engaged" else if (it.started == true) "driving" else "parked" }
                 ?: NavStateManager.deviceState)
         hud.updateVoltage(NavStateManager.latestPower)
-        hud.updateGpu(GpuStatus.parse(NavStateManager.lastSystemMonitor))
+        updateGpuPill()
         hud.setUpdateReady(NavStateManager.softwareUpdateReady)
         hud.setUpdatePending(NavStateManager.softwareUpdatePending)
         NavStateManager.softwareUpdateCompletionNote?.let { note ->
@@ -1944,6 +1944,23 @@ class MainActivity : Activity() {
         }
         maybeShowLastDriveCard()
         checkAndApplyMapStyle()
+    }
+
+    /** GPU pill source by mode: Comma Connect reads athena
+     *  deviceState (Galaxy monitor never runs there, so the
+     *  old feed showed "GPU —" / stale Galaxy temp). */
+    private fun updateGpuPill() {
+        if (NavStateManager.commaConnectMode) {
+            val snap = CommaConnectStatus.snapshot
+            val fresh = snap.updatedAtMs > 0 &&
+                android.os.SystemClock.elapsedRealtime() - snap.updatedAtMs <=
+                    NavStateManager.ATHENA_FRESH_MS
+            hud.updateGpuCommaConnect(
+                if (fresh) CommaConnectStatusPolicy.gpuPillText(snap)
+                else null)
+        } else {
+            hud.updateGpu(GpuStatus.parse(NavStateManager.lastSystemMonitor))
+        }
     }
 
     private fun updateUi(pkt: TelemetryPacket) {
@@ -1958,7 +1975,7 @@ class MainActivity : Activity() {
         hud.updateSpeed(pkt.speedMs, pkt.speedLimit.limitMs)
         hud.setSpeedLimitSource(pkt.speedLimit.source, pkt.speedLimit.limitMs)
         hud.updateVoltage(pkt.power ?: NavStateManager.latestPower)
-        hud.updateGpu(GpuStatus.parse(NavStateManager.lastSystemMonitor))
+        updateGpuPill()
         // Addendum 182: a packet whose maneuver is not valid does
         // not feed the banner directly while a destination is
         // active — feeding the empty maneuver blanked the phone
@@ -1971,7 +1988,7 @@ class MainActivity : Activity() {
         // the Phone Data toggles are off, where the guidance
         // driver never runs). With no destination active the raw
         // update still runs so a stale banner can clear.
-        if (NavStateManager.commaConnectOnline) {
+        if (NavStateManager.commaConnectMode) {
             // Routing banner below search; waiting hides it.
             updateCommaConnectBanner(AthenaNavSync.snapshot)
         } else if (pkt.nav.valid || activeDestination == null) {
@@ -2150,8 +2167,9 @@ class MainActivity : Activity() {
             // while this fix was in flight; re-check before drawing.
             if (activeDestination?.isSameAs(dest) != true) return@runOnUiThread
             if (!isRoutesOverviewActive) updateMapPosition(gps, animate = true)
-            if (NavStateManager.commaConnectOnline) {
-                // Became online while posted: comma guidance only.
+            if (NavStateManager.commaConnectMode) {
+                // Comma Connect mode: comma guidance only, even
+                // if presence flapped while posted.
                 updateCommaConnectBanner(AthenaNavSync.snapshot)
                 updateTripInfo(dest, null)
                 return@runOnUiThread
@@ -2415,7 +2433,7 @@ class MainActivity : Activity() {
             if (lastCcFetchGateKey != gateKey) {
                 lastCcFetchGateKey = gateKey
                 ConnectionJournal.record(ConnectionJournal.CAT_HTTP,
-                    "phone route gate: comma connect online, " +
+                    "phone route gate: comma connect mode, " +
                         "phone routing off dest=${dest.name}")
             }
             return
@@ -2528,15 +2546,15 @@ class MainActivity : Activity() {
                         NavStateManager.activeDestination?.isSameAs(dest) == true ||
                         activeDestination?.isSameAs(dest) == true ||
                         NavStateManager.queuedDestination?.isSameAs(dest) == true
-                    val ccOnline = NavStateManager.commaConnectOnline
-                    if (!stillCurrent || commaGuiding || ccOnline) {
+                    val ccMode = NavStateManager.commaConnectMode
+                    if (!stillCurrent || commaGuiding || ccMode) {
                         ConnectionJournal.record(
                             ConnectionJournal.CAT_HTTP,
                             "phone route discarded: stillCurrent=$stillCurrent " +
-                                "commaGuiding=$commaGuiding commaConnectOnline=$ccOnline"
+                                "commaGuiding=$commaGuiding commaConnectMode=$ccMode"
                         )
                     }
-                    if (stillCurrent && !ccOnline &&
+                    if (stillCurrent && !ccMode &&
                         (!commaGuiding || NavStateManager.routeSyncOutOfSync)
                     ) {
                         ConnectionJournal.record(ConnectionJournal.CAT_HTTP,
@@ -2632,7 +2650,7 @@ class MainActivity : Activity() {
         val progress = if (chosenRoute != null && gps != null && chosenRoute.points.isNotEmpty()) {
             RouteProgress.compute(chosenRoute.points, gps.latitude, gps.longitude)
         } else null
-        val effNav = if (NavStateManager.commaConnectOnline) {
+        val effNav = if (NavStateManager.commaConnectMode) {
             NavStateManager.getEffectiveManeuver(pkt)
         } else pkt?.nav
         return GuidanceMath.compute(
@@ -2649,7 +2667,7 @@ class MainActivity : Activity() {
     }
 
     private fun updateTripInfo(dest: NavDestination?, pkt: TelemetryPacket?) {
-        if (NavStateManager.commaConnectOnline) {
+        if (NavStateManager.commaConnectMode) {
             // ETA/distance only from comma getMessage, even
             // with no local dest / no 2-point polyline yet.
             val snap = AthenaNavSync.snapshot
@@ -2661,8 +2679,11 @@ class MainActivity : Activity() {
                 tripInfoBar.update(
                     maxOf(1, (remainS / 60).toInt()),
                     remainM * Units.METERS_TO_MILES)
-            } else if (dest != null) {
-                tripInfoBar.showNoEta()
+            } else if (dest != null ||
+                snap.phase == AthenaNavSyncPolicy.Phase.WAITING ||
+                snap.phase == AthenaNavSyncPolicy.Phase.OFFROAD) {
+                val (primary, secondary) = snap.etaWaitingText()
+                tripInfoBar.showWaiting(primary, secondary)
             } else {
                 tripInfoBar.hide()
             }
@@ -3298,12 +3319,12 @@ class MainActivity : Activity() {
             NavStateManager.activeDestination = dest
             // A destination the app accepts supersedes any end state.
             NavStateManager.noteNewDestination()
-            if (!NavStateManager.commaConnectOnline) {
+            if (!NavStateManager.commaConnectMode) {
                 NavStateManager.activeTurnCue = "Head toward ${dest.name}"
             }
             NavStateManager.notifyChanged()
         }
-        if (NavStateManager.commaConnectOnline) {
+        if (NavStateManager.commaConnectMode) {
             updateCommaConnectBanner(AthenaNavSync.snapshot)
         } else {
             turnBanner.update(NavManeuver(), dest)
@@ -3322,9 +3343,9 @@ class MainActivity : Activity() {
                 ConnectionJournal.CAT_NAV,
                 "nav target=${navResolution.target} (${navResolution.reason})"
             )
-            // Phone route fetch only if Comma Connect offline
+            // Phone route fetch never in Comma Connect mode
             // (gate inside maybeFetchPhoneRoute journals it);
-            // online, guidance comes only from the comma.
+            // guidance comes only from the comma.
             refreshPhoneLocationRegistration()
             val gpsNow = currentGps ?: NavStateManager.currentGps
             if (gpsNow != null && gpsNow.hasFix) {
@@ -3339,8 +3360,10 @@ class MainActivity : Activity() {
                 Toast.makeText(
                     this,
                     "openpilot destination not set up — add JWT + dongle ID " +
-                        "in Settings → Connectivity → Comma Connect. " +
-                        "Navigating on phone.",
+                        "in Settings → Connectivity → Comma Connect." +
+                        if (NavStateManager.commaConnectMode)
+                            " No phone route in Comma Connect mode."
+                        else " Navigating on phone.",
                     Toast.LENGTH_LONG
                 ).show()
                 return
@@ -3369,8 +3392,8 @@ class MainActivity : Activity() {
                     if (result.ok &&
                         activeDestination?.isSameAs(dest) == true &&
                         !isNavClearedByUser &&
-                        NavStateManager.commaConnectOnline) {
-                        // Became online on send success: drop phone
+                        NavStateManager.commaConnectMode) {
+                        // Send success in Comma Connect mode: drop phone
                         // banner/cue, comma guidance only.
                         NavStateManager.activeTurnCue = null
                         updateCommaConnectBanner(AthenaNavSync.snapshot)
@@ -3380,10 +3403,11 @@ class MainActivity : Activity() {
                     if (!result.ok &&
                         activeDestination?.isSameAs(dest) == true &&
                         !isNavClearedByUser &&
-                        !NavStateManager.commaConnectOnline) {
-                        // Send failure cleared athena contact in
-                        // AthenaNavSender: offline case, phone
-                        // routing allowed again (review r1).
+                        !NavStateManager.commaConnectMode) {
+                        // Send failure outside Comma Connect mode
+                        // (auto + Stock): phone fallback. In
+                        // comma_connect mode NEVER phone route,
+                        // even on send failure / offline flap.
                         NavStateManager.activeTurnCue =
                             "Head toward ${dest.name}"
                         turnBanner.update(NavManeuver(), dest)

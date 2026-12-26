@@ -55,19 +55,28 @@ object CommaConnectDisplayPolicy {
         if (searchBottomPx > 0) searchBottomPx + gapPx else defaultPx
 }
 
-/** Paramesh rule (2026-12-26): "If comma connect is online
+/** Paramesh rules (2026-12-26): "If comma connect is online
  *  don't use phone routing. Because we can't push from phone
- *  to comma." Online = Comma Connect mode with fresh athena
- *  contact. Then destination goes only via athena and
- *  route/TBT/ETA come only from comma getMessage; no phone
- *  route fetch/display/guidance. Phone routing only when
- *  Comma Connect is offline, no comma, or phone-only. */
+ *  to comma." Strengthened same day: "No phone route until
+ *  comma connect works" — in Comma Connect MODE, never phone
+ *  route, even when athena presence expires / offline flap
+ *  (live 125: app backgrounded, 180s TTL expired, resume
+ *  fetched a phone route 2s before athena contact returned,
+ *  then ETA/TBT vanished). Destination goes only via athena;
+ *  route/TBT/ETA only from comma getMessage. Phone routing
+ *  only after an explicit mode change away from Comma
+ *  Connect (phone-only / no comma / other transport). */
 object CommaConnectRoutingPolicy {
+    fun commaConnectMode(mode: String): Boolean =
+        mode == CommaClient.MODE_COMMA_CONNECT
+
+    /** Status only: fresh athena contact right now. Never a
+     *  routing-authority input. */
     fun commaConnectOnline(mode: String, athenaPresent: Boolean): Boolean =
-        mode == CommaClient.MODE_COMMA_CONNECT && athenaPresent
+        commaConnectMode(mode) && athenaPresent
 
     fun phoneRoutingAllowed(mode: String, athenaPresent: Boolean): Boolean =
-        !commaConnectOnline(mode, athenaPresent)
+        !commaConnectMode(mode)
 }
 
 object AthenaNavSyncPolicy {
@@ -127,6 +136,27 @@ object AthenaNavSyncPolicy {
             }
             return parts.takeIf { it.isNotEmpty() }
                 ?.joinToString(" · ")
+        }
+
+        /** Honest ETA-bar text while comma guidance is not
+         *  ROUTING yet (live 125: "Arrival time unavailable"
+         *  hid that the comma was simply parked / navd off).
+         *  Never a fabricated ETA, never phone ETA in
+         *  Comma Connect mode. */
+        fun etaWaitingText(): Pair<String, String> = when (phase) {
+            Phase.OFFROAD -> "Waiting for comma guidance" to
+                "Comma parked — guidance starts when driving"
+            Phase.WAITING -> "Waiting for comma guidance" to
+                if (!gpsFix) "Comma GPS no fix yet"
+                else "Comma route not ready yet"
+            Phase.IDLE -> "Comma Connect" to
+                if (gpsFix) "Location live, no destination"
+                else "Comma GPS no fix yet"
+            Phase.CLEARED -> "Comma navigation ended" to
+                "Destination cleared on comma"
+            Phase.STOPPED -> "Comma Connect" to "Sync stopped"
+            Phase.ROUTING -> "Waiting for comma guidance" to
+                "Comma route not ready yet"
         }
 
         /** Shared phone/car cue line. */
@@ -629,6 +659,7 @@ object AthenaNavSync {
     private fun loop(context: Context, gen: Long) {
         var hadRouting = false
         var errorStreak = 0
+        var journaledNotPublishing = false
         var gpsSustained = 0
         while (gen == generation) {
             val store = AthenaNavStore.create(context)
@@ -687,7 +718,8 @@ object AthenaNavSync {
                     ConnectionJournal.record(
                         ConnectionJournal.CAT_NAV,
                         "athena sync: poll failed http=" +
-                            "${failure.httpCode ?: "-"}, backing off"
+                            "${failure.httpCode ?: "-"} rpc=" +
+                            "${failure.rpcMessage?.filter { it.code in 32..126 }?.take(80) ?: "-"}, backing off"
                     )
                 }
                 sleep(AthenaNavSyncPolicy.pollDelayMs(errorStreak))
@@ -730,6 +762,18 @@ object AthenaNavSync {
                 continue
             }
             errorStreak = 0
+            if (instruction.serviceNotPublishing) {
+                if (!journaledNotPublishing) {
+                    journaledNotPublishing = true
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "athena sync: navInstruction not publishing " +
+                            "(comma parked/navd off), waiting for " +
+                            "comma guidance")
+                }
+            } else {
+                journaledNotPublishing = false
+            }
             NavStateManager.noteAthenaContact()
             val poll = AthenaNavSyncPolicy.parsePoll(
                 instruction.payload, route.payload, device.payload,

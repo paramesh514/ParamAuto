@@ -170,6 +170,15 @@ class TripInfoBar(
         secondaryMetaText.text = "Arrival time unavailable"
     }
 
+    /** Waiting state with reason (Comma Connect parked /
+     *  no-fix / route not ready): honest, exit stays. */
+    fun showWaiting(primary: String, secondary: String) {
+        container.visibility = View.VISIBLE
+        shareBtn?.visibility = View.GONE
+        primaryTimeText.text = primary
+        secondaryMetaText.text = secondary
+    }
+
     fun show() { container.visibility = View.VISIBLE }
 
     fun hide() { container.visibility = View.GONE }

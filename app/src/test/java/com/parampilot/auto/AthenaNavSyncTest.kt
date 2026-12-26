@@ -470,12 +470,73 @@ class CommaConnectRoutingPolicyTest {
         assertFalse(CommaConnectRoutingPolicy.phoneRoutingAllowed(
             CommaClient.MODE_COMMA_CONNECT, athenaPresent = true))
     }
-    @Test fun offlineOrOtherModesAllowPhoneRouting() {
-        assertTrue(CommaConnectRoutingPolicy.phoneRoutingAllowed(
-            CommaClient.MODE_COMMA_CONNECT, athenaPresent = false))
+    @Test fun commaConnectModeNeverPhoneRoutesEvenOfflineFlap() {
+        // Live 125, 01:27: presence TTL expired while app
+        // backgrounded, resume fetched phone route, athena
+        // contact returned 2s later, ETA/TBT vanished.
+        // Paramesh: "No phone route until comma connect works."
+        val mode = CommaClient.MODE_COMMA_CONNECT
+        // 01:22 fresh contact, 01:27:18 expired, 01:27:20 fresh:
+        for (present in listOf(true, false, true)) {
+            assertFalse(CommaConnectRoutingPolicy
+                .phoneRoutingAllowed(mode, athenaPresent = present))
+        }
+        assertTrue(CommaConnectRoutingPolicy.commaConnectMode(mode))
+        // Online is status only, still tracks presence.
+        assertFalse(CommaConnectRoutingPolicy
+            .commaConnectOnline(mode, athenaPresent = false))
+    }
+    @Test fun explicitModeChangeAwayAllowsPhoneRouting() {
         assertTrue(CommaConnectRoutingPolicy.phoneRoutingAllowed(
             "auto", athenaPresent = true))
         assertTrue(CommaConnectRoutingPolicy.phoneRoutingAllowed(
             "phone_only", athenaPresent = false))
+        assertTrue(CommaConnectRoutingPolicy.phoneRoutingAllowed(
+            CommaClient.MODE_PHONE_ONLY, athenaPresent = false))
+    }
+    @Test fun getMessageTimeoutIsWaitingNotPollFailure() {
+        // athenad getMessage raises TimeoutError when the
+        // service is not publishing (navd off while parked):
+        // HTTP 200 + RPC error. Comma answered = contact fresh,
+        // empty WAITING poll, no backoff (live 125 01:22:45).
+        val transport = AthenaNavClient.Transport { _, _, _ ->
+            AthenaNavClient.Response(200,
+                """{"error":{"code":-32000,"message":"TimeoutError"}}""")
+        }
+        val result = AthenaNavClient(transport).getMessage(
+            "eac975435989ec34", "jwt-token", "navInstruction", 2000)
+        assertTrue(result.ok)
+        assertTrue(result.serviceNotPublishing)
+        assertEquals(null, result.payload)
+        val poll = AthenaNavSyncPolicy.parsePoll(
+            result.payload, null,
+            JSONObject("""{"valid":true,"deviceState":{"started":false}}"""),
+            sessionActive = true)
+        val t = AthenaNavSyncPolicy.reduce(
+            AthenaNavSyncPolicy.Snapshot(), poll, false)
+        assertEquals(AthenaNavSyncPolicy.Phase.OFFROAD, t.snapshot.phase)
+        assertEquals("Comma parked — guidance starts when driving",
+            t.snapshot.etaWaitingText().second)
+    }
+    @Test fun setDestinationTimeoutStillFails() {
+        val transport = AthenaNavClient.Transport { _, _, _ ->
+            AthenaNavClient.Response(200,
+                """{"error":{"code":-32000,"message":"TimeoutError"}}""")
+        }
+        val result = AthenaNavClient(transport).setDestination(
+            "eac975435989ec34", "jwt-token", 33.66, -112.12)
+        assertFalse(result.ok)
+        assertEquals("TimeoutError", result.rpcMessage)
+    }
+    @Test fun waitingEtaTextHonestReasons() {
+        val waitingNoFix = AthenaNavSyncPolicy.Snapshot(
+            phase = AthenaNavSyncPolicy.Phase.WAITING, gpsFix = false)
+        assertEquals("Waiting for comma guidance",
+            waitingNoFix.etaWaitingText().first)
+        assertEquals("Comma GPS no fix yet",
+            waitingNoFix.etaWaitingText().second)
+        val waitingFix = waitingNoFix.copy(gpsFix = true)
+        assertEquals("Comma route not ready yet",
+            waitingFix.etaWaitingText().second)
     }
 }

@@ -1621,7 +1621,7 @@ object NavStateManager {
         if (connectionMode == CommaClient.MODE_COMMA_CONNECT) {
             commaConnectRoute?.let { return listOf(it) }
             // Online: comma route only, never a phone route.
-            if (commaConnectOnline) return emptyList()
+            if (commaConnectMode) return emptyList()
         }
         val comma = commaRoutesForActiveTrip()
         if (comma.isNotEmpty()) return comma
@@ -2012,6 +2012,12 @@ object NavStateManager {
     /** Comma Connect online (fresh athena contact): phone
      *  routing is OFF, guidance only from comma getMessage
      *  (Paramesh, 2026-12-26). */
+    /** Routing authority: mode alone. Presence expiry inside
+     *  Comma Connect must never resurrect phone routing. */
+    val commaConnectMode: Boolean
+        get() = CommaConnectRoutingPolicy.commaConnectMode(connectionMode)
+
+    /** Status only (fresh athena contact); not authority. */
     val commaConnectOnline: Boolean
         get() = CommaConnectRoutingPolicy.commaConnectOnline(
             connectionMode, athenaPresent)
@@ -2073,7 +2079,10 @@ object NavStateManager {
         ConnectionJournal.record(ConnectionJournal.CAT_NAV,
             if (online) "phone routing gate: comma connect online, " +
                 "phone routing off (comma getMessage only)"
-            else "phone routing gate: comma connect offline, " +
+            else if (commaConnectMode)
+                "phone routing gate: comma connect presence stale, " +
+                    "phone routing still off (comma_connect mode)"
+            else "phone routing gate: not comma connect mode, " +
                 "phone routing allowed")
         return true
     }
@@ -2999,7 +3008,7 @@ object NavStateManager {
         // Comma Connect online: TBT only from comma getMessage
         // (ROUTING branch above). No phone-route derivation, no
         // straight-line fallback while waiting.
-        if (commaConnectOnline) return NavManeuver(valid = false)
+        if (commaConnectMode) return NavManeuver(valid = false)
         val dest = activeDestination ?: (if (!navClearedByUser) (pkt?.destination ?: latestPacket?.destination) else null)
         val car = currentGps ?: pkt?.gps ?: latestPacket?.gps
         // Route precedence (agy review of Addendum 182): the

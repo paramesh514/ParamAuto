@@ -273,8 +273,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
      *  (dest set on comma/connect app): both are car navigation.
      *  WAITING is not — idle Search/Home/Work stay (124). */
     private fun hasCarNav(): Boolean =
-        if (NavStateManager.commaConnectOnline) {
-            // Online: car nav only when comma is ROUTING;
+        if (NavStateManager.commaConnectMode) {
+            // Mode: car nav only when comma is ROUTING;
             // waiting keeps idle Search/Home/Work, no phone ETA.
             CommaConnectDisplayPolicy.decide(
                 NavStateManager.connectionMode, AthenaNavSync.snapshot,
@@ -2210,7 +2210,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     NavStateManager.isPhoneOnlyNav = false
                     NavStateManager.activeDestination = dest
                     NavStateManager.setNavClearedByUser(false)
-                    if (!NavStateManager.commaConnectOnline) {
+                    if (!NavStateManager.commaConnectMode) {
                         NavStateManager.activeTurnCue =
                             "Head toward ${dest.name}"
                     }
@@ -2237,7 +2237,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     CarToast.makeText(
                         carContext,
                         CarScreenNotice.capForCar(
-                            result.userMessage + " Navigating on phone."
+                            result.userMessage + if (NavStateManager.commaConnectMode)
+                                " Waiting for comma guidance — no phone route in Comma Connect mode."
+                            else " Navigating on phone."
                         ),
                         CarToast.LENGTH_LONG
                     ).show()
@@ -2248,10 +2250,24 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         return true
     }
 
-    /** Local phone guidance when athena cannot take the trip. */
+    /** Local phone guidance when athena cannot take the trip.
+     *  Never in Comma Connect mode (Paramesh 2026-12-26: no
+     *  phone route until comma connect works): keep the
+     *  destination waiting for comma guidance, read-back sync
+     *  stays on, no phone cue/route/ETA. */
     private fun startStandaloneFallback(dest: NavDestination) {
-        // Athena could not take it = Comma Connect offline for
-        // this trip; phone routing allowed again (gate journal).
+        if (NavStateManager.commaConnectMode) {
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "phone routing gate: comma connect mode, " +
+                    "standalone phone fallback suppressed dest=${dest.name}")
+            NavStateManager.markDestinationSelected(dest)
+            NavStateManager.isPhoneOnlyNav = false
+            NavStateManager.activeDestination = dest
+            NavStateManager.setNavClearedByUser(false)
+            NavStateManager.activeTurnCue = null
+            NavStateManager.notifyChanged()
+            return
+        }
         NavStateManager.clearAthenaContact()
         AthenaNavSender.clearSession(carContext)
         NavStateManager.markDestinationSelected(dest)
@@ -2277,6 +2293,13 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     /** Standalone car navigation: no comma (or comma offline) —
      *  the phone navigates, nothing is sent or queued. */
     private fun startStandaloneRoute(dest: NavDestination): Boolean {
+        // Comma Connect mode: never phone route (2026-12-26).
+        if (NavStateManager.commaConnectMode) {
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "phone routing gate: comma connect mode, " +
+                    "standalone car route suppressed dest=${dest.name}")
+            return false
+        }
         if (!dest.hasCoordinates || !PhoneOnlyNav.shouldNavigateStandalone(
                 commaConnected = NavStateManager.isConnected,
                 commaNetwork = NavStateManager.commaNetwork,
@@ -2778,8 +2801,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val pkt = NavStateManager.latestPacket ?: latest
         val eff = NavStateManager.getEffectiveManeuver(pkt)
         val cue = eff.street.ifEmpty {
-            // Online: comma guidance only, no stale phone cue.
-            if (NavStateManager.commaConnectOnline) {
+            // Mode: comma guidance only, no stale phone cue.
+            if (NavStateManager.commaConnectMode) {
                 dest?.name ?: "Comma Connect"
             } else {
                 NavStateManager.activeTurnCue ?: dest?.name

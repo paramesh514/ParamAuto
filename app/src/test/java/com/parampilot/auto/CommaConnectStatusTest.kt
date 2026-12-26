@@ -2,6 +2,7 @@ package com.parampilot.auto
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -20,6 +21,19 @@ class CommaConnectStatusTest {
         assertTrue(snap.chipText(6000).contains("12.6V"))
         assertTrue(snap.detailLines().any { it.contains("Voltage: 12.60 V") })
         assertTrue(snap.detailLines().any { it.contains("Free space: 62%") })
+    }
+    @Test fun gpuPillFromDeviceStateOrHidden() {
+        // Live 125: pill was Galaxy-fed, showed "GPU —" in
+        // Comma Connect mode. deviceState carries the real GPU.
+        val snap = CommaConnectStatusPolicy.parse(
+            JSONObject("""{"valid":true,"deviceState":{"gpuUsagePercent":17,"gpuTempC":[48.0,55.0]}}"""),
+            null, null, null, "ec34", 1000L)
+        assertEquals(17.0, snap.gpuPercent!!, 0.001)
+        assertEquals(55.0, snap.gpuTempC!!, 0.001)
+        assertEquals("GPU 17%",
+            CommaConnectStatusPolicy.gpuPillText(snap))
+        assertNull(CommaConnectStatusPolicy.gpuPillText(
+            CommaConnectStatusPolicy.Snapshot()))
     }
     @Test fun missingFieldsDegrade() {
         val snap = CommaConnectStatusPolicy.parse(null, null, null, null, null, 0)

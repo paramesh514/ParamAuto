@@ -776,7 +776,8 @@ class SearchScreen(
                         })
                     // AthenaNavSender already cleared contact on
                     // failure (central gate).
-                    NavStateManager.isPhoneOnlyNav = !sent.ok
+                    NavStateManager.isPhoneOnlyNav =
+                        !sent.ok && !NavStateManager.commaConnectMode
                     if (!sent.ok || plan.note != null) {
                         android.os.Handler(
                             android.os.Looper.getMainLooper()).post {
@@ -796,6 +797,7 @@ class SearchScreen(
                     ok = true
                 }
                 if (ok == null && res.hasCoordinates &&
+                    !NavStateManager.commaConnectMode &&
                     PhoneOnlyNav.shouldNavigateStandalone(
                         commaConnected = NavStateManager.isConnected,
                         commaNetwork = NavStateManager.commaNetwork,

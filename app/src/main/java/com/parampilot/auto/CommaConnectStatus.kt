@@ -32,6 +32,7 @@ object CommaConnectStatusPolicy {
         val freeSpacePercent: Double? = null,
         val memoryPercent: Double? = null,
         val gpuPercent: Double? = null,
+        val gpuTempC: Double? = null,
         val cpuPercent: Double? = null,
         val powerDrawW: Double? = null,
         val carBatteryCapacityWh: Double? = null,
@@ -65,6 +66,7 @@ object CommaConnectStatusPolicy {
             memoryPercent?.let { "Memory: %.0f%%".format(Locale.US, it) },
             cpuPercent?.let { "CPU: %.0f%%".format(Locale.US, it) },
             gpuPercent?.let { "GPU: %.0f%%".format(Locale.US, it) },
+            gpuTempC?.let { "GPU temp: %.0f°C".format(Locale.US, it) },
             maxTempC?.let { "Max temp: %.0f°C".format(Locale.US, it) + (thermalStatus?.let { s -> " ($s)" } ?: "") },
             fanPercent?.let { "Fan: %.0f%%".format(Locale.US, it) },
             powerDrawW?.let { "Power draw: %.1f W".format(Locale.US, it) },
@@ -74,6 +76,14 @@ object CommaConnectStatusPolicy {
             dongleSuffix?.let { "Dongle: …$it" }
         ).ifEmpty { listOf("No Comma Connect status yet — check dongle/JWT and comma online") }
     }
+
+    /** HUD pill in Comma Connect mode: deviceState GPU usage
+     *  (hardwared gpuUsagePercent) / temp. Null = hide pill;
+     *  never "GPU —" for a Galaxy monitor that does not exist
+     *  in this mode (live 125). */
+    fun gpuPillText(s: Snapshot): String? =
+        s.gpuPercent?.let { "GPU %.0f%%".format(Locale.US, it) }
+            ?: s.gpuTempC?.let { "GPU %.0f°".format(Locale.US, it) }
 
     private fun num(o: JSONObject?, k: String): Double? =
         o?.takeIf { it.has(k) && !it.isNull(k) }?.optDouble(k)?.takeIf { it.isFinite() }
@@ -92,6 +102,9 @@ object CommaConnectStatusPolicy {
         val sd = AthenaNavSyncPolicy.serviceObject(selfdrive, "selfdriveState")
         val g = AthenaNavSyncPolicy.serviceObject(gps, "gpsLocationExternal")
             ?: AthenaNavSyncPolicy.serviceObject(gps, "gpsLocation")
+        val gpuTemp = dev?.optJSONArray("gpuTempC")?.let { a ->
+            val vals=(0 until a.length()).map{a.optDouble(it)}.filter{it.isFinite() && it > 0}; vals.maxOrNull()
+        }
         val cpu = dev?.optJSONArray("cpuUsagePercent")?.let { a ->
             val vals=(0 until a.length()).map{a.optDouble(it)}.filter{it.isFinite()}; if(vals.isEmpty()) null else vals.sum()/vals.size
         }
@@ -106,6 +119,7 @@ object CommaConnectStatusPolicy {
             freeSpacePercent = num(dev, "freeSpacePercent"),
             memoryPercent = num(dev, "memoryUsagePercent"),
             gpuPercent = num(dev, "gpuUsagePercent"),
+            gpuTempC = gpuTemp,
             cpuPercent = cpu,
             powerDrawW = num(dev, "powerDrawW"),
             carBatteryCapacityWh = num(dev, "carBatteryCapacityUwh")?.div(1_000_000.0),
@@ -178,6 +192,10 @@ object CommaConnectStatus {
             }
             errors = 0
             NavStateManager.noteAthenaContact()
+            if (device.serviceNotPublishing) {
+                // Comma answered; keep last status, retry soon.
+                sleep(5_000); continue
+            }
             val peripheral = client.getMessage(dongle, jwt, "peripheralState", 2000)
             val selfdrive = client.getMessage(dongle, jwt, "selfdriveState", 2000)
             val gps = client.getMessage(dongle, jwt, "gpsLocationExternal", 2000)
