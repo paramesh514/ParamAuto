@@ -4613,7 +4613,7 @@ class SettingsDialogs(private val activity: Activity) {
                     subtitle = "Galaxy: exact route, multi-stop, offline",
                     pal = pal
                 ) {
-                    go(Onboarding.Step.GALAXY, Onboarding.Branch.STAR_PILOT)
+                    go(Onboarding.Step.NAV_ENGINE, Onboarding.Branch.STAR_PILOT)
                 })
                 card.addView(createDivider(pal))
                 card.addView(createSettingsRow(
@@ -4630,6 +4630,39 @@ class SettingsDialogs(private val activity: Activity) {
                 body.addView(card)
                 body.addView(createTonalButton("Back", pal) {
                     go(Onboarding.Step.HAVE_COMMA, null)
+                }.apply { fullWidth(this, 10) })
+            }
+            Onboarding.Step.NAV_ENGINE -> {
+                body.addView(createSectionHeader(
+                    "NAVIGATION ENGINE", pal
+                ))
+                body.addView(noteView(
+                    "StarPilot can navigate two ways. Star " +
+                        "navigation (Galaxy) is the default: exact " +
+                        "route, multi-stop, offline. Stock " +
+                        "navigation uses openpilot Navigation " +
+                        "(alpha) via comma connect, with live " +
+                        "sync back to ParamAuto. Change any time " +
+                        "in Settings → Providers."
+                ))
+                body.addView(createPrimaryButton(
+                    "Star navigation (Galaxy) — recommended", pal
+                ) {
+                    AthenaNavSender.setEngine(
+                        activity, NavTargetPreference.GALAXY
+                    )
+                    go(Onboarding.Step.GALAXY)
+                }.apply { fullWidth(this, 14) })
+                body.addView(createTonalButton(
+                    "Stock navigation (Navigation alpha)", pal
+                ) {
+                    AthenaNavSender.setEngine(
+                        activity, NavTargetPreference.ATHENA
+                    )
+                    go(Onboarding.Step.COMMA_CONNECT)
+                }.apply { fullWidth(this, 10) })
+                body.addView(createTonalButton("Back", pal) {
+                    go(Onboarding.Step.WHICH_COMMA, null)
                 }.apply { fullWidth(this, 10) })
             }
             Onboarding.Step.GALAXY -> {
@@ -4657,7 +4690,7 @@ class SettingsDialogs(private val activity: Activity) {
                     go(Onboarding.Step.COMMA_CONNECT)
                 }.apply { fullWidth(this, 10) })
                 body.addView(createTonalButton("Back", pal) {
-                    go(Onboarding.Step.WHICH_COMMA, null)
+                    go(Onboarding.Step.NAV_ENGINE)
                 }.apply { fullWidth(this, 10) })
             }
             Onboarding.Step.COMMA_CONNECT -> {
@@ -4768,7 +4801,7 @@ class SettingsDialogs(private val activity: Activity) {
                 body.addView(createTonalButton("Back", pal) {
                     go(
                         if (branch == Onboarding.Branch.STAR_PILOT) {
-                            Onboarding.Step.GALAXY
+                            Onboarding.Step.NAV_ENGINE
                         } else {
                             Onboarding.Step.WHICH_COMMA
                         }
@@ -7749,8 +7782,8 @@ class SettingsDialogs(private val activity: Activity) {
         card.addView(
             createSettingsRow(
                 iconKind = SettingsIconView.Kind.NAVIGATION,
-                title = "Send destinations to",
-                subtitle = "Auto prefers StarPilot Galaxy when present",
+                title = "Navigation engine",
+                subtitle = "Star (Galaxy) or Stock (Navigation alpha) on StarPilot; Auto defaults Star",
                 badgeText = store.preference().label,
                 badgeActive = true,
                 pal = pal
@@ -7764,9 +7797,30 @@ class SettingsDialogs(private val activity: Activity) {
                     // Keep typed-but-unsaved fields: save first, then
                     // reopen on the new preference.
                     if (!saveInputsRef()) return@showSheetListPicker
-                    store.setPreference(NavTargetPreference.parse(picked))
-                    dialog.dismiss()
-                    showAthenaNavDialog(client)
+                    val engine = NavTargetPreference.parse(picked)
+                    val midTrip = NavStateManager.activeDestination != null ||
+                        AthenaNavSender.sessionActive(activity)
+                    fun applyEngine() {
+                        AthenaNavSender.setEngine(activity, engine)
+                        dialog.dismiss()
+                        showAthenaNavDialog(client)
+                    }
+                    if (midTrip && engine != store.preference()) {
+                        android.app.AlertDialog.Builder(activity)
+                            .setTitle("Switch navigation engine?")
+                            .setMessage(
+                                "A trip is active. Switching clears " +
+                                    "the previous engine's destination " +
+                                    "so both never navigate together. " +
+                                    "Pick the destination again after " +
+                                    "switching."
+                            )
+                            .setNegativeButton("Keep current", null)
+                            .setPositiveButton("Switch") { _, _ ->
+                                applyEngine()
+                            }
+                            .create().also { DialogRegistry.show(it) }
+                    } else applyEngine()
                 }
             }
         )

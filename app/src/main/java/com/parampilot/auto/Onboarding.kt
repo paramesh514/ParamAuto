@@ -26,7 +26,7 @@ object Onboarding {
     enum class Branch { NO_COMMA, STAR_PILOT, NON_STAR_PILOT }
 
     enum class Step {
-        HAVE_COMMA, WHICH_COMMA, COMMA_CONNECT, GALAXY,
+        HAVE_COMMA, WHICH_COMMA, NAV_ENGINE, COMMA_CONNECT, GALAXY,
         PROVIDERS, PROVIDER_KEYS, DONE
     }
 
@@ -40,11 +40,24 @@ object Onboarding {
             Step.PROVIDERS, Step.PROVIDER_KEYS, Step.DONE
         )
         Branch.STAR_PILOT -> listOf(
-            Step.HAVE_COMMA, Step.WHICH_COMMA, Step.GALAXY,
+            Step.HAVE_COMMA, Step.WHICH_COMMA, Step.NAV_ENGINE, Step.GALAXY,
             Step.COMMA_CONNECT, Step.PROVIDERS, Step.PROVIDER_KEYS,
             Step.DONE
         )
     }
+
+    /** StarPilot navigation engine choice (Param, 2026-12-25):
+     *  Star = Galaxy, Stock = athena Navigation alpha. Only
+     *  StarPilot gets the choice; non-StarPilot is stock only,
+     *  no comma is neither. Default Star. */
+    fun engineChoices(branch: Branch): List<NavTargetPreference> =
+        if (branch == Branch.STAR_PILOT) listOf(
+            NavTargetPreference.GALAXY, NavTargetPreference.ATHENA
+        ) else emptyList()
+
+    fun defaultEngine(branch: Branch): NavTargetPreference? =
+        if (branch == Branch.STAR_PILOT) NavTargetPreference.GALAXY
+        else null
 
     /** Provider fallback priority among selected: Google -> Mapbox
      *  -> OSM (existing route-provider order). */
@@ -86,9 +99,10 @@ object Onboarding {
         )
         val existing = isExistingConfigured(
             onboardingDone = false,
-            hasComma = commaPrefs.getString("comma_ip", null) != null,
-            hasProviderKey = commaPrefs.all.keys.any {
-                it.contains("token") || it.contains("api_key")
+            hasComma = !commaPrefs.getString("comma_ip", null).isNullOrBlank(),
+            hasProviderKey = commaPrefs.all.entries.any { (k, v) ->
+                (k.contains("token") || k.contains("api_key")) &&
+                    v is String && v.isNotBlank()
             },
             athenaConfigured = AthenaNavStore.create(context).isConfigured()
         )
@@ -121,6 +135,6 @@ object Onboarding {
             ?.let { raw -> Branch.entries.firstOrNull { it.name == raw } }
 
     fun savedProviders(context: Context): Set<String> =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getStringSet(KEY_PROVIDERS, emptySet()) ?: emptySet()
+        (context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getStringSet(KEY_PROVIDERS, emptySet()) ?: emptySet()).toSet()
 }

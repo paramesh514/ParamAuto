@@ -14,9 +14,9 @@ enum class NavTarget { GALAXY, ATHENA }
 
 /** User override in Settings → Providers. */
 enum class NavTargetPreference(val label: String) {
-    AUTO("Auto"),
-    GALAXY("StarPilot Galaxy"),
-    ATHENA("openpilot (athena)");
+    AUTO("Auto (Star on StarPilot)"),
+    GALAXY("Star navigation (Galaxy)"),
+    ATHENA("Stock navigation (athena)");
 
     companion object {
         fun parse(raw: String?): NavTargetPreference =

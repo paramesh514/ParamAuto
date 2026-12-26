@@ -36,7 +36,9 @@ class AthenaNavClient(
         val latencyMs: Long,
         /** Full guidance for Settings status; defaults to short. */
         val detail: String = userMessage,
-        val methodNotFound: Boolean = false
+        val methodNotFound: Boolean = false,
+        /** getMessage cereal payload (result envelope), else null. */
+        val payload: JSONObject? = null
     ) {
         fun journalLine(dongleId: String): String =
             "athena $method dongle=…${dongleId.takeLast(4)} " +
@@ -59,6 +61,21 @@ class AthenaNavClient(
 
     fun clearDestination(dongleId: String, jwt: String): Result =
         call(dongleId, jwt, METHOD_CLEAR, JSONObject())
+
+    /**
+     * Latest cereal message via athena getMessage(service,
+     * timeout) — comma -> ParamAuto sync (navInstruction /
+     * navRoute / deviceState). Result payload is the cereal
+     * envelope {"valid":…, "<service>": {…}}. A timeout on the
+     * device (service not publishing, e.g. navd offroad) is a
+     * normal empty answer, not a send failure.
+     */
+    fun getMessage(
+        dongleId: String, jwt: String, service: String, timeoutMs: Int
+    ): Result = call(
+        dongleId, jwt, METHOD_GET_MESSAGE,
+        JSONObject().put("service", service).put("timeout", timeoutMs)
+    )
 
     /**
      * Optional fork-only token push (cristianku nav-alpha /
@@ -164,6 +181,10 @@ class AthenaNavClient(
                 else -> "Comma refused $method: $message"
             }, methodNotFound = rpcCode == -32601)
         }
+        if (method == METHOD_GET_MESSAGE) {
+            return Result(true, method, code, "Comma state received",
+                latency, payload = json.optJSONObject("result"))
+        }
         // Fail closed: only an explicit success counts. Result may be
         // nested under "result" or be the body itself; device returns
         // {"success": 1} (boolean true tolerated).
@@ -214,6 +235,7 @@ class AthenaNavClient(
         const val METHOD_SET = "setNavDestination"
         const val METHOD_CLEAR = "clearNavDestination"
         const val METHOD_MAPBOX = "setMapboxToken"
+        const val METHOD_GET_MESSAGE = "getMessage"
 
         fun validCoordinates(latitude: Double, longitude: Double): Boolean =
             latitude in -90.0..90.0 && longitude in -180.0..180.0 &&
@@ -247,11 +269,12 @@ class AthenaNavClient(
                     val text = stream?.bufferedReader(Charsets.UTF_8)
                         ?.use { reader ->
                             val sb = StringBuilder(256)
-                            val buf = CharArray(1024)
-                            while (sb.length < 8192) {
+                            val buf = CharArray(8192)
+                            val cap = if (body.contains(METHOD_GET_MESSAGE)) 524288 else 8192
+                            while (sb.length < cap) {
                                 val n = reader.read(
                                     buf, 0,
-                                    minOf(buf.size, 8192 - sb.length)
+                                    minOf(buf.size, cap - sb.length)
                                 )
                                 if (n <= 0) break
                                 sb.append(buf, 0, n)
@@ -294,18 +317,47 @@ object AthenaNavSender {
             galaxyFresh = NavStateManager.isConnected,
             athenaConfigured = store.isConfigured(),
             starPilotGalaxyPrimary =
-                Onboarding.savedBranch(context) ==
-                    Onboarding.Branch.STAR_PILOT
+                // Existing users predate branch saving: default
+                // Star, only explicit non-StarPilot auto-athena.
+                Onboarding.savedBranch(context) !=
+                    Onboarding.Branch.NON_STAR_PILOT
         )
     }
 
     fun sessionActive(context: Context): Boolean =
         AthenaNavStore.create(context).sessionActive()
 
+    /**
+     * Star vs Stock engine choice on StarPilot (Param,
+     * 2026-12-25). Persisted preference; manual Stock routes
+     * athena send/cancel/sync even when Galaxy is fresh, manual
+     * Star keeps athena polling off. Switching away from Stock
+     * mid-trip clears the athena destination in background so
+     * both engines never drive the same trip.
+     */
+    fun setEngine(context: Context, preference: NavTargetPreference) {
+        val store = AthenaNavStore.create(context)
+        val previous = store.preference()
+        store.setPreference(preference)
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "nav engine choice=${preference.name} previous=${previous.name}"
+        )
+        if (preference != NavTargetPreference.ATHENA &&
+            store.sessionActive()
+        ) {
+            val appContext = context.applicationContext
+            Thread { clear(appContext) }.start()
+        } else if (preference == NavTargetPreference.GALAXY) {
+            AthenaNavSync.stop("Star engine chosen")
+        }
+    }
+
     /** A Galaxy/standalone trip supersedes any athena session so
      *  cancel X clears the right place. */
     fun clearSession(context: Context) {
         AthenaNavStore.create(context).setSessionActive(false)
+        AthenaNavSync.stop("session superseded")
     }
 
     /**
@@ -342,6 +394,8 @@ object AthenaNavSender {
         if (!sent.ok && markSession) store.setSessionActive(false)
         if (sent.ok && markSession && !isStale()) {
             store.setSessionActive(true)
+            // Comma -> ParamAuto sync until arrival/cancel/offroad.
+            AthenaNavSync.start(context)
         } else if (sent.ok && markSession && isStale()) {
             // Cancelled/superseded while sending: undo on comma.
             client.clearDestination(dongle, jwt)
@@ -376,6 +430,7 @@ object AthenaNavSender {
     /** Background clear for cancel X. Clears the session flag only
      *  on success so a failed clear can be retried by the next X. */
     fun clear(context: Context): AthenaNavClient.Result = synchronized(lock) {
+        AthenaNavSync.stop("local cancel")
         val store = AthenaNavStore.create(context)
         val dongle = store.dongleId().orEmpty()
         val result = AthenaNavClient().clearDestination(
