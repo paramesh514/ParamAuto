@@ -130,6 +130,8 @@ class HudOverlay(
 
     private lateinit var speedLimitSourceView: TextView
 
+    private lateinit var drivingStateView: TextView
+
     private lateinit var speedCard: LinearLayout
 
     private lateinit var speedValView: TextView
@@ -667,6 +669,34 @@ class HudOverlay(
 
         speedContainer.addView(speedLimitSourceView)
 
+        // Watcher driving state + lane suggestion (Bogala
+        // connect): shared label with the car HUD; hidden when
+        // unknown/stale/toggle-off, never covers search/controls
+        // (it lives in the right speed column, below the sign).
+        drivingStateView = TextView(context).apply {
+            textSize = 10f
+            typeface = Typeface.create(
+                "sans-serif-medium", Typeface.NORMAL
+            )
+            setTextColor(COLOR_TEXT_MUTED)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            maxLines = 5
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            visibility = View.GONE
+            background = makeCardBg(
+                context, COLOR_SURFACE_DARK, 12, COLOR_BORDER_DARK, 1
+            )
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                dp(170), LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                setMargins(0, 0, 0, dp(8))
+            }
+        }
+        speedContainer.addView(drivingStateView)
+
 
 
         speedCard = LinearLayout(context).apply {
@@ -923,6 +953,18 @@ class HudOverlay(
 
 
         isSpeeding = limMph > 0 && curMph > limMph
+
+        if (::drivingStateView.isInitialized) {
+            val drivingLabel = NavStateManager.watcherDrivingLabel()
+            if (drivingLabel == null) {
+                drivingStateView.visibility = View.GONE
+            } else {
+                if (drivingStateView.text != drivingLabel) {
+                    drivingStateView.text = drivingLabel
+                }
+                drivingStateView.visibility = View.VISIBLE
+            }
+        }
 
         updateSpeedCardAppearance()
 

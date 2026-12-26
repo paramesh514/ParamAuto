@@ -1838,6 +1838,448 @@ object NavStateManager {
     var speedLimitMph: Int = 0
 
 
+    /**
+     * Comma watcher limit (comma:8080, WatcherSpeedLimit): the
+     * comma's own reading, applied only while fresh
+     * (speed_limit_at age < 120 s, gps_fix true). While fresh it
+     * outranks the phone route-derived limit — every other writer
+     * of [speedLimitMph] checks [watcherSpeedLimitFresh] first —
+     * and the packet source reads "bogala" (SpeedLimitSource).
+     * Stale/null clears back to route/--, never a stale value.
+     *
+     * One immutable holder (review r1): mph/atMs/road are read
+     * and written atomically, so telemetry/route threads never
+     * see a torn new-mph/old-stamp pair.
+     */
+    data class WatcherState(
+        val mph: Int,
+        val atMs: Long,
+        val road: String?
+    )
+
+    @Volatile
+    var watcherState: WatcherState? = null
+        private set
+
+    val watcherSpeedLimitMph: Int
+        get() = watcherState?.mph ?: 0
+
+    fun watcherSpeedLimitFresh(
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean = freshWatcherMph(nowMs) != null
+
+    /** Single-read fresh watcher mph (no TOCTOU, review r3). */
+    fun freshWatcherMph(
+        nowMs: Long = System.currentTimeMillis()
+    ): Int? {
+        val state = watcherState ?: return null
+        return state.mph.takeIf {
+            WatcherSpeedLimit.isFreshAt(state.mph, state.atMs, nowMs)
+        }
+    }
+
+    /** Last live route-limit hit stamp (lane-suggestion
+     *  limitFresh must not infer from packet source, r3). */
+    @Volatile var routeLimitAtMs: Long = 0L
+        private set
+
+    /** The one watcher SpeedLimitInfo construction. */
+    fun watcherSpeedLimitInfo(mph: Int): SpeedLimitInfo =
+        SpeedLimitInfo(
+            limitMs = mph / Units.MS_TO_MPH,
+            offsetMs = getSlcOffsetMph(mph) / Units.MS_TO_MPH,
+            source = WatcherSpeedLimit.SOURCE_LABEL
+        )
+
+    /**
+     * Apply one watcher reading. Fresh: display it (journal on
+     * change, value+age+road). Stale/null/no-fix: the watcher
+     * positively reports unknown — clear to the route fallback
+     * (or --) immediately. Returns true when the watcher limit
+     * is the displayed one.
+     */
+    fun applyWatcherSpeedLimit(
+        reading: WatcherSpeedLimit.Reading,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (!WatcherSpeedLimit.isFresh(reading, nowMs)) {
+            val ageSec = WatcherSpeedLimit.ageMs(reading, nowMs)
+                ?.div(1000)
+            clearWatcherSpeedLimit(
+                "watcher reading not fresh (mph=${reading.mph} " +
+                    "source=${reading.source} gps_fix=" +
+                    "${reading.gpsFix} age=${ageSec}s)",
+                nowMs
+            )
+            return false
+        }
+        val mph = reading.mph ?: return false
+        val prev = watcherState
+        val packetInfo = latestPacket?.speedLimit
+        val changed = mph != prev?.mph ||
+            reading.road != prev?.road ||
+            speedLimitMph != mph ||
+            packetInfo?.source != WatcherSpeedLimit.SOURCE_LABEL ||
+            packetInfo?.offsetMs !=
+                getSlcOffsetMph(mph) / Units.MS_TO_MPH
+        watcherState = WatcherState(
+            mph, reading.atMs ?: nowMs, reading.road
+        )
+        speedLimitMph = mph
+        lastKnownSpeedLimitMph = mph
+        lastKnownSpeedLimitAtMs = nowMs
+        if (changed) {
+            // Packet copy only on change (review r1): an
+            // unchanged 10 s poll must not allocate/notify.
+            updateLatestPacket { cur ->
+                cur.copy(speedLimit = watcherSpeedLimitInfo(mph))
+            }
+            val ageSec = (WatcherSpeedLimit.ageMs(reading, nowMs)
+                ?: 0L) / 1000
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "speed limit: $mph mph source=bogala (watcher 8080" +
+                    (reading.source?.let { "/$it" } ?: "") +
+                    ") road=${reading.road ?: "unknown"} " +
+                    "age=${ageSec}s"
+            )
+            notifyChanged()
+        }
+        return true
+    }
+
+    /**
+     * Drop the watcher limit and fall back to the existing route
+     * logic at the current fix (or -- when no series/fix). No-op
+     * (and no journal) when no watcher limit is applied, so
+     * transition callers can invoke it unconditionally.
+     */
+    fun clearWatcherSpeedLimit(
+        reason: String,
+        nowMs: Long = System.currentTimeMillis(),
+        fallbackToRoute: Boolean = true
+    ) {
+        val oldWatcherMph = watcherState?.mph ?: 0
+        val packetWasBogala = latestPacket?.speedLimit?.source ==
+            WatcherSpeedLimit.SOURCE_LABEL
+        val wasApplied = oldWatcherMph > 0 || packetWasBogala
+        watcherState = null
+        if (!wasApplied) return
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "speed limit: watcher cleared ($reason), " +
+                "falling back to route/--"
+        )
+        // Zero the displayed value when it is the watcher's, even
+        // if a later packet overwrote the packet source tag —
+        // otherwise the stale watcher mph would linger with no
+        // provenance. Same for the dimmed last-known copy
+        // (review r1): expiry must show route/--, never a stale
+        // dimmed watcher value.
+        if (oldWatcherMph > 0 && speedLimitMph == oldWatcherMph) {
+            speedLimitMph = 0
+        }
+        if (oldWatcherMph > 0 &&
+            lastKnownSpeedLimitMph == oldWatcherMph
+        ) {
+            lastKnownSpeedLimitMph = 0
+            lastKnownSpeedLimitAtMs = 0L
+        }
+        if (packetWasBogala) {
+            val packetMph = latestPacket?.speedLimit?.limitMs?.let {
+                kotlin.math.round(it * Units.MS_TO_MPH).toInt()
+            }
+            if (packetMph != null && packetMph > 0 &&
+                speedLimitMph == packetMph
+            ) {
+                speedLimitMph = 0
+            }
+            updateLatestPacket { cur ->
+                cur.copy(speedLimit = SpeedLimitInfo())
+            }
+        }
+        // Existing route logic decides what shows next; with no
+        // series or fix the sign honestly stays --. Skipped when
+        // the caller IS updateSpeedLimitFromRoute (it runs the
+        // route logic itself right after expiring).
+        if (fallbackToRoute) {
+            currentGps?.let {
+                updateSpeedLimitFromRoute(it.latitude, it.longitude)
+            }
+        }
+        notifyChanged()
+    }
+
+    /** Age-out check for poll/telemetry ticks. */
+    fun expireWatcherSpeedLimit(
+        nowMs: Long = System.currentTimeMillis(),
+        fallbackToRoute: Boolean = true
+    ) {
+        val state = watcherState ?: return
+        if (!WatcherSpeedLimit.isFreshAt(
+                state.mph, state.atMs, nowMs
+            )
+        ) {
+            val ageSec = (nowMs - state.atMs) / 1000
+            clearWatcherSpeedLimit(
+                "watcher reading expired age=${ageSec}s", nowMs,
+                fallbackToRoute
+            )
+        }
+    }
+
+    /**
+     * Bogala connect (Phone data toggle, default OFF, persisted
+     * by CommaClient): gates watcher driving state + lead-lane
+     * suggestion only. Speed limit stays Local/Bluetooth ungated.
+     */
+    @Volatile var bogalaConnectEnabled: Boolean = false
+
+    /** Lead-lane threshold mph (Phone data, default 5). */
+    @Volatile var leadLaneThresholdMph: Int =
+        LeadLaneSuggestion.DEFAULT_THRESHOLD_MPH
+
+    @Volatile
+    var watcherDrivingState: WatcherSpeedLimit.DrivingState? = null
+        private set
+
+    /** Serializes driving apply/clear/expire/evaluate so a
+     *  toggle-off clear cannot interleave with a poller apply
+     *  (review r2). */
+    private val drivingLock = Any()
+
+    /** Cached formatted label (render path must not format
+     *  per frame, review r2). */
+    @Volatile private var cachedDrivingLabel: String? = null
+
+    // Lead-lane suggestion state (shared phone+car decision).
+    @Volatile var activeLaneSuggestion: String? = null
+        private set
+    @Volatile private var laneSuggestionUntilMs: Long = 0L
+    @Volatile private var lastLaneSuggestionMs: Long = 0L
+    @Volatile private var laneSuggestionArmed: Boolean = true
+    /** Consecutive slow-lead evaluations (sustained gate). */
+    @Volatile private var slowLeadStreak: Int = 0
+
+    fun applyWatcherDrivingState(
+        state: WatcherSpeedLimit.DrivingState,
+        nowMs: Long = System.currentTimeMillis()
+    ) = synchronized(drivingLock) { applyWatcherDrivingStateLocked(state, nowMs) }
+
+    private fun applyWatcherDrivingStateLocked(
+        state: WatcherSpeedLimit.DrivingState,
+        nowMs: Long
+    ) {
+        if (!bogalaConnectEnabled) {
+            clearWatcherDrivingStateLocked("bogala connect toggle off")
+            return
+        }
+        if (!WatcherSpeedLimit.isDrivingFresh(state, nowMs)) {
+            clearWatcherDrivingStateLocked(
+                "driving state stale/null " +
+                    "(driving_at age=" +
+                    "${state.atMs?.let { (nowMs - it) / 1000 }}s)"
+            )
+            return
+        }
+        val prev = watcherDrivingState
+        watcherDrivingState = state
+        cachedDrivingLabel =
+            WatcherSpeedLimit.drivingLabel(state, nowMs)
+        // Journal boolean transitions only; accel/lead-speed
+        // values would spam every poll.
+        fun transition(
+            name: String, old: Boolean?, new: Boolean?
+        ) {
+            if (old != new) {
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "watcher driving: $name $old -> $new"
+                )
+            }
+        }
+        transition("indicator_left", prev?.indicatorLeft,
+            state.indicatorLeft)
+        transition("indicator_right", prev?.indicatorRight,
+            state.indicatorRight)
+        transition("blindspot_left", prev?.blindspotLeft,
+            state.blindspotLeft)
+        transition("blindspot_right", prev?.blindspotRight,
+            state.blindspotRight)
+        transition("lead_present", prev?.leadPresent,
+            state.leadPresent)
+        evaluateLaneSuggestion(nowMs)
+        notifyChanged()
+    }
+
+    fun clearWatcherDrivingState(reason: String) =
+        synchronized(drivingLock) { clearWatcherDrivingStateLocked(reason) }
+
+    private fun clearWatcherDrivingStateLocked(reason: String) {
+        val had = watcherDrivingState != null ||
+            activeLaneSuggestion != null
+        watcherDrivingState = null
+        cachedDrivingLabel = null
+        activeLaneSuggestion = null
+        laneSuggestionUntilMs = 0L
+        laneSuggestionArmed = true
+        slowLeadStreak = 0
+        if (had) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "watcher driving: cleared ($reason), " +
+                    "showing unknown"
+            )
+            notifyChanged()
+        }
+    }
+
+    fun expireWatcherDrivingState(
+        nowMs: Long = System.currentTimeMillis()
+    ) = synchronized(drivingLock) {
+        val state = watcherDrivingState
+        if (state != null &&
+            !WatcherSpeedLimit.isDrivingFresh(state, nowMs)
+        ) {
+            clearWatcherDrivingStateLocked(
+                "driving state expired age=" +
+                    "${state.atMs?.let { (nowMs - it) / 1000 }}s"
+            )
+        }
+    }
+
+    /**
+     * Shared phone+car driving label: fresh driving state plus
+     * the active lane suggestion (second line) when present.
+     * Null = unknown/stale/toggle-off, display nothing.
+     */
+    fun watcherDrivingLabel(
+        nowMs: Long = System.currentTimeMillis()
+    ): String? = synchronized(drivingLock) {
+        if (!bogalaConnectEnabled) return null
+        if (!WatcherSpeedLimit.isDrivingFresh(
+                watcherDrivingState, nowMs
+            )
+        ) return null
+        val base = cachedDrivingLabel ?: return null
+        val suggestion = activeLaneSuggestion
+            ?.takeIf { nowMs < laneSuggestionUntilMs }
+        if (suggestion == null) base
+            else "$base\n⚠ $suggestion"
+    }
+
+    /**
+     * Lane evidence for the suggestion journal: maneuver lane
+     * guidance only (count/active/source), explicitly NOT the
+     * car's current lane — no proven current-lane source exists
+     * in Galaxy/Mapbox payloads the app reads.
+     */
+    fun laneEvidence(): String {
+        val nav = latestPacket?.nav
+        val lanes = nav?.lanes.orEmpty()
+        if (lanes.isEmpty()) {
+            return "lane evidence: none (no maneuver lanes; " +
+                "current lane unknown)"
+        }
+        val active = lanes.indices.filter { lanes[it].active }
+        return "lane evidence: maneuver lanes count=${lanes.size} " +
+            "active=$active source=${nav?.laneSource} " +
+            "(guidance only, current lane unknown)"
+    }
+
+    /**
+     * Lead-lane suggestion evaluation (LeadLaneSuggestion pure
+     * policy): trigger/suppress journaled on transition,
+     * cooldown + re-arm owned here.
+     */
+    fun evaluateLaneSuggestion(
+        nowMs: Long = System.currentTimeMillis()
+    ) = synchronized(drivingLock) { evaluateLaneSuggestionLocked(nowMs) }
+
+    private fun evaluateLaneSuggestionLocked(nowMs: Long) {
+        val state = watcherDrivingState
+        // Fresh limit only: watcher fresh, or an active phone
+        // route series. Stale "sg" PreviousSpeedLimit and
+        // last-known dimmed values never qualify (review r2).
+        val limitFresh = speedLimitMph > 0 && (
+            watcherSpeedLimitFresh(nowMs) ||
+                (usePhoneSpeedLimit && routeLimitSeries != null &&
+                    routeLimitAtMs > 0L &&
+                    nowMs - routeLimitAtMs <
+                        WatcherSpeedLimit.DRIVING_FRESH_MS)
+            )
+        val decision = LeadLaneSuggestion.decide(
+            LeadLaneSuggestion.Inputs(
+                bogalaConnectOn = bogalaConnectEnabled,
+                drivingFresh = WatcherSpeedLimit.isDrivingFresh(
+                    state, nowMs
+                ),
+                leadPresent = state?.leadPresent,
+                leadSpeedMps = state?.leadSpeedMps,
+                limitMph = speedLimitMph,
+                limitFresh = limitFresh,
+                thresholdMph = leadLaneThresholdMph,
+                blindspotLeft = state?.blindspotLeft,
+                blindspotRight = state?.blindspotRight,
+                indicatorLeft = state?.indicatorLeft,
+                indicatorRight = state?.indicatorRight,
+                laneEvidence = laneEvidence(),
+                laneLeftExists = state?.laneLeftExists,
+                laneRightExists = state?.laneRightExists,
+                laneLeftProb = state?.laneLeftProb,
+                laneRightProb = state?.laneRightProb,
+                laneLeftWidthM = state?.laneLeftWidthM,
+                laneRightWidthM = state?.laneRightWidthM,
+                laneFresh = WatcherSpeedLimit.isStampFresh(
+                    state?.laneAtMs, nowMs,
+                    WatcherSpeedLimit.DRIVING_FRESH_MS
+                ),
+                sustained = slowLeadStreak >= 1
+            ),
+            nowMs, lastLaneSuggestionMs, laneSuggestionArmed
+        )
+        // Sustained tracking: SUGGEST/SUPPRESSED both mean the
+        // slow-lead condition held this poll; NONE clears it.
+        slowLeadStreak = if (
+            decision.kind == LeadLaneSuggestion.Kind.NONE
+        ) 0 else slowLeadStreak + 1
+        when (decision.kind) {
+            LeadLaneSuggestion.Kind.SUGGEST -> {
+                activeLaneSuggestion = decision.message
+                laneSuggestionUntilMs =
+                    nowMs + LeadLaneSuggestion.DISPLAY_MS
+                lastLaneSuggestionMs = nowMs
+                laneSuggestionArmed = false
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "lane suggestion: triggered (${decision.reason})"
+                )
+            }
+            LeadLaneSuggestion.Kind.SUPPRESSED -> {
+                if (!decision.keepActiveOnSuppress &&
+                    activeLaneSuggestion != null
+                ) {
+                    activeLaneSuggestion = null
+                    laneSuggestionUntilMs = 0L
+                }
+                // Journal EACH decision while slow-lead holds
+                // (Paramesh), including cooldown waits.
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "lane suggestion: suppressed/wait " +
+                        "(${decision.reason})"
+                )
+            }
+            LeadLaneSuggestion.Kind.NONE -> {
+                if (decision.rearm) laneSuggestionArmed = true
+                // Condition cleared: suggestion goes with it,
+                // never lingering past its reason.
+                activeLaneSuggestion = null
+                laneSuggestionUntilMs = 0L
+            }
+        }
+    }
+
     /** Last known limit for dimmed+age display when current unknown. */
     @Volatile var lastKnownSpeedLimitMph: Int = 0
     @Volatile var lastKnownSpeedLimitAtMs: Long = 0L
@@ -2239,6 +2681,9 @@ object NavStateManager {
         // waiting for the 1s ticker. notify=false: the
         // notifyChanged below is the single redraw.
         refreshCommaPresence(notify = false)
+        // 8080 gate follows transport: re-evaluate now so a
+        // Local->Cloud flip clears the watcher limit promptly.
+        CommaClient.instance?.wakeWatcherSpeedLimitPoller()
         notifyChanged()
         return true
     }
@@ -2660,7 +3105,30 @@ object NavStateManager {
         if (pkt.speedMs > 0.0 || (currentGps?.speed ?: 0.0) == 0.0) {
             speedMs = pkt.speedMs
         }
-        if (pkt.speedLimit.limitMs > 0.0 && !(usePhoneSpeedLimit && routeLimitSeries != null)) {
+        expireWatcherSpeedLimit()
+        val watcherNow = watcherState?.takeIf {
+            WatcherSpeedLimit.isFreshAt(
+                it.mph, it.atMs, System.currentTimeMillis()
+            )
+        }
+        if (watcherNow != null) {
+            // Watcher precedence (comma:8080): this packet replaced
+            // latestPacket wholesale above, so re-stamp the watcher
+            // limit + "bogala" provenance onto it; the packet's own
+            // PreviousSpeedLimit/route value must not overwrite the
+            // comma watcher's fresher reading every poll.
+            speedLimitMph = watcherNow.mph
+            updateLatestPacket { cur ->
+                cur.copy(
+                    speedLimit = watcherSpeedLimitInfo(watcherNow.mph)
+                )
+            }
+        } else if (pkt.speedLimit.limitMs > 0.0 &&
+            pkt.speedLimit.source != WatcherSpeedLimit.SOURCE_LABEL &&
+            !(usePhoneSpeedLimit && routeLimitSeries != null)) {
+            // A bogala-tagged packet here is an expired watcher
+            // reading stamped before expiry (review r1): never
+            // re-apply it as a payload limit.
             // PreviousSpeedLimit is the comma SLC's LAST accepted
             // limit (stale, e.g. residential 25 all trip). When a
             // phone route series is active it is fresher and wins;
@@ -2704,6 +3172,12 @@ object NavStateManager {
     }
 
     fun updateSpeedLimitFromRoute(lat: Double, lng: Double) {
+        // Watcher precedence: a fresh comma:8080 reading is the
+        // comma's own and outranks the phone route series; an
+        // expired one clears first so this call's route logic is
+        // the fallback in the same tick.
+        if (watcherSpeedLimitFresh()) return
+        expireWatcherSpeedLimit(fallbackToRoute = false)
         if (!usePhoneSpeedLimit) return
         val series = routeLimitSeries ?: return
         val hit = MaxspeedAnnotations.limitHitAt(series, lat, lng)
@@ -2732,6 +3206,7 @@ object NavStateManager {
             return
         }
         lastJournaledNoLimitKey = null
+        routeLimitAtMs = System.currentTimeMillis()
         lastKnownSpeedLimitMph = hit.mph
         lastKnownSpeedLimitAtMs = System.currentTimeMillis()
         if (hit.mph != speedLimitMph || latestPacket?.speedLimit?.source != routeLimitSource.ifEmpty { "route" }) {
