@@ -78,6 +78,7 @@ class MainActivity : Activity() {
 
     private var mapView: MapView? = null
     private var mapContainer: FrameLayout? = null
+    private var clearOffroadHandlerRef: android.os.Handler? = null
     private var startupPlaceholder: android.widget.ImageView? = null
     private var mapLibreMap: MapLibreMap? = null
     private var vehicleMarker: Marker? = null
@@ -1484,6 +1485,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        clearOffroadHandlerRef?.removeCallbacksAndMessages(null)
+        clearOffroadHandlerRef = null
         // Voice guidance is application-scoped; it outlives this activity.
         freshnessHandler.removeCallbacks(freshnessTicker)
         freshnessHandler.removeCallbacks(autoRecenterRunnable)
@@ -3147,7 +3150,7 @@ class MainActivity : Activity() {
                 Toast.makeText(
                     this,
                     "openpilot destination not set up — add JWT + dongle ID " +
-                        "in Settings → Providers → openpilot destination. " +
+                        "in Settings → Connectivity → Comma Connect. " +
                         "Navigating on phone.",
                     Toast.LENGTH_LONG
                 ).show()
@@ -5415,6 +5418,46 @@ class MainActivity : Activity() {
         }
 
         hud.attachTo(root); topBar.attachTo(root)
+        // Center-map Clear force offroad button (Param,
+        // 2026-12-25): visible only while forced offroad.
+        val clearOffroadButton = android.widget.Button(this).apply {
+            text = "Clear force offroad"
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { gravity = Gravity.CENTER }
+            setOnClickListener {
+                val endpoint = NavStateManager.commaIp
+                if (!endpoint.isNullOrBlank()) {
+                    Thread {
+                        val outcome =
+                            ForceOffroadFlow.clearForceOffroad(
+                                SgGalaxyClient(
+                                    SgGalaxyClient.baseUrlFor(endpoint)
+                                )
+                            )
+                        runOnUiThread {
+                            android.widget.Toast.makeText(
+                                this@MainActivity, outcome.message,
+                                android.widget.Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }.start()
+                }
+            }
+        }
+        root.addView(clearOffroadButton)
+        val clearOffroadHandler = android.os.Handler(mainLooper)
+        clearOffroadHandlerRef = clearOffroadHandler
+        clearOffroadHandler.post(object : Runnable {
+            override fun run() {
+                clearOffroadButton.visibility =
+                    if (NavStateManager.forcedOffroad) View.VISIBLE
+                    else View.GONE
+                clearOffroadHandler.postDelayed(this, 2_000)
+            }
+        })
         turnBanner.attachTo(root)
         // Addendum 127: the four bottom notification cards live in one
         // vertical dock anchored at the bottom of the screen, so cards

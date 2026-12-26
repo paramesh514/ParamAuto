@@ -90,13 +90,15 @@ class BleBridgeClient(
 
         fun isSharedClientConnected(): Boolean {
             val mode = NavStateManager.connectionMode
-            if (mode == CommaClient.MODE_LOCAL || mode == CommaClient.MODE_CLOUD) return false
+            if (mode == CommaClient.MODE_LOCAL || mode == CommaClient.MODE_CLOUD ||
+            mode == CommaClient.MODE_COMMA_CONNECT) return false
             return sharedClient?.isConnected() == true
         }
 
         fun getConnectedClient(): BleBridgeClient? {
             val mode = NavStateManager.connectionMode
-            if (mode == CommaClient.MODE_LOCAL || mode == CommaClient.MODE_CLOUD) return null
+            if (mode == CommaClient.MODE_LOCAL || mode == CommaClient.MODE_CLOUD ||
+            mode == CommaClient.MODE_COMMA_CONNECT) return null
             val c = sharedClient
             return if (c?.isConnected() == true) c else null
         }
@@ -136,7 +138,8 @@ class BleBridgeClient(
 
         fun startIfPaired(context: Context) {
             val mode = NavStateManager.connectionMode
-            if (mode == CommaClient.MODE_LOCAL || mode == CommaClient.MODE_CLOUD) return
+            if (mode == CommaClient.MODE_LOCAL || mode == CommaClient.MODE_CLOUD ||
+            mode == CommaClient.MODE_COMMA_CONNECT) return
             if (!hasPairingKey(context)) return
             if (missingPermissions(context).isNotEmpty()) return
             val appContext = context.applicationContext
@@ -162,7 +165,8 @@ class BleBridgeClient(
                     try {
                         val mode = NavStateManager.connectionMode
                         if (mode == CommaClient.MODE_LOCAL ||
-                            mode == CommaClient.MODE_CLOUD
+                            mode == CommaClient.MODE_CLOUD ||
+                            mode == CommaClient.MODE_COMMA_CONNECT
                         ) {
                             // Mode pinned away from Bluetooth after
                             // we started: stop instead of zombie-
@@ -351,7 +355,8 @@ class BleBridgeClient(
         @SuppressLint("MissingPermission")
         fun autoConfigureIfBonded(context: Context, candidateIp: String? = null) {
             val mode = NavStateManager.connectionMode
-            if (mode == CommaClient.MODE_LOCAL || mode == CommaClient.MODE_CLOUD) return
+            if (mode == CommaClient.MODE_LOCAL || mode == CommaClient.MODE_CLOUD ||
+            mode == CommaClient.MODE_COMMA_CONNECT) return
             if (hasPairingKey(context)) return
             val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return
             val adapter = manager.adapter ?: return

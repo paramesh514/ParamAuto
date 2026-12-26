@@ -1038,6 +1038,12 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // CarMapRenderer); hit-test the same rects it draws. The
         // status/GPS pill slots above the buttons are not controls,
         // but a tap on one must not fall through to the map behind.
+        if (mapRenderer.clearOffroadRect?.contains(x, y) == true) {
+            ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+                "car clear force offroad tapped")
+            clearForceOffroadFromCar()
+            return
+        }
         val compact = mapRenderer.isCompactLast()
         val noticeTarget = mapRenderer.noticeTarget()
         if (noticeTarget?.rect?.contains(x, y) == true) {
@@ -1897,6 +1903,22 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         }
     }
 
+    private fun clearForceOffroadFromCar() {
+        val endpoint = NavStateManager.commaIp
+        if (endpoint.isNullOrBlank()) return
+        Thread {
+            val outcome = ForceOffroadFlow.clearForceOffroad(
+                SgGalaxyClient(SgGalaxyClient.baseUrlFor(endpoint))
+            )
+            mainHandler.post {
+                CarToast.makeText(
+                    carContext, outcome.message, CarToast.LENGTH_LONG
+                ).show()
+                drawMapOnSurface()
+            }
+        }.start()
+    }
+
     private fun etaActionTapped(action: CarEtaAction) {
         ConnectionJournal.record(ConnectionJournal.CAT_NAV,
             "ETA action tapped (car): ${action.name.lowercase()}")
@@ -2142,7 +2164,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 carContext,
                 if (resolution.target == null) {
                     "openpilot destination not set up — phone Settings → " +
-                        "Providers → openpilot destination"
+                        "Connectivity → Comma Connect"
                 } else {
                     "Destination has no coordinates to send to comma"
                 },

@@ -1183,13 +1183,28 @@ class CommaClient(private val context: Context) {
     fun getConnectionMode(): String {
         val saved = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY_CONNECTION_MODE, null)
-        return saved ?: MODE_AUTO
+        return saved?.takeIf {
+            it in setOf(MODE_AUTO, MODE_BLUETOOTH, MODE_LOCAL, MODE_CLOUD, MODE_COMMA_CONNECT, SunnyBle.MODE)
+        } ?: MODE_AUTO
     }
 
     fun setConnectionMode(mode: String, customLocalIp: String? = null) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs.edit().putString(KEY_CONNECTION_MODE, mode).apply()
         NavStateManager.connectionMode = mode
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_APP,
+            ConnectivityModePolicy.journalLine(
+                ConnectivityMode.parse(mode),
+                Onboarding.savedBranch(context)
+            )
+        )
+        // Mode overrides target resolution only; the stored
+        // Star/Stock preference is never mutated by a mode pick
+        // (review r1: Auto->Comma Connect->Auto must not stick).
+        if (mode == MODE_COMMA_CONNECT || mode == SunnyBle.MODE) {
+            NavStateManager.forcedOffroad = false
+        }
 
         when (mode) {
             MODE_AUTO -> {
@@ -1238,6 +1253,19 @@ class CommaClient(private val context: Context) {
                 saveIp(fallbackIp)
                 NavStateManager.setActiveTransport(NavStateManager.TransportType.IP, TransportArbiter.Source.MANUAL)
                 triggerStartupConnectionSequence()
+                thread?.interrupt()
+            }
+            MODE_COMMA_CONNECT -> {
+                // Comma Connect (athena) only: Galaxy transports off,
+                // no silent fallback. Destination/sync via athena.
+                BleBridgeClient.stopMaintainer()
+                setCloudPinnedByUser(false)
+                isGalaxyCloud = false
+                commaFound = false
+                notifyDiagnostic(
+                    "Comma Connect mode — Galaxy unavailable, " +
+                        "destination/sync via comma connect"
+                )
                 thread?.interrupt()
             }
             MODE_CLOUD -> {
@@ -1856,6 +1884,39 @@ class CommaClient(private val context: Context) {
 
         val mode = getConnectionMode()
         NavStateManager.connectionMode = mode
+
+        if (mode == MODE_COMMA_CONNECT || mode == SunnyBle.MODE) {
+            BleBridgeClient.stopMaintainer()
+            commaFound = false
+            notifyDiagnostic(
+                if (mode == SunnyBle.MODE) {
+                    "Sunny BLE mode — " + SunnyBle.DISABLED_REASON +
+                        " unless dev-proven and paired"
+                } else {
+                    "Comma Connect mode — Galaxy unavailable, " +
+                        "destination/sync via comma connect"
+                }
+            )
+            return
+        }
+        // Transport activation per software: non-StarPilot
+        // software never scans/polls Galaxy transports.
+        val branch = Onboarding.savedBranch(context)
+        if (branch != null &&
+            !TransportActivation.galaxyActive(branch)
+        ) {
+            BleBridgeClient.stopMaintainer()
+            commaFound = false
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_APP,
+                TransportActivation.journalLine(branch)
+            )
+            notifyDiagnostic(
+                "Comma Connect — Galaxy transports off for " +
+                    branch.name.lowercase() + " software"
+            )
+            return
+        }
 
         if (mode == MODE_CLOUD || isCloudPinnedByUser()) {
             BleBridgeClient.stopMaintainer()
@@ -3213,6 +3274,21 @@ class CommaClient(private val context: Context) {
                 continue
             }
 
+            // Per-software transport activation: Galaxy loop
+            // fully off for non-StarPilot / Comma Connect /
+            // Sunny BLE (review r2).
+            val loopMode = getConnectionMode()
+            val loopBranch = Onboarding.savedBranch(context)
+            if (loopMode == MODE_COMMA_CONNECT ||
+                loopMode == SunnyBle.MODE ||
+                (loopBranch != null &&
+                    !TransportActivation.galaxyActive(loopBranch))
+            ) {
+                commaFound = false
+                NavStateManager.forcedOffroad = false
+                sleep(5000)
+                continue
+            }
             val curLoopMode = syncTransportForMode()
             trackLocalAvailability(curLoopMode)
             // Local promotion is owned by applyTransportSelection
@@ -3567,6 +3643,7 @@ class CommaClient(private val context: Context) {
             return previous?.isSg ?: false
         }
         if (sg && probeStatus != null) {
+            learnDongleFromGalaxy(endpoint)
             // Stash the probe's nav-status snapshot so the first SG poll
             // reuses it instead of immediately refetching (review A7).
             pendingProbe = PendingProbe(
@@ -3639,6 +3716,57 @@ class CommaClient(private val context: Context) {
         }
     }
 
+    @Volatile private var dongleLearnDone = false
+    @Volatile private var lastDriveStateFetchMs = 0L
+
+    /**
+     * Dongle ID auto-population (Param, 2026-12-25): once per
+     * process, while Galaxy answers, learn the dongle suffix
+     * from the hotspot SSID and the full ID from recordings
+     * routeIds when available. Same learn-once/persist/reuse
+     * pattern as the Bluetooth key and comma IP. Best-effort:
+     * failures retry next process, never block polling.
+     */
+    private fun learnDongleFromGalaxy(endpoint: String) {
+        if (dongleLearnDone) return
+        val store = AthenaNavStore.create(context)
+        if (store.dongleId() != null &&
+            store.learnedDongleSuffix() != null
+        ) {
+            dongleLearnDone = true
+            return
+        }
+        dongleLearnDone = true
+        Thread {
+            try {
+                val client = sgClientFor(endpoint)
+                DongleLearn.learnSuffix(
+                    context,
+                    DongleLearn.suffixFromHotspot(client.fetchHotspot()),
+                    "galaxy-hotspot"
+                )
+                if (AthenaNavStore.create(context).dongleId() == null) {
+                    val (_, recordings) = client.fetchRecordingsLocal()
+                    DongleLearn.learnFull(
+                        context,
+                        DongleLearn.dongleFromRecordings(recordings),
+                        "galaxy-recordings"
+                    )
+                }
+                // Empty hotspot/recordings must not latch forever
+                // (review r1): retry on a later poll.
+                val after = AthenaNavStore.create(context)
+                if (after.dongleId() == null ||
+                    after.learnedDongleSuffix() == null
+                ) {
+                    dongleLearnDone = false
+                }
+            } catch (_: Exception) {
+                dongleLearnDone = false
+            }
+        }.start()
+    }
+
     /**
      * One SG poll cycle (1 Hz / every second): navigation status every poll (with routeKey,
      * so unchanged routes omit geometry), plots every poll, device state
@@ -3649,6 +3777,23 @@ class CommaClient(private val context: Context) {
     private fun fetchSgTelemetry(endpoint: String): TelemetryPacket? {
         UsageCounters.count(UsageCounters.GALAXY_POLL)
         val client = sgClientFor(endpoint)
+        // Forced-offroad detection for center clear button:
+        // status every 15 s, cheap cached server-side.
+        val nowDriveMs = System.currentTimeMillis()
+        if (nowDriveMs - lastDriveStateFetchMs > 15_000) {
+            lastDriveStateFetchMs = nowDriveMs
+            Thread {
+                try {
+                    val status = ForceOffroadPolicy.parseStatus(
+                        client.fetchDriveStateStatus()
+                    )
+                    if (status != null) {
+                        NavStateManager.forcedOffroad =
+                            ForceOffroadPolicy.clearButtonVisible(status)
+                    }
+                } catch (_: Exception) {}
+            }.start()
+        }
         sgQuietPoll = false
         // I-11: one budget for the whole poll cycle (see
         // SG_POLL_BUDGET_MS); optional fetches check it below.
@@ -5590,6 +5735,7 @@ class CommaClient(private val context: Context) {
         const val MODE_BLUETOOTH = "bluetooth"
         const val MODE_LOCAL = "local"
         const val MODE_CLOUD = "cloud"
+        const val MODE_COMMA_CONNECT = "comma_connect"
         const val DEFAULT_GALAXY_URL = NetworkScanner.GALAXY_URL
         const val DEFAULT_GALAXY_COOKIE =
             ""

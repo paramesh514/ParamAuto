@@ -252,6 +252,11 @@ class CarMapRenderer {
     data class NoticeHitTarget(val rect: CarEtaRect, val text: String)
     @Volatile private var noticeTarget: NoticeHitTarget? = null
     fun noticeTarget(): NoticeHitTarget? = noticeTarget
+
+    /** Center-map Clear force offroad pill hit rect (Param,
+     *  2026-12-25); null when not forced offroad. */
+    @Volatile var clearOffroadRect: CarEtaRect? = null
+        private set
     private val noticeTextPaint by lazy {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xFFFFFFFF.toInt(); textSize = 17f
@@ -1715,6 +1720,7 @@ class CarMapRenderer {
         }
         // Idle notice AFTER ribbons: a safety ribbon wins
         // slot 0; the notice never suppresses it.
+        drawClearOffroadPill(canvas, w, h)
         drawNoticePill(canvas, hudArea, compact, expanded,
             if (dest == null) noticeText else null,
             slot0Taken = ribbonSlot0Taken, minTop = area.top)
@@ -1940,6 +1946,29 @@ class CarMapRenderer {
                 (tfm.ascent + tfm.descent) / 2f,
             paintTransientText)
         return true
+    }
+
+    /** Center-map clear-force-offroad button (Param, 2026-12-25):
+     *  prominent center pill, only while forced offroad. */
+    private fun drawClearOffroadPill(canvas: Canvas, w: Float, h: Float) {
+        if (!NavStateManager.forcedOffroad) {
+            clearOffroadRect = null
+            return
+        }
+        val text = "Clear force offroad"
+        val pillW = paintTransientText.measureText(text) + 48f
+        val pillH = 52f
+        val left = (w - pillW) / 2f
+        val top = (h - pillH) / 2f
+        railScratchRect.set(left, top, left + pillW, top + pillH)
+        canvas.drawRoundRect(railScratchRect, 26f, 26f, paintTransientBg)
+        val tfm = paintTransientText.fontMetrics
+        canvas.drawText(
+            text, left + 24f,
+            railScratchRect.centerY() - (tfm.ascent + tfm.descent) / 2f,
+            paintTransientText
+        )
+        clearOffroadRect = CarEtaRect(left, top, left + pillW, top + pillH)
     }
 
     /** "Rerouting…" pill, same 3 s window as phone banner. */

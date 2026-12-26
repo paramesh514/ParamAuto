@@ -23,7 +23,7 @@ object Onboarding {
     private const val KEY_BRANCH = "setup_branch"
     private const val KEY_PROVIDERS = "setup_providers"
 
-    enum class Branch { NO_COMMA, STAR_PILOT, NON_STAR_PILOT }
+    enum class Branch { NO_COMMA, STAR_PILOT, SUNNYPILOT, OPENPILOT, NON_STAR_PILOT }
 
     enum class Step {
         HAVE_COMMA, WHICH_COMMA, NAV_ENGINE, COMMA_CONNECT, GALAXY,
@@ -35,6 +35,7 @@ object Onboarding {
         Branch.NO_COMMA -> listOf(
             Step.HAVE_COMMA, Step.PROVIDERS, Step.PROVIDER_KEYS, Step.DONE
         )
+        Branch.SUNNYPILOT, Branch.OPENPILOT,
         Branch.NON_STAR_PILOT -> listOf(
             Step.HAVE_COMMA, Step.WHICH_COMMA, Step.COMMA_CONNECT,
             Step.PROVIDERS, Step.PROVIDER_KEYS, Step.DONE
