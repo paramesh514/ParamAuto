@@ -28,11 +28,23 @@ class ParamAutoSession : Session() {
 
     /** onCreateScreen may repeat for one session; count once. */
     private var countedCarSession = false
+    private var isForeground = false
 
     init {
         lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onStart(owner: LifecycleOwner) {
+                if (!isForeground) {
+                    isForeground = true
+                    NavStateManager.carAppForegroundChanged(true)
+                }
+            }
+
             override fun onStop(owner: LifecycleOwner) {
                 wasBackgrounded = true
+                if (isForeground) {
+                    isForeground = false
+                    NavStateManager.carAppForegroundChanged(false)
+                }
             }
 
             override fun onResume(owner: LifecycleOwner) {
@@ -60,6 +72,10 @@ class ParamAutoSession : Session() {
             }
 
             override fun onDestroy(owner: LifecycleOwner) {
+                if (isForeground) {
+                    isForeground = false
+                    NavStateManager.carAppForegroundChanged(false)
+                }
                 NavigationNotification.cancel(carContext)
                 if (countedCarSession) {
                     countedCarSession = false

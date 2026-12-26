@@ -1802,9 +1802,12 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
      * the phone-GPS feeder session, and queue-on-failure.
      */
     private fun sendExternalDestination(dest: NavDestination) {
-        if (startStandaloneRoute(dest)) return
         val queuedNow = NavStateManager.queuedDestination
             ?: DestinationQueue.loadEntry(carContext)?.displayDestination()
+        if (!DestinationQueue.blocksNewDestination(queuedNow, dest) &&
+            startAthenaRoute(dest)
+        ) return
+        if (startStandaloneRoute(dest)) return
         if (queuedNow != null && !queuedNow.name.equals(dest.name, ignoreCase = true)) {
             CarToast.makeText(
                 carContext,
@@ -1923,7 +1926,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             return
         }
         val queuedStop = NavStateManager.isActiveDestinationQueued()
-        if (EndRouteFlow.decide(
+        // Athena trip: background athena clear even with no Galaxy.
+        if (!AthenaNavSender.sessionActive(carContext) && EndRouteFlow.decide(
                 commaConnected = !SimulationEngine.isSimulating &&
                     NavStateManager.isConnected,
                 isQueued = queuedStop,
@@ -1953,6 +1957,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val endpoint = client.commaIp ?: GalaxyLinks.HOTSPOT_GATEWAY
         val sg = NavStateManager.isSgGalaxy
         val cookie = client.getGalaxyCookie()
+        val isAthenaTrip = AthenaNavSender.sessionActive(carContext)
         try {
             teardownNavigationUi()
         } catch (e: Exception) {
@@ -1964,7 +1969,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             "comma clear in background gen=$generation")
         NavStateManager.executeBackgroundCommaClear(clearLatch) {
             val confirmed = try {
-                NavigationManager().clearCommaNavigationAuto(endpoint, cookie, sg)
+                if (isAthenaTrip) {
+                    AthenaNavSender.clear(carContext.applicationContext).ok
+                } else {
+                    NavigationManager().clearCommaNavigationAuto(endpoint, cookie, sg)
+                }
             } catch (e: Exception) {
                 ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                     "background comma clear (car) error: ${e.message}")
@@ -2110,6 +2119,119 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     }
 
 
+    /**
+     * openpilot/sunnypilot Navigation (alpha) car send (Param,
+     * 2026-12-25): same shared NavTargetPolicy as the phone.
+     * Returns true when athena owns this destination (sent, failed
+     * with a toast, or setup missing) so Galaxy/standalone paths
+     * stand down.
+     */
+    private fun startAthenaRoute(dest: NavDestination): Boolean {
+        if (SimulationEngine.isSimulating) return false
+        val resolution = AthenaNavSender.resolution(carContext)
+        if (resolution.target == NavTarget.GALAXY) {
+            AthenaNavSender.clearSession(carContext)
+            return false
+        }
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "nav target=${resolution.target} (${resolution.reason}) car"
+        )
+        if (resolution.target == null || !dest.hasCoordinates) {
+            CarToast.makeText(
+                carContext,
+                if (resolution.target == null) {
+                    "openpilot destination not set up — phone Settings → " +
+                        "Providers → openpilot destination"
+                } else {
+                    "Destination has no coordinates to send to comma"
+                },
+                CarToast.LENGTH_LONG
+            ).show()
+            startStandaloneFallback(dest)
+            return true
+        }
+        val plan = NavTargetPolicy.collapseDestination(
+            dest, WaypointQueue.peek(carContext.applicationContext)
+        )
+        NavStateManager.markDestinationSelected(dest)
+        val generation = NavStateManager.destinationGeneration
+        CarToast.makeText(
+            carContext, "Sending ${plan.sendDest.name} to comma…",
+            CarToast.LENGTH_SHORT
+        ).show()
+        val appContext = carContext.applicationContext
+        Thread {
+            val result = AthenaNavSender.send(appContext, plan.sendDest,
+                isStale = {
+                    NavStateManager.destinationGeneration != generation
+                })
+            mainHandler.post {
+                if (NavStateManager.destinationGeneration != generation) {
+                    return@post
+                }
+                if (result.ok) {
+                    NavStateManager.isPhoneOnlyNav = false
+                    NavStateManager.activeDestination = dest
+                    NavStateManager.setNavClearedByUser(false)
+                    NavStateManager.activeTurnCue = "Head toward ${dest.name}"
+                    NavStateManager.notifyChanged()
+                    try {
+                        val carNavManager = carContext.getCarService(
+                            androidx.car.app.navigation.NavigationManager::class.java
+                        )
+                        carNavManager.navigationStarted()
+                        isCarNavActive = true
+                        hostStopped = false
+                    } catch (e: Exception) {
+                        Log.w("NavScreen",
+                            "Failed to start car navigation: ${e.message}")
+                    }
+                    CarToast.makeText(
+                        carContext,
+                        plan.note ?: "Navigating to ${dest.name}",
+                        CarToast.LENGTH_LONG
+                    ).show()
+                    drawMapOnSurface()
+                    try { invalidate() } catch (_: Exception) { }
+                } else {
+                    CarToast.makeText(
+                        carContext,
+                        CarScreenNotice.capForCar(
+                            result.userMessage + " Navigating on phone."
+                        ),
+                        CarToast.LENGTH_LONG
+                    ).show()
+                    startStandaloneFallback(dest)
+                }
+            }
+        }.start()
+        return true
+    }
+
+    /** Local phone guidance when athena cannot take the trip. */
+    private fun startStandaloneFallback(dest: NavDestination) {
+        AthenaNavSender.clearSession(carContext)
+        NavStateManager.markDestinationSelected(dest)
+        NavStateManager.isPhoneOnlyNav = true
+        NavStateManager.activeDestination = dest
+        NavStateManager.setNavClearedByUser(false)
+        NavStateManager.activeTurnCue = "Head toward ${dest.name}"
+        NavStateManager.notifyChanged()
+        try {
+            val carNavManager = carContext.getCarService(
+                androidx.car.app.navigation.NavigationManager::class.java
+            )
+            carNavManager.navigationStarted()
+            isCarNavActive = true
+            hostStopped = false
+        } catch (e: Exception) {
+            Log.w("NavScreen", "Failed to start car navigation: ${e.message}")
+        }
+        drawMapOnSurface()
+        try { invalidate() } catch (_: Exception) { }
+    }
+
     /** Standalone car navigation: no comma (or comma offline) —
      *  the phone navigates, nothing is sent or queued. */
     private fun startStandaloneRoute(dest: NavDestination): Boolean {
@@ -2153,6 +2275,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // destination and a new standalone one must not coexist.
         val queuedNow = NavStateManager.queuedDestination
             ?: DestinationQueue.loadEntry(carContext)?.displayDestination()
+        if (!DestinationQueue.blocksNewDestination(queuedNow, dest) &&
+            startAthenaRoute(dest)
+        ) return
         if (!DestinationQueue.blocksNewDestination(queuedNow, dest) &&
             startStandaloneRoute(dest)
         ) return

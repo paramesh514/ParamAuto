@@ -4521,216 +4521,397 @@ class SettingsDialogs(private val activity: Activity) {
     }
 
     /**
-     * First-run onboarding (Param, 2026-11-20): two steps, one action
-     * each, in plain words. Step 1 gets the phone and the comma onto
-     * the same network — the Wi-Fi manager for a shared Wi-Fi, or the
-     * comma's own hotspot — so the app can fetch the Bluetooth
-     * pairing and Galaxy details by itself. Step 2 explains that the
-     * app starts on free OpenStreetMap maps and offers the Map keys
-     * page for a Mapbox or Google key. Shown once ([Onboarding]);
-     * closing it without finishing still counts as seen, and both
-     * pages stay in Settings afterwards.
+     * New-user setup flow (Param, 2026-12-25): have comma? ->
+     * which one -> Galaxy (StarPilot) and/or comma connect
+     * dongle+JWT -> provider multi-select checkboxes (OSM/Mapbox/
+     * Google) for BOTH branches -> keys only for checked providers.
+     * Existing configured users never see it on update
+     * ([Onboarding.shouldShow]); Settings → Providers re-runs it.
      */
     fun showOnboardingDialog(
         client: CommaClient?,
         onStatusRefresh: () -> Unit,
-        step: Int = 1
+        step: Onboarding.Step = Onboarding.Step.HAVE_COMMA,
+        branch: Onboarding.Branch? = null,
+        providers: Set<String> = Onboarding.savedProviders(activity)
+            .ifEmpty { setOf(PhoneGoogle.SOURCE_OSM) }
     ) {
         val (dialog, body, pal) = createM3Dialog(
-            "Welcome to ParamAuto",
-            if (step == 1) "Two quick steps and you're set" else "Almost done"
+            "Welcome to ParamAuto", "Quick setup — change any time in Settings"
         )
         var advancing = false
         dialog.setOnDismissListener {
             if (!advancing) Onboarding.markDone(activity)
         }
-
         fun noteView(text: String): TextView = TextView(activity).apply {
             this.text = text
             dpText(13.5f)
             setTextColor(pal.textSecondary)
             setPadding(dp(4), dp(8), dp(4), dp(8))
         }
-
-        fun buttonRow(): LinearLayout = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-            setPadding(0, dp(14), 0, 0)
-        }
-
-        fun trailingMargin(view: View) {
-            view.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, 0, dp(10), 0) }
-        }
-
-        // Progress dots: the standard "where am I" cue beside the
-        // STEP X OF 2 header — accent-filled for the current step.
-        fun progressRow(current: Int): LinearLayout =
-            LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                setPadding(0, dp(4), 0, dp(10))
-                for (i in 1..2) {
-                    addView(View(activity).apply {
-                        background = HudOverlay.makeCardBg(
-                            activity,
-                            if (i == current) {
-                                pal.accentBlue
-                            } else {
-                                pal.inputBg
-                            },
-                            5
-                        )
-                        layoutParams = LinearLayout.LayoutParams(
-                            dp(10), dp(10)
-                        ).apply {
-                            if (i > 1) setMargins(dp(8), 0, 0, 0)
-                        }
-                    })
-                }
-            }
-
-        // Onboarding CTAs are full-width and stacked — the primary
-        // action first, secondaries below — the consumer standard.
         fun fullWidth(view: View, topMarginDp: Int) {
             view.layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { setMargins(0, dp(topMarginDp), 0, 0) }
         }
-
-        fun goToStep2() {
+        fun go(
+            next: Onboarding.Step,
+            nextBranch: Onboarding.Branch? = branch,
+            nextProviders: Set<String> = providers
+        ) {
             advancing = true
             dialog.dismiss()
-            showOnboardingDialog(client, onStatusRefresh, step = 2)
+            showOnboardingDialog(
+                client, onStatusRefresh, next, nextBranch, nextProviders
+            )
+        }
+        fun finish(selected: Set<String>) {
+            val chosenBranch = branch ?: Onboarding.Branch.NO_COMMA
+            Onboarding.orderedProviders(selected).firstOrNull()?.let {
+                client?.setPhoneMapSource(it)
+            }
+            Onboarding.saveChoice(activity, chosenBranch, selected)
+            advancing = true
+            dialog.dismiss()
+            Toast.makeText(
+                activity, "You're set — everything else lives in Settings",
+                Toast.LENGTH_LONG
+            ).show()
+            onStatusRefresh()
         }
 
-        if (step == 1) {
-            body.addView(progressRow(1))
-            body.addView(
-                createSectionHeader("STEP 1 OF 2 · CONNECT TO YOUR COMMA", pal)
-            )
-            body.addView(
-                noteView(
-                    "Your phone and the comma need to be on the same " +
-                        "network. When they are, the app fetches the " +
-                        "Bluetooth pairing and the Galaxy sign-in by " +
-                        "itself — nothing to type."
-                )
-            )
-            val card = createGroupCard(pal)
-            card.addView(
-                createSettingsRow(
-                    iconKind = SettingsIconView.Kind.WIFI_LINK,
-                    title = "Join the same Wi-Fi",
-                    subtitle = "Join the comma to a network your phone is on",
+        when (step) {
+            Onboarding.Step.HAVE_COMMA -> {
+                body.addView(createSectionHeader("DO YOU HAVE A COMMA?", pal))
+                body.addView(noteView(
+                    "ParamAuto works with or without one. With a comma " +
+                        "it sends destinations to the car; without, the " +
+                        "phone navigates by itself."
+                ))
+                body.addView(createPrimaryButton("Yes, I have a comma", pal) {
+                    go(Onboarding.Step.WHICH_COMMA)
+                }.apply { fullWidth(this, 14) })
+                body.addView(createTonalButton("No comma — phone only", pal) {
+                    go(
+                        Onboarding.Step.PROVIDERS,
+                        Onboarding.Branch.NO_COMMA
+                    )
+                }.apply { fullWidth(this, 10) })
+                body.addView(createTonalButton("Skip setup", pal) {
+                    Onboarding.markDone(activity)
+                    advancing = true
+                    dialog.dismiss()
+                }.apply { fullWidth(this, 10) })
+            }
+            Onboarding.Step.WHICH_COMMA -> {
+                body.addView(createSectionHeader("WHICH COMMA SOFTWARE?", pal))
+                val card = createGroupCard(pal)
+                card.addView(createSettingsRow(
+                    iconKind = SettingsIconView.Kind.NAVIGATION,
+                    title = "StarPilot",
+                    subtitle = "Galaxy: exact route, multi-stop, offline",
                     pal = pal
                 ) {
+                    go(Onboarding.Step.NAV_ENGINE, Onboarding.Branch.STAR_PILOT)
+                })
+                card.addView(createDivider(pal))
+                card.addView(createSettingsRow(
+                    iconKind = SettingsIconView.Kind.NAVIGATION,
+                    title = "openpilot / sunnypilot / other",
+                    subtitle = "Comma connect destination (Navigation alpha)",
+                    pal = pal
+                ) {
+                    go(
+                        Onboarding.Step.COMMA_CONNECT,
+                        Onboarding.Branch.NON_STAR_PILOT
+                    )
+                })
+                body.addView(card)
+                body.addView(createTonalButton("Back", pal) {
+                    go(Onboarding.Step.HAVE_COMMA, null)
+                }.apply { fullWidth(this, 10) })
+            }
+            Onboarding.Step.NAV_ENGINE -> {
+                body.addView(createSectionHeader(
+                    "NAVIGATION ENGINE", pal
+                ))
+                body.addView(noteView(
+                    "StarPilot can navigate two ways. Star " +
+                        "navigation (Galaxy) is the default: exact " +
+                        "route, multi-stop, offline. Stock " +
+                        "navigation uses openpilot Navigation " +
+                        "(alpha) via comma connect, with live " +
+                        "sync back to ParamAuto. Change any time " +
+                        "in Settings → Providers."
+                ))
+                body.addView(createPrimaryButton(
+                    "Star navigation (Galaxy) — recommended", pal
+                ) {
+                    AthenaNavSender.setEngine(
+                        activity, NavTargetPreference.GALAXY
+                    )
+                    go(Onboarding.Step.GALAXY)
+                }.apply { fullWidth(this, 14) })
+                body.addView(createTonalButton(
+                    "Stock navigation (Navigation alpha)", pal
+                ) {
+                    AthenaNavSender.setEngine(
+                        activity, NavTargetPreference.ATHENA
+                    )
+                    go(Onboarding.Step.COMMA_CONNECT)
+                }.apply { fullWidth(this, 10) })
+                body.addView(createTonalButton("Back", pal) {
+                    go(Onboarding.Step.WHICH_COMMA, null)
+                }.apply { fullWidth(this, 10) })
+            }
+            Onboarding.Step.GALAXY -> {
+                body.addView(createSectionHeader(
+                    "STAR PILOT · GALAXY FIRST", pal
+                ))
+                body.addView(noteView(
+                    "Navigation is enabled using Galaxy — no manual " +
+                        "steps on the comma. Galaxy is primary: exact " +
+                        "route, multi-stop and offline guidance. Pair " +
+                        "here, then add comma connect as fallback."
+                ))
+                body.addView(createPrimaryButton("Join the same Wi-Fi", pal) {
                     advancing = true
                     dialog.dismiss()
                     showNetworksDialog(client, onStatusRefresh) {
                         showOnboardingDialog(
-                            client, onStatusRefresh, step = 2
+                            client, onStatusRefresh,
+                            Onboarding.Step.COMMA_CONNECT,
+                            Onboarding.Branch.STAR_PILOT, providers
                         )
                     }
-                }
-            )
-            card.addView(createDivider(pal))
-            card.addView(
-                createSettingsRow(
-                    iconKind = SettingsIconView.Kind.WIFI_LINK,
-                    title = "Use the comma hotspot",
-                    subtitle = "The comma makes its own Wi-Fi — join it here",
-                    pal = pal
-                ) {
-                    body.removeAllViews()
-                    body.addView(progressRow(1))
-                    body.addView(
-                        createSectionHeader(
-                            "STEP 1 OF 2 · COMMA HOTSPOT", pal
-                        )
-                    )
-                    body.addView(
-                        noteView(
-                            "1. Turn on the Galaxy hotspot — on the " +
-                                "comma's screen, or in Wi-Fi networks " +
-                                "here (it's at the bottom of that page).\n" +
-                                "2. On this phone, open Wi-Fi settings " +
-                                "and join the comma's network — its name " +
-                                "looks like TheGalaxy-XXXX.\n" +
-                                "3. Come back here and tap Continue."
-                        )
-                    )
-                    body.addView(
-                        createPrimaryButton("Continue", pal) { goToStep2() }
-                            .apply { fullWidth(this, 14) }
-                    )
-                    val row = buttonRow()
-                    row.addView(createTonalButton("Open Wi-Fi settings", pal) {
-                        try {
-                            activity.startActivity(
-                                android.content.Intent(
-                                    android.provider.Settings
-                                        .ACTION_WIFI_SETTINGS
-                                )
-                            )
-                        } catch (e: Exception) {
-                            Toast.makeText(
-                                activity,
-                                "Open your phone's Wi-Fi settings and " +
-                                    "join the comma's network",
-                                Toast.LENGTH_LONG
-                            ).show()
-                        }
-                    }.apply { trailingMargin(this) })
-                    row.addView(createTonalButton("Back", pal) {
-                        advancing = true
-                        dialog.dismiss()
-                        showOnboardingDialog(
-                            client, onStatusRefresh, step = 1
-                        )
-                    })
-                    body.addView(row)
-                }
-            )
-            body.addView(card)
-            body.addView(createTonalButton("Skip setup", pal) {
-                Onboarding.markDone(activity)
-                advancing = true
-                dialog.dismiss()
-            }.apply { fullWidth(this, 14) })
-        } else {
-            body.addView(progressRow(2))
-            body.addView(
-                createSectionHeader("STEP 2 OF 2 · MAP KEYS", pal)
-            )
-            body.addView(
-                noteView(
-                    "Right now your maps come from OpenStreetMap — " +
-                        "free, built in, no key needed. If you'd like " +
-                        "richer maps, place search and speed limits, add " +
-                        "a free Mapbox or Google key. You can do this " +
-                        "any time in Settings → Map keys & usage."
+                }.apply { fullWidth(this, 14) })
+                body.addView(createTonalButton("Continue", pal) {
+                    go(Onboarding.Step.COMMA_CONNECT)
+                }.apply { fullWidth(this, 10) })
+                body.addView(createTonalButton("Back", pal) {
+                    go(Onboarding.Step.NAV_ENGINE)
+                }.apply { fullWidth(this, 10) })
+            }
+            Onboarding.Step.COMMA_CONNECT -> {
+                val store = AthenaNavStore.create(activity)
+                body.addView(createSectionHeader(
+                    if (branch == Onboarding.Branch.STAR_PILOT) {
+                        "COMMA CONNECT (FALLBACK)"
+                    } else {
+                        "COMMA CONNECT"
+                    }, pal
+                ))
+                body.addView(noteView(
+                    if (branch == Onboarding.Branch.STAR_PILOT) {
+                        "Fallback only: dongle ID and a JWT from " +
+                            "jwt.comma.ai. Stored encrypted, never logged."
+                    } else {
+                        "First enable it on the comma: Settings → " +
+                            "Developer → turn on \"navigation (alpha)\". " +
+                            "Destinations arrive via comma connect; " +
+                            "guidance shows only when the car is " +
+                            "started/onroad and clears when parked/" +
+                            "offroad. Routing needs comma prime or a " +
+                            "Mapbox token on the comma (stock software " +
+                            "cannot receive a token from ParamAuto). " +
+                            "Then enter only dongle ID + JWT from " +
+                            "jwt.comma.ai — stored encrypted, never logged."
+                    }
+                ))
+                val dongleInput = createInputBox(
+                    store.dongleId() ?: "", "Dongle ID", pal
                 )
-            )
-            body.addView(createPrimaryButton("Add a map key", pal) {
-                Onboarding.markDone(activity)
-                advancing = true
-                dialog.dismiss()
-                showMapKeysDialog(client, onStatusRefresh)
-            }.apply { fullWidth(this, 14) })
-            body.addView(createTonalButton("Keep OpenStreetMap", pal) {
-                Onboarding.markDone(activity)
-                advancing = true
-                dialog.dismiss()
-                Toast.makeText(
-                    activity,
-                    "You're set — everything else lives in Settings",
-                    Toast.LENGTH_LONG
-                ).show()
-            }.apply { fullWidth(this, 10) })
+                body.addView(dongleInput)
+                val jwtInput = createInputBox(
+                    "",
+                    if (store.hasJwt()) "JWT saved — paste to replace"
+                    else "Paste JWT",
+                    pal, isPassword = true
+                )
+                body.addView(jwtInput)
+                val status = noteView("")
+                body.addView(status)
+                body.addView(createPrimaryButton("Save & continue", pal) {
+                    val dongle = dongleInput.text.toString().trim()
+                    val jwt = jwtInput.text.toString().trim()
+                    when {
+                        !AthenaNavClient.validDongleId(dongle) ->
+                            status.text = "Dongle ID looks wrong."
+                        jwt.any { it.isWhitespace() } ->
+                            status.text = "JWT has spaces/line breaks."
+                        jwt.isEmpty() && !store.hasJwt() ->
+                            status.text = "Paste the JWT, or Skip for now."
+                        else -> {
+                            store.setDongleId(dongle)
+                            if (jwt.isNotEmpty() && !store.setJwt(jwt)) {
+                                status.text = "Could not encrypt the JWT."
+                            } else {
+                                AthenaNavSender.resetCapabilities()
+                                go(Onboarding.Step.PROVIDERS)
+                            }
+                        }
+                    }
+                }.apply { fullWidth(this, 14) })
+                body.addView(createTonalButton("Test send / clear", pal) {
+                    val dongle = dongleInput.text.toString().trim()
+                    val jwt = jwtInput.text.toString().trim()
+                    if (!AthenaNavClient.validDongleId(dongle)) {
+                        status.text = "Enter the dongle ID first."
+                        return@createTonalButton
+                    }
+                    store.setDongleId(dongle)
+                    if (jwt.isNotEmpty() && !store.setJwt(jwt)) {
+                        status.text = "Could not encrypt the JWT."
+                        return@createTonalButton
+                    }
+                    if (!store.isConfigured()) {
+                        status.text = "Paste the JWT first."
+                        return@createTonalButton
+                    }
+                    status.text = "Testing…"
+                    Thread {
+                        val gps = NavStateManager.currentGps
+                        val result = if (gps != null && gps.hasFix) {
+                            AthenaNavSender.send(
+                                activity.applicationContext,
+                                NavDestination(
+                                    "Test destination", "Test destination",
+                                    gps.latitude, gps.longitude
+                                ),
+                                markSession = false
+                            )
+                        } else {
+                            AthenaNavSender.clear(
+                                activity.applicationContext
+                            )
+                        }
+                        activity.runOnUiThread {
+                            if (!activity.isFinishing &&
+                                !activity.isDestroyed
+                            ) {
+                                status.text = result.detail
+                            }
+                        }
+                    }.start()
+                }.apply { fullWidth(this, 10) })
+                body.addView(createTonalButton("Skip for now", pal) {
+                    go(Onboarding.Step.PROVIDERS)
+                }.apply { fullWidth(this, 10) })
+                body.addView(createTonalButton("Back", pal) {
+                    go(
+                        if (branch == Onboarding.Branch.STAR_PILOT) {
+                            Onboarding.Step.NAV_ENGINE
+                        } else {
+                            Onboarding.Step.WHICH_COMMA
+                        }
+                    )
+                }.apply { fullWidth(this, 10) })
+            }
+            Onboarding.Step.PROVIDERS -> {
+                body.addView(createSectionHeader(
+                    "MAP & ROUTE PROVIDERS", pal
+                ))
+                body.addView(noteView(
+                    "Pick any combination — they form the fallback set " +
+                        "(Google → Mapbox → OSM). OSM is free, no key. " +
+                        "Keys are asked only for providers you check."
+                ))
+                val selected = providers.toMutableSet()
+                val status = noteView("")
+                for (source in Onboarding.PROVIDER_PRIORITY) {
+                    val check = android.widget.CheckBox(activity).apply {
+                        text = when (source) {
+                            PhoneGoogle.SOURCE_GOOGLE ->
+                                "Google (needs Google API key)"
+                            PhoneGoogle.SOURCE_MAPBOX ->
+                                "Mapbox (needs Mapbox token)"
+                            else -> "OSM (free, no key)"
+                        }
+                        isChecked = source in selected
+                        setTextColor(pal.textPrimary)
+                        dpText(15f)
+                        setPadding(dp(4), dp(10), dp(4), dp(10))
+                        setOnCheckedChangeListener { _, checked ->
+                            if (checked) selected.add(source)
+                            else selected.remove(source)
+                        }
+                    }
+                    body.addView(check)
+                }
+                body.addView(status)
+                body.addView(createPrimaryButton("Continue", pal) {
+                    if (!Onboarding.providersValid(selected)) {
+                        status.text = "Pick at least one provider."
+                    } else if (Onboarding.keysNeeded(selected).isEmpty()) {
+                        finish(selected)
+                    } else {
+                        go(Onboarding.Step.PROVIDER_KEYS, branch, selected)
+                    }
+                }.apply { fullWidth(this, 14) })
+                body.addView(createTonalButton("Back", pal) {
+                    go(
+                        when (branch) {
+                            Onboarding.Branch.NO_COMMA ->
+                                Onboarding.Step.HAVE_COMMA
+                            else -> Onboarding.Step.COMMA_CONNECT
+                        }
+                    )
+                }.apply { fullWidth(this, 10) })
+            }
+            Onboarding.Step.PROVIDER_KEYS -> {
+                body.addView(createSectionHeader("PROVIDER KEYS", pal))
+                body.addView(noteView(
+                    "Only for the providers you checked. Keys save to " +
+                        "the existing Map keys settings."
+                ))
+                var mapboxInput: EditText? = null
+                var googleInput: EditText? = null
+                if (PhoneGoogle.SOURCE_MAPBOX in providers) {
+                    body.addView(noteView("Mapbox public token (pk.…)"))
+                    mapboxInput = createInputBox(
+                        client?.mapboxToken ?: "", "pk.…", pal,
+                        isPassword = true
+                    )
+                    body.addView(mapboxInput)
+                }
+                if (PhoneGoogle.SOURCE_GOOGLE in providers) {
+                    body.addView(noteView("Google API key (AIza…)"))
+                    googleInput = createInputBox(
+                        client?.googleApiKey ?: "", "AIza…", pal,
+                        isPassword = true
+                    )
+                    body.addView(googleInput)
+                }
+                val status = noteView("")
+                body.addView(status)
+                body.addView(createPrimaryButton("Save & finish", pal) {
+                    val mapbox = mapboxInput?.text?.toString()?.trim()
+                    val google = googleInput?.text?.toString()?.trim()
+                    when {
+                        !mapbox.isNullOrEmpty() &&
+                            !mapbox.startsWith("pk.") ->
+                            status.text = "Mapbox token should start pk.…"
+                        !google.isNullOrEmpty() &&
+                            client?.setGoogleApiKey(google) == false ->
+                            status.text = "Google key looks malformed."
+                        else -> {
+                            if (!mapbox.isNullOrEmpty()) {
+                                client?.setMapboxToken(mapbox)
+                            client?.setUsePhoneMapboxKey(true)
+                            }
+                            finish(providers)
+                        }
+                    }
+                }.apply { fullWidth(this, 14) })
+                body.addView(createTonalButton("Skip keys & finish", pal) {
+                    finish(providers)
+                }.apply { fullWidth(this, 10) })
+                body.addView(createTonalButton("Back", pal) {
+                    go(Onboarding.Step.PROVIDERS)
+                }.apply { fullWidth(this, 10) })
+            }
+            Onboarding.Step.DONE -> finish(providers)
         }
         showDialogSafely(dialog)
     }
@@ -7461,6 +7642,45 @@ class SettingsDialogs(private val activity: Activity) {
                 }
             }
         )
+        // openpilot/sunnypilot Navigation (alpha) target (Param,
+        // 2026-12-25): destination-only over comma athena for stock
+        // forks with no Galaxy. Auto keeps Galaxy when present.
+        val athenaStore = AthenaNavStore.create(activity)
+        providerCard.addView(createDivider(pal))
+        providerCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.NAVIGATION,
+                title = "openpilot destination",
+                subtitle = if (athenaStore.isConfigured()) {
+                    "Athena set up — dongle …" +
+                        athenaStore.dongleId().orEmpty().takeLast(4)
+                } else {
+                    "Stock openpilot/sunnypilot, no Galaxy needed"
+                },
+                badgeText = athenaStore.preference().label,
+                badgeActive = athenaStore.isConfigured(),
+                pal = pal
+            ) {
+                dialog.dismiss()
+                showAthenaNavDialog(client)
+            }
+        )
+        providerCard.addView(createDivider(pal))
+        providerCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.NAVIGATION,
+                title = "Setup flow",
+                subtitle = "Redo comma + provider setup",
+                badgeText = Onboarding.savedBranch(activity)?.name
+                    ?.replace('_', ' ')?.lowercase()
+                    ?.replaceFirstChar { it.uppercase() },
+                badgeActive = Onboarding.savedBranch(activity) != null,
+                pal = pal
+            ) {
+                dialog.dismiss()
+                showOnboardingDialog(client, onStatusRefresh = {})
+            }
+        )
         body.addView(providerCard)
 
         // Status (Param, 2026-11-18: "Show status"): which source is
@@ -7523,6 +7743,290 @@ class SettingsDialogs(private val activity: Activity) {
             }
             body.addView(warn)
         }
+        showDialogSafely(dialog)
+    }
+
+    /**
+     * openpilot/sunnypilot Navigation (alpha) setup (Param,
+     * 2026-12-25): JWT from jwt.comma.ai (Keystore-encrypted, never
+     * logged), manual dongle ID, target override, test send/clear
+     * with confirmation. Warnings stay visible: Navigation (alpha)
+     * On, onroad guidance only, clears offroad, multi-stop collapses
+     * to the final stop, comma routing may 403 without a Mapbox
+     * token / comma API entitlement.
+     */
+    fun showAthenaNavDialog(client: CommaClient?) {
+        val store = AthenaNavStore.create(activity)
+        val (dialog, body, pal) = createM3Dialog(
+            "openpilot destination",
+            "Stock openpilot/sunnypilot via comma athena"
+        )
+        fun note(text: String) = TextView(activity).apply {
+            this.text = text
+            dpText(12.5f)
+            setTextColor(pal.textSecondary)
+            setPadding(dp(4), dp(8), dp(4), 0)
+        }
+        fun label(text: String) = TextView(activity).apply {
+            this.text = text
+            dpText(13f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(pal.textPrimary)
+            setPadding(dp(4), dp(12), dp(4), dp(4))
+        }
+
+        // Assigned below once inputs exist; picker saves typed
+        // fields before reopening so nothing typed is lost.
+        lateinit var saveInputsRef: () -> Boolean
+        val card = createGroupCard(pal)
+        card.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.NAVIGATION,
+                title = "Navigation engine",
+                subtitle = "Star (Galaxy) or Stock (Navigation alpha) on StarPilot; Auto defaults Star",
+                badgeText = store.preference().label,
+                badgeActive = true,
+                pal = pal
+            ) {
+                showSheetListPicker(
+                    "Send destinations to",
+                    NavTargetPreference.entries.map { it.name },
+                    store.preference().name,
+                    { NavTargetPreference.parse(it).label }
+                ) { picked ->
+                    // Keep typed-but-unsaved fields: save first, then
+                    // reopen on the new preference.
+                    if (!saveInputsRef()) return@showSheetListPicker
+                    val engine = NavTargetPreference.parse(picked)
+                    val midTrip = NavStateManager.activeDestination != null ||
+                        AthenaNavSender.sessionActive(activity)
+                    fun applyEngine() {
+                        AthenaNavSender.setEngine(activity, engine)
+                        dialog.dismiss()
+                        showAthenaNavDialog(client)
+                    }
+                    if (midTrip && engine != store.preference()) {
+                        android.app.AlertDialog.Builder(activity)
+                            .setTitle("Switch navigation engine?")
+                            .setMessage(
+                                "A trip is active. Switching clears " +
+                                    "the previous engine's destination " +
+                                    "so both never navigate together. " +
+                                    "Pick the destination again after " +
+                                    "switching."
+                            )
+                            .setNegativeButton("Keep current", null)
+                            .setPositiveButton("Switch") { _, _ ->
+                                applyEngine()
+                            }
+                            .create().also { DialogRegistry.show(it) }
+                    } else applyEngine()
+                }
+            }
+        )
+        body.addView(card)
+
+        body.addView(label("Dongle ID"))
+        val dongleInput = createInputBox(
+            store.dongleId() ?: "", "e.g. 0123456789abcdef", pal
+        )
+        body.addView(dongleInput)
+        body.addView(label("Comma JWT (from jwt.comma.ai)"))
+        val jwtInput = createInputBox(
+            "", if (store.hasJwt()) "Saved — paste to replace" else "Paste JWT",
+            pal, isPassword = true
+        )
+        body.addView(jwtInput)
+        body.addView(note(
+            "Stored encrypted (Android Keystore), never logged. Use the " +
+                "account this comma is paired to."
+        ))
+        body.addView(label("Mapbox token (optional, pk.…)"))
+        val mapboxInput = createInputBox(
+            "", if (store.hasMapboxToken()) "Saved — paste to replace"
+                else "Optional — fork builds only",
+            pal, isPassword = true
+        )
+        body.addView(mapboxInput)
+        body.addView(note(
+            "Only nav-alpha fork builds can receive this (setMapboxToken); " +
+                "stock openpilot/sunnypilot cannot, and it is never " +
+                "required to send a destination. Without prime, guidance " +
+                "needs a valid token on the device or a fork build."
+        ))
+
+        val status = note("").apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        fun saveInputs(): Boolean {
+            // Validate everything before mutating the store.
+            val dongle = dongleInput.text.toString().trim()
+            val jwt = jwtInput.text.toString().trim()
+            val mapbox = mapboxInput.text.toString().trim()
+            if (dongle.isNotEmpty() && !AthenaNavClient.validDongleId(dongle)) {
+                status.text = "Dongle ID looks wrong — short letters/digits only."
+                return false
+            }
+            if (jwt.any { it.isWhitespace() }) {
+                status.text = "JWT has spaces/line breaks — paste as one line."
+                return false
+            }
+            if (mapbox.isNotEmpty() && !mapbox.startsWith("pk.")) {
+                status.text = "Mapbox token should start with pk.…"
+                return false
+            }
+            if (jwt.isNotEmpty() && !store.setJwt(jwt)) {
+                status.text = "Could not encrypt the JWT — nothing saved."
+                return false
+            }
+            if (mapbox.isNotEmpty() && !store.setMapboxToken(mapbox)) {
+                status.text = "Could not encrypt the Mapbox token."
+                return false
+            }
+            store.setDongleId(dongle.ifEmpty { null })
+            jwtInput.setText("")
+            mapboxInput.setText("")
+            if (store.hasJwt()) jwtInput.hint = "Saved — paste to replace"
+            if (store.hasMapboxToken()) {
+                mapboxInput.hint = "Saved — paste to replace"
+            }
+            AthenaNavSender.resetCapabilities()
+            return true
+        }
+        saveInputsRef = { saveInputs() }
+
+        val actions = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dp(12), 0, 0)
+        }
+        actions.addView(createTonalButton("Clear setup", pal) {
+            android.app.AlertDialog.Builder(activity)
+                .setTitle("Clear openpilot setup?")
+                .setMessage(
+                    "Removes the saved dongle ID, JWT and Mapbox token " +
+                        "from this phone and resets the target to Auto."
+                )
+                .setNegativeButton("Keep", null)
+                .setPositiveButton("Clear") { _, _ ->
+                    store.clearAll()
+                    AthenaNavSender.clearSession(activity)
+                    AthenaNavSender.resetCapabilities()
+                    dialog.dismiss()
+                    showAthenaNavDialog(client)
+                }
+                .create().also { DialogRegistry.show(it) }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, dp(8), 0) }
+        })
+        actions.addView(createPrimaryButton("Save", pal) {
+            if (saveInputs()) {
+                status.text = if (store.isConfigured()) {
+                    "Saved. Test send below, then pick a destination normally."
+                } else {
+                    "Saved, but setup is incomplete — dongle ID and JWT both needed."
+                }
+            }
+        })
+        body.addView(actions)
+
+        val testActions = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dp(8), 0, 0)
+        }
+        fun runTest(send: Boolean) {
+            if (!saveInputs()) return
+            if (!store.isConfigured()) {
+                status.text = "Save a dongle ID and JWT first."
+                return
+            }
+            val gps = NavStateManager.currentGps
+            if (send && (gps == null || !gps.hasFix)) {
+                status.text = "No GPS fix yet — test send uses your current " +
+                    "location as the destination."
+                return
+            }
+            android.app.AlertDialog.Builder(activity)
+                .setTitle(if (send) "Test-send destination?" else "Test-clear destination?")
+                .setMessage(
+                    if (send) {
+                        "Sends your current location to the comma as its " +
+                            "destination. Navigation (alpha) must be On; " +
+                            "guidance shows while driving."
+                    } else {
+                        "Clears the comma's Navigation (alpha) destination."
+                    }
+                )
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton(if (send) "Send" else "Clear") { _, _ ->
+                    status.text = if (send) "Sending…" else "Clearing…"
+                    Thread {
+                        val result = if (send) {
+                            AthenaNavSender.send(
+                                activity.applicationContext,
+                                NavDestination(
+                                    "Test destination", "Test destination",
+                                    gps!!.latitude, gps.longitude
+                                ),
+                                markSession = false
+                            )
+                        } else {
+                            AthenaNavSender.clear(activity.applicationContext)
+                        }
+                        activity.runOnUiThread {
+                            if (!activity.isFinishing && !activity.isDestroyed) {
+                                status.text = result.detail
+                            }
+                        }
+                    }.start()
+                }
+                .create().also { DialogRegistry.show(it) }
+        }
+        if (store.hasMapboxToken()) {
+            testActions.addView(createTonalButton("Clear Mapbox token", pal) {
+                store.setMapboxToken(null)
+                AthenaNavSender.resetCapabilities()
+                mapboxInput.setText("")
+                mapboxInput.hint = "Optional — fork builds only"
+                status.text = "Mapbox token removed from this phone."
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(0, 0, dp(8), 0) }
+            })
+        }
+        testActions.addView(createTonalButton("Test clear", pal) {
+            runTest(send = false)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, dp(8), 0) }
+        })
+        testActions.addView(createTonalButton("Test send", pal) {
+            runTest(send = true)
+        })
+        body.addView(testActions)
+        body.addView(status)
+        body.addView(note(
+            "Before sending: on the comma, Settings → Developer → " +
+                "Navigation (alpha) must be On, and the comma must be " +
+                "online. Guidance shows only while driving (onroad); the " +
+                "destination clears when parked/offroad, so send after " +
+                "you start driving. Multi-stop trips send only the final " +
+                "stop. \"Sent\" only means the comma accepted the " +
+                "destination — guidance can still fail on the comma: " +
+                "403 = comma API denied (no entitlement), 401 = its " +
+                "Mapbox token is invalid/revoked, or it has no Mapbox " +
+                "token. Stock navd reads only its own MAPBOX_TOKEN, " +
+                "not a Galaxy/StarPilot token, and ParamAuto cannot " +
+                "fix comma routing from the phone."
+        ))
         showDialogSafely(dialog)
     }
 

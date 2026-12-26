@@ -31,6 +31,18 @@ object NavStateManager {
      *  v104), so this NEVER gates the lockout by itself. */
     private val carSessionCount = java.util.concurrent.atomic.AtomicInteger(0)
     val carSessionActive: Boolean get() = carSessionCount.get() > 0
+    /** ParamAuto foreground on car screen (session onStart/
+     *  onStop): switching to Spotify/launcher unlocks phone. */
+    private val carForegroundCount =
+        java.util.concurrent.atomic.AtomicInteger(0)
+    val carAppOpen: Boolean get() = carForegroundCount.get() > 0
+    fun carAppForegroundChanged(foreground: Boolean) {
+        carForegroundCount.updateAndGet {
+            if (foreground) it + 1 else maxOf(0, it - 1)
+        }
+        refreshPhoneLockout()
+        notifyChanged()
+    }
 
     /** Authoritative head-unit connection (CarConnection):
      *  -1 unknown, 0 not connected, 1 native, 2 projection.
@@ -304,12 +316,12 @@ object NavStateManager {
             val nowMonoMs = monoNowMs()
             result = phoneLockoutCoordinator.update(
                 PhoneLockoutCoordinator.Sample(
-                    carSessionActive = carSessionActive,
+                    carSessionActive = carAppOpen,
                     packet = packetLockoutSpeed,
                     phone = phoneLockoutSpeed,
                     commaState = stamp.state,
                     aaConnectionType = carConnectionType,
-                    sessionCount = carSessionCount.get(),
+                    sessionCount = carForegroundCount.get(),
                     bluetoothConnected =
                         BleBridgeClient.isSharedClientConnected(),
                     aaTypeAgeMs = carConnectionTypeSinceMs

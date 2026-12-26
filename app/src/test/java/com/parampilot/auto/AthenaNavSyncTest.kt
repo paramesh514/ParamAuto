@@ -1,0 +1,324 @@
+package com.parampilot.auto
+
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** Comma -> ParamAuto athena sync (Param, 2026-12-25). */
+class AthenaNavSyncTest {
+
+    private fun routingPoll(sig: Int = 42) = AthenaNavSyncPolicy.Poll(
+        instructionValid = true, maneuverText = "Turn right",
+        maneuverModifier = "right", maneuverDistanceM = 400.0,
+        distanceRemainingM = 5000.0, timeRemainingS = 600.0,
+        routePoints = 120, routeSignature = sig, started = true
+    )
+
+    @Test fun sentButNoRouteStaysWaiting() {
+        val t = AthenaNavSyncPolicy.reduce(
+            AthenaNavSyncPolicy.Snapshot(),
+            AthenaNavSyncPolicy.Poll(
+                instructionValid = false, routePoints = 0, started = true
+            ),
+            hadRouting = false
+        )
+        assertEquals(AthenaNavSyncPolicy.Phase.WAITING, t.snapshot.phase)
+        assertFalse(t.snapshot.terminal)
+    }
+
+    @Test fun routingSurfacesTurnDistanceEta() {
+        val t = AthenaNavSyncPolicy.reduce(
+            AthenaNavSyncPolicy.Snapshot(), routingPoll(), false
+        )
+        assertEquals(AthenaNavSyncPolicy.Phase.ROUTING, t.snapshot.phase)
+        assertTrue(t.journal!!.contains("comma routing"))
+        val cue = t.snapshot.cue("Cloves")
+        assertTrue(cue.contains("Turn right"))
+        assertTrue(cue.contains("10 min"))
+    }
+
+    @Test fun rerouteDetectedBySignatureChange() {
+        val first = AthenaNavSyncPolicy.reduce(
+            AthenaNavSyncPolicy.Snapshot(), routingPoll(42), false
+        ).snapshot
+        val t = AthenaNavSyncPolicy.reduce(first, routingPoll(99), true)
+        assertTrue(t.rerouted)
+        assertTrue(t.journal!!.contains("rerouted"))
+        val same = AthenaNavSyncPolicy.reduce(first, routingPoll(42), true)
+        assertFalse(same.rerouted)
+        assertNull(same.journal)
+    }
+
+    @Test fun emptyAfterRoutingIsArrivalOrCancel() {
+        val routing = AthenaNavSyncPolicy.reduce(
+            AthenaNavSyncPolicy.Snapshot(),
+            routingPoll().copy(distanceRemainingM = 100.0), false
+        ).snapshot
+        val t = AthenaNavSyncPolicy.reduce(
+            routing,
+            AthenaNavSyncPolicy.Poll(
+                instructionValid = false, routePoints = 0, started = true
+            ),
+            hadRouting = true
+        )
+        assertEquals(AthenaNavSyncPolicy.Phase.CLEARED, t.snapshot.phase)
+        assertTrue(t.snapshot.terminal)
+        assertTrue(t.journal!!.contains("arrived"))
+    }
+
+    @Test fun offroadClearsAndStops() {
+        val t = AthenaNavSyncPolicy.reduce(
+            AthenaNavSyncPolicy.Snapshot(),
+            routingPoll().copy(started = false), hadRouting = true
+        )
+        assertEquals(AthenaNavSyncPolicy.Phase.OFFROAD, t.snapshot.phase)
+        assertTrue(t.snapshot.terminal)
+    }
+
+    @Test fun backoffAndPermanentErrors() {
+        assertEquals(5_000L, AthenaNavSyncPolicy.pollDelayMs(0))
+        assertEquals(10_000L, AthenaNavSyncPolicy.pollDelayMs(1))
+        assertEquals(60_000L, AthenaNavSyncPolicy.pollDelayMs(9))
+        assertTrue(AthenaNavSyncPolicy.isPermanentError(401, false))
+        assertTrue(AthenaNavSyncPolicy.isPermanentError(403, false))
+        assertTrue(AthenaNavSyncPolicy.isPermanentError(200, true))
+        assertFalse(AthenaNavSyncPolicy.isPermanentError(404, false))
+        assertFalse(AthenaNavSyncPolicy.isPermanentError(null, false))
+    }
+
+    @Test fun parseCerealEnvelopes() {
+        val instruction = JSONObject(
+            """{"valid":true,"navInstruction":{"maneuverPrimaryText":"Turn left","maneuverModifier":"left","maneuverDistance":250.0,"distanceRemaining":3000.0,"timeRemaining":420.0}}"""
+        )
+        val route = JSONObject(
+            """{"valid":true,"navRoute":{"coordinates":[{"latitude":33.6,"longitude":-112.1},{"latitude":33.61,"longitude":-112.1}]}}"""
+        )
+        val device = JSONObject(
+            """{"valid":true,"deviceState":{"started":true}}"""
+        )
+        val poll = AthenaNavSyncPolicy.parsePoll(instruction, route, device)
+        assertTrue(poll.instructionValid)
+        assertEquals("Turn left", poll.maneuverText)
+        assertEquals(2, poll.routePoints)
+        assertEquals(true, poll.started)
+        assertTrue(poll.routeSignature != 0)
+    }
+
+    @Test fun parseMissingFieldsDegradesToWaiting() {
+        val poll = AthenaNavSyncPolicy.parsePoll(null, null, null)
+        assertFalse(poll.instructionValid)
+        assertEquals(0, poll.routePoints)
+        assertNull(poll.started)
+        val t = AthenaNavSyncPolicy.reduce(
+            AthenaNavSyncPolicy.Snapshot(), poll, false
+        )
+        assertEquals(AthenaNavSyncPolicy.Phase.WAITING, t.snapshot.phase)
+    }
+
+    @Test fun galaxyPrimaryResolutionStopsAthenaPoll() {
+        // AUTO + fresh Galaxy resolves GALAXY: poller loop checks
+        // this each cycle and stops (no double-drive).
+        assertEquals(
+            NavTarget.GALAXY,
+            NavTargetPolicy.resolve(
+                NavTargetPreference.AUTO, galaxyFresh = true,
+                athenaConfigured = true,
+                starPilotGalaxyPrimary = true
+            ).target
+        )
+    }
+
+    @Test fun getMessageWireFormat() {
+        var body: String? = null
+        val transport = AthenaNavClient.Transport { _, _, b ->
+            body = b
+            AthenaNavClient.Response(
+                200,
+                """{"result":{"valid":true,"navInstruction":{"maneuverPrimaryText":"Turn right"}}}"""
+            )
+        }
+        val result = AthenaNavClient(transport).getMessage(
+            "eac975435989ec34", "jwt-token", "navInstruction", 2000
+        )
+        assertTrue(result.ok)
+        val sent = JSONObject(body!!)
+        assertEquals("getMessage", sent.getString("method"))
+        assertEquals(
+            "navInstruction",
+            sent.getJSONObject("params").getString("service")
+        )
+        assertEquals(
+            "Turn right",
+            AthenaNavSyncPolicy.serviceObject(
+                result.payload, "navInstruction"
+            )!!.getString("maneuverPrimaryText")
+        )
+    }
+
+    @Test fun starPilotDefaultEngineIsStar() {
+        assertEquals(
+            NavTargetPreference.GALAXY,
+            Onboarding.defaultEngine(Onboarding.Branch.STAR_PILOT)
+        )
+        assertEquals(
+            listOf(
+                NavTargetPreference.GALAXY,
+                NavTargetPreference.ATHENA
+            ),
+            Onboarding.engineChoices(Onboarding.Branch.STAR_PILOT)
+        )
+        // AUTO on StarPilot resolves Star even with athena set up.
+        assertEquals(
+            NavTarget.GALAXY,
+            NavTargetPolicy.resolve(
+                NavTargetPreference.AUTO, galaxyFresh = false,
+                athenaConfigured = true, starPilotGalaxyPrimary = true
+            ).target
+        )
+    }
+
+    @Test fun chooseStockRoutesAthenaEvenWhenGalaxyFresh() {
+        assertEquals(
+            NavTarget.ATHENA,
+            NavTargetPolicy.resolve(
+                NavTargetPreference.ATHENA, galaxyFresh = true,
+                athenaConfigured = true, starPilotGalaxyPrimary = true
+            ).target
+        )
+    }
+
+    @Test fun chooseStarKeepsGalaxyAndNoAthenaPoll() {
+        // Manual Star resolves GALAXY; sync loop stops on
+        // Galaxy-primary resolution, and setEngine(GALAXY)
+        // stops polling / clears athena session.
+        assertEquals(
+            NavTarget.GALAXY,
+            NavTargetPolicy.resolve(
+                NavTargetPreference.GALAXY, galaxyFresh = true,
+                athenaConfigured = true, starPilotGalaxyPrimary = true
+            ).target
+        )
+    }
+
+    @Test fun nonStarPilotAndNoCommaGetNoEngineChoice() {
+        assertTrue(
+            Onboarding.engineChoices(
+                Onboarding.Branch.NON_STAR_PILOT
+            ).isEmpty()
+        )
+        assertTrue(
+            Onboarding.engineChoices(
+                Onboarding.Branch.NO_COMMA
+            ).isEmpty()
+        )
+        assertNull(
+            Onboarding.defaultEngine(Onboarding.Branch.NON_STAR_PILOT)
+        )
+        assertTrue(
+            Onboarding.stepsFor(Onboarding.Branch.STAR_PILOT)
+                .contains(Onboarding.Step.NAV_ENGINE)
+        )
+        assertFalse(
+            Onboarding.stepsFor(Onboarding.Branch.NON_STAR_PILOT)
+                .contains(Onboarding.Step.NAV_ENGINE)
+        )
+    }
+
+    private fun gps(lat: Double, acc: Double, tag: String) =
+        GpsPosition(lat, -112.1, hasFix = true, accuracyM = acc,
+            sourceTag = tag)
+
+    @Test fun commaGoodTrustedOverPhone() {
+        val r = AthenaGpsSyncPolicy.evaluate(
+            gps(33.6, 5.0, "comma"), 1000,
+            gps(33.6001, 10.0, "phone"), 1000, 0, false
+        )
+        assertEquals("comma", r.source)
+        assertNull(r.warning)
+    }
+
+    @Test fun phoneBetterWhenCommaStale() {
+        val r = AthenaGpsSyncPolicy.evaluate(
+            gps(33.6, 5.0, "comma"), 60_000,
+            gps(33.6, 10.0, "phone"), 1000, 0, false
+        )
+        assertEquals("phone", r.source)
+    }
+
+    @Test fun mismatchTransientNoWarningSustainedWarnsAndClears() {
+        var sustained = 0
+        var warning: String? = null
+        repeat(3) {
+            val r = AthenaGpsSyncPolicy.evaluate(
+                gps(33.6, 5.0, "comma"), 1000,
+                gps(33.61, 5.0, "phone"), 1000,
+                sustained, warning != null
+            )
+            sustained = r.sustainedCount
+            warning = r.warning
+            if (it < 2) assertNull(warning)
+        }
+        assertTrue(warning!!.contains("differ"))
+        val cleared = AthenaGpsSyncPolicy.evaluate(
+            gps(33.6, 5.0, "comma"), 1000,
+            gps(33.6, 5.0, "phone"), 1000, sustained, true
+        )
+        assertNull(cleared.warning)
+        assertTrue(cleared.journal!!.contains("back in sync"))
+        assertFalse(cleared.journal!!.contains("33."))
+    }
+
+    @Test fun staleCommaSustainedWarningNoCoordinatesJournal() {
+        var sustained = 0
+        var journal: String? = null
+        repeat(3) {
+            val r = AthenaGpsSyncPolicy.evaluate(
+                null, null, gps(33.6, 5.0, "phone"), 1000,
+                sustained, false
+            )
+            sustained = r.sustainedCount
+            journal = r.journal ?: journal
+        }
+        assertTrue(journal!!.contains("mismatch warning"))
+        assertFalse(journal!!.contains("-112"))
+    }
+
+    @Test fun routeEmptyInstructionValidKeepsRouting() {
+        val prev = AthenaNavSyncPolicy.Snapshot(
+            phase = AthenaNavSyncPolicy.Phase.ROUTING,
+            distanceRemainingM = 5000.0, routePoints = 100
+        )
+        val tr = AthenaNavSyncPolicy.reduce(
+            prev,
+            AthenaNavSyncPolicy.Poll(
+                instructionValid = true, routePoints = 0,
+                started = true
+            ),
+            hadRouting = true
+        )
+        assertEquals(
+            AthenaNavSyncPolicy.Phase.ROUTING, tr.snapshot.phase
+        )
+    }
+
+    @Test fun instructionEmptyRoutePresentKeepsRouting() {
+        val prev = AthenaNavSyncPolicy.Snapshot(
+            phase = AthenaNavSyncPolicy.Phase.ROUTING,
+            distanceRemainingM = 5000.0, routePoints = 100
+        )
+        val tr = AthenaNavSyncPolicy.reduce(
+            prev,
+            AthenaNavSyncPolicy.Poll(
+                instructionValid = false, routePoints = 90,
+                started = true
+            ),
+            hadRouting = true
+        )
+        assertEquals(
+            AthenaNavSyncPolicy.Phase.ROUTING, tr.snapshot.phase
+        )
+    }
+}

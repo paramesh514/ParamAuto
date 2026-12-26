@@ -761,6 +761,39 @@ class SearchScreen(
                     }
                 }
                 if (ok == null && res.hasCoordinates &&
+                    AthenaNavSender.resolution(carContext).target ==
+                        NavTarget.ATHENA
+                ) {
+                    // openpilot/sunnypilot car search: athena
+                    // destination-only, phone guidance fallback.
+                    val plan = NavTargetPolicy.collapseDestination(
+                        res, WaypointQueue.peek(carContext))
+                    val gen = NavStateManager.destinationGeneration
+                    val sent = AthenaNavSender.send(
+                        carContext, plan.sendDest,
+                        isStale = {
+                            NavStateManager.destinationGeneration != gen
+                        })
+                    NavStateManager.isPhoneOnlyNav = !sent.ok
+                    if (!sent.ok || plan.note != null) {
+                        android.os.Handler(
+                            android.os.Looper.getMainLooper()).post {
+                            CarToast.makeText(carContext,
+                                listOfNotNull(plan.note,
+                                    if (sent.ok) null
+                                    else sent.userMessage)
+                                    .joinToString(" "),
+                                CarToast.LENGTH_LONG).show()
+                        }
+                    }
+                    standalone = true
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "car search athena send ok=${sent.ok}"
+                    )
+                    ok = true
+                }
+                if (ok == null && res.hasCoordinates &&
                     PhoneOnlyNav.shouldNavigateStandalone(
                         commaConnected = NavStateManager.isConnected,
                         commaNetwork = NavStateManager.commaNetwork,
