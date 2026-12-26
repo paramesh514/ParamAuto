@@ -1620,6 +1620,8 @@ object NavStateManager {
     fun displayRoutes(): List<RouteOption> {
         if (connectionMode == CommaClient.MODE_COMMA_CONNECT) {
             commaConnectRoute?.let { return listOf(it) }
+            // Online: comma route only, never a phone route.
+            if (commaConnectOnline) return emptyList()
         }
         val comma = commaRoutesForActiveTrip()
         if (comma.isNotEmpty()) return comma
@@ -1745,6 +1747,7 @@ object NavStateManager {
      * null in every other state (see [PhoneGuidance.effectiveRoute]).
      */
     fun phoneGuidanceRoute(): RouteOption? {
+        if (!phoneRoutingAllowed) return null
         // The comma's own routes outrank the phone route (agy
         // review of Addendum 182): while the snapshot carries
         // routes FOR THE ACTIVE TRIP, every surface derives from
@@ -1994,8 +1997,10 @@ object NavStateManager {
         val wasStale = lastAthenaContactAtMs == 0L || now - lastAthenaContactAtMs > ATHENA_FRESH_MS
         lastAthenaContactAtMs = now
         if (connectionMode == CommaClient.MODE_COMMA_CONNECT) commaFound = true
-        if (wasStale) ConnectionJournal.record(ConnectionJournal.CAT_TRANSPORT,
-            "comma present: fresh contact source=athena")
+        if (wasStale) {
+            ConnectionJournal.record(ConnectionJournal.CAT_TRANSPORT,
+                "comma present: fresh contact source=athena")
+        }
         refreshCommaPresence()
     }
     const val ATHENA_FRESH_MS = 180_000L
@@ -2003,6 +2008,17 @@ object NavStateManager {
         get() = connectionMode == CommaClient.MODE_COMMA_CONNECT &&
             lastAthenaContactAtMs > 0 &&
             System.currentTimeMillis() - lastAthenaContactAtMs <= ATHENA_FRESH_MS
+
+    /** Comma Connect online (fresh athena contact): phone
+     *  routing is OFF, guidance only from comma getMessage
+     *  (Paramesh, 2026-12-26). */
+    val commaConnectOnline: Boolean
+        get() = CommaConnectRoutingPolicy.commaConnectOnline(
+            connectionMode, athenaPresent)
+
+    val phoneRoutingAllowed: Boolean
+        get() = CommaConnectRoutingPolicy.phoneRoutingAllowed(
+            connectionMode, athenaPresent)
 
     val commaConnectLive: Boolean
         get() = CommaConnectDisplayPolicy.decide(
@@ -2035,9 +2051,35 @@ object NavStateManager {
 
     /** Endpoint changed / explicit disconnect: prior contact proves
      *  nothing about the new endpoint. */
-    fun clearAthenaContact() { lastAthenaContactAtMs = 0L; refreshCommaPresence() }
+    fun clearAthenaContact() {
+        lastAthenaContactAtMs = 0L
+        refreshCommaPresence()
+    }
+
+    @Volatile private var lastJournaledCcOnline: Boolean? = null
+
+    /** Journal Comma Connect online/offline gate flips once,
+     *  including TTL expiry / mode switch when next evaluated. */
+    /** Returns true when the gate actually flipped. */
+    fun journalCcGateTransition(): Boolean {
+        val online = synchronized(presenceLock) {
+            val current = commaConnectOnline
+            if (lastJournaledCcOnline == current) return false
+            val first = lastJournaledCcOnline == null
+            lastJournaledCcOnline = current
+            if (first && !current) return false
+            current
+        }
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            if (online) "phone routing gate: comma connect online, " +
+                "phone routing off (comma getMessage only)"
+            else "phone routing gate: comma connect offline, " +
+                "phone routing allowed")
+        return true
+    }
     fun clearCommaContact() {
         lastAthenaContactAtMs = 0L
+        journalCcGateTransition()
         synchronized(presenceLock) {
             lastCommaContactAtMs.clear()
             clearCommaInternetReportsLocked()
@@ -2075,6 +2117,7 @@ object NavStateManager {
 
     /** Journals presence flips (called on contact + 1s ticker). */
     fun refreshCommaPresence(notify: Boolean = true): Boolean {
+        val ccFlipped = journalCcGateTransition()
         val (present, flipped) = synchronized(presenceLock) {
             val p = isConnected
             val f = p != lastCommaPresent
@@ -2091,6 +2134,10 @@ object NavStateManager {
                 else "comma UI hidden: standalone (no fresh comma contact)"
             )
             if (notify) notifyChanged()
+        } else if (ccFlipped && notify) {
+            // Gate flip (TTL expiry) with presence unchanged:
+            // car/phone must switch routing source now.
+            notifyChanged()
         }
         return present
     }
@@ -2416,7 +2463,8 @@ object NavStateManager {
      *  they ping-pong the series to "--". */
     fun displayedRoute(): RouteOption? =
         if (connectionMode == CommaClient.MODE_COMMA_CONNECT)
-            commaConnectRoute ?: phoneGuidanceRoute()
+            commaConnectRoute
+                ?: if (phoneRoutingAllowed) phoneGuidanceRoute() else null
         else if (routeSyncOutOfSync) phoneRouteForActiveTrip()
             ?: commaSelectedRouteForActiveTrip()
         else commaSelectedRouteForActiveTrip() ?: phoneGuidanceRoute()
@@ -2948,6 +2996,10 @@ object NavStateManager {
         if (navClearedByUser && activeDestination == null) {
             return NavManeuver(valid = false)
         }
+        // Comma Connect online: TBT only from comma getMessage
+        // (ROUTING branch above). No phone-route derivation, no
+        // straight-line fallback while waiting.
+        if (commaConnectOnline) return NavManeuver(valid = false)
         val dest = activeDestination ?: (if (!navClearedByUser) (pkt?.destination ?: latestPacket?.destination) else null)
         val car = currentGps ?: pkt?.gps ?: latestPacket?.gps
         // Route precedence (agy review of Addendum 182): the
@@ -3024,6 +3076,7 @@ object NavStateManager {
      * the result exactly like a comma maneuver.
      */
     fun phoneManeuver(car: GpsPosition): NavManeuver {
+        if (!phoneRoutingAllowed) return NavManeuver(valid = false)
         if (navClearedByUser && activeDestination == null) {
             return NavManeuver(valid = false)
         }

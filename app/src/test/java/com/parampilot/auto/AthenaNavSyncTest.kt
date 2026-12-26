@@ -405,3 +405,77 @@ class CommaConnectDisplay123Test {
         assertTrue(NavStateManager.ATHENA_FRESH_MS >= 180_000L)
     }
 }
+
+class CommaConnectBanner124Test {
+    private fun snap(phase: AthenaNavSyncPolicy.Phase) =
+        AthenaNavSyncPolicy.Snapshot(
+            phase = phase, maneuverText = "Turn right",
+            maneuverSecondaryText = "N 19th Ave",
+            maneuverDistanceM = 400.0, distanceRemainingM = 4894.0,
+            timeRemainingS = 482.0,
+            routeCoordinates = listOf(
+                GpsPosition(33.66, -112.12, hasFix = true),
+                GpsPosition(33.68, -112.09, hasFix = true)),
+            commaGps = GpsPosition(33.66, -112.12, hasFix = true),
+            gpsFix = true)
+
+    @Test fun waitingAndIdleNeverBannerSearchStaysAccessible() {
+        // Live 124 screenshot: green "Comma Connect — wa…" bar
+        // covered search + Home/Work/Water chips.
+        for (phase in listOf(
+            AthenaNavSyncPolicy.Phase.WAITING,
+            AthenaNavSyncPolicy.Phase.IDLE,
+            AthenaNavSyncPolicy.Phase.CLEARED,
+            AthenaNavSyncPolicy.Phase.OFFROAD,
+            AthenaNavSyncPolicy.Phase.STOPPED)) {
+            val d = CommaConnectDisplayPolicy.decide(
+                CommaClient.MODE_COMMA_CONNECT, snap(phase),
+                hasLocalDestination = false, athenaPresent = true)
+            assertFalse("$phase must not banner", d.showBanner)
+            assertFalse("$phase must not route", d.showRoute)
+            // Destination sent, waiting for comma route: same.
+            val withDest = CommaConnectDisplayPolicy.decide(
+                CommaClient.MODE_COMMA_CONNECT, snap(phase),
+                hasLocalDestination = true, athenaPresent = true)
+            assertFalse("$phase with dest must not banner",
+                withDest.showBanner)
+        }
+    }
+
+    @Test fun routingBannersBelowSearchWithFullText() {
+        val s = snap(AthenaNavSyncPolicy.Phase.ROUTING)
+        val d = CommaConnectDisplayPolicy.decide(
+            CommaClient.MODE_COMMA_CONNECT, s,
+            hasLocalDestination = false, athenaPresent = true)
+        assertTrue(d.showBanner); assertTrue(d.showRoute)
+        // Below measured search stack; default slot when hidden.
+        assertEquals(508, CommaConnectDisplayPolicy
+            .bannerTopOffsetPx(500, 126, 8))
+        assertEquals(126, CommaConnectDisplayPolicy
+            .bannerTopOffsetPx(0, 126, 8))
+        // No truncation: structured title/subtitle carry all.
+        assertEquals("Turn right in 0.2 mi", s.bannerTitle())
+        val sub = s.bannerSubtitle()!!
+        assertTrue(sub.contains("N 19th Ave"))
+        assertTrue(sub.contains("remaining"))
+        assertTrue(sub.contains("left"))
+    }
+}
+
+class CommaConnectRoutingPolicyTest {
+    @Test fun onlineCommaConnectDisablesPhoneRouting() {
+        // Paramesh 2026-12-26: online => comma getMessage only.
+        assertTrue(CommaConnectRoutingPolicy.commaConnectOnline(
+            CommaClient.MODE_COMMA_CONNECT, athenaPresent = true))
+        assertFalse(CommaConnectRoutingPolicy.phoneRoutingAllowed(
+            CommaClient.MODE_COMMA_CONNECT, athenaPresent = true))
+    }
+    @Test fun offlineOrOtherModesAllowPhoneRouting() {
+        assertTrue(CommaConnectRoutingPolicy.phoneRoutingAllowed(
+            CommaClient.MODE_COMMA_CONNECT, athenaPresent = false))
+        assertTrue(CommaConnectRoutingPolicy.phoneRoutingAllowed(
+            "auto", athenaPresent = true))
+        assertTrue(CommaConnectRoutingPolicy.phoneRoutingAllowed(
+            "phone_only", athenaPresent = false))
+    }
+}

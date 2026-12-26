@@ -269,6 +269,20 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         }
     }
 
+    /** Local destination OR external Comma Connect ROUTING
+     *  (dest set on comma/connect app): both are car navigation.
+     *  WAITING is not — idle Search/Home/Work stay (124). */
+    private fun hasCarNav(): Boolean =
+        if (NavStateManager.commaConnectOnline) {
+            // Online: car nav only when comma is ROUTING;
+            // waiting keeps idle Search/Home/Work, no phone ETA.
+            CommaConnectDisplayPolicy.decide(
+                NavStateManager.connectionMode, AthenaNavSync.snapshot,
+                false, NavStateManager.athenaPresent).showBanner
+        } else {
+            NavStateManager.activeDestination != null
+        }
+
     private fun handleNavStateChanged() {
         // A queued pass can land after onDestroy removed the listener.
         if (lifecycle.currentState == androidx.lifecycle.Lifecycle.State.DESTROYED) return
@@ -277,7 +291,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         updatePhoneLocationSubscription()
         PhoneGpsFeeder.stopIfNothingNeedsSharing("navigation ended (car listener)")
 
-        val hasNav = NavStateManager.activeDestination != null
+        val hasNav = hasCarNav()
         if (!hasNav) NavigationNotification.cancel(carContext)
         var forceInvalidate = false
 
@@ -306,7 +320,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
         // NF-7: in test-drive mode, a destination becoming active
         // starts its simulated drive.
-        if (autoDriveEnabled && hasNav &&
+        if (autoDriveEnabled && NavStateManager.activeDestination != null &&
             (!SimulationEngine.isSimulating || simulatingDefaultDestination)
         ) {
             mainHandler.post { maybeStartAutoDriveSimulation() }
@@ -2196,7 +2210,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     NavStateManager.isPhoneOnlyNav = false
                     NavStateManager.activeDestination = dest
                     NavStateManager.setNavClearedByUser(false)
-                    NavStateManager.activeTurnCue = "Head toward ${dest.name}"
+                    if (!NavStateManager.commaConnectOnline) {
+                        NavStateManager.activeTurnCue =
+                            "Head toward ${dest.name}"
+                    }
                     NavStateManager.notifyChanged()
                     try {
                         val carNavManager = carContext.getCarService(
@@ -2233,6 +2250,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
     /** Local phone guidance when athena cannot take the trip. */
     private fun startStandaloneFallback(dest: NavDestination) {
+        // Athena could not take it = Comma Connect offline for
+        // this trip; phone routing allowed again (gate journal).
+        NavStateManager.clearAthenaContact()
         AthenaNavSender.clearSession(carContext)
         NavStateManager.markDestinationSelected(dest)
         NavStateManager.isPhoneOnlyNav = true
@@ -2463,10 +2483,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val route = NavStateManager.displayedRoute()
         val nav = pkt?.nav ?: NavManeuver()
 
-        val hasNav = dest != null ||
-            CommaConnectDisplayPolicy.decide(
-                NavStateManager.connectionMode, AthenaNavSync.snapshot,
-                false, NavStateManager.athenaPresent).showBanner
+        val hasNav = hasCarNav()
         // Compact/off-screen (Param, 2026-12-12): hide ALL
         // controls — APP_ICON strip only; keep smaller
         // maneuver bar (surface), smaller ETA (surface pill),
@@ -2644,7 +2661,10 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 .build()
         } else buildCurrentStep(effectiveNav, nav, dest, targetRoad)
         val routingInfo = when {
-            dest == null -> null
+            // hasNav true here: local dest OR external Comma
+            // Connect ROUTING. External routing gets host cards
+            // too (124: car showed no ETA/TBT for comma-set dest).
+            !hasNav -> null
             hostDistance != null ->
                 RoutingInfo.Builder().setCurrentStep(step, hostDistance).build()
             else -> RoutingInfo.Builder().setLoading(true).build()
@@ -2668,7 +2688,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         // when template is in background); NF-5: never while the
         // host has parked us for another navigation app.
         if (AaQualityPolicy.tbtNotificationVisible(
-                dest != null, hostStopped, targetRoad.isNotBlank()
+                hasNav, hostStopped, targetRoad.isNotBlank()
             )
         ) {
             val distM = guidance.stepDistanceM
@@ -2687,7 +2707,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         }
 
         lastHostEstimatePresent = estimate != null &&
-            AaQualityPolicy.hostEtaVisible(dest != null, true)
+            AaQualityPolicy.hostEtaVisible(hasNav, true)
         return templateBuilder
             .apply {
                 // Host cards own maneuver/ETA (NF-2); without a
@@ -2697,7 +2717,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 if (routingInfo != null) setBackgroundColor(NAV_CARD_BG)
                 if (routingInfo != null) setNavigationInfo(routingInfo)
                 if (estimate != null &&
-                    AaQualityPolicy.hostEtaVisible(dest != null, true)
+                    AaQualityPolicy.hostEtaVisible(hasNav, true)
                 ) {
                     setDestinationTravelEstimate(estimate)
                 }
@@ -2748,7 +2768,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
      * onGetTemplate is not called. Called from navListener.
      */
     private fun syncTbtNotification() {
-        val dest = NavStateManager.activeDestination ?: run {
+        val dest = NavStateManager.activeDestination
+        if (!hasCarNav()) {
             NavigationNotification.cancel(carContext); return
         }
         if (hostStopped) {
@@ -2757,7 +2778,13 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val pkt = NavStateManager.latestPacket ?: latest
         val eff = NavStateManager.getEffectiveManeuver(pkt)
         val cue = eff.street.ifEmpty {
-            NavStateManager.activeTurnCue ?: dest.name
+            // Online: comma guidance only, no stale phone cue.
+            if (NavStateManager.commaConnectOnline) {
+                dest?.name ?: "Comma Connect"
+            } else {
+                NavStateManager.activeTurnCue ?: dest?.name
+                    ?: "Comma Connect"
+            }
         }
         val bucketM = AaQualityPolicy.distanceBucketMeters(
             eff.distanceM.takeIf { it > 0 }
@@ -2765,7 +2792,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val title = AaQualityPolicy.notificationTitle(
             bucketM?.let { DisplayUnits.bannerDistance(it) }, cue
         )
-        val text = AaQualityPolicy.notificationText(dest.name, null)
+        val text = AaQualityPolicy.notificationText(dest?.name ?: "Comma Connect", null)
         NavigationNotification.post(carContext, title, text, "$title|$text")
     }
 

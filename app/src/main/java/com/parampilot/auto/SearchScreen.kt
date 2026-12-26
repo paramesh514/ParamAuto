@@ -774,6 +774,8 @@ class SearchScreen(
                         isStale = {
                             NavStateManager.destinationGeneration != gen
                         })
+                    // AthenaNavSender already cleared contact on
+                    // failure (central gate).
                     NavStateManager.isPhoneOnlyNav = !sent.ok
                     if (!sent.ok || plan.note != null) {
                         android.os.Handler(
