@@ -220,6 +220,8 @@ class CarMapRenderer {
     private var cachedHitNav: Boolean = false
     private var cachedHitExpanded: Boolean = false
     private val railScratchRect = RectF()
+    // Car-thread painter (phone view owns its own instance).
+    private val blinkerBsmPainter = BlinkerBsmPainter()
     private val railShadowRect = RectF()
     private val railScratchPath = Path()
     /** Rising-edge urgent-alert tracker: More auto-collapses
@@ -1720,12 +1722,24 @@ class CarMapRenderer {
             if (!ribbonSlot0Taken && syncDrawn)
                 ribbonSlot0Taken = true
         }
+        // Blinker + BSM corner badges (Bogala Connect only,
+        // shared state with phone; Paramesh white circles):
+        // left badge just right of the host TBT banner, right
+        // badge top-right corner — glyph-only override of
+        // right-half route+speed. Compact/minimal: badges
+        // separated left/right in the panel middle space
+        // (Paramesh voice), never both same side. They
+        // consume no notice/ribbon slot.
+        drawBlinkerBsmCorners(
+            canvas, hudArea, minTop = area.top, compact = compact
+        )
         // Idle notice AFTER ribbons: a safety ribbon wins
         // slot 0; the notice never suppresses it.
         drawClearOffroadPill(canvas, w, h)
         drawNoticePill(canvas, hudArea, compact, expanded,
             if (dest == null) noticeText else null,
-            slot0Taken = ribbonSlot0Taken, minTop = area.top)
+            slot0Taken = ribbonSlot0Taken,
+            minTop = area.top)
         var idleBottomCardTop: Float? = null
         if (!compact && dest == null) {
             // Drive summary on the car screen (Day 5, display
@@ -1800,8 +1814,8 @@ class CarMapRenderer {
         // Watermark last: above fallback ETA / idle bottom
         // card, skipped if that would land on gap content.
         val bottomAvoidTop = fallbackEtaTop ?: idleBottomCardTop
-        val gapBottomOccupied =
-            expanded || ribbonSlot0Taken || noticeTarget != null
+        val gapBottomOccupied = expanded ||
+            ribbonSlot0Taken || noticeTarget != null
         val watermarkMinY = WatermarkPlacement.minY(
             hudArea, minTop = area.top, compact = compact,
             gapBottomOccupied = gapBottomOccupied)
@@ -2311,6 +2325,41 @@ class CarMapRenderer {
      * between host turn card and ETA bar; More panel fills
      * the same gap. NavScreen hit-tests the same rects.
      */
+    /**
+     * Blinker/BSM corner badges: left just right of the
+     * host TBT banner top area, right in the top-right
+     * corner. Nothing drawn when toggle off/stale/no room.
+     */
+    private fun drawBlinkerBsmCorners(
+        canvas: Canvas, area: CarVisibleArea,
+        minTop: Float = area.top, compact: Boolean = false
+    ) {
+        val state = NavStateManager.blinkerBsmState()
+            ?: return
+        val corners = if (compact) {
+            CarControlRail.blinkerBsmCompactRects(area, minTop)
+        } else {
+            CarControlRail.blinkerBsmCornerRects(area, minTop)
+        } ?: return
+        // One timestamp both badges: hazard never splits
+        // across a blink edge (review r6).
+        val nowMs = System.currentTimeMillis()
+        railScratchRect.set(
+            corners.left.left, corners.left.top,
+            corners.left.right, corners.left.bottom
+        )
+        blinkerBsmPainter.drawCorner(
+            canvas, railScratchRect, left = true, state, nowMs
+        )
+        railScratchRect.set(
+            corners.right.left, corners.right.top,
+            corners.right.right, corners.right.bottom
+        )
+        blinkerBsmPainter.drawCorner(
+            canvas, railScratchRect, left = false, state, nowMs
+        )
+    }
+
     private fun drawNoticePill(
         canvas: Canvas, area: CarVisibleArea, compact: Boolean,
         expanded: Boolean, text: String?,

@@ -137,6 +137,48 @@ class MainActivity : Activity() {
                 effectiveBottom, (42 * density).toInt(),
                 (8 * density).toInt()))
     }
+    /** Search stack bottom, estimated until first layout. */
+    private fun effectiveSearchBottomPx(density: Float): Int {
+        val measured = if (::topBar.isInitialized) {
+            topBar.occupiedBottomPx()
+        } else 0
+        return when {
+            measured > 0 -> measured
+            ::topBar.isInitialized && topBar.isBarVisible() ->
+                (searchStackEstimateDp * density).toInt()
+            else -> 0
+        }
+    }
+
+    /** Corner badges below search + banner; suppressed
+     *  while expanded search results own the screen. */
+    private fun updateBlinkerBsmTop() {
+        if (!::hud.isInitialized) return
+        val density = resources.displayMetrics.density
+        val searchBottom = effectiveSearchBottomPx(density)
+        var bannerBottom = if (::turnBanner.isInitialized) {
+            turnBanner.occupiedBottomPx()
+        } else 0
+        if (bannerBottom == 0 && ::turnBanner.isInitialized &&
+            turnBanner.isBannerVisible()) {
+            // Pre-layout estimate incl. banner top margin.
+            bannerBottom = maxOf(
+                searchBottom, (42 * density).toInt()
+            ) + (84 * density).toInt()
+        }
+        val screenH = resources.displayMetrics.heightPixels
+        val topPx = BlinkerBsm.cornerTopPx(
+            searchBottom, bannerBottom,
+            defaultTopPx = (52 * density).toInt(),
+            gapPx = (8 * density).toInt())
+        // Suppress when search owns the screen or the badge
+        // would land on the bottom HUD (landscape/short).
+        val suppress = searchBottom > screenH * 0.55f ||
+            topPx + (BlinkerBsm.BADGE_SIZE_DP * density).toInt() >
+                screenH - (180 * density).toInt()
+        hud.setBlinkerBsmTopPx(topPx, suppress = suppress)
+    }
+
     /** Shared business-layer smooth location (glitch filter +
      *  speed/heading prediction), same component as car. */
     private val smoothLocation = SmoothLocationTracker()
@@ -304,6 +346,10 @@ class MainActivity : Activity() {
             if (::hud.isInitialized) {
                 hud.updateFreshness(NavStateManager.lastPacketReceivedAtMs)
                 hud.setCommaPresent(NavStateManager.refreshCommaPresence())
+                // Corner badges expire on time even when
+                // packets pause (no 10s poll lag).
+                NavStateManager.expireWatcherDrivingState()
+                hud.updateDrivingHud()
             }
             updateKeepScreenOn()
             // Event-driven initial phone route (GeminiClaude F1):
@@ -617,8 +663,10 @@ class MainActivity : Activity() {
             if (NavStateManager.commaConnectOnline) {
                 updateCommaConnectBanner(AthenaNavSync.snapshot)
             }
+            updateBlinkerBsmTop()
         }
         turnBanner = TurnBannerView(this, onEndRouteClick = { endRouteByUser() })
+        turnBanner.onBoundsChanged = { updateBlinkerBsmTop() }
         tripInfoBar = TripInfoBar(this, onCloseClick = { endRouteByUser() }, onShareClick = { shareEta() })
         arrivalCard = ArrivalCardView(this, onDoneClick = { arrivalCard.hide() })
         driveSummaryCard = DriveSummaryView(this, onDoneClick = { driveSummaryCard.hide() })
@@ -1920,6 +1968,8 @@ class MainActivity : Activity() {
         )
         hud.setCommaPresent(NavStateManager.isConnected)
         hud.updateRav4BodyState()
+        updateBlinkerBsmTop()
+        hud.updateDrivingHud()
         // Phone-only: no comma packet drives the HUD sign; push
         // the route-derived limit directly.
         if ((latestPacket?.speedLimit?.limitMs ?: 0.0) <= 0.0) {

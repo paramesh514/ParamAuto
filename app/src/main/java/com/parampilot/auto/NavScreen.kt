@@ -286,6 +286,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     private fun handleNavStateChanged() {
         // A queued pass can land after onDestroy removed the listener.
         if (lifecycle.currentState == androidx.lifecycle.Lifecycle.State.DESTROYED) return
+        ensureBlinkerBlinkTicker()
         // Telemetry/GPS state changed: keep the phone GPS subscription in
         // sync with comma GPS freshness (unsubscribe while it's fresh).
         updatePhoneLocationSubscription()
@@ -676,6 +677,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             // Re-subscribe phone GPS if comma speed expired.
             updatePhoneLocationSubscription()
             advanceWaypointQueueCar()
+            ensureBlinkerBlinkTicker()
             drawMapOnSurface()
             saveLastCarFrame()
             // Idle keep-alive (Param, 2026-11-06: "keep search zoom in
@@ -699,6 +701,54 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
 
     private val muteListener: (Boolean) -> Unit = {
         mainHandler.post { drawMapOnSurface() }
+    }
+
+    /** Phase-aligned redraw while a blinker/BSM badge is
+     *  blinking: the 1 s freshness ticker alone would land
+     *  on the same blink phase every tick and freeze the
+     *  badge (review r5). Self-stops when nothing blinks. */
+    private var blinkTickerRunning = false
+    private val blinkerBlinkTicker = object : Runnable {
+        override fun run() {
+            if (!BlinkerBsm.anyBlinking(
+                    NavStateManager.blinkerBsmState()
+                )) {
+                blinkTickerRunning = false
+                // Final redraw clears the last lit frame.
+                drawMapOnSurface()
+                return
+            }
+            drawMapOnSurface()
+            mainHandler.postDelayed(
+                this,
+                BlinkerBsm.nextPhaseDelayMs(
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    private fun ensureBlinkerBlinkTicker() {
+        if (!lifecycle.currentState.isAtLeast(
+                androidx.lifecycle.Lifecycle.State.STARTED) ||
+            !BlinkerBsm.anyBlinking(
+                NavStateManager.blinkerBsmState())) {
+            stopBlinkerBlinkTicker()
+            return
+        }
+        if (blinkTickerRunning) return
+        blinkTickerRunning = true
+        mainHandler.postDelayed(
+            blinkerBlinkTicker,
+            BlinkerBsm.nextPhaseDelayMs(
+                System.currentTimeMillis()
+            )
+        )
+    }
+
+    private fun stopBlinkerBlinkTicker() {
+        blinkTickerRunning = false
+        mainHandler.removeCallbacks(blinkerBlinkTicker)
     }
 
     init {
@@ -887,6 +937,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     }
 
     override fun onStop(owner: LifecycleOwner) {
+        stopBlinkerBlinkTicker()
         mainHandler.removeCallbacks(autoRecenterRunnable)
         stopFling()
         if (isViewDeviated() && deviatedAtMs == 0L) {
@@ -895,6 +946,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     }
 
     override fun onStart(owner: LifecycleOwner) {
+        ensureBlinkerBlinkTicker()
         if (isViewDeviated() && deviatedAtMs > 0L) {
             val remaining = (AutoRecenterPolicy.DELAY_MS -
                 (android.os.SystemClock.elapsedRealtime() - deviatedAtMs))
@@ -921,6 +973,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             locationManager?.removeUpdates(locationListener)
         } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
         mainHandler.removeCallbacks(freshnessTicker)
+        stopBlinkerBlinkTicker()
         mainHandler.removeCallbacks(pinchJournalRunnable)
         mainHandler.removeCallbacks(noticeRecheck)
         mainHandler.removeCallbacks(modeRecheck)
