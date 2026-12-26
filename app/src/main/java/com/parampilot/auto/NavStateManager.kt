@@ -2147,6 +2147,11 @@ object NavStateManager {
         }
         val prev = watcherDrivingState
         watcherDrivingState = state
+        // Cache ungated; blinkerBsmState() enforces the
+        // toggle, so toggle-on shows without waiting a poll.
+        cachedBlinkerBsm = BlinkerBsm.from(
+            state, bogalaConnectOn = true, nowMs
+        )?.let { BlinkerCache(it, state.atMs) }
         cachedDrivingLabel =
             WatcherSpeedLimit.drivingLabel(state, nowMs)
         // Journal boolean transitions only; accel/lead-speed
@@ -2182,6 +2187,7 @@ object NavStateManager {
         val had = watcherDrivingState != null ||
             activeLaneSuggestion != null
         watcherDrivingState = null
+        cachedBlinkerBsm = null
         cachedDrivingLabel = null
         activeLaneSuggestion = null
         laneSuggestionUntilMs = 0L
@@ -2216,6 +2222,32 @@ object NavStateManager {
      * the active lane suggestion (second line) when present.
      * Null = unknown/stale/toggle-off, display nothing.
      */
+    /**
+     * Shared phone+car blinker/BSM display state: Bogala
+     * Connect ON + fresh watcher driving state only, else
+     * null (hidden, honest unknown). Indicator/blindspot
+     * transitions are journaled in applyWatcherDrivingState.
+     */
+    /** Cached on apply/clear so render loops allocate
+     *  nothing and take no lock (review r1). */
+    private class BlinkerCache(
+        val state: BlinkerBsm.State, val atMs: Long?
+    )
+    @Volatile private var cachedBlinkerBsm: BlinkerCache? = null
+
+    fun blinkerBsmState(
+        nowMs: Long = System.currentTimeMillis()
+    ): BlinkerBsm.State? {
+        if (!bogalaConnectEnabled) return null
+        val c = cachedBlinkerBsm ?: return null
+        if (!WatcherSpeedLimit.isStampFresh(
+                c.atMs, nowMs,
+                WatcherSpeedLimit.DRIVING_FRESH_MS
+            )
+        ) return null
+        return c.state
+    }
+
     fun watcherDrivingLabel(
         nowMs: Long = System.currentTimeMillis()
     ): String? = synchronized(drivingLock) {

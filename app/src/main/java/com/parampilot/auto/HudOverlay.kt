@@ -132,6 +132,8 @@ class HudOverlay(
 
     private lateinit var drivingStateView: TextView
 
+    private lateinit var blinkerBsmView: BlinkerBsmView
+
     private lateinit var rav4CarIconView: TextView
     private var rav4Popup: android.app.AlertDialog? = null
     private var rav4PopupView: Rav4TopDownView? = null
@@ -699,6 +701,18 @@ class HudOverlay(
                 setMargins(0, 0, 0, dp(8))
             }
         }
+        // Blinker + BSM pill (Bogala Connect only): shared
+        // state with the car screen, above the driving label
+        // in the speed column; GONE when toggle-off/stale.
+        blinkerBsmView = BlinkerBsmView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                dp(170), dp(44)
+            ).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                setMargins(0, 0, 0, dp(8))
+            }
+        }
+        speedContainer.addView(blinkerBsmView)
         speedContainer.addView(drivingStateView)
 
         // My RAV4 car icon (Bogala Connect only, phone): tap
@@ -1027,6 +1041,20 @@ class HudOverlay(
         }
     }
 
+    /**
+     * Blinker/BSM pill refresh (Bogala Connect gate + freshness
+     * re-checked every call). Called from updateSpeed and from
+     * MainActivity.updateStatus so toggle-off/expiry hides the
+     * pill even when no speed packet arrives (review r3).
+     */
+    fun updateDrivingHud() {
+        if (::blinkerBsmView.isInitialized) {
+            blinkerBsmView.setState(
+                NavStateManager.blinkerBsmState()
+            )
+        }
+    }
+
     fun updateSpeed(speedMs: Double, speedLimitMs: Double) {
 
         val rawMph = speedMs * MS_TO_MPH
@@ -1064,6 +1092,8 @@ class HudOverlay(
                 drivingStateView.visibility = View.VISIBLE
             }
         }
+
+        updateDrivingHud()
 
         updateRav4BodyState()
 

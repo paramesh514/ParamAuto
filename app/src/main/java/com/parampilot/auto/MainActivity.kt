@@ -1920,6 +1920,7 @@ class MainActivity : Activity() {
         )
         hud.setCommaPresent(NavStateManager.isConnected)
         hud.updateRav4BodyState()
+        hud.updateDrivingHud()
         // Phone-only: no comma packet drives the HUD sign; push
         // the route-derived limit directly.
         if ((latestPacket?.speedLimit?.limitMs ?: 0.0) <= 0.0) {

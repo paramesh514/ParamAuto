@@ -294,6 +294,22 @@ object CarControlRail {
             top + minOf(NOTICE_H, availH))
     }
 
+    /** Blinker/BSM pill: left-gap notice slot, up to 264x44
+     *  (taller than the 34px notice when the gap has room so
+     *  BSM labels stay glanceable); null when too narrow. */
+    fun blinkerBsmRect(
+        area: CarVisibleArea, minTop: Float = area.top
+    ): CarEtaRect? {
+        val slot = noticeRect(area, minTop) ?: return null
+        val pillW = minOf(264f, slot.width)
+        if (pillW < 160f) return null
+        val gapBottom = gapRect(area, minTop).bottom
+        val bottom = minOf(slot.top + 44f, gapBottom)
+            .coerceAtLeast(slot.bottom)
+        return CarEtaRect(slot.left, slot.top,
+            slot.left + pillW, bottom)
+    }
+
     /** Pure placement for idle surface cards (primary =
      *  arrival/drive summary, secondary = end-route). Never
      *  overlaps the gap cluster or host top bar: prefers the

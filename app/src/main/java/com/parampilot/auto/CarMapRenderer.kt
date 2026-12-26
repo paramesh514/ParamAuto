@@ -220,6 +220,8 @@ class CarMapRenderer {
     private var cachedHitNav: Boolean = false
     private var cachedHitExpanded: Boolean = false
     private val railScratchRect = RectF()
+    // Car-thread painter (phone view owns its own instance).
+    private val blinkerBsmPainter = BlinkerBsmPainter()
     private val railShadowRect = RectF()
     private val railScratchPath = Path()
     /** Rising-edge urgent-alert tracker: More auto-collapses
@@ -1720,12 +1722,21 @@ class CarMapRenderer {
             if (!ribbonSlot0Taken && syncDrawn)
                 ribbonSlot0Taken = true
         }
+        // Blinker + BSM pill (Bogala Connect only, shared
+        // state with phone): left-gap notice slot below the
+        // cluster — right half stays route+speed only. Safety
+        // ribbon wins slot 0; compact/expanded hide it (More
+        // panel fills the gap, compact keeps safety only).
+        val blinkerDrawn = !compact && !expanded &&
+            !ribbonSlot0Taken &&
+            drawBlinkerBsmPill(canvas, hudArea, minTop = area.top)
         // Idle notice AFTER ribbons: a safety ribbon wins
         // slot 0; the notice never suppresses it.
         drawClearOffroadPill(canvas, w, h)
         drawNoticePill(canvas, hudArea, compact, expanded,
             if (dest == null) noticeText else null,
-            slot0Taken = ribbonSlot0Taken, minTop = area.top)
+            slot0Taken = ribbonSlot0Taken || blinkerDrawn,
+            minTop = area.top)
         var idleBottomCardTop: Float? = null
         if (!compact && dest == null) {
             // Drive summary on the car screen (Day 5, display
@@ -1800,8 +1811,9 @@ class CarMapRenderer {
         // Watermark last: above fallback ETA / idle bottom
         // card, skipped if that would land on gap content.
         val bottomAvoidTop = fallbackEtaTop ?: idleBottomCardTop
-        val gapBottomOccupied =
-            expanded || ribbonSlot0Taken || noticeTarget != null
+        val gapBottomOccupied = expanded ||
+            ribbonSlot0Taken || blinkerDrawn ||
+            noticeTarget != null
         val watermarkMinY = WatermarkPlacement.minY(
             hudArea, minTop = area.top, compact = compact,
             gapBottomOccupied = gapBottomOccupied)
@@ -2311,6 +2323,26 @@ class CarMapRenderer {
      * between host turn card and ETA bar; More panel fills
      * the same gap. NavScreen hit-tests the same rects.
      */
+    /**
+     * Blinker/BSM pill in the left-gap notice slot. False =
+     * nothing drawn (toggle off/stale/no room), slot stays
+     * free for the idle notice.
+     */
+    private fun drawBlinkerBsmPill(
+        canvas: Canvas, area: CarVisibleArea,
+        minTop: Float = area.top
+    ): Boolean {
+        val state = NavStateManager.blinkerBsmState()
+            ?: return false
+        val slot = CarControlRail.blinkerBsmRect(area, minTop)
+            ?: return false
+        railScratchRect.set(
+            slot.left, slot.top, slot.right, slot.bottom
+        )
+        blinkerBsmPainter.draw(canvas, railScratchRect, state)
+        return true
+    }
+
     private fun drawNoticePill(
         canvas: Canvas, area: CarVisibleArea, compact: Boolean,
         expanded: Boolean, text: String?,
