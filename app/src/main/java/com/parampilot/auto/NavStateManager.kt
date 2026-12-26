@@ -2217,17 +2217,6 @@ object NavStateManager {
         }
     }
 
-    /**
-     * Shared phone+car driving label: fresh driving state plus
-     * the active lane suggestion (second line) when present.
-     * Null = unknown/stale/toggle-off, display nothing.
-     */
-    /**
-     * Shared phone+car blinker/BSM display state: Bogala
-     * Connect ON + fresh watcher driving state only, else
-     * null (hidden, honest unknown). Indicator/blindspot
-     * transitions are journaled in applyWatcherDrivingState.
-     */
     /** Cached on apply/clear so render loops allocate
      *  nothing and take no lock (review r1). */
     private class BlinkerCache(
@@ -2235,6 +2224,12 @@ object NavStateManager {
     )
     @Volatile private var cachedBlinkerBsm: BlinkerCache? = null
 
+    /**
+     * Shared phone+car blinker/BSM display state: Bogala
+     * Connect ON + fresh watcher driving state only, else
+     * null (hidden, honest unknown). Indicator/blindspot
+     * transitions are journaled in applyWatcherDrivingState.
+     */
     fun blinkerBsmState(
         nowMs: Long = System.currentTimeMillis()
     ): BlinkerBsm.State? {
@@ -2248,6 +2243,11 @@ object NavStateManager {
         return c.state
     }
 
+    /**
+     * Shared phone+car driving label: fresh driving state plus
+     * the active lane suggestion (second line) when present.
+     * Null = unknown/stale/toggle-off, display nothing.
+     */
     fun watcherDrivingLabel(
         nowMs: Long = System.currentTimeMillis()
     ): String? = synchronized(drivingLock) {

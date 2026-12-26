@@ -55,10 +55,40 @@ class TurnBannerView(
     private lateinit var endSub: TextView
     private var isNight: Boolean = true
 
+    /** Bottom edge (px, parent coords) of the banner card,
+     *  0 when hidden/not laid out — corner badges sit below
+     *  it instead of covering it. */
+    fun occupiedBottomPx(): Int =
+        if (::root.isInitialized &&
+            root.visibility == View.VISIBLE) root.bottom else 0
+
+    fun isBannerVisible(): Boolean =
+        ::root.isInitialized && root.visibility == View.VISIBLE
+
+    /** Fired when the banner shows/hides/resizes so corner
+     *  badges can reposition below it immediately. */
+    var onBoundsChanged: (() -> Unit)? = null
+
     fun attachTo(parent: FrameLayout) {
-        root = LinearLayout(ctx).apply {
+        root = object : LinearLayout(ctx) {
+            override fun setVisibility(visibility: Int) {
+                val changed = visibility != getVisibility()
+                super.setVisibility(visibility)
+                if (changed) {
+                    post { onBoundsChanged?.invoke() }
+                }
+            }
+        }.apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
+            addOnLayoutChangeListener { _, _, top, _, bottom,
+                    _, oldTop, _, oldBottom ->
+                if (top != oldTop || bottom != oldBottom) {
+                    // Post: never requestLayout inside a
+                    // layout pass (review r6).
+                    post { onBoundsChanged?.invoke() }
+                }
+            }
             layoutParams = FrameLayout.LayoutParams(-1, -2).apply {
                 gravity = Gravity.TOP
                 setMargins(dp(12), dp(42), dp(12), 0)

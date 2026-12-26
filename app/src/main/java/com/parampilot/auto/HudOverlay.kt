@@ -132,7 +132,8 @@ class HudOverlay(
 
     private lateinit var drivingStateView: TextView
 
-    private lateinit var blinkerBsmView: BlinkerBsmView
+    private lateinit var blinkerBsmLeftView: BlinkerBsmCornerView
+    private lateinit var blinkerBsmRightView: BlinkerBsmCornerView
 
     private lateinit var rav4CarIconView: TextView
     private var rav4Popup: android.app.AlertDialog? = null
@@ -181,6 +182,8 @@ class HudOverlay(
         // navigation (no inset); attachTo lifts them by the real
 
         // navigation-bar inset whenever one is reported (Param, 2026-11-02).
+
+        buildBlinkerBsmCorners(root)
 
         buildBottomLeftCluster(root)
 
@@ -701,18 +704,6 @@ class HudOverlay(
                 setMargins(0, 0, 0, dp(8))
             }
         }
-        // Blinker + BSM pill (Bogala Connect only): shared
-        // state with the car screen, above the driving label
-        // in the speed column; GONE when toggle-off/stale.
-        blinkerBsmView = BlinkerBsmView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                dp(170), dp(44)
-            ).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                setMargins(0, 0, 0, dp(8))
-            }
-        }
-        speedContainer.addView(blinkerBsmView)
         speedContainer.addView(drivingStateView)
 
         // My RAV4 car icon (Bogala Connect only, phone): tap
@@ -1042,17 +1033,82 @@ class HudOverlay(
     }
 
     /**
-     * Blinker/BSM pill refresh (Bogala Connect gate + freshness
-     * re-checked every call). Called from updateSpeed and from
-     * MainActivity.updateStatus so toggle-off/expiry hides the
-     * pill even when no speed packet arrives (review r3).
+     * Blinker/BSM corner badges (Paramesh correction
+     * 2026-12-26): circular badge in each top corner below
+     * search/banner — left = left signal+BSM L, right =
+     * right signal+BSM R, BSM priority inside the badge.
+     * Bogala Connect only; GONE when toggle-off/stale.
+     * Attached before search/banner so they can never cover
+     * them; top margin is pushed below both by MainActivity
+     * via [setBlinkerBsmTopPx].
+     */
+    private fun buildBlinkerBsmCorners(root: FrameLayout) {
+        fun corner(left: Boolean) =
+            BlinkerBsmCornerView(context, left).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    dp(BlinkerBsm.BADGE_SIZE_DP),
+                    dp(BlinkerBsm.BADGE_SIZE_DP)
+                ).apply {
+                    // Physical left/right: vehicle sides
+                    // never mirror in RTL locales.
+                    gravity = Gravity.TOP or
+                        if (left) Gravity.LEFT else Gravity.RIGHT
+                    // Default below search+chips+banner until
+                    // MainActivity reports measured bottoms.
+                    setMargins(dp(12), dp(222), dp(12), 0)
+                }
+            }
+        blinkerBsmLeftView = corner(left = true)
+        blinkerBsmRightView = corner(left = false)
+        root.addView(blinkerBsmLeftView)
+        root.addView(blinkerBsmRightView)
+    }
+
+    /** Move both corner badges below search/banner.
+     *  [suppress] hides them while search results own the
+     *  screen (badges would land on the bottom HUD). */
+    fun setBlinkerBsmTopPx(topPx: Int, suppress: Boolean = false) {
+        if (!::blinkerBsmLeftView.isInitialized ||
+            !::blinkerBsmRightView.isInitialized) return
+        blinkerBsmSuppressed = suppress
+        applyBlinkerBsmVisibility()
+        moveCorner(blinkerBsmLeftView, topPx)
+        moveCorner(blinkerBsmRightView, topPx)
+    }
+
+    private var blinkerBsmSuppressed: Boolean = false
+    private var blinkerBsmState: BlinkerBsm.State? = null
+
+    private fun moveCorner(
+        view: BlinkerBsmCornerView, topPx: Int
+    ) {
+        val lp = view.layoutParams
+            as? FrameLayout.LayoutParams ?: return
+        if (lp.topMargin != topPx) {
+            lp.topMargin = topPx
+            view.layoutParams = lp
+        }
+    }
+
+    private fun applyBlinkerBsmVisibility() {
+        if (!::blinkerBsmLeftView.isInitialized ||
+            !::blinkerBsmRightView.isInitialized) return
+        val shown = if (blinkerBsmSuppressed) null
+            else blinkerBsmState
+        blinkerBsmLeftView.setState(shown)
+        blinkerBsmRightView.setState(shown)
+    }
+
+    /**
+     * Blinker/BSM corner refresh (Bogala Connect gate +
+     * freshness re-checked every call). Called from
+     * updateSpeed and from MainActivity.updateStatus so
+     * toggle-off/expiry hides the badges even when no speed
+     * packet arrives (review r3).
      */
     fun updateDrivingHud() {
-        if (::blinkerBsmView.isInitialized) {
-            blinkerBsmView.setState(
-                NavStateManager.blinkerBsmState()
-            )
-        }
+        blinkerBsmState = NavStateManager.blinkerBsmState()
+        applyBlinkerBsmVisibility()
     }
 
     fun updateSpeed(speedMs: Double, speedLimitMs: Double) {

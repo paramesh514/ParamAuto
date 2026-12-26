@@ -294,20 +294,90 @@ object CarControlRail {
             top + minOf(NOTICE_H, availH))
     }
 
-    /** Blinker/BSM pill: left-gap notice slot, up to 264x44
-     *  (taller than the 34px notice when the gap has room so
-     *  BSM labels stay glanceable); null when too narrow. */
-    fun blinkerBsmRect(
+    /** Blinker/BSM corner badges on car (Paramesh white
+     *  circles, 2026-12-26): left badge just right of the
+     *  host TBT banner top area, right badge in the
+     *  top-right corner. This explicitly overrides the
+     *  right-half route+speed-only rule for these two
+     *  status glyphs only — they sit in the top band,
+     *  clear of the TBT card, speed HUD (bottom-right)
+     *  and ETA bar; route may pass underneath the
+     *  translucent disc. Null when the surface is too
+     *  narrow for both without overlapping. */
+    data class BlinkerBsmCorners(
+        val left: CarEtaRect, val right: CarEtaRect
+    )
+
+    /** Top bound for badges: below host strip when
+     *  unreported, never above caller minTop. */
+    private fun blinkerMinTop(
+        area: CarVisibleArea, minTop: Float
+    ): Float = if (area.reported) {
+        maxOf(area.top, minTop) + EDGE
+    } else {
+        maxOf(area.cardTop, minTop)
+    }
+
+    private fun clearsEtaBar(
+        area: CarVisibleArea, bottom: Float
+    ): Boolean = bottom <= area.bottom -
+        maxOf(ETA_BAR_MIN_H, area.height * ETA_BAR_FRACTION)
+
+    fun blinkerBsmCornerRects(
         area: CarVisibleArea, minTop: Float = area.top
-    ): CarEtaRect? {
-        val slot = noticeRect(area, minTop) ?: return null
-        val pillW = minOf(264f, slot.width)
-        if (pillW < 160f) return null
-        val gapBottom = gapRect(area, minTop).bottom
-        val bottom = minOf(slot.top + 44f, gapBottom)
-            .coerceAtLeast(slot.bottom)
-        return CarEtaRect(slot.left, slot.top,
-            slot.left + pillW, bottom)
+    ): BlinkerBsmCorners? {
+        val d = minOf(76f, area.height * 0.16f)
+        if (d < 44f) return null
+        val top = blinkerMinTop(area, minTop)
+        // Host TBT card right edge: reported inset when the
+        // host gives one, else its usual width — at least
+        // 360px so 800x480 cards are never clipped.
+        val cardRight = if (area.hostCardInset) area.left
+            else area.left + maxOf(
+                360f, minOf(440f, area.width * 0.36f)
+            )
+        // Idle top-zone card (when present) ends at
+        // left+392; badge starts past it on narrow surfaces.
+        val idleRight = if (!area.hostCardInset) {
+            area.left + EDGE + IDLE_CARD_MAX_W
+        } else 0f
+        val leftX = maxOf(cardRight, idleRight) + 16f
+        val rightX = area.right - EDGE - d
+        if (leftX + d + 16f > rightX) return null
+        if (!clearsEtaBar(area, top + d)) return null
+        return BlinkerBsmCorners(
+            left = CarEtaRect(leftX, top, leftX + d, top + d),
+            right = CarEtaRect(rightX, top, rightX + d, top + d)
+        )
+    }
+
+    /** Compact/minimal AA badges (Paramesh voice,
+     *  2026-12-26): separated left/right using the middle
+     *  space of the compact panel — never both on the same
+     *  side. Left badge centred at 1/4 panel width, right
+     *  badge at 3/4, in the middle band below the compact
+     *  banner and above the ETA/speed reserve. Null when
+     *  the panel is too small for readable badges. */
+    fun blinkerBsmCompactRects(
+        area: CarVisibleArea, minTop: Float = area.top
+    ): BlinkerBsmCorners? {
+        val d = minOf(64f, area.width * 0.16f,
+            area.height * 0.14f)
+        if (d < 40f) return null
+        val cy = area.top + area.height * 0.44f
+        val top = maxOf(cy - d / 2f, blinkerMinTop(area, minTop))
+        if (!clearsEtaBar(area, top + d)) return null
+        val leftCx = area.left + area.width * 0.25f
+        val rightCx = area.left + area.width * 0.75f
+        if (rightCx - leftCx < d + 16f) return null
+        return BlinkerBsmCorners(
+            left = CarEtaRect(
+                leftCx - d / 2f, top, leftCx + d / 2f, top + d
+            ),
+            right = CarEtaRect(
+                rightCx - d / 2f, top, rightCx + d / 2f, top + d
+            )
+        )
     }
 
     /** Pure placement for idle surface cards (primary =
