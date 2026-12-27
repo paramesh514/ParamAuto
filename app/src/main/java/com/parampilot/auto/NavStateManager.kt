@@ -3272,7 +3272,10 @@ object NavStateManager {
                 athenaPresent = athenaPresent,
                 lastContactAgeMs = readLastContactAgeLocked(nowWallMs),
                 errorReason = lastAthenaErrorReason,
-                navMethodUnsupported = navMethodUnsupported
+                navMethodUnsupported = navMethodUnsupported,
+                savedNextPending = appContext?.let {
+                    AthenaNavStore.create(it).savedNextPending()
+                } ?: false
             )
         }
 

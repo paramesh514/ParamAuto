@@ -2462,8 +2462,40 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                 val cookie = client.getGalaxyCookie()
                 NavigationManager().sendToComma(target, dest, cookie)
             }
+            // Param 2026-12-27: Galaxy Cloud first, then Comma
+            // Connect official navigation API offline queue.
+            var cloudFallbackResult: AthenaNavClient.Result? = null
+            if (!sendOk &&
+                NavStateManager.activeTransport ==
+                NavStateManager.TransportType.CLOUD &&
+                AthenaNavStore.create(carContext).isConfigured()
+            ) {
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    TransportFallbackPolicy.destinationOrder(
+                        ConnectivityMode.AUTO,
+                        NavStateManager.TransportType.CLOUD,
+                        commaConnectConfigured = true
+                    ).journalLine() +
+                        " car cloud destination send failed"
+                )
+                cloudFallbackResult = AthenaNavSender.send(
+                    carContext, dest, cloudFallback = true
+                )
+            }
             mainHandler.post {
-                if (sendOk) {
+                if (cloudFallbackResult?.ok == true) {
+                    NavStateManager.activeDestination = dest
+                    NavStateManager.setNavClearedByUser(false)
+                    NavStateManager.notifyChanged()
+                    CarToast.makeText(
+                        carContext,
+                        cloudFallbackResult.userMessage,
+                        CarToast.LENGTH_LONG
+                    ).show()
+                    drawMapOnSurface()
+                    try { invalidate() } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
+                } else if (sendOk) {
                     // A live send of the queued destination itself
                     // clears the queue — it is no longer waiting.
                     if (NavStateManager.queuedDestination?.isSameAs(dest) == true) {

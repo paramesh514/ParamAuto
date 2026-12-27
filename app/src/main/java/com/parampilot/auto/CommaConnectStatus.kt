@@ -277,6 +277,12 @@ object CommaConnectStatus {
                         "http=${device.httpCode ?: "-"} " +
                         "reason=${device.userMessage}, backing off")
                 }
+                if (errors == 1) {
+                    // Offline: fetch all comma-cloud data so UI
+                    // shows last-known, never blank (Param
+                    // 2026-12-27). Throttled inside.
+                    CommaConnectOfflineData.fetchAsync(context)
+                }
                 if (errors == 1 || !NavStateManager.athenaPresent) {
                     NavStateManager.notifyChanged()
                 }

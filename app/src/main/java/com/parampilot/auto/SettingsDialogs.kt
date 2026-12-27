@@ -8483,6 +8483,495 @@ class SettingsDialogs(private val activity: Activity) {
                 "not a Galaxy/StarPilot token, and ParamAuto cannot " +
                 "fix comma routing from the phone."
         ))
+        // ---- Comma Connect data: every documented endpoint ----
+        // (Param 2026-12-27). Read endpoints merge into the
+        // offline snapshot; destructive/payment endpoints are
+        // confirmation-gated and never auto-called.
+        body.addView(label("Comma Connect data"))
+        val apiStatus = note(
+            CommaConnectOfflineData.cached(activity)
+                ?.displayLines(System.currentTimeMillis())
+                ?.joinToString("\n")
+                ?: "No Comma Connect data fetched yet — Refresh " +
+                    "fetches device, last GPS, stats, routes, " +
+                    "saved places and prime from comma cloud, " +
+                    "even when the comma is offline."
+        ).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        fun apiCreds(): Pair<String, String>? {
+            if (!saveInputs()) return null
+            val jwt = store.jwt().orEmpty()
+            val dongle = store.dongleId().orEmpty()
+            if (jwt.isBlank() ||
+                !AthenaNavClient.validDongleId(dongle)
+            ) {
+                apiStatus.text =
+                    "Save dongle ID + JWT first."
+                return null
+            }
+            return jwt to dongle
+        }
+        fun runApi(
+            working: String,
+            block: (CommaApiClient, String, String) -> String
+        ) {
+            val creds = apiCreds() ?: return
+            apiStatus.text = working
+            Thread {
+                val text = try {
+                    block(CommaApiClient(), creds.first, creds.second)
+                } catch (e: Exception) {
+                    "Failed: ${e.javaClass.simpleName}"
+                }
+                activity.runOnUiThread {
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        apiStatus.text = text
+                    }
+                }
+            }.start()
+        }
+        fun confirmApi(
+            title: String, message: String, positive: String,
+            block: (CommaApiClient, String, String) -> String
+        ) {
+            android.app.AlertDialog.Builder(activity)
+                .setTitle(title)
+                .setMessage(message)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton(positive) { _, _ ->
+                    runApi("Working…", block)
+                }
+                .create().also { DialogRegistry.show(it) }
+        }
+        fun apiButton(text: String, onClick: () -> Unit) {
+            body.addView(createTonalButton(text, pal) { onClick() })
+        }
+
+        apiButton("Refresh Comma Connect data (all read endpoints)") {
+            if (apiCreds() == null) return@apiButton
+            apiStatus.text = "Fetching from comma cloud…"
+            CommaConnectOfflineData.fetchAsync(
+                activity, force = true
+            ) { snap ->
+                activity.runOnUiThread {
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        apiStatus.text = snap
+                            ?.displayLines(System.currentTimeMillis())
+                            ?.joinToString("\n")
+                            ?: "Fetch failed — see journal."
+                    }
+                }
+            }
+        }
+        apiButton("Account, device, location, stats, users") {
+            runApi("Fetching…") { api, jwt, dongle ->
+                val lines = ArrayList<String>()
+                api.profile(jwt).value?.let {
+                    lines.add(
+                        "Account: ${it.username ?: "?"} · " +
+                            "${it.points ?: 0} points"
+                    )
+                }
+                api.device(jwt, dongle).value?.let {
+                    lines.add("Device: ${it.label}")
+                    lines.add(
+                        "openpilot ${it.openpilotVersion ?: "?"} · " +
+                            "prime=${it.prime} · owner=${it.isOwner}"
+                    )
+                    it.lastAthenaPingSec?.let { ping ->
+                        lines.add(
+                            "Last athena ping " +
+                                CommaConnectOfflineData.formatAge(
+                                    System.currentTimeMillis() -
+                                        ping * 1000L
+                                ) + " ago"
+                        )
+                    }
+                }
+                val loc = api.deviceLocation(jwt, dongle)
+                lines.add(
+                    if (loc.ok) {
+                        "Live location received " +
+                            "(comma online)"
+                    } else {
+                        "Live location unavailable — comma " +
+                            "offline, last GPS in snapshot above"
+                    }
+                )
+                api.deviceStats(jwt, dongle).value?.let { s ->
+                    lines.add(
+                        "All-time ${s.all?.distanceMiles ?: 0} mi / " +
+                            "${s.all?.routes ?: 0} routes · week " +
+                            "${s.week?.distanceMiles ?: 0} mi"
+                    )
+                }
+                api.deviceUsers(jwt, dongle).value?.let { users ->
+                    lines.add(
+                        "Users: " + users.joinToString {
+                            "${it.email} (${it.permission})"
+                        }
+                    )
+                }
+                lines.ifEmpty { listOf("No data — see journal.") }
+                    .joinToString("\n")
+            }
+        }
+        apiButton("Boot/crash logs, segments, offline queue") {
+            runApi("Fetching…") { api, jwt, dongle ->
+                val boot = api.bootlogs(jwt, dongle).value.orEmpty()
+                val crash = api.crashlogs(jwt, dongle).value.orEmpty()
+                val now = System.currentTimeMillis()
+                val segments = api.segments(
+                    jwt, dongle, now - 7L * 86_400_000L, now
+                ).value.orEmpty()
+                val queue = api.athenaOfflineQueue(jwt, dongle)
+                    .value.orEmpty()
+                val latest = segments
+                    .maxByOrNull { it.startTimeUtcMillis ?: 0L }
+                buildString {
+                    append("Bootlogs ${boot.size} · crashlogs ")
+                    append("${crash.size} · segments(7d) ")
+                    append("${segments.size} · offline queue ")
+                    append("${queue.size}")
+                    latest?.canonicalRouteName?.let {
+                        append("\nLatest route: $it")
+                    }
+                    latest?.url?.let { url ->
+                        CommaApiClient.routeSignature(url)?.let { sig ->
+                            append(
+                                "\nRear HLS: " +
+                                    CommaApiClient.rearCameraHlsUrl(
+                                        dongle, sig
+                                    )
+                            )
+                            append(
+                                "\nFront HLS: " +
+                                    CommaApiClient.frontCameraHlsUrl(
+                                        dongle, sig
+                                    )
+                            )
+                        }
+                        CommaApiClient.gpsPathUrl(url)?.let {
+                            append("\nGPS path available")
+                        }
+                        CommaApiClient.eventsUrl(url)?.let {
+                            append("\nEvents available")
+                        }
+                    }
+                }
+            }
+        }
+        val routeInput = createInputBox(
+            "", "Route name dongle|YYYY-MM-DD--HH-MM-SS", pal
+        )
+        body.addView(routeInput)
+        apiButton("Route info, segments, files") {
+            val route = routeInput.text.toString().trim()
+            if (route.isEmpty()) {
+                apiStatus.text = "Enter a route name first."
+                return@apiButton
+            }
+            runApi("Fetching route…") { api, jwt, _ ->
+                val info = api.route(jwt, route)
+                val segs = api.routeSegments(jwt, route)
+                val files = api.routeFiles(jwt, route)
+                buildString {
+                    info.value?.let {
+                        append(
+                            "${it.platform ?: "Route"} · " +
+                                "${it.lengthMiles ?: 0} mi · " +
+                                "openpilot ${it.version ?: "?"}"
+                        )
+                    } ?: append(info.userMessage)
+                    append(
+                        "\nSegments ${segs.value?.size ?: 0} · " +
+                            "cameras ${files.value?.cameras?.size ?: 0} · " +
+                            "logs ${files.value?.logs?.size ?: 0} " +
+                            "(signed URLs valid ~1h, not journaled)"
+                    )
+                }
+            }
+        }
+        apiButton("Saved places (comma cloud)") {
+            runApi("Fetching places…") { api, jwt, dongle ->
+                val places = api.navLocations(jwt, dongle)
+                places.value?.joinToString("\n") { p ->
+                    "• ${p.placeName} — ${p.placeDetails}" +
+                        (p.label?.let { " ($it)" } ?: "") +
+                        " [${p.saveType ?: "?"} id=${p.id}]"
+                } ?: places.userMessage
+            }
+        }
+        val placeNameInput = createInputBox("", "Place name", pal)
+        val placeDetailsInput = createInputBox(
+            "", "Place details / address", pal
+        )
+        val placeLatLngInput = createInputBox(
+            "", "Latitude, longitude", pal
+        )
+        body.addView(placeNameInput)
+        body.addView(placeDetailsInput)
+        body.addView(placeLatLngInput)
+        apiButton("Save place to comma cloud") {
+            val parts = placeLatLngInput.text.toString()
+                .split(",").map { it.trim().toDoubleOrNull() }
+            if (parts.size != 2 || parts.any { it == null }) {
+                apiStatus.text = "Enter latitude, longitude."
+                return@apiButton
+            }
+            runApi("Saving place…") { api, jwt, dongle ->
+                val r = api.saveNavLocation(
+                    jwt, dongle,
+                    CommaApiClient.NavPlace(
+                        id = null, dongleId = dongle,
+                        placeName = placeNameInput.text.toString(),
+                        placeDetails =
+                            placeDetailsInput.text.toString(),
+                        latitude = parts[0]!!, longitude = parts[1]!!,
+                        saveType = "favorite", label = null,
+                        modified = null
+                    )
+                )
+                if (r.ok && r.value?.success == true) {
+                    "Place saved to comma cloud."
+                } else r.userMessage
+            }
+        }
+        val placeIdInput = createInputBox(
+            "", "Saved place id (from list above)", pal
+        )
+        body.addView(placeIdInput)
+        apiButton("Label place home/work") {
+            val id = placeIdInput.text.toString().trim().toLongOrNull()
+            if (id == null) {
+                apiStatus.text = "Enter saved place id."
+                return@apiButton
+            }
+            showSheetListPicker(
+                "Label", listOf("home", "work"), "home", { it }
+            ) { picked ->
+                runApi("Labeling…") { api, jwt, dongle ->
+                    val r = api.updateNavLocation(
+                        jwt, dongle, id, "favorite", picked
+                    )
+                    if (r.ok) "Labeled $picked." else r.userMessage
+                }
+            }
+        }
+        apiButton("Delete saved place") {
+            val id = placeIdInput.text.toString().trim().toLongOrNull()
+            if (id == null) {
+                apiStatus.text = "Enter saved place id."
+                return@apiButton
+            }
+            confirmApi(
+                "Delete saved place?",
+                "Removes place id $id from comma cloud.",
+                "Delete"
+            ) { api, jwt, dongle ->
+                val r = api.deleteNavLocation(
+                    jwt, dongle, id, "favorite", null
+                )
+                if (r.ok) "Place deleted." else r.userMessage
+            }
+        }
+        apiButton("Check saved-next destination (consumes it)") {
+            confirmApi(
+                "Retrieve saved-next destination?",
+                "This REMOVES the saved destination from comma " +
+                    "cloud, so the comma will not get it on boot. " +
+                    "Only do this to inspect/clear it.",
+                "Retrieve and remove"
+            ) { api, jwt, dongle ->
+                val r = api.nextDestination(jwt, dongle)
+                when {
+                    !r.ok -> r.userMessage
+                    r.value == null -> "No saved-next destination."
+                    else -> {
+                        store.setSavedNextPending(false)
+                        "Saved-next was: ${r.value.placeName} — " +
+                            "${r.value.placeDetails} (now removed)"
+                    }
+                }
+            }
+        }
+        apiButton("Prime subscription + payment source") {
+            runApi("Fetching prime…") { api, jwt, dongle ->
+                val sub = api.subscription(jwt, dongle)
+                val pay = api.paymentSource(jwt)
+                buildString {
+                    sub.value?.let {
+                        append(
+                            "Prime amount ${it.amountCents ?: "?"}¢/mo" +
+                                " · trial claimable=" +
+                                "${it.trialClaimable}"
+                        )
+                    } ?: append(sub.userMessage)
+                    pay.value?.let {
+                        append(
+                            "\nPayment: ${it.brand} •••• ${it.last4} " +
+                                "exp ${it.expMonth}/${it.expYear}"
+                        )
+                    }
+                }
+            }
+        }
+        val stripeInput = createInputBox(
+            "", "Stripe token (tok_…/pm_…, never card number)",
+            pal, isPassword = true
+        )
+        val simInput = createInputBox(
+            "", "SIM id (optional, prime data plan)", pal
+        )
+        body.addView(stripeInput)
+        body.addView(simInput)
+        apiButton("Set payment source (Stripe token)") {
+            val token = stripeInput.text.toString().trim()
+            if (!CommaApiClient.validStripeToken(token)) {
+                apiStatus.text = "Enter a Stripe token " +
+                    "(tok_…/pm_…), never a card number."
+                return@apiButton
+            }
+            confirmApi(
+                "Update payment source?",
+                "Sends the Stripe token to comma billing. " +
+                    "Never enter a card number here.",
+                "Update"
+            ) { api, jwt, _ ->
+                val r = api.setPaymentSource(jwt, token)
+                r.value?.let {
+                    "Payment: ${it.brand} •••• ${it.last4}"
+                } ?: r.userMessage
+            }
+        }
+        apiButton("Activate prime subscription") {
+            val token = stripeInput.text.toString().trim()
+            if (!CommaApiClient.validStripeToken(token)) {
+                apiStatus.text = "Enter a Stripe token " +
+                    "(tok_…/pm_…), never a card number."
+                return@apiButton
+            }
+            confirmApi(
+                "Activate prime?",
+                "Starts a paid prime subscription for this " +
+                    "comma using the Stripe token above.",
+                "Activate and pay"
+            ) { api, jwt, dongle ->
+                val r = api.activateSubscription(
+                    jwt, dongle,
+                    simInput.text.toString().trim().ifEmpty { null },
+                    token
+                )
+                if (r.ok && r.value?.success == true) {
+                    "Prime activated."
+                } else {
+                    r.value?.error ?: r.userMessage
+                }
+            }
+        }
+        apiButton("Cancel prime subscription") {
+            confirmApi(
+                "Cancel prime?",
+                "Cancels prime for this comma at comma billing.",
+                "Cancel prime"
+            ) { api, jwt, dongle ->
+                val r = api.cancelSubscription(jwt, dongle)
+                if (r.ok) "Prime cancelled." else r.userMessage
+            }
+        }
+        val aliasInput = createInputBox("", "New device alias", pal)
+        val emailInput = createInputBox(
+            "", "User email (add/remove access)", pal
+        )
+        body.addView(aliasInput)
+        body.addView(emailInput)
+        apiButton("Rename device (alias)") {
+            val alias = aliasInput.text.toString().trim()
+            if (alias.isEmpty()) {
+                apiStatus.text = "Enter alias first."
+                return@apiButton
+            }
+            runApi("Renaming…") { api, jwt, dongle ->
+                val r = api.updateDeviceAlias(jwt, dongle, alias)
+                r.value?.let { "Device: ${it.label}" }
+                    ?: r.userMessage
+            }
+        }
+        apiButton("Add device user (read access)") {
+            val email = emailInput.text.toString().trim()
+            if (!email.contains("@")) {
+                apiStatus.text = "Enter user email."
+                return@apiButton
+            }
+            confirmApi(
+                "Add device user?",
+                "Grants $email read access to this comma.",
+                "Add user"
+            ) { api, jwt, dongle ->
+                val r = api.addDeviceUser(jwt, dongle, email)
+                if (r.ok) "User added." else r.userMessage
+            }
+        }
+        apiButton("Remove device user") {
+            val email = emailInput.text.toString().trim()
+            if (!email.contains("@")) {
+                apiStatus.text = "Enter user email."
+                return@apiButton
+            }
+            confirmApi(
+                "Remove device user?",
+                "Removes $email access to this comma.",
+                "Remove user"
+            ) { api, jwt, dongle ->
+                val r = api.removeDeviceUser(jwt, dongle, email)
+                if (r.ok) "User removed." else r.userMessage
+            }
+        }
+        apiButton("Unpair device") {
+            confirmApi(
+                "Unpair this comma?",
+                "Removes this device from your comma account. " +
+                    "You will need to pair it again to use " +
+                    "Comma Connect.",
+                "Unpair"
+            ) { api, jwt, dongle ->
+                val r = api.unpairDevice(jwt, dongle)
+                if (r.ok) {
+                    "Device unpaired."
+                } else r.userMessage
+            }
+        }
+        val pairTokenInput = createInputBox(
+            "", "Pair token (from device pairing QR/code)",
+            pal, isPassword = true
+        )
+        body.addView(pairTokenInput)
+        apiButton("Pair device to account") {
+            val token = pairTokenInput.text.toString().trim()
+            if (token.isEmpty()) {
+                apiStatus.text = "Enter pair token first."
+                return@apiButton
+            }
+            confirmApi(
+                "Pair device?",
+                "Pairs the device that issued this token to " +
+                    "your comma account.",
+                "Pair"
+            ) { api, jwt, _ ->
+                val r = api.pilotPair(jwt, token)
+                if (r.ok) "Device paired." else r.userMessage
+            }
+        }
+        body.addView(note(
+            "Device-key endpoints (pilotauth, upload_url, " +
+                "upload_urls) and the athena websocket are " +
+                "device-side: they need a token signed by the " +
+                "comma's private key, not your user JWT, so " +
+                "ParamAuto never calls them with your JWT. " +
+                "Typed client support exists for audit/tests."
+        ))
+        body.addView(apiStatus)
         showDialogSafely(dialog)
     }
 

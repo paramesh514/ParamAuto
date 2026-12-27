@@ -51,7 +51,13 @@ class AthenaNavStore(
             prefs.edit().apply {
                 if (clean == null) remove(KEY_LEARNED_DONGLE)
                 else putString(KEY_LEARNED_DONGLE, clean)
-                if (clearContact) remove(KEY_LAST_ATHENA_CONTACT_WALL_MS)
+                if (clearContact) {
+                    remove(KEY_LAST_ATHENA_CONTACT_WALL_MS)
+                    remove(KEY_EVER_CONNECTED)
+                    remove(KEY_SAVED_NEXT)
+                    remove(KEY_OFFLINE_SNAPSHOT)
+                    remove(KEY_OFFLINE_SNAPSHOT_AT)
+                }
             }.apply()
             if (clearContact) bumpContactHistoryVersionLocked()
         }
@@ -74,7 +80,13 @@ class AthenaNavStore(
             val clearContact = (clean ?: learnedDongleId()) != dongleId()
             prefs.edit().apply {
                 if (clean == null) remove(KEY_DONGLE) else putString(KEY_DONGLE, clean)
-                if (clearContact) remove(KEY_LAST_ATHENA_CONTACT_WALL_MS)
+                if (clearContact) {
+                    remove(KEY_LAST_ATHENA_CONTACT_WALL_MS)
+                    remove(KEY_EVER_CONNECTED)
+                    remove(KEY_SAVED_NEXT)
+                    remove(KEY_OFFLINE_SNAPSHOT)
+                    remove(KEY_OFFLINE_SNAPSHOT_AT)
+                }
             }.apply()
             if (clearContact) bumpContactHistoryVersionLocked()
         }
@@ -90,6 +102,10 @@ class AthenaNavStore(
                 prefs.edit()
                     .remove(KEY_JWT)
                     .remove(KEY_LAST_ATHENA_CONTACT_WALL_MS)
+                    .remove(KEY_EVER_CONNECTED)
+                    .remove(KEY_SAVED_NEXT)
+                    .remove(KEY_OFFLINE_SNAPSHOT)
+                    .remove(KEY_OFFLINE_SNAPSHOT_AT)
                     .apply()
                 bumpContactHistoryVersionLocked()
             }
@@ -109,7 +125,13 @@ class AthenaNavStore(
                 prev != clean
             prefs.edit().apply {
                 putString(KEY_JWT, encrypted)
-                if (changed) remove(KEY_LAST_ATHENA_CONTACT_WALL_MS)
+                if (changed) {
+                    remove(KEY_LAST_ATHENA_CONTACT_WALL_MS)
+                    remove(KEY_EVER_CONNECTED)
+                    remove(KEY_SAVED_NEXT)
+                    remove(KEY_OFFLINE_SNAPSHOT)
+                    remove(KEY_OFFLINE_SNAPSHOT_AT)
+                }
             }.apply()
             if (changed) bumpContactHistoryVersionLocked()
         }
@@ -193,9 +215,47 @@ class AthenaNavStore(
                 // Second clause: NTP backward jump poisoned future
                 // stamp; recover instead of locking out (r5).
                 prefs.edit()
-                    .putLong(KEY_LAST_ATHENA_CONTACT_WALL_MS, wallMs).apply()
+                    .putLong(KEY_LAST_ATHENA_CONTACT_WALL_MS, wallMs)
+                    .putBoolean(KEY_EVER_CONNECTED, true)
+                    .putBoolean(KEY_SAVED_NEXT, false).apply()
             }
         }
+    }
+
+    /** Sticky Comma Connect (Param 2026-12-27): once connected,
+     *  never reads not-connected again; offline = waiting/retry.
+     *  Cleared only by clearAll / credential change. */
+    fun everConnected(): Boolean =
+        prefs.getBoolean(KEY_EVER_CONNECTED, false)
+
+    fun setEverConnected() {
+        if (!everConnected()) {
+            prefs.edit().putBoolean(KEY_EVER_CONNECTED, true).apply()
+        }
+    }
+
+    /** Destination saved_next in comma DB, waiting for boot. */
+    fun savedNextPending(): Boolean =
+        prefs.getBoolean(KEY_SAVED_NEXT, false)
+
+    fun setSavedNextPending(pending: Boolean) {
+        prefs.edit().putBoolean(KEY_SAVED_NEXT, pending).apply()
+    }
+
+    /** Last Comma Connect offline-data snapshot (JSON summary,
+     *  no signed URLs/secrets) + fetch wall time for honest age. */
+    fun offlineSnapshot(): Pair<String, Long>? {
+        val json = prefs.getString(KEY_OFFLINE_SNAPSHOT, null)
+            ?: return null
+        val at = prefs.getLong(KEY_OFFLINE_SNAPSHOT_AT, 0L)
+        return if (at > 0L) json to at else null
+    }
+
+    fun setOfflineSnapshot(json: String, atWallMs: Long) {
+        prefs.edit()
+            .putString(KEY_OFFLINE_SNAPSHOT, json)
+            .putLong(KEY_OFFLINE_SNAPSHOT_AT, atWallMs)
+            .apply()
     }
 
     fun clearAll() {
@@ -209,6 +269,10 @@ class AthenaNavStore(
                 .remove(KEY_LEARNED_DONGLE)
                 .remove(KEY_LEARNED_SUFFIX)
                 .remove(KEY_LAST_ATHENA_CONTACT_WALL_MS)
+                .remove(KEY_EVER_CONNECTED)
+                .remove(KEY_SAVED_NEXT)
+                .remove(KEY_OFFLINE_SNAPSHOT)
+                .remove(KEY_OFFLINE_SNAPSHOT_AT)
                 .apply()
             bumpContactHistoryVersionLocked()
         }
@@ -224,6 +288,10 @@ class AthenaNavStore(
         private const val KEY_LEARNED_DONGLE = "learned_dongle_id"
         private const val KEY_LEARNED_SUFFIX = "learned_dongle_suffix"
         private const val KEY_LAST_ATHENA_CONTACT_WALL_MS = "last_athena_contact_wall_ms"
+        private const val KEY_EVER_CONNECTED = "comma_connect_ever_connected"
+        private const val KEY_SAVED_NEXT = "comma_connect_saved_next"
+        private const val KEY_OFFLINE_SNAPSHOT = "comma_connect_offline_snapshot"
+        private const val KEY_OFFLINE_SNAPSHOT_AT = "comma_connect_offline_snapshot_at"
 
         private val historyVersion = java.util.concurrent.atomic.AtomicLong(0L)
         private val historyLock = Any()
@@ -259,6 +327,8 @@ class AthenaNavStore(
                 if (wallMs > stored || stored > wallMs + 60_000L) {
                     prefs.edit()
                         .putLong(KEY_LAST_ATHENA_CONTACT_WALL_MS, wallMs)
+                        .putBoolean(KEY_EVER_CONNECTED, true)
+                        .putBoolean(KEY_SAVED_NEXT, false)
                         .apply()
                 }
             }

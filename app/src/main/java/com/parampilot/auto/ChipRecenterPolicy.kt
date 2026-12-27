@@ -126,10 +126,19 @@ object CommaConnectOfflineChipPolicy {
         athenaPresent: Boolean,
         lastContactAgeMs: Long?,
         errorReason: String?,
-        navMethodUnsupported: Boolean = false
+        navMethodUnsupported: Boolean = false,
+        savedNextPending: Boolean = false
     ): Decision {
         if (connectionMode != CommaClient.MODE_COMMA_CONNECT || athenaPresent) {
             return HIDDEN
+        }
+        if (savedNextPending) {
+            return Decision(
+                show = true,
+                phoneText = "Destination saved · waiting for " +
+                    "comma to boot",
+                carText = "Saved · boot wait"
+            )
         }
         if (isAuthPermanentReason(errorReason)) {
             return AUTH_ERROR
