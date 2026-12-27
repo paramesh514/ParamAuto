@@ -162,13 +162,22 @@ class BlinkerBsmTest {
     }
 
     @Test fun blinkPhaseLitThenDarkSharedBothSides() {
+        // Signal cadence: 500ms ON / 500ms OFF (1 Hz).
         assertTrue(BlinkerBsm.blinkLit(0L))
-        assertTrue(BlinkerBsm.blinkLit(599L))
-        assertTrue(!BlinkerBsm.blinkLit(600L))
+        assertTrue(BlinkerBsm.blinkLit(499L))
+        assertTrue(!BlinkerBsm.blinkLit(500L))
         assertTrue(!BlinkerBsm.blinkLit(999L))
         assertTrue(BlinkerBsm.blinkLit(1_000L))
         assertTrue(BlinkerBsm.blinkLit(-1L) ==
             BlinkerBsm.blinkLit(999L))
+    }
+
+    @Test fun bsmUrgentBlinkCadence300On200Off() {
+        assertTrue(BlinkerBsm.blinkLit(0L, BlinkerBsm.CornerFocus.BSM))
+        assertTrue(BlinkerBsm.blinkLit(299L, BlinkerBsm.CornerFocus.BSM))
+        assertTrue(!BlinkerBsm.blinkLit(300L, BlinkerBsm.CornerFocus.BSM))
+        assertTrue(!BlinkerBsm.blinkLit(499L, BlinkerBsm.CornerFocus.BSM))
+        assertTrue(BlinkerBsm.blinkLit(500L, BlinkerBsm.CornerFocus.BSM))
     }
 
     @Test fun sideBlinkingOnlyWhenOn() {
@@ -193,11 +202,68 @@ class BlinkerBsmTest {
     }
 
     @Test fun nextPhaseDelayAlignsToEdges() {
-        assertEquals(600L, BlinkerBsm.nextPhaseDelayMs(0L))
-        assertEquals(1L, BlinkerBsm.nextPhaseDelayMs(599L))
-        assertEquals(400L, BlinkerBsm.nextPhaseDelayMs(600L))
+        // Signal cadence: 500ms ON / 500ms OFF.
+        assertEquals(500L, BlinkerBsm.nextPhaseDelayMs(0L))
+        assertEquals(1L, BlinkerBsm.nextPhaseDelayMs(499L))
+        assertEquals(500L, BlinkerBsm.nextPhaseDelayMs(500L))
         assertEquals(1L, BlinkerBsm.nextPhaseDelayMs(999L))
-        assertEquals(600L, BlinkerBsm.nextPhaseDelayMs(1_000L))
+        assertEquals(500L, BlinkerBsm.nextPhaseDelayMs(1_000L))
+
+        // BSM cadence: 300ms ON / 200ms OFF.
+        assertEquals(300L, BlinkerBsm.nextPhaseDelayMs(0L, BlinkerBsm.CornerFocus.BSM))
+        assertEquals(1L, BlinkerBsm.nextPhaseDelayMs(299L, BlinkerBsm.CornerFocus.BSM))
+        assertEquals(200L, BlinkerBsm.nextPhaseDelayMs(300L, BlinkerBsm.CornerFocus.BSM))
+        assertEquals(1L, BlinkerBsm.nextPhaseDelayMs(499L, BlinkerBsm.CornerFocus.BSM))
+        assertEquals(300L, BlinkerBsm.nextPhaseDelayMs(500L, BlinkerBsm.CornerFocus.BSM))
+
+        // Per-side state uses BSM cadence when BSM is on, signal cadence otherwise.
+        val mixed = BlinkerBsm.from(
+            driving(indL = true, bsmL = false, indR = true, bsmR = true),
+            true, now
+        )!!
+        assertEquals(500L, BlinkerBsm.nextPhaseDelayMs(0L, mixed, left = true))
+        assertEquals(300L, BlinkerBsm.nextPhaseDelayMs(0L, mixed, left = false))
+    }
+
+    @Test fun bsmHaloInvalidationAnimatesDuringLitPhaseAndSleepsWhenDark() {
+        val mixed = BlinkerBsm.from(
+            driving(indL = true, bsmL = false, indR = true, bsmR = true),
+            true, now
+        )!!
+        // BSM lit phase: ticks at ~30 fps (33ms) and clamps to the 300ms lit->dark edge.
+        assertEquals(
+            BlinkerBsm.BSM_HALO_FRAME_MS,
+            BlinkerBsm.nextInvalidationDelayMs(0L, mixed, left = false)
+        )
+        assertEquals(
+            BlinkerBsm.BSM_HALO_FRAME_MS,
+            BlinkerBsm.nextInvalidationDelayMs(33L, mixed, left = false)
+        )
+        assertEquals(
+            BlinkerBsm.BSM_HALO_FRAME_MS,
+            BlinkerBsm.nextInvalidationDelayMs(150L, mixed, left = false)
+        )
+        assertEquals(20L, BlinkerBsm.nextInvalidationDelayMs(280L, mixed, left = false))
+        assertEquals(1L, BlinkerBsm.nextInvalidationDelayMs(299L, mixed, left = false))
+
+        // Halo progress advances smoothly across lit frames and resets in dark phase.
+        assertEquals(0f, BlinkerBsm.bsmHaloProgress(0L), 0.001f)
+        assertTrue(BlinkerBsm.bsmHaloProgress(33L) > 0.1f)
+        assertEquals(0.5f, BlinkerBsm.bsmHaloProgress(150L), 0.001f)
+        assertEquals(0f, BlinkerBsm.bsmHaloProgress(300L), 0.001f)
+
+        // BSM dark phase sleeps until the next lit edge, then resumes frame ticks.
+        assertEquals(200L, BlinkerBsm.nextInvalidationDelayMs(300L, mixed, left = false))
+        assertEquals(1L, BlinkerBsm.nextInvalidationDelayMs(499L, mixed, left = false))
+        assertEquals(
+            BlinkerBsm.BSM_HALO_FRAME_MS,
+            BlinkerBsm.nextInvalidationDelayMs(500L, mixed, left = false)
+        )
+
+        // Signal-only side keeps coarse phase-edge ticks (no wasted mid-phase frames).
+        assertEquals(500L, BlinkerBsm.nextInvalidationDelayMs(0L, mixed, left = true))
+        assertEquals(350L, BlinkerBsm.nextInvalidationDelayMs(150L, mixed, left = true))
+        assertEquals(500L, BlinkerBsm.nextInvalidationDelayMs(500L, mixed, left = true))
     }
 
     @Test fun describeSideOnlyThatSide() {
@@ -275,10 +341,41 @@ class BlinkerBsmTest {
     }
 
     @Test fun carCornersNarrowWidthNull() {
+        // Truly too narrow for two 72px badges past the half-width card reserve.
         val narrow = CarVisibleArea(
-            0f, 0f, 500f, 720f, reported = true
+            0f, 0f, 340f, 720f, reported = true
         )
         assertNull(CarControlRail.blinkerBsmCornerRects(narrow))
+    }
+
+    @Test fun narrowAaFullAndCompactRectsFitCleanly() {
+        for (w in listOf(480f, 400f)) {
+            val area = CarVisibleArea(
+                0f, 0f, w, 480f, reported = true, hostCardInset = false
+            )
+            val full = CarControlRail.blinkerBsmCornerRects(area)
+            assertTrue("full ${w.toInt()}x480 non-null", full != null)
+            assertTrue(full!!.left.left >= w / 2f)
+            assertTrue(full.left.right + 16f <= full.right.left)
+            assertEquals(w - CarControlRail.EDGE, full.right.right, 0.01f)
+            assertEquals(HudTokens.CAR_FULL.badgeSlotDp.toFloat(), full.left.width, 0.01f)
+            assertEquals(full.left.width, full.left.height, 0.01f)
+
+            val compact = CarControlRail.blinkerBsmCompactRects(area)
+            assertTrue("compact ${w.toInt()}x480 non-null", compact != null)
+            assertTrue(compact!!.left.left >= area.left)
+            assertTrue(compact.left.right < w / 2f)
+            assertTrue(compact.right.left > w / 2f)
+            assertTrue(compact.right.right <= area.right)
+            assertEquals(HudTokens.CAR_COMPACT.badgeSlotDp.toFloat(), compact.left.width, 0.01f)
+            assertEquals(compact.left.width, compact.left.height, 0.01f)
+        }
+        // Compact panel too narrow for readable badges (d < 40) returns null.
+        assertNull(
+            CarControlRail.blinkerBsmCompactRects(
+                CarVisibleArea(0f, 0f, 240f, 480f, reported = true)
+            )
+        )
     }
 
     @Test fun compactUnreportedClampsBelowCardTop() {
@@ -290,5 +387,77 @@ class BlinkerBsmTest {
         if (corners != null) {
             assertTrue(corners.left.top >= panel.cardTop)
         }
+    }
+
+    @Test fun carCornersCommonAaSizesNonNull() {
+        val sizes = listOf(
+            Triple(800f, 480f, 360f),
+            Triple(1024f, 600f, 420f),
+            Triple(1280f, 720f, 460f)
+        )
+        for ((w, h, insetLeft) in sizes) {
+            val full = CarVisibleArea(0f, 0f, w, h, reported = true)
+            val cFull = CarControlRail.blinkerBsmCornerRects(full)
+            assertTrue("full ${w.toInt()}x${h.toInt()} non-null", cFull != null)
+            assertTrue(cFull!!.left.right < cFull.right.left)
+            assertEquals(w - CarControlRail.EDGE, cFull.right.right, 0.01f)
+            assertEquals(cFull.left.top, cFull.right.top, 0.01f)
+            assertEquals(cFull.left.width, cFull.left.height, 0.01f)
+
+            val hostInset = CarVisibleArea(
+                insetLeft, 0f, w, h, reported = true,
+                hostCardInset = true
+            )
+            val cInset = CarControlRail.blinkerBsmCornerRects(hostInset)
+            assertTrue("inset ${w.toInt()}x${h.toInt()} non-null", cInset != null)
+            assertTrue(cInset!!.left.left >= insetLeft)
+            assertTrue(cInset.left.right < cInset.right.left)
+            assertEquals(w - CarControlRail.EDGE, cInset.right.right, 0.01f)
+
+            val unreportedHud = CarCompactMode.hudArea(
+                CarVisibleArea(0f, 0f, w, h, reported = false),
+                w, h, compact = false
+            )
+            val cUnrep = CarControlRail.blinkerBsmCornerRects(unreportedHud)
+            assertTrue(
+                "unreported ${w.toInt()}x${h.toInt()} non-null",
+                cUnrep != null
+            )
+            assertTrue(cUnrep!!.left.top >= 120f)
+            assertTrue(cUnrep.left.right < cUnrep.right.left)
+        }
+
+        // 800x480 with left dock + right trim (width 580, no hostCardInset):
+        // idle-card half-width cap keeps leftX from colliding into rightX.
+        val docked800 = CarVisibleArea(
+            180f, 0f, 760f, 480f, reported = true,
+            hostCardInset = false
+        )
+        val cDocked = CarControlRail.blinkerBsmCornerRects(docked800)
+        assertTrue("docked 800x480 non-null", cDocked != null)
+        assertTrue(cDocked!!.left.right < cDocked.right.left)
+        assertEquals(760f - CarControlRail.EDGE, cDocked.right.right, 0.01f)
+    }
+
+    @Test fun idleOffStateContrastVisibleAndActiveUnchanged() {
+        // Modest idle lift: clearly visible dim (~71% / alpha 180) without looking active.
+        assertTrue(BlinkerBsmPainter.ALPHA_IDLE_GLYPH in 150..210)
+        assertEquals(
+            BlinkerBsmPainter.ALPHA_IDLE_GLYPH,
+            HudTokens.alphaOf(HudTokens.IDLE_GLYPH_WHITE)
+        )
+        assertTrue(BlinkerBsmPainter.ALPHA_UNKNOWN in 90..150)
+        // Active blink dark phase and active yellow/red tokens unchanged.
+        assertTrue(BlinkerBsmPainter.ALPHA_BLINK_OFF in 35..80)
+        assertEquals(0xFFFFC400.toInt(), BlinkerBsm.COLOR_BLINKER_ON)
+        assertEquals(0xFFE53935.toInt(), BlinkerBsm.COLOR_BSM_ON)
+        // Real rendered HudTokens surfaces & borders (and legacy aliases routed to them).
+        assertEquals(0x75, HudTokens.alphaOf(HudTokens.SURFACE_ARMED_IDLE))
+        assertEquals(0x2E, HudTokens.alphaOf(HudTokens.BORDER_ARMED_IDLE))
+        assertEquals(0xEB, HudTokens.alphaOf(HudTokens.SURFACE_ALERT_RED))
+        assertEquals(0xEB, HudTokens.alphaOf(HudTokens.SURFACE_ALERT_AMBER))
+        assertEquals(HudTokens.SURFACE_ARMED_IDLE, BlinkerBsm.COLOR_BADGE_BG)
+        assertEquals(HudTokens.BORDER_ARMED_IDLE, BlinkerBsm.COLOR_BADGE_BORDER)
+        assertEquals(HudTokens.IDLE_GLYPH_WHITE, BlinkerBsm.COLOR_OFF)
     }
 }

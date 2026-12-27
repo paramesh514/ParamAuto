@@ -308,9 +308,9 @@ class WatcherSpeedLimitTest {
         assertFalse(WatcherSpeedLimit.isDrivingFresh(state, at + 30_000L))
         val label = WatcherSpeedLimit.drivingLabel(state, at + 1_000L)!!
         // Unknown blindspot left shows ?, lead 13.4 m/s = 30 mph.
-        assertTrue(label, label.contains("BS L? R●"))
-        assertTrue(label, label.contains("lead 30 mph"))
-        assertTrue(label, label.contains("◀●"))
+        assertTrue(label, label.contains("L? R●"))
+        assertTrue(label, label.contains("30 mph"))
+        assertTrue(label, label.contains("◀"))
         assertNull(WatcherSpeedLimit.drivingLabel(state, at + 60_000L))
     }
 
@@ -362,6 +362,101 @@ class WatcherSpeedLimitTest {
         assertTrue(local.applySpeedLimit)
         // Speed limit decision itself is toggle-independent.
         assertEquals(fetch, local.endpoint)
+    }
+
+    @Test fun autoNoneWithBogalaOnPollsDrivingOnly() {
+        // Bug 129: AA-only / auto mode with no active local/BT transport
+        // yet must still poll 8080 driving-only when Bogala Connect is ON.
+        val autoNoneOn = WatcherSpeedLimit.decide(
+            CommaClient.MODE_AUTO, none,
+            noComma = false, bogalaConnectOn = true
+        )
+        assertEquals(fetch, autoNoneOn.endpoint)
+        assertFalse(autoNoneOn.applySpeedLimit)
+        assertTrue(WatcherSpeedLimit.drivingGate(true, autoNoneOn).first)
+
+        val nullModeNoneOn = WatcherSpeedLimit.decide(
+            null, none, noComma = false, bogalaConnectOn = true
+        )
+        assertEquals(fetch, nullModeNoneOn.endpoint)
+        assertFalse(nullModeNoneOn.applySpeedLimit)
+
+        val autoCloudOn = WatcherSpeedLimit.decide(
+            CommaClient.MODE_AUTO, cloud,
+            noComma = false, bogalaConnectOn = true
+        )
+        assertEquals(fetch, autoCloudOn.endpoint)
+        assertFalse(autoCloudOn.applySpeedLimit)
+
+        // Bogala OFF unchanged: no 8080 fetch without active local/BT.
+        val autoNoneOff = WatcherSpeedLimit.decide(
+            CommaClient.MODE_AUTO, none,
+            noComma = false, bogalaConnectOn = false
+        )
+        assertEquals(noFetch, autoNoneOff.endpoint)
+        assertFalse(autoNoneOff.applySpeedLimit)
+
+        // Phone-only / noComma still never fetch even with Bogala ON.
+        assertEquals(
+            noFetch,
+            WatcherSpeedLimit.decide(
+                CommaClient.MODE_AUTO, none,
+                noComma = true, bogalaConnectOn = true
+            ).endpoint
+        )
+        assertEquals(
+            noFetch,
+            WatcherSpeedLimit.decide(
+                CommaClient.MODE_PHONE_ONLY, none,
+                noComma = false, bogalaConnectOn = true
+            ).endpoint
+        )
+    }
+
+    @Test fun watcherCandidateHostsOrdersHotspotBeforeSavedFallbacks() {
+        // Learned first, then live/learned, then comma hotspot gateway
+        // (172.31.254.1) before stale saved/scanned fallbacks.
+        val ordered = WatcherSpeedLimit.watcherCandidateHosts(
+            learnedFirst = "192.168.1.14",
+            liveAndLearned = listOf(
+                "192.168.1.14",
+                "https://galaxy.firestar.link",
+                "127.0.0.1"
+            ),
+            savedFallbacks = listOf(
+                "10.42.6.49",
+                "192.168.1.8",
+                "8.8.8.8"
+            )
+        )
+        assertEquals(
+            listOf(
+                "192.168.1.14",
+                GalaxyLinks.HOTSPOT_GATEWAY,
+                "10.42.6.49",
+                "192.168.1.8"
+            ),
+            ordered
+        )
+
+        // Already learned on hotspot: stays first, never duplicated.
+        val alreadyHotspot = WatcherSpeedLimit.watcherCandidateHosts(
+            learnedFirst = GalaxyLinks.HOTSPOT_GATEWAY,
+            liveAndLearned = listOf(null),
+            savedFallbacks = listOf("10.42.6.49")
+        )
+        assertEquals(
+            listOf(GalaxyLinks.HOTSPOT_GATEWAY, "10.42.6.49"),
+            alreadyHotspot
+        )
+
+        // No learned/saved private IPs at all: hotspot gateway still tried.
+        val emptyKnown = WatcherSpeedLimit.watcherCandidateHosts(
+            learnedFirst = null,
+            liveAndLearned = listOf(null, "galaxy.firestar.link", "127.0.0.1"),
+            savedFallbacks = listOf(null, "")
+        )
+        assertEquals(listOf(GalaxyLinks.HOTSPOT_GATEWAY), emptyKnown)
     }
 
     // ---- Lead-lane suggestion ----

@@ -28,43 +28,50 @@ class SpeedLimitSignView(context: Context) : View(context) {
     var slcOffset: Int = 0
         private set
 
-    private val rect = RectF(5f, 5f, 113f, 143f)
+    private val signRect = RectF(5f, 4f, 113f, 144f)
+    private val offsetRect = RectF(5f, 159f, 113f, 244f)
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.WHITE
+        color = HudTokens.SPEED_LIMIT_BG
     }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 5f
-        color = 0xFF151515.toInt()
+        color = HudTokens.SPEED_LIMIT_BORDER
     }
     private val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF151515.toInt()
+        color = HudTokens.SPEED_LIMIT_BORDER
         textAlign = Paint.Align.CENTER
         textSize = 19f
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         letterSpacing = 0.05f
     }
     private val numberPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF151515.toInt()
+        color = HudTokens.SPEED_LIMIT_BORDER
         textAlign = Paint.Align.CENTER
-        textSize = 56f
+        textSize = 54f
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        fontFeatureSettings = HudTokens.FONT_FEATURE_TABULAR
     }
     private val offsetBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF1A2A44.toInt()
+        color = HudTokens.OFFSET_BADGE_BG
         style = Paint.Style.FILL
     }
     private val offsetBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF4285F4.toInt()
+        color = HudTokens.OFFSET_BADGE_BORDER
         strokeWidth = 2.5f
         style = Paint.Style.STROKE
     }
     private val offsetTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFA8C7FA.toInt()
+        color = HudTokens.TEXT_PRIMARY
         textAlign = Paint.Align.CENTER
-        textSize = 34f
+        textSize = 38f
         typeface = Typeface.DEFAULT_BOLD
+        fontFeatureSettings = HudTokens.FONT_FEATURE_TABULAR
+    }
+
+    init {
+        contentDescription = "Speed limit unknown"
     }
 
     fun setLimit(limitMph: Int) {
@@ -75,14 +82,22 @@ class SpeedLimitSignView(context: Context) : View(context) {
         if (speedLimit != limitMph || slcOffset != offsetMph) {
             speedLimit = limitMph
             slcOffset = offsetMph
+            contentDescription = if (limitMph > 0) {
+                val off = if (offsetMph >= 0) "+$offsetMph" else "$offsetMph"
+                "Speed limit $limitMph mph, offset $off"
+            } else {
+                "Speed limit unknown"
+            }
             invalidate()
         }
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val density = resources.displayMetrics.density
-        val defaultWidth = (44 * density).roundToInt()
-        val defaultHeight = (78 * density).roundToInt()
+        val defaultWidth = (HudTokens.RAIL_BUTTON_TOUCH_DP * density).roundToInt()
+        val defaultHeight = ((HudTokens.PHONE.speedLimitHeightDp +
+            HudTokens.OFFSET_BADGE_GAP_DP +
+            HudTokens.OFFSET_BADGE_HEIGHT_DP) * density).roundToInt()
         setMeasuredDimension(
             resolveSize(defaultWidth, widthMeasureSpec),
             resolveSize(defaultHeight, heightMeasureSpec)
@@ -93,32 +108,30 @@ class SpeedLimitSignView(context: Context) : View(context) {
         super.onDraw(canvas)
         val w = width.toFloat()
         val h = height.toFloat()
-        val scale = min(w / 118f, h / 206f)
+        // Virtual coordinate space: 118 x 248 (matches 46x56 sign + 6dp gap + 46x34 blue badge).
+        val scale = min(w / 118f, h / 248f)
         canvas.save()
-        canvas.translate((w - 118f * scale) / 2f, (h - 206f * scale) / 2f)
+        canvas.translate((w - 118f * scale) / 2f, (h - 248f * scale) / 2f)
         canvas.scale(scale, scale)
 
-        // Main Speed Limit Sign
-        val signRect = RectF(5f, 4f, 113f, 140f)
-
-        canvas.drawRoundRect(signRect, 14f, 14f, bgPaint)
-        canvas.drawRoundRect(signRect, 14f, 14f, strokePaint)
+        // Main MUTCD Speed Limit Sign (8dp radius -> ~20px in 118-wide space)
+        canvas.drawRoundRect(signRect, 20f, 20f, bgPaint)
+        canvas.drawRoundRect(signRect, 20f, 20f, strokePaint)
         canvas.drawText("SPEED", 59f, 36f, headerPaint)
         canvas.drawText("LIMIT", 59f, 58f, headerPaint)
 
         val text = if (speedLimit > 0) "$speedLimit" else "--"
         numberPaint.textSize = if (speedLimit >= 100) 44f else 54f
-        canvas.drawText(text, 59f, 116f, numberPaint)
+        canvas.drawText(text, 59f, 120f, numberPaint)
 
-        // Attached offset box at bottom (height 60f - doubled vertical size)
-        val offsetRect = RectF(10f, 142f, 108f, 202f)
-        canvas.drawRoundRect(offsetRect, 10f, 10f, offsetBgPaint)
-        canvas.drawRoundRect(offsetRect, 10f, 10f, offsetBorderPaint)
+        // Attached blue offset metric pill-squircle (10dp radius -> ~25px in 118-wide space)
+        canvas.drawRoundRect(offsetRect, 25f, 25f, offsetBgPaint)
+        canvas.drawRoundRect(offsetRect, 25f, 25f, offsetBorderPaint)
 
         val offsetStr = if (speedLimit > 0) {
             if (slcOffset >= 0) "+$slcOffset" else "$slcOffset"
         } else "--"
-        canvas.drawText(offsetStr, 59f, 185f, offsetTextPaint)
+        canvas.drawText(offsetStr, 59f, 215f, offsetTextPaint)
 
         canvas.restore()
     }
@@ -132,15 +145,16 @@ class SpeedLimitSignView(context: Context) : View(context) {
 class CompassView(context: Context) : View(context) {
 
     private var bearingDeg: Double = 0.0
+    private val density = resources.displayMetrics.density
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0xFF1E1F20.toInt()
+        color = HudTokens.SURFACE_SECONDARY_DARK
     }
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1.5f
-        color = 0xFF3C4043.toInt()
+        strokeWidth = 1f * density
+        color = HudTokens.BORDER_SECONDARY
     }
     private val northPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -148,13 +162,17 @@ class CompassView(context: Context) : View(context) {
     }
     private val southPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0xFF9AA0A6.toInt()
+        color = 0xFFCBD5E1.toInt()
     }
     private val pivotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.WHITE
+        color = 0xFF0F141A.toInt()
     }
     private val path = Path()
+
+    init {
+        contentDescription = "Compass"
+    }
 
     fun setBearing(bearing: Double) {
         if (bearingDeg != bearing) {
@@ -164,16 +182,15 @@ class CompassView(context: Context) : View(context) {
     }
 
     fun applyTheme(isNight: Boolean) {
-        bgPaint.color = if (isNight) 0xFF1E1F20.toInt() else Color.WHITE
-        borderPaint.color = if (isNight) 0xFF3C4043.toInt() else 0xFFDADCE0.toInt()
-        southPaint.color = if (isNight) 0xFF9AA0A6.toInt() else 0xFF80868B.toInt()
-        pivotPaint.color = if (isNight) 0xFF1E1F20.toInt() else Color.WHITE
+        bgPaint.color = HudTokens.surfaceSecondary(isNight)
+        borderPaint.color = HudTokens.BORDER_SECONDARY
+        southPaint.color = 0xFFCBD5E1.toInt()
+        pivotPaint.color = 0xFF0F141A.toInt()
         invalidate()
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val density = resources.displayMetrics.density
-        val size = (42 * density).roundToInt()
+        val size = (HudTokens.RAIL_BUTTON_TOUCH_DP * density).roundToInt()
         setMeasuredDimension(
             resolveSize(size, widthMeasureSpec),
             resolveSize(size, heightMeasureSpec)
@@ -184,7 +201,8 @@ class CompassView(context: Context) : View(context) {
         super.onDraw(canvas)
         val cx = width / 2f
         val cy = height / 2f
-        val radius = min(cx, cy) - 1.5f
+        val radius = min(min(cx, cy) - 1.5f, (HudTokens.RAIL_BUTTON_VISUAL_DP / 2f) * density)
+        if (radius <= 0f) return
 
         canvas.drawCircle(cx, cy, radius, bgPaint)
         canvas.drawCircle(cx, cy, radius, borderPaint)
@@ -220,31 +238,36 @@ class AltRouteView(context: Context) : View(context) {
 
     private var isOverviewActive: Boolean = false
     private var isNight: Boolean = true
+    private val density = resources.displayMetrics.density
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0xFF1E1F20.toInt()
+        color = HudTokens.SURFACE_SECONDARY_DARK
     }
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1.5f
-        color = 0xFF3C4043.toInt()
+        strokeWidth = 1f * density
+        color = HudTokens.BORDER_SECONDARY
     }
     private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 2.8f
+        strokeWidth = 2.4f * density
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
-        color = 0xFFE3E3E3.toInt()
+        color = HudTokens.TEXT_PRIMARY
     }
     private val arrowFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL_AND_STROKE
-        strokeWidth = 1.2f
+        strokeWidth = 1.1f * density
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
-        color = 0xFFE3E3E3.toInt()
+        color = HudTokens.TEXT_PRIMARY
     }
     private val path = Path()
+
+    init {
+        contentDescription = "Alternate routes"
+    }
 
     fun applyTheme(night: Boolean) {
         isNight = night
@@ -261,21 +284,20 @@ class AltRouteView(context: Context) : View(context) {
     }
 
     private fun updateColors() {
-        val activeBlue = if (isNight) 0xFF8AB4F8.toInt() else 0xFF1A73E8.toInt()
-        val col = if (isOverviewActive) activeBlue else (if (isNight) 0xFFE3E3E3.toInt() else 0xFF3C4043.toInt())
+        val activeBlue = 0xFF8AB4F8.toInt()
+        val col = if (isOverviewActive) activeBlue else HudTokens.TEXT_PRIMARY
         iconPaint.color = col
         arrowFillPaint.color = col
-        borderPaint.color = if (isOverviewActive) activeBlue else (if (isNight) 0xFF3C4043.toInt() else 0xFFDADCE0.toInt())
+        borderPaint.color = if (isOverviewActive) activeBlue else HudTokens.BORDER_SECONDARY
         bgPaint.color = if (isOverviewActive) {
-            if (isNight) 0xFF1A2B4C.toInt() else 0xFFE8F0FE.toInt()
+            0xD61A2B4C.toInt()
         } else {
-            if (isNight) 0xFF1E1F20.toInt() else Color.WHITE
+            HudTokens.surfaceSecondary(isNight)
         }
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val density = resources.displayMetrics.density
-        val size = (42 * density).roundToInt()
+        val size = (HudTokens.RAIL_BUTTON_TOUCH_DP * density).roundToInt()
         setMeasuredDimension(resolveSize(size, widthMeasureSpec), resolveSize(size, heightMeasureSpec))
     }
 
@@ -283,7 +305,8 @@ class AltRouteView(context: Context) : View(context) {
         super.onDraw(canvas)
         val cx = width / 2f
         val cy = height / 2f
-        val r = min(cx, cy) - 1.5f
+        val r = min(min(cx, cy) - 1.5f, (HudTokens.RAIL_BUTTON_VISUAL_DP / 2f) * density)
+        if (r <= 0f) return
 
         canvas.drawCircle(cx, cy, r, bgPaint)
         canvas.drawCircle(cx, cy, r, borderPaint)
@@ -331,14 +354,17 @@ class AltRouteView(context: Context) : View(context) {
 class GpsSharingView(context: Context) : View(context) {
 
     private var isNight: Boolean = true
+    private val density = resources.displayMetrics.density
+    private val scratchRect = RectF()
+    private val waveRatios = floatArrayOf(0.24f, 0.44f, 0.64f)
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0xFF1A2B4C.toInt()
+        color = 0xD61A2B4C.toInt()
     }
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1.5f
+        strokeWidth = 1f * density
         color = 0xFF8AB4F8.toInt()
     }
     private val panelFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -347,14 +373,14 @@ class GpsSharingView(context: Context) : View(context) {
     }
     private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1.8f * resources.displayMetrics.density
+        strokeWidth = 1.6f * density
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
         color = 0xFF8AB4F8.toInt()
     }
     private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1.0f * resources.displayMetrics.density
+        strokeWidth = 0.9f * density
         strokeCap = Paint.Cap.ROUND
         color = 0xFF8AB4F8.toInt()
     }
@@ -364,7 +390,7 @@ class GpsSharingView(context: Context) : View(context) {
     }
     private val wavePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 2.0f * resources.displayMetrics.density
+        strokeWidth = 1.8f * density
         strokeCap = Paint.Cap.ROUND
         color = 0xFF8AB4F8.toInt()
     }
@@ -390,9 +416,9 @@ class GpsSharingView(context: Context) : View(context) {
     }
 
     private fun updateColors() {
-        val accent = if (isNight) 0xFF8AB4F8.toInt() else 0xFF1A73E8.toInt()
-        val bgCol = if (isNight) 0xFF1A2B4C.toInt() else 0xFFE8F0FE.toInt()
-        val panelCol = if (isNight) 0xFF263E69.toInt() else 0xFFD2E3FC.toInt()
+        val accent = 0xFF8AB4F8.toInt()
+        val bgCol = if (isNight) 0xD61A2B4C.toInt() else 0xC81A2B4C.toInt()
+        val panelCol = 0xFF263E69.toInt()
         bgPaint.color = bgCol
         borderPaint.color = accent
         panelFillPaint.color = panelCol
@@ -425,8 +451,7 @@ class GpsSharingView(context: Context) : View(context) {
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val density = resources.displayMetrics.density
-        val size = (42 * density).roundToInt()
+        val size = (HudTokens.RAIL_BUTTON_TOUCH_DP * density).roundToInt()
         setMeasuredDimension(resolveSize(size, widthMeasureSpec), resolveSize(size, heightMeasureSpec))
     }
 
@@ -434,7 +459,8 @@ class GpsSharingView(context: Context) : View(context) {
         super.onDraw(canvas)
         val cx = width / 2f
         val cy = height / 2f
-        val r = min(cx, cy) - 1.5f
+        val r = min(min(cx, cy) - 1.5f, (HudTokens.RAIL_BUTTON_VISUAL_DP / 2f) * density)
+        if (r <= 0f) return
 
         // Card background circle & border
         canvas.drawCircle(cx, cy, r, bgPaint)
@@ -454,53 +480,51 @@ class GpsSharingView(context: Context) : View(context) {
         val ph = r * 0.24f
         val strutLen = r * 0.08f
 
-        // Struts connecting satellite body to solar arrays
         canvas.drawLine(cx - bodyW / 2f, satCy, cx - bodyW / 2f - strutLen, satCy, iconPaint)
         canvas.drawLine(cx + bodyW / 2f, satCy, cx + bodyW / 2f + strutLen, satCy, iconPaint)
 
         // Left solar panel
         val leftX2 = cx - bodyW / 2f - strutLen
         val leftX1 = leftX2 - pw
-        val leftRect = RectF(leftX1, satCy - ph / 2f, leftX2, satCy + ph / 2f)
-        canvas.drawRoundRect(leftRect, r * 0.03f, r * 0.03f, panelFillPaint)
-        canvas.drawRoundRect(leftRect, r * 0.03f, r * 0.03f, iconPaint)
-        canvas.drawLine((leftX1 + leftX2) / 2f, leftRect.top, (leftX1 + leftX2) / 2f, leftRect.bottom, gridPaint)
-        canvas.drawLine(leftRect.left, satCy, leftRect.right, satCy, gridPaint)
+        scratchRect.set(leftX1, satCy - ph / 2f, leftX2, satCy + ph / 2f)
+        canvas.drawRoundRect(scratchRect, r * 0.03f, r * 0.03f, panelFillPaint)
+        canvas.drawRoundRect(scratchRect, r * 0.03f, r * 0.03f, iconPaint)
+        canvas.drawLine((leftX1 + leftX2) / 2f, scratchRect.top, (leftX1 + leftX2) / 2f, scratchRect.bottom, gridPaint)
+        canvas.drawLine(scratchRect.left, satCy, scratchRect.right, satCy, gridPaint)
 
         // Right solar panel
         val rightX1 = cx + bodyW / 2f + strutLen
         val rightX2 = rightX1 + pw
-        val rightRect = RectF(rightX1, satCy - ph / 2f, rightX2, satCy + ph / 2f)
-        canvas.drawRoundRect(rightRect, r * 0.03f, r * 0.03f, panelFillPaint)
-        canvas.drawRoundRect(rightRect, r * 0.03f, r * 0.03f, iconPaint)
-        canvas.drawLine((rightX1 + rightX2) / 2f, rightRect.top, (rightX1 + rightX2) / 2f, rightRect.bottom, gridPaint)
-        canvas.drawLine(rightRect.left, satCy, rightRect.right, satCy, gridPaint)
+        scratchRect.set(rightX1, satCy - ph / 2f, rightX2, satCy + ph / 2f)
+        canvas.drawRoundRect(scratchRect, r * 0.03f, r * 0.03f, panelFillPaint)
+        canvas.drawRoundRect(scratchRect, r * 0.03f, r * 0.03f, iconPaint)
+        canvas.drawLine((rightX1 + rightX2) / 2f, scratchRect.top, (rightX1 + rightX2) / 2f, scratchRect.bottom, gridPaint)
+        canvas.drawLine(scratchRect.left, satCy, scratchRect.right, satCy, gridPaint)
 
         // 2. Central Satellite Body
-        val bodyRect = RectF(cx - bodyW / 2f, satCy - bodyH / 2f, cx + bodyW / 2f, satCy + bodyH / 2f)
-        canvas.drawRoundRect(bodyRect, r * 0.06f, r * 0.06f, bgPaint)
-        canvas.drawRoundRect(bodyRect, r * 0.06f, r * 0.06f, iconPaint)
+        val bodyTop = satCy - bodyH / 2f
+        val bodyBottom = satCy + bodyH / 2f
+        scratchRect.set(cx - bodyW / 2f, bodyTop, cx + bodyW / 2f, bodyBottom)
+        canvas.drawRoundRect(scratchRect, r * 0.06f, r * 0.06f, bgPaint)
+        canvas.drawRoundRect(scratchRect, r * 0.06f, r * 0.06f, iconPaint)
         canvas.drawCircle(cx, satCy, r * 0.055f, dotPaint)
 
         // 3. Top Sensor Antenna
         val topAntennaLen = r * 0.15f
-        canvas.drawLine(cx, bodyRect.top, cx, bodyRect.top - topAntennaLen, iconPaint)
-        canvas.drawCircle(cx, bodyRect.top - topAntennaLen, r * 0.035f, dotPaint)
+        canvas.drawLine(cx, bodyTop, cx, bodyTop - topAntennaLen, iconPaint)
+        canvas.drawCircle(cx, bodyTop - topAntennaLen, r * 0.035f, dotPaint)
 
         // 4. Bottom Dish Antenna
-        val txY = bodyRect.bottom + r * 0.08f
-        val dishRect = RectF(cx - r * 0.10f, bodyRect.bottom - r * 0.03f, cx + r * 0.10f, bodyRect.bottom + r * 0.08f)
-        canvas.drawArc(dishRect, 15f, 150f, false, iconPaint)
+        val txY = bodyBottom + r * 0.08f
+        scratchRect.set(cx - r * 0.10f, bodyBottom - r * 0.03f, cx + r * 0.10f, txY)
+        canvas.drawArc(scratchRect, 15f, 150f, false, iconPaint)
         canvas.drawCircle(cx, txY, r * 0.03f, dotPaint)
 
-        // 5. Signal waves radiating downward and outward (expanding wavefronts)
-        val waveR1 = r * 0.24f
-        val waveR2 = r * 0.44f
-        val waveR3 = r * 0.64f
-        val waves = floatArrayOf(waveR1, waveR2, waveR3)
-        for (wr in waves) {
-            val waveRect = RectF(cx - wr, txY - wr, cx + wr, txY + wr)
-            canvas.drawArc(waveRect, 42f, 96f, false, wavePaint)
+        // 5. Signal waves radiating downward and outward (allocation-free)
+        for (ratio in waveRatios) {
+            val wr = r * ratio
+            scratchRect.set(cx - wr, txY - wr, cx + wr, txY + wr)
+            canvas.drawArc(scratchRect, 42f, 96f, false, wavePaint)
         }
     }
 }

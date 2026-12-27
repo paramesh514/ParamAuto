@@ -97,8 +97,10 @@ class TurnBannerView(
         card = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = HudOverlay.makeCardBg(ctx, COLOR_GMAPS_NAV_DARK, 20)
-            elevation = 10f * den
+            background = HudOverlay.makeCardBg(
+                ctx, HudTokens.withAlpha(COLOR_GMAPS_NAV_DARK, 238), 20, HudTokens.BORDER_PRIMARY, 1
+            )
+            elevation = 8f * den
             setPadding(dp(16), dp(14), dp(18), dp(14))
             layoutParams = LinearLayout.LayoutParams(-1, -2)
         }
@@ -123,6 +125,7 @@ class TurnBannerView(
         distTv = TextView(ctx).apply {
             textSize = 24f
             typeface = Typeface.create("sans-serif", Typeface.BOLD)
+            fontFeatureSettings = HudTokens.FONT_FEATURE_TABULAR
             setTextColor(Color.WHITE)
             includeFontPadding = false
             maxLines = 1
@@ -152,7 +155,9 @@ class TurnBannerView(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             visibility = View.GONE
-            background = HudOverlay.makeCardBg(ctx, COLOR_GMAPS_LANE_DARK, 18)
+            background = HudOverlay.makeCardBg(
+                ctx, HudTokens.withAlpha(COLOR_GMAPS_LANE_DARK, 238), 18, HudTokens.BORDER_PRIMARY, 1
+            )
             elevation = 8f * den
             setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
@@ -196,7 +201,9 @@ class TurnBannerView(
         queuedRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = HudOverlay.makeCardBg(ctx, HudOverlay.COLOR_SURFACE_DARK, 16, HudOverlay.COLOR_ACCENT_AMBER, 1)
+            background = HudOverlay.makeCardBg(
+                ctx, HudTokens.surfacePrimary(isNight), 16, HudOverlay.COLOR_ACCENT_AMBER, 1
+            )
             elevation = 8f * den
             setPadding(dp(12), dp(7), dp(8), dp(7))
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
@@ -220,7 +227,7 @@ class TurnBannerView(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = HudOverlay.makeCardBg(
-                ctx, HudOverlay.COLOR_SURFACE_DARK, 16, RouteSync.COMMA_ROUTE_COLOR, 1
+                ctx, HudTokens.surfacePrimary(isNight), 16, RouteSync.COMMA_ROUTE_COLOR, 1
             )
             elevation = 8f * den
             setPadding(dp(12), dp(7), dp(12), dp(7))
@@ -328,15 +335,33 @@ class TurnBannerView(
         isNight = night
         if (::card.isInitialized) {
             val bg = if (night) COLOR_GMAPS_NAV_DARK else COLOR_GMAPS_NAV_LIGHT
-            card.background = HudOverlay.makeCardBg(ctx, bg, 20)
+            card.background = HudOverlay.makeCardBg(
+                ctx, HudTokens.withAlpha(bg, 238), 20, HudTokens.BORDER_PRIMARY, 1
+            )
             val laneBg = if (night) COLOR_GMAPS_LANE_DARK else COLOR_GMAPS_LANE_LIGHT
-            laneRow.background = HudOverlay.makeCardBg(ctx, laneBg, 18)
+            laneRow.background = HudOverlay.makeCardBg(
+                ctx, HudTokens.withAlpha(laneBg, 238), 18, HudTokens.BORDER_PRIMARY, 1
+            )
             if (::rerouteLabel.isInitialized) {
-                rerouteLabel.background = HudOverlay.makeCardBg(ctx, laneBg, 14)
+                rerouteLabel.background = HudOverlay.makeCardBg(
+                    ctx, HudTokens.withAlpha(laneBg, 238), 14, HudTokens.BORDER_PRIMARY, 1
+                )
+            }
+            if (::queuedRow.isInitialized) {
+                queuedRow.background = HudOverlay.makeCardBg(
+                    ctx, HudTokens.surfacePrimary(night), 16, HudOverlay.COLOR_ACCENT_AMBER, 1
+                )
+            }
+            if (::routeSyncRow.isInitialized) {
+                routeSyncRow.background = HudOverlay.makeCardBg(
+                    ctx, HudTokens.surfacePrimary(night), 16, RouteSync.COMMA_ROUTE_COLOR, 1
+                )
             }
         }
         if (::endCard.isInitialized) {
-            endCard.background = HudOverlay.makeCardBg(ctx, endStateBg(showingEndState), 20)
+            endCard.background = HudOverlay.makeCardBg(
+                ctx, HudTokens.withAlpha(endStateBg(showingEndState), 238), 20, HudTokens.BORDER_PRIMARY, 1
+            )
         }
     }
 
@@ -666,6 +691,7 @@ class ManeuverIconView(context: Context) : View(context) {
         strokeJoin = Paint.Join.ROUND
         color = Color.WHITE
     }
+    private val dimSp = Paint(sp).apply { alpha = 100 }
     private val fp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = Color.WHITE
@@ -738,9 +764,8 @@ class ManeuverIconView(context: Context) : View(context) {
         p.reset(); p.moveTo(cx, cy)
         p.lineTo(cx + d * s * 0.65f, cy - s * 0.75f); c.drawPath(p, sp)
         arrowH(c, cx + d * s * 0.65f, cy - s * 0.75f, d * 55f)
-        val dimP = Paint(sp).apply { alpha = 100 }
         p.reset(); p.moveTo(cx, cy)
-        p.lineTo(cx - d * s * 0.35f, cy - s * 0.65f); c.drawPath(p, dimP)
+        p.lineTo(cx - d * s * 0.35f, cy - s * 0.65f); c.drawPath(p, dimSp)
     }
 
     private fun drawRoundabout(c: Canvas, cx: Float, cy: Float, s: Float, left: Boolean) {
@@ -796,6 +821,7 @@ class LaneArrowView(
         color = Color.WHITE
     }
     private val p = Path()
+    private val arcRect = RectF()
 
     override fun onMeasure(wSpec: Int, hSpec: Int) {
         val w = (50 * den).roundToInt()
@@ -901,7 +927,7 @@ class LaneArrowView(
         val stemX = cx + s * 0.35f
         p.moveTo(stemX, cy + s * 0.72f)
         p.lineTo(stemX, cy - s * 0.1f)
-        val arcRect = RectF(cx - s * 0.55f, cy - s * 0.85f, stemX, cy - s * 0.05f)
+        arcRect.set(cx - s * 0.55f, cy - s * 0.85f, stemX, cy - s * 0.05f)
         p.arcTo(arcRect, 0f, -180f)
         p.lineTo(cx - s * 0.55f, cy + s * 0.25f)
         c.drawPath(p, sp)

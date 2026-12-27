@@ -7,91 +7,150 @@ import android.graphics.RectF
 import android.graphics.Typeface
 
 /**
- * Clean Google Maps style Speed Limit Sign & Digital Speedometer for Android Auto Canvas.
+ * Glass-dark Speed Limit Sign, Blue Offset Badge, Digital Speedometer, and
+ * Driving Telemetry Pill for Android Auto Canvas (Full & Compact).
+ * Strictly allocation-free per steady-state frame (reusable Paints & RectFs).
  */
 class CarSurfaceHudDrawer {
 
-    /** Speed-limit sign height (Param, 2026-11-05: "Increase speed limit
-     *  height" — the 41f sign was hard to read at a glance; the value is
-     *  the glanceable part, so the sign and its number both grew). */
-    private val signH = 58f
-
     private val speedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textSize = 30f
+        color = HudTokens.TEXT_PRIMARY
+        textSize = HudTokens.CAR_FULL.speedTextSp
         typeface = Typeface.create("sans-serif", Typeface.BOLD)
+        fontFeatureSettings = HudTokens.FONT_FEATURE_TABULAR
         textAlign = Paint.Align.CENTER
     }
 
     private val speedUnitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF9AA0A6.toInt()
-        textSize = 11f
+        color = HudTokens.TEXT_SECONDARY
+        textSize = 13f
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         textAlign = Paint.Align.CENTER
     }
 
     private val signBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
+        color = HudTokens.SPEED_LIMIT_BG
         style = Paint.Style.FILL
     }
 
     private val signBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF1F1F1F.toInt()
-        strokeWidth = 2.2f
+        color = HudTokens.SPEED_LIMIT_BORDER
+        strokeWidth = 2f
         style = Paint.Style.STROKE
     }
 
     private val signTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF1F1F1F.toInt()
-        textSize = 8.5f
+        color = HudTokens.SPEED_LIMIT_BORDER
+        textSize = 9f
         typeface = Typeface.DEFAULT_BOLD
         textAlign = Paint.Align.CENTER
     }
 
     private val signValuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF1F1F1F.toInt()
-        textSize = 22f
+        color = HudTokens.SPEED_LIMIT_BORDER
+        textSize = HudTokens.CAR_FULL.speedLimitTextSp
         typeface = Typeface.DEFAULT_BOLD
+        fontFeatureSettings = HudTokens.FONT_FEATURE_TABULAR
         textAlign = Paint.Align.CENTER
     }
 
     private val cardDropShadow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0x44000000
+        color = HudTokens.SHADOW_PRIMARY
         style = Paint.Style.FILL
     }
 
     private val cardBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF1E1F20.toInt()
+        color = HudTokens.SURFACE_PRIMARY_DARK
         style = Paint.Style.FILL
     }
 
     private val cardBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF3C4043.toInt()
+        color = HudTokens.BORDER_PRIMARY
         strokeWidth = 1f
         style = Paint.Style.STROKE
     }
 
-        private val engagementBarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val engagementBarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
 
     private val offsetBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF1A2A44.toInt()
+        color = HudTokens.OFFSET_BADGE_BG
         style = Paint.Style.FILL
     }
 
     private val offsetBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF4285F4.toInt()
-        strokeWidth = 1.2f
+        color = HudTokens.OFFSET_BADGE_BORDER
+        strokeWidth = 1f
         style = Paint.Style.STROKE
     }
 
     private val offsetTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFA8C7FA.toInt()
-        textSize = 14f
+        color = HudTokens.TEXT_PRIMARY
+        textSize = 15f
         typeface = Typeface.DEFAULT_BOLD
+        fontFeatureSettings = HudTokens.FONT_FEATURE_TABULAR
         textAlign = Paint.Align.CENTER
     }
+
+    private val drivingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = HudTokens.TEXT_PRIMARY
+        textSize = 14f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        fontFeatureSettings = HudTokens.FONT_FEATURE_TABULAR
+        textAlign = Paint.Align.LEFT
+    }
+
+    private val drivingBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = HudTokens.SURFACE_SECONDARY_DARK
+        style = Paint.Style.FILL
+    }
+
+    private val drivingBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = HudTokens.BORDER_SECONDARY
+        strokeWidth = 1f
+        style = Paint.Style.STROKE
+    }
+
+    private val sourceHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x73000000
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        strokeJoin = Paint.Join.ROUND
+        textSize = 11f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        textAlign = Paint.Align.CENTER
+    }
+
+    private val sourcePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = HudTokens.TEXT_PRIMARY
+        textSize = 11f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        textAlign = Paint.Align.CENTER
+    }
+
+    // Reusable RectFs & FontMetrics: zero allocations in draw paths.
+    private val signRect = RectF()
+    private val shadowRect = RectF()
+    private val offsetRect = RectF()
+    private val cardRect = RectF()
+    private val barRect = RectF()
+    private val drivingRect = RectF()
+    private val drivingFm = Paint.FontMetrics()
+
+    private var lastSpeedMph: Int = Int.MIN_VALUE
+    private var lastSpeedStr: String = "0"
+    private var lastLimit: Int = Int.MIN_VALUE
+    private var lastLimitStr: String = "--"
+    private var lastOffsetLimitPos: Boolean = false
+    private var lastOffsetVal: Int = Int.MIN_VALUE
+    private var lastOffsetStr: String = "--"
+
+    private var cachedDrivingLabel: String? = null
+    private var cachedDrivingMaxW: Float = -1f
+    private var cachedDrivingTextSize: Float = -1f
+    private var cachedDrivingLines: List<String> = emptyList()
+    private var cachedDrivingPillW: Float = 0f
 
     fun draw(
         canvas: Canvas,
@@ -107,22 +166,28 @@ class CarSurfaceHudDrawer {
         isNight: Boolean = false,
         speedLimitSourceLabel: String? = null,
         speedLimitStale: Boolean = false,
-        drivingLabel: String? = null
+        drivingLabel: String? = null,
+        compact: Boolean = false
     ) {
         val rawMph = (speedMps * Units.MS_TO_MPH).coerceAtLeast(0.0)
         val speedMph = SpeedometerSmoother.filter(rawMph)
         val limit = slcLimitMph ?: 0
 
-        val signW = 46f
-        val offsetH = 26f // Doubled vertical size (was 13f)
-        val gap = 2f
+        val formSpec = if (compact) HudTokens.CAR_COMPACT else HudTokens.CAR_FULL
+        val signW = formSpec.speedLimitWidthDp.toFloat()
+        val signH = formSpec.speedLimitHeightDp.toFloat()
+        val offsetH = formSpec.offsetBadgeHeightDp.toFloat()
+        val gap = formSpec.offsetBadgeGapDp.toFloat()
         val totalSignH = signH + gap + offsetH
-        val speedBoxW = 58f
-        val speedBoxH = 56f
-        val spacing = 8f
+        val speedBoxW = formSpec.speedBoxWidthDp.toFloat()
+        val speedBoxH = formSpec.speedBoxHeightDp.toFloat()
+        val spacing = formSpec.speedClusterSpacingDp.toFloat()
 
         val signTop = bottomY - totalSignH
-        drawSpeedLimitSign(canvas, startX, signTop, signW, limit, slcOffsetMph, speedLimitSourceLabel, speedLimitStale)
+        drawSpeedLimitSign(
+            canvas, startX, signTop, signW, signH, offsetH, gap,
+            limit, slcOffsetMph, formSpec, speedLimitSourceLabel, speedLimitStale, compact
+        )
 
         val speedLeft = startX + signW + spacing
         val speedTop = bottomY - speedBoxH
@@ -137,96 +202,78 @@ class CarSurfaceHudDrawer {
             isNight = isNight,
             controlsActive = controlsActive,
             lateralActive = lateralActive,
-            longitudinalActive = longitudinalActive
+            longitudinalActive = longitudinalActive,
+            formSpec = formSpec,
+            compact = compact
         )
-        // Watcher driving state + lane suggestion (Bogala
-        // connect): same shared label as phone, pill above the
-        // speed cards, right-aligned to the HUD column so it
-        // never covers host turn/ETA or controls.
+
+        // Watcher driving state + lane suggestion (Bogala connect):
+        // translucent glass capsule right-aligned above the speed HUD.
         if (!drivingLabel.isNullOrBlank()) {
-            val lineH = 13f
-            val padX = 8f
+            val padX = 10f
+            val padY = 6f
+            val drivingTextSize = if (compact) 13f else 14f
+            drivingPaint.textSize = drivingTextSize
+            drivingPaint.getFontMetrics(drivingFm)
+            val lineH = maxOf(
+                if (compact) 16f else 18f,
+                drivingFm.descent - drivingFm.ascent + 2f
+            )
+            val baselineOffset = (lineH - (drivingFm.descent + drivingFm.ascent)) / 2f
             val right = speedLeft + speedBoxW
-            // Bounded pill (review r2): never grows unboundedly
-            // into host turn/ETA; long lines ellipsize, top
-            // clamps on-canvas.
-            val maxPillW = minOf(340f, right)
+            val maxPillW = minOf(if (compact) 360f else 440f, right)
             val maxTextW = (maxPillW - padX * 2).coerceAtLeast(1f)
-            // Cache wrapped lines: steady-state frames allocate
-            // nothing (review r3).
-            if (drivingLabel != cachedDrivingLabel) {
+            if (drivingLabel != cachedDrivingLabel ||
+                maxTextW != cachedDrivingMaxW ||
+                drivingTextSize != cachedDrivingTextSize
+            ) {
                 cachedDrivingLabel = drivingLabel
+                cachedDrivingMaxW = maxTextW
+                cachedDrivingTextSize = drivingTextSize
                 val ellipsisW = drivingPaint.measureText("…")
                 cachedDrivingLines = drivingLabel.split("\n")
                     .map { line ->
-                        if (drivingPaint.measureText(line) <=
-                            maxTextW
-                        ) {
+                        if (drivingPaint.measureText(line) <= maxTextW) {
                             line
                         } else {
                             val count = drivingPaint.breakText(
                                 line, true,
-                                (maxTextW - ellipsisW)
-                                    .coerceAtLeast(1f), null
+                                (maxTextW - ellipsisW).coerceAtLeast(1f), null
                             )
-                            line.substring(
-                                0, count.coerceAtLeast(0)
-                            ) + "…"
+                            line.substring(0, count.coerceAtLeast(0)) + "…"
                         }
                     }
-                cachedDrivingPillW = minOf(
-                    cachedDrivingLines.maxOf {
-                        drivingPaint.measureText(it)
-                    } + padX * 2, maxPillW
-                )
+                var maxW = 0f
+                for (i in cachedDrivingLines.indices) {
+                    val w = drivingPaint.measureText(cachedDrivingLines[i])
+                    if (w > maxW) maxW = w
+                }
+                cachedDrivingPillW = minOf(maxW + padX * 2, maxPillW)
             }
             val lines = cachedDrivingLines
             val pillW = cachedDrivingPillW
-            val pillH = lines.size * lineH + 8f
+            val pillH = lines.size * lineH + padY * 2
             val left = maxOf(0f, right - pillW)
-            // Above the sign when room; otherwise below the
-            // speed cards rather than overlapping the sign.
-            val top = if (signTop - pillH - 6f >= 2f) {
-                signTop - pillH - 6f
+            val top = if (signTop - pillH - 8f >= 2f) {
+                signTop - pillH - 8f
             } else {
                 bottomY + 16f
             }
+            val radius = if (lines.size > 1) 14f else 16f
+            shadowRect.set(left, top + 2f, right, top + pillH + 2f)
+            canvas.drawRoundRect(shadowRect, radius, radius, cardDropShadow)
             drivingRect.set(left, top, right, top + pillH)
-            canvas.drawRoundRect(
-                drivingRect, 8f, 8f, drivingBgPaint
-            )
-            lines.forEachIndexed { i, line ->
+            drivingBgPaint.color = HudTokens.surfaceSecondary(isNight)
+            canvas.drawRoundRect(drivingRect, radius, radius, drivingBgPaint)
+            canvas.drawRoundRect(drivingRect, radius, radius, drivingBorderPaint)
+            for (i in lines.indices) {
                 canvas.drawText(
-                    line, left + padX,
-                    top + 4f + lineH * (i + 1) - 3f,
+                    lines[i], left + padX,
+                    top + padY + lineH * i + baselineOffset,
                     drivingPaint
                 )
             }
         }
-    }
-
-    private val drivingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFFFFFFF.toInt()
-        textSize = 10f
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        textAlign = Paint.Align.LEFT
-    }
-
-    private val drivingRect = RectF()
-    private var cachedDrivingLabel: String? = null
-    private var cachedDrivingLines: List<String> = emptyList()
-    private var cachedDrivingPillW: Float = 0f
-
-    private val drivingBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xCC202124.toInt()
-        style = Paint.Style.FILL
-    }
-
-    private val sourcePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xCCFFFFFF.toInt()
-        textSize = 10f
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        textAlign = Paint.Align.CENTER
     }
 
     private fun drawSpeedLimitSign(
@@ -234,48 +281,73 @@ class CarSurfaceHudDrawer {
         x: Float,
         y: Float,
         w: Float,
+        h: Float,
+        offsetH: Float,
+        gap: Float,
         limit: Int,
         offsetMph: Int,
+        formSpec: HudTokens.FormFactorSpec,
         sourceLabel: String? = null,
-        stale: Boolean = false
+        stale: Boolean = false,
+        compact: Boolean = false
     ) {
-        val offsetH = 26f
-        val gap = 2f
-
         val alpha = if (stale) 115 else 255
-        signBgPaint.alpha = alpha; signBorderPaint.alpha = alpha
-        signTitlePaint.alpha = alpha; signValuePaint.alpha = alpha
-        offsetBgPaint.alpha = alpha; offsetBorderPaint.alpha = alpha; offsetTextPaint.alpha = alpha
-        // 1. MUTCD Main Sign
-        val signRect = RectF(x, y, x + w, y + signH)
-        canvas.drawRoundRect(RectF(signRect.left, signRect.top + 2f, signRect.right, signRect.bottom + 2f), 6f, 6f, cardDropShadow)
-        canvas.drawRoundRect(signRect, 6f, 6f, signBgPaint)
-        canvas.drawRoundRect(signRect, 6f, 6f, signBorderPaint)
+        signBgPaint.alpha = if (stale) 115 else HudTokens.alphaOf(HudTokens.SPEED_LIMIT_BG)
+        signBorderPaint.alpha = alpha
+        signTitlePaint.alpha = alpha
+        signValuePaint.alpha = alpha
+        offsetBgPaint.alpha = alpha
+        offsetBorderPaint.alpha = if (stale) 40 else HudTokens.alphaOf(HudTokens.OFFSET_BADGE_BORDER)
+        offsetTextPaint.alpha = alpha
+
+        // 1. MUTCD Main Sign (radius from HudTokens, 96% white fill, 2dp #111827 inset border)
+        val signRadius = formSpec.speedLimitRadiusDp.toFloat()
+        signRect.set(x, y, x + w, y + h)
+        shadowRect.set(x, y + 2f, x + w, y + h + 2f)
+        canvas.drawRoundRect(shadowRect, signRadius, signRadius, cardDropShadow)
+        canvas.drawRoundRect(signRect, signRadius, signRadius, signBgPaint)
+        canvas.drawRoundRect(signRect, signRadius, signRadius, signBorderPaint)
 
         val cx = signRect.centerX()
-        canvas.drawText("SPEED", cx, y + 13f, signTitlePaint)
-        canvas.drawText("LIMIT", cx, y + 23f, signTitlePaint)
+        signTitlePaint.textSize = if (compact) 8f else 9f
+        canvas.drawText("SPEED", cx, y + h * 0.21f, signTitlePaint)
+        canvas.drawText("LIMIT", cx, y + h * 0.36f, signTitlePaint)
 
-        val limitStr = if (limit > 0) "$limit" else "--"
-        signValuePaint.textSize = if (limit >= 100) 20f else 26f
-        canvas.drawText(limitStr, cx, y + 51f, signValuePaint)
+        if (limit != lastLimit) {
+            lastLimit = limit
+            lastLimitStr = if (limit > 0) limit.toString() else "--"
+        }
+        signValuePaint.textSize = if (limit >= 100) {
+            formSpec.speedLimitTextSp - 2f
+        } else {
+            formSpec.speedLimitTextSp
+        }
+        canvas.drawText(lastLimitStr, cx, y + h * 0.80f, signValuePaint)
 
-        // 2. Attached offset box directly below the sign
-        val offsetY = y + signH + gap
-        val offsetRect = RectF(x, offsetY, x + w, offsetY + offsetH)
-        canvas.drawRoundRect(offsetRect, 4f, 4f, offsetBgPaint)
-        canvas.drawRoundRect(offsetRect, 4f, 4f, offsetBorderPaint)
+        // 2. Attached blue offset badge directly below the sign
+        val offsetY = y + h + gap
+        offsetRect.set(x, offsetY, x + w, offsetY + offsetH)
+        val offsetRadius = HudTokens.OFFSET_BADGE_RADIUS_DP.toFloat()
+        canvas.drawRoundRect(offsetRect, offsetRadius, offsetRadius, offsetBgPaint)
+        canvas.drawRoundRect(offsetRect, offsetRadius, offsetRadius, offsetBorderPaint)
 
-        val offsetStr = if (limit > 0) {
-            if (offsetMph >= 0) "+$offsetMph" else "$offsetMph"
-        } else "--"
-        canvas.drawText(offsetStr, cx, offsetY + 18f, offsetTextPaint)
+        offsetTextPaint.textSize = if (compact) 13.5f else 15f
+        val limitPos = limit > 0
+        if (limitPos != lastOffsetLimitPos || offsetMph != lastOffsetVal) {
+            lastOffsetLimitPos = limitPos
+            lastOffsetVal = offsetMph
+            lastOffsetStr = if (limitPos) {
+                if (offsetMph >= 0) "+$offsetMph" else offsetMph.toString()
+            } else "--"
+        }
+        canvas.drawText(lastOffsetStr, cx, offsetY + offsetH * 0.70f, offsetTextPaint)
 
-        // Provenance badge under the sign, same label the phone shows
-        // (SpeedLimitSource: "comma" / "route"); absent when there is
-        // no sourced limit to attribute.
+        // Provenance badge under the sign ("comma" / "route" / "bogala"),
+        // with subtle dark halo so bright daylight tiles never wash it out.
         if (sourceLabel != null) {
-            canvas.drawText(sourceLabel, cx, offsetY + offsetH + 13f, sourcePaint)
+            val sy = offsetY + offsetH + 13f
+            canvas.drawText(sourceLabel, cx, sy, sourceHaloPaint)
+            canvas.drawText(sourceLabel, cx, sy, sourcePaint)
         }
     }
 
@@ -290,26 +362,39 @@ class CarSurfaceHudDrawer {
         isNight: Boolean,
         controlsActive: Boolean,
         lateralActive: Boolean,
-        longitudinalActive: Boolean
+        longitudinalActive: Boolean,
+        formSpec: HudTokens.FormFactorSpec,
+        compact: Boolean = false
     ) {
-        val cardRect = RectF(x, y, x + w, y + h)
-        canvas.drawRoundRect(RectF(cardRect.left, cardRect.top + 2f, cardRect.right, cardRect.bottom + 2f), 14f, 14f, cardDropShadow)
+        val radius = if (compact) 16f else 20f
+        cardRect.set(x, y, x + w, y + h)
+        shadowRect.set(x, y + 2f, x + w, y + h + 2f)
+        canvas.drawRoundRect(shadowRect, radius, radius, cardDropShadow)
 
-        // Google Maps look (GoogleMapsLook): white card by day, dark
-        // gray by night, Google red while over the limit.
-        cardBgPaint.color = GoogleMapsLook.speedCardBg(isNight, isSpeeding)
-        canvas.drawRoundRect(cardRect, 14f, 14f, cardBgPaint)
-        if (!isSpeeding) {
-            canvas.drawRoundRect(cardRect, 14f, 14f, cardBorderPaint)
+        if (isSpeeding) {
+            cardBgPaint.color = GoogleMapsLook.speedCardBg(isNight, true)
+            canvas.drawRoundRect(cardRect, radius, radius, cardBgPaint)
+            speedPaint.color = GoogleMapsLook.speedCardText(isNight, true)
+            speedUnitPaint.color = GoogleMapsLook.speedCardUnit(isNight, true)
+        } else {
+            cardBgPaint.color = HudTokens.surfacePrimary(isNight)
+            canvas.drawRoundRect(cardRect, radius, radius, cardBgPaint)
+            canvas.drawRoundRect(cardRect, radius, radius, cardBorderPaint)
+            speedPaint.color = HudTokens.TEXT_PRIMARY
+            speedUnitPaint.color = HudTokens.TEXT_SECONDARY
         }
 
         val cx = cardRect.centerX()
-        speedPaint.color = GoogleMapsLook.speedCardText(isNight, isSpeeding)
-        speedUnitPaint.color = GoogleMapsLook.speedCardUnit(isNight, isSpeeding)
-        canvas.drawText("$speedMph", cx, y + 32f, speedPaint)
-        canvas.drawText("mph", cx, y + 46f, speedUnitPaint)
+        speedPaint.textSize = formSpec.speedTextSp
+        speedUnitPaint.textSize = if (compact) 12f else 13f
+        if (speedMph != lastSpeedMph) {
+            lastSpeedMph = speedMph
+            lastSpeedStr = speedMph.toString()
+        }
+        canvas.drawText(lastSpeedStr, cx, y + h * 0.56f, speedPaint)
+        canvas.drawText("mph", cx, y + h * 0.80f, speedUnitPaint)
 
-        // Subtle 3px engagement indicator bar at bottom of speedometer card when openpilot is active
+        // Subtle engagement indicator bar at bottom of speedometer card when openpilot is active
         if (controlsActive || lateralActive || longitudinalActive) {
             engagementBarPaint.color = when {
                 controlsActive && lateralActive -> 0xFF34A853.toInt() // Google Green
@@ -317,8 +402,9 @@ class CarSurfaceHudDrawer {
                 else -> 0xFF8AB4F8.toInt()
             }
             val barW = w * 0.45f
-            val barRect = RectF(cx - barW / 2f, y + h - 5f, cx + barW / 2f, y + h - 2f)
+            barRect.set(cx - barW / 2f, y + h - 5f, cx + barW / 2f, y + h - 2f)
             canvas.drawRoundRect(barRect, 2f, 2f, engagementBarPaint)
         }
     }
 }
+

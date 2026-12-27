@@ -213,17 +213,21 @@ class CommaClient(private val context: Context) {
                 transport = NavStateManager.activeTransport,
                 noComma = Onboarding.savedBranch(context) ==
                     Onboarding.Branch.NO_COMMA,
-                // Most-current first: the live endpoint before
-                // learned/saved fallbacks; the poller tries each
-                // private host in order.
-                // Learned-from-comma first (bug 128: stale saved
-                // .8 was phone after DHCP, comma moved to .14).
-                learnedIps = LearnedCommaHost.order(
-                    scanner.learnedFirstHost(),
-                    listOf(
+                // Most-current first: learned-from-comma and live
+                // endpoints first (bug 128: stale saved .8 was
+                // phone after DHCP, comma moved to .14), then
+                // GalaxyLinks.HOTSPOT_GATEWAY (172.31.254.1) before
+                // stale saved/scanned fallbacks so driving away from
+                // home on the comma hotspot reaches 8080 without
+                // timing out on stale home-LAN fallbacks first (bug 129).
+                learnedIps = WatcherSpeedLimit.watcherCandidateHosts(
+                    learnedFirst = scanner.learnedFirstHost(),
+                    liveAndLearned = listOf(
                         getLearnedLocalIp(),
                         NavStateManager.commaIp,
-                        commaIp,
+                        commaIp
+                    ),
+                    savedFallbacks = listOf(
                         getUserLocalIp(),
                         getLastScannedIp()
                     )

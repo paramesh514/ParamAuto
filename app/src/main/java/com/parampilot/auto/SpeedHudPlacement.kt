@@ -18,8 +18,10 @@ package com.parampilot.auto
  */
 object SpeedHudPlacement {
 
-    /** Sign 46 + spacing 8 + speed box 58, per CarSurfaceHudDrawer. */
-    const val CLUSTER_W = 112f
+    /** Sign 56 + spacing 10 + speed box 96, per CarSurfaceHudDrawer (Spec 5B). */
+    const val CLUSTER_W = 162f
+    /** Compact sign 48 + spacing 8 + speed box 82, per CarSurfaceHudDrawer. */
+    const val CLUSTER_W_COMPACT = 138f
     const val EDGE = 20f
     /** Provenance label ("comma"/"route") drawn below bottomY:
      *  baseline bottomY+13, descenders to ~bottomY+16. */
@@ -31,6 +33,23 @@ object SpeedHudPlacement {
 
     data class Anchor(val startX: Float, val bottomY: Float)
 
+    /** Width of the speed cluster for [compact] vs full AA mode, derived from [HudTokens]. */
+    fun clusterWidth(compact: Boolean = false): Float {
+        val spec = if (compact) HudTokens.CAR_COMPACT else HudTokens.CAR_FULL
+        return spec.speedLimitWidthDp.toFloat() +
+            spec.speedClusterSpacingDp.toFloat() +
+            spec.speedBoxWidthDp.toFloat()
+    }
+
+    /** Height of the speed cluster for [compact] vs full AA mode, derived from [HudTokens]. */
+    fun clusterHeight(compact: Boolean = false): Float {
+        val spec = if (compact) HudTokens.CAR_COMPACT else HudTokens.CAR_FULL
+        return spec.speedLimitHeightDp.toFloat() +
+            spec.offsetBadgeGapDp.toFloat() +
+            spec.offsetBadgeHeightDp.toFloat() +
+            SOURCE_LABEL_H
+    }
+
     /**
      * I-44/I-45/I-46: the cluster lives inside the host-reported
      * HUD area — right edge at the HUD right (not under the
@@ -41,7 +60,7 @@ object SpeedHudPlacement {
      *  clamp: on a narrow inset area it pushed the cluster into
      *  the status column. */
     fun clusterLeft(area: CarVisibleArea, compact: Boolean = false): Float =
-        area.right - CarControlRail.EDGE - CLUSTER_W
+        area.right - CarControlRail.EDGE - clusterWidth(compact)
 
     fun anchor(area: CarVisibleArea, compact: Boolean = false): Anchor {
         val startX = clusterLeft(area, compact)
@@ -49,12 +68,14 @@ object SpeedHudPlacement {
         // area bottom (visible bottom / bar reserve), so the
         // cluster never hangs mid-right nor behind the bar.
         val bottomY = (area.bottom - BOTTOM_MARGIN)
-            .coerceAtLeast(area.top + CLUSTER_H * 0.6f)
+            .coerceAtLeast(area.top + clusterHeight(compact) * 0.6f)
         return Anchor(startX = startX, bottomY = bottomY)
     }
 
 
-    /** Sign 58 + gap 2 + offset box 26 + source label 16, per
-     *  CarSurfaceHudDrawer. */
-    const val CLUSTER_H = 102f
+    /** Sign 68 + gap 4 + offset box 30 + source label 16, per
+     *  CarSurfaceHudDrawer (Spec 5B). */
+    const val CLUSTER_H = 118f
+    /** Compact sign 56 + gap 4 + offset box 26 + source label 16. */
+    const val CLUSTER_H_COMPACT = 102f
 }

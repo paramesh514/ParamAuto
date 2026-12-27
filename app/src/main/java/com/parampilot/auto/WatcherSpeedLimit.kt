@@ -108,7 +108,10 @@ object WatcherSpeedLimit {
             else Decision(Endpoint.NONE,
                 "auto + cloud transport: existing behavior", false)
         else ->
-            Decision(Endpoint.NONE, "no active local/bluetooth transport", false)
+            if (bogalaConnectOn) Decision(Endpoint.COMMA_8080,
+                "auto + no active transport + bogala connect (learned/hotspot IP, driving only)", false)
+            else Decision(Endpoint.NONE,
+                "no active local/bluetooth transport", false)
     }
 
     /** One watcher reading; null fields are honest unknowns. */
@@ -395,44 +398,75 @@ object WatcherSpeedLimit {
     }
 
     /**
-     * Compact honest label, shared phone + car. Null booleans
-     * show "?", never a fabricated off/clear. Null when stale:
-     * absence is the unknown display, consistent with the app.
+     * Iconified 4-cluster telemetry label, shared phone + car:
+     *   [signals] │ [BSM L/R] │ [lead] │ [a +0.0  d 0.0]
+     * Filled vs outlined chevrons (◀/◁, ▶/▷) encode active vs idle;
+     * null booleans stay honest "?", never a fabricated off/clear.
+     * Null when stale: absence is the unknown display.
      */
     fun drivingLabel(state: DrivingState?, nowMs: Long): String? {
         if (state == null || !isDrivingFresh(state, nowMs)) {
             return null
         }
-        fun mark(v: Boolean?): String = when (v) {
-            true -> "●"
-            false -> "○"
-            null -> "?"
-        }
-        val lead = when {
-            state.leadPresent == true && state.leadSpeedMps != null ->
-                "lead ${kotlin.math.round(
-                    state.leadSpeedMps * Units.MS_TO_MPH
-                ).toInt()} mph"
-            state.leadPresent == true -> "lead ?"
-            state.leadPresent == false -> "no lead"
-            else -> "lead ?"
-        }
-        val accel = listOfNotNull(
-            state.accelerationMps2?.let {
-                val v = if (kotlin.math.abs(it) < 0.05) 0.0 else it
-                "a ${if (v >= 0) "+" else ""}" +
-                    String.format(java.util.Locale.US, "%.1f", v)
-            },
-            state.decelerationMps2?.let {
-                val v = if (kotlin.math.abs(it) < 0.05) 0.0 else it
-                "d " + String.format(java.util.Locale.US, "%.1f", v)
+        val sb = StringBuilder(64)
+        // 1. Signals cluster: filled when active, outline when idle, ? when unknown.
+        sb.append(
+            when (state.indicatorLeft) {
+                true -> "◀"
+                false -> "◁"
+                null -> "◀?"
             }
-        ).joinToString(" ")
-        return "◀${mark(state.indicatorLeft)} " +
-            "▶${mark(state.indicatorRight)} · " +
-            "BS L${mark(state.blindspotLeft)} " +
-            "R${mark(state.blindspotRight)} · $lead" +
-            if (accel.isEmpty()) "" else " · $accel"
+        ).append(' ').append(
+            when (state.indicatorRight) {
+                true -> "▶"
+                false -> "▷"
+                null -> "▶?"
+            }
+        )
+        // 2. BSM cluster: car icon + L/R status dots.
+        sb.append(" │ 🚘 L").append(
+            when (state.blindspotLeft) {
+                true -> "●"
+                false -> "○"
+                null -> "?"
+            }
+        ).append(" R").append(
+            when (state.blindspotRight) {
+                true -> "●"
+                false -> "○"
+                null -> "?"
+            }
+        )
+        // 3. Lead cluster: front-car icon + live speed or No lead / ?.
+        sb.append(" │ 🚗 ")
+        val leadSpeed = state.leadSpeedMps
+        val leadMph = if (state.leadPresent == true && leadSpeed != null && leadSpeed.isFinite()) {
+            val mph = (leadSpeed * Units.MS_TO_MPH).coerceAtLeast(0.0)
+            if (mph.isFinite() && mph < 1e6) mph else null
+        } else null
+        when {
+            leadMph != null -> {
+                sb.append(kotlin.math.floor(leadMph + 0.5 + 1e-9).toInt()).append(" mph")
+            }
+            state.leadPresent == false -> sb.append("No lead")
+            else -> sb.append('?')
+        }
+        // 4. Kinematics cluster (integer-tenths formatting: zero Locale/Formatter GC).
+        val hasA = state.accelerationMps2 != null
+        val hasD = state.decelerationMps2 != null
+        if (hasA || hasD) {
+            sb.append(" │ ")
+            if (hasA) {
+                sb.append("a ")
+                HudTokens.appendTenths(state.accelerationMps2!!, signed = true, sb)
+            }
+            if (hasA && hasD) sb.append("  ")
+            if (hasD) {
+                sb.append("d ")
+                HudTokens.appendTenths(state.decelerationMps2!!, signed = false, sb)
+            }
+        }
+        return sb.toString()
     }
 
     /**
@@ -463,6 +497,42 @@ object WatcherSpeedLimit {
     fun urlFor(host: String): String =
         if (host.contains(':')) "http://[$host]:$PORT$PATH"
         else "http://$host:$PORT$PATH"
+
+    /**
+     * Ordered private candidate hosts for the comma:8080 watcher poller.
+     *
+     * Order:
+     * 1. [learnedFirst] (the comma's own latest proven LAN host) and
+     *    [liveAndLearned] (current learned/live local endpoints) so
+     *    home-LAN / DHCP-moved addresses succeed on attempt #1.
+     * 2. [GalaxyLinks.HOTSPOT_GATEWAY] (172.31.254.1, comma hotspot
+     *    gateway) before stale [savedFallbacks] so driving away from
+     *    home on the comma Wi-Fi hotspot (bug 129) reaches 8080 without
+     *    first timing out on stale home-LAN saved/scanned entries.
+     * 3. [savedFallbacks] (user-saved / last-scanned fallback IPs).
+     *
+     * Filters to private LAN hosts (no cloud/public) and excludes
+     * loopback (e.g. BLE bridge 127.0.0.1 pseudo-endpoint),
+     * deduplicating in order. No fixed personal LAN IPs.
+     */
+    fun watcherCandidateHosts(
+        learnedFirst: String?,
+        liveAndLearned: List<String?>,
+        savedFallbacks: List<String?>
+    ): List<String> {
+        val raw = ArrayList<String?>(
+            1 + liveAndLearned.size + 1 + savedFallbacks.size
+        )
+        raw.add(learnedFirst)
+        raw.addAll(liveAndLearned)
+        raw.add(GalaxyLinks.HOTSPOT_GATEWAY)
+        raw.addAll(savedFallbacks)
+        return raw.mapNotNull { entry ->
+            privateHostOf(entry)?.takeIf {
+                !it.startsWith("127.") && it != "::1"
+            }
+        }.distinct()
+    }
 }
 
 /**

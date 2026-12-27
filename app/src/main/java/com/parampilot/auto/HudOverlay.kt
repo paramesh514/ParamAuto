@@ -14,7 +14,13 @@ import android.graphics.Typeface
 
 import android.graphics.drawable.GradientDrawable
 
+import android.text.SpannableStringBuilder
+
+import android.text.Spanned
+
 import android.text.TextUtils
+
+import android.text.style.ForegroundColorSpan
 
 import android.util.Log
 
@@ -80,7 +86,19 @@ class HudOverlay(
 
     private val density = context.resources.displayMetrics.density
 
+    private val accessibilityManager =
+        context.getSystemService(Context.ACCESSIBILITY_SERVICE) as?
+            android.view.accessibility.AccessibilityManager
+
     private fun dp(v: Int) = (v * density).roundToInt()
+
+    private fun sideMarginPx(): Int {
+        val widthDp = (context.resources.displayMetrics.widthPixels / density).roundToInt()
+        return dp(HudTokens.phoneSideMarginDp(widthDp))
+    }
+
+    private fun screenWidthDp(): Int =
+        (context.resources.displayMetrics.widthPixels / density).roundToInt()
 
 
 
@@ -106,11 +124,27 @@ class HudOverlay(
     private var lastDeviceState: String? = null
 
     private lateinit var deviceStateBadge: TextView
+    private lateinit var deviceStateTouchWrapper: FrameLayout
 
     private lateinit var settingsBtn: SettingsGearView
 
+    private lateinit var dockPrimaryRow: LinearLayout
+    private lateinit var dockSecondaryRow: LinearLayout
+    private lateinit var statusDivider: View
+    private var dockWrapped: Boolean = false
+    private var lastDockWidthDp: Int = -1
+    private var lastDockFontScale: Float = -1f
+
     private lateinit var gpuPill: TextView
+    private lateinit var gpuDivider: View
     private lateinit var voltagePill: TextView
+    private lateinit var deviceStateDivider: View
+    private var latestGpuReporting: Boolean = true
+    private var lastRawDrivingLabel: String? = null
+    private var lastDrivingWidthDp: Int = -1
+    private var lastDrivingFontScale: Float = -1f
+    private lateinit var rav4TouchWrapper: FrameLayout
+    private lateinit var bottomLeftControls: LinearLayout
 
 
 
@@ -187,15 +221,13 @@ class HudOverlay(
 
         buildBottomLeftCluster(root)
 
+        buildDrivingPill(root)
 
+        buildBottomLeftControls(root)
 
         buildRoutesBar(root)
 
-
-
         buildSpeedCluster(root)
-
-
 
         buildRecenterButton(root)
 
@@ -206,162 +238,182 @@ class HudOverlay(
     }
 
     /**
-     * attachTo, bottom-left cluster (extracted 2026-11-08): GPU pill + voltage pill over the parked/status row (device badge, status pill, update badge).
+     * Tier 2 full-width bottom telemetry dock (Spec 5A): GPU, voltage,
+     * car/update state, and transport status in one translucent glass pill
+     * with hairline dividers — eliminates bottom crowding and truncation.
+     * Every interactive item keeps >= 48dp touch target, and on narrow
+     * (< 360dp) or enlarged-font (>= 1.15x) screens the dock wraps into
+     * two rows so [statusPill] is never crushed.
+     * Still owned by [bottomLeftContainer] so [setCommaPresent] hides all
+     * four comma pills together in standalone mode.
      */
     private fun buildBottomLeftCluster(root: FrameLayout) {
-        // Bottom-Left: Vertical container with Battery Voltage pill on top of parked state pill & status pill
-
+        val sideM = sideMarginPx()
+        val touchMinPx = dp(HudTokens.PHONE.minTouchTargetDp)
         bottomLeftContainer = LinearLayout(context).apply {
-
             orientation = LinearLayout.VERTICAL
-
-            gravity = Gravity.START
-
-            layoutParams = FrameLayout.LayoutParams(-2, -2).apply {
-
+            gravity = Gravity.CENTER_VERTICAL
+            elevation = 4f * density
+            background = makeCardBg(
+                context,
+                HudTokens.surfaceSecondary(isNight),
+                HudTokens.DOCK_RADIUS_DP,
+                HudTokens.BORDER_SECONDARY,
+                1
+            )
+            minimumHeight = touchMinPx
+            setPadding(dp(8), 0, dp(8), 0)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
                 gravity = Gravity.BOTTOM or Gravity.START
-
-                setMargins(dp(8), 0, dp(80), dp(32))
-
+                setMargins(sideM, 0, sideM, dp(10))
             }
-
+            addOnLayoutChangeListener { v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+                if ((right - left) != (oldRight - oldLeft)) {
+                    v.post { syncDockLayoutForConfig() }
+                }
+                if ((bottom - top) != (oldBottom - oldTop)) {
+                    v.post { refreshBottomMargins() }
+                }
+            }
         }
 
+        fun makeDockDivider(): View = View(context).apply {
+            setBackgroundColor(HudTokens.DOCK_DIVIDER)
+            layoutParams = LinearLayout.LayoutParams(dp(1).coerceAtLeast(1), dp(14)).apply {
+                setMargins(dp(4), 0, dp(4), 0)
+            }
+        }
 
+        dockPrimaryRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = touchMinPx
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
 
-        // GPU Pill: sits on top of the voltage pill (Param, 2026-11-06).
-        // Text comes from GpuStatus (layer 2) via updateGpu; tap opens
-        // the full GPU dialog.
+        dockSecondaryRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = touchMinPx
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        // 1. GPU Pill (tap opens GPU dialog; >= 48dp touch target).
         gpuPill = TextView(context).apply {
             text = "GPU —"
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            elevation = 6f * density
-            background = makeCardBg(context, COLOR_SURFACE_DARK, 14, COLOR_BORDER_DARK, 1)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            layoutParams = LinearLayout.LayoutParams(-2, dp(34)).apply {
-                gravity = Gravity.START
-                setMargins(0, 0, 0, dp(6))
-            }
+            textSize = 11f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            fontFeatureSettings = HudTokens.FONT_FEATURE_TABULAR
+            setTextColor(HudTokens.TEXT_PRIMARY)
+            setSingleLine(true)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            includeFontPadding = false
+            minHeight = touchMinPx
+            minWidth = touchMinPx
+            setPadding(dp(4), 0, dp(4), 0)
+            layoutParams = LinearLayout.LayoutParams(-2, -2)
             gravity = Gravity.CENTER
+            contentDescription = "GPU temperature and status"
             isClickable = true
             isFocusable = true
             setOnClickListener { onGpuClick?.invoke() }
         }
-        bottomLeftContainer.addView(gpuPill)
+        dockPrimaryRow.addView(gpuPill)
 
-        // Battery Voltage Pill: positioned on top of the parked state pill
+        gpuDivider = makeDockDivider()
+        dockPrimaryRow.addView(gpuDivider)
 
+        // 2. Battery Voltage Pill (>= 48dp touch target).
         voltagePill = TextView(context).apply {
-
             text = "🔋 --.-V"
-
-            textSize = 12f
-
-            typeface = Typeface.DEFAULT_BOLD
-
-            setTextColor(Color.WHITE)
-
-            elevation = 6f * density
-
-            background = makeCardBg(context, COLOR_SURFACE_DARK, 14, COLOR_BORDER_DARK, 1)
-
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-
-            layoutParams = LinearLayout.LayoutParams(-2, dp(34)).apply {
-
-                gravity = Gravity.START
-
-                setMargins(0, 0, 0, dp(6))
-
-            }
-
-            gravity = Gravity.CENTER
-
-            isClickable = true
-
-            isFocusable = true
-
-            setOnClickListener { onStatusClick() }
-
-        }
-
-        bottomLeftContainer.addView(voltagePill)
-
-
-
-        val bottomRow = LinearLayout(context).apply {
-
-            orientation = LinearLayout.HORIZONTAL
-
-            gravity = Gravity.CENTER_VERTICAL
-
+            textSize = 11f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            fontFeatureSettings = HudTokens.FONT_FEATURE_TABULAR
+            setTextColor(HudTokens.TEXT_PRIMARY)
+            setSingleLine(true)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            includeFontPadding = false
+            minHeight = touchMinPx
+            minWidth = touchMinPx
+            setPadding(dp(4), 0, dp(4), 0)
             layoutParams = LinearLayout.LayoutParams(-2, -2)
-
+            gravity = Gravity.CENTER
+            contentDescription = "Vehicle battery voltage"
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onStatusClick() }
         }
+        dockPrimaryRow.addView(voltagePill)
 
+        deviceStateDivider = makeDockDivider().apply { visibility = View.GONE }
+        dockPrimaryRow.addView(deviceStateDivider)
 
-
+        // 3. Car / Update State Badge (visual pill inside >= 48dp touch wrapper;
+        //    preserves exact semantic colors & tap handlers).
         deviceStateBadge = TextView(context).apply {
-
             text = "🅿️ Parked"
-
-            textSize = 12f
-
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
-
             setTextColor(COLOR_ACCENT_AMBER)
-
-            elevation = 6f * density
-
-            background = makeCardBg(context, COLOR_BADGE_AMBER_BG, 14, COLOR_ACCENT_AMBER, 1)
-
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-
-            visibility = View.GONE
-
-            layoutParams = LinearLayout.LayoutParams(-2, dp(34)).apply {
-
-                gravity = Gravity.CENTER_VERTICAL
-
-                setMargins(0, 0, dp(6), 0)
-
+            background = makeCardBg(
+                context,
+                HudTokens.withAlpha(COLOR_BADGE_AMBER_BG, 210),
+                10,
+                COLOR_ACCENT_AMBER,
+                1
+            )
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            setSingleLine(true)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            includeFontPadding = false
+            layoutParams = FrameLayout.LayoutParams(-2, -2).apply {
+                gravity = Gravity.CENTER
             }
-
             gravity = Gravity.CENTER
-
-            isClickable = true
-
-            isFocusable = true
-
-            setOnClickListener { onStatusClick() }
-
+            isClickable = false
+            isFocusable = false
         }
-
-        bottomRow.addView(deviceStateBadge)
-
-
-
-        statusPill = LinearLayout(context).apply {
-
-            orientation = LinearLayout.HORIZONTAL
-
-            gravity = Gravity.CENTER_VERTICAL
-
-            elevation = 6f * density
-
-            background = makeCardBg(context, COLOR_SURFACE_DARK, 20, COLOR_BORDER_DARK, 1)
-
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-
-            layoutParams = LinearLayout.LayoutParams(-2, -2)
-            minimumHeight = dp(34)
-
+        deviceStateTouchWrapper = FrameLayout(context).apply {
+            minimumHeight = touchMinPx
+            minimumWidth = touchMinPx
+            visibility = View.GONE
             isClickable = true
-
             isFocusable = true
+            contentDescription = "Vehicle state"
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            addView(deviceStateBadge)
+            setOnClickListener { onStatusClick() }
+        }
+        dockPrimaryRow.addView(deviceStateTouchWrapper)
 
+        statusDivider = makeDockDivider()
+        dockPrimaryRow.addView(statusDivider)
+
+        // 4. Transport Status Pill (>= 48dp height, >= 64dp min width; expands to 2 lines).
+        statusPill = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            minimumHeight = touchMinPx
+            minimumWidth = dp(64)
+            setPadding(dp(4), 0, dp(4), 0)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            isClickable = true
+            isFocusable = true
             setOnClickListener {
                 chipExpanded = !chipExpanded
                 ConnectionJournal.record(
@@ -371,62 +423,307 @@ class HudOverlay(
                 refreshUnifiedStatusPill()
             }
             setOnLongClickListener { onStatusClick(); true }
-
         }
-
-
 
         statusDotView = StatusDotView(context).apply {
-
-            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply {
-
-                setMargins(0, 0, dp(6), 0)
-
+            layoutParams = LinearLayout.LayoutParams(dp(6), dp(6)).apply {
+                setMargins(0, 0, dp(5), 0)
             }
-
             isClickable = false
-
         }
-
         statusPill.addView(statusDotView)
 
-
-
         statusLabelView = TextView(context).apply {
-
             text = "Offline"
-
-            textSize = 12f
-
+            textSize = 11f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-
-            setTextColor(Color.WHITE)
-
+            fontFeatureSettings = HudTokens.FONT_FEATURE_TABULAR
+            setTextColor(HudTokens.TEXT_PRIMARY)
             setSingleLine(true)
-
             maxLines = 1
-
-            ellipsize = android.text.TextUtils.TruncateAt.END
-
+            ellipsize = TextUtils.TruncateAt.END
             includeFontPadding = false
-
             isClickable = false
-
         }
-
         statusPill.addView(statusLabelView)
+        dockPrimaryRow.addView(statusPill)
 
-        bottomRow.addView(statusPill)
-
-
-
-        // No separate update badge: the update-ready state rides
-        // the CAR STATE badge (deviceStateBadge) itself (Param,
-        // 2026-11-20 — see setUpdateReady / renderDeviceStateBadge).
-
-        bottomLeftContainer.addView(bottomRow)
+        bottomLeftContainer.addView(dockPrimaryRow)
+        bottomLeftContainer.addView(dockSecondaryRow)
+        syncDockLayoutForConfig()
 
         root.addView(bottomLeftContainer)
+    }
+
+    /**
+     * Responsive dock layout: wraps [statusPill] to a second row on narrow
+     * (< 360dp) or enlarged-font (>= 1.15x) screens, and budgets row-1 pill
+     * maxWidths in both single-row (reserving >= 64dp for [statusPill]) and
+     * wrapped modes so pills never clip horizontally.
+     */
+    private fun syncDockLayoutForConfig() {
+        if (!::bottomLeftContainer.isInitialized || !::statusPill.isInitialized) return
+        val widthDp = screenWidthDp()
+        val fontScale = context.resources.configuration.fontScale
+        lastDockWidthDp = widthDp
+        lastDockFontScale = fontScale
+        val shouldWrap = widthDp < HudTokens.DRIVING_WRAP_WIDTH_DP ||
+            fontScale >= HudTokens.DRIVING_WRAP_FONT_SCALE
+        if (shouldWrap != dockWrapped) {
+            dockWrapped = shouldWrap
+            (statusPill.parent as? android.view.ViewGroup)?.removeView(statusPill)
+            if (shouldWrap) {
+                statusDivider.visibility = View.GONE
+                dockSecondaryRow.visibility = View.VISIBLE
+                statusPill.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                statusPill.layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                dockSecondaryRow.addView(statusPill)
+            } else {
+                dockSecondaryRow.visibility = View.GONE
+                statusDivider.visibility = View.VISIBLE
+                statusPill.gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                statusPill.layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f
+                )
+                dockPrimaryRow.addView(statusPill)
+            }
+            updatePillBackground(
+                bottomLeftContainer,
+                HudTokens.surfaceSecondary(isNight),
+                if (shouldWrap) HudTokens.DRIVING_PILL_WRAPPED_RADIUS_DP
+                else HudTokens.DOCK_RADIUS_DP,
+                HudTokens.BORDER_SECONDARY
+            )
+        }
+        val dockW = bottomLeftContainer.width.takeIf { it > 0 }
+            ?: (context.resources.displayMetrics.widthPixels - 2 * sideMarginPx())
+        val innerW = (dockW - bottomLeftContainer.paddingLeft - bottomLeftContainer.paddingRight)
+            .coerceAtLeast(dp(240))
+        val dividersW = if (shouldWrap) dp(20) else dp(30)
+        val minStatusW = if (shouldWrap) 0 else dp(64)
+        val touchMinPx = dp(HudTokens.PHONE.minTouchTargetDp)
+        val budget = (innerW - dividersW - minStatusW).coerceAtLeast(touchMinPx * 3)
+        val gpuCap = maxOf(touchMinPx, (budget * 0.34f).roundToInt())
+        val voltCap = maxOf(touchMinPx, (budget * 0.30f).roundToInt())
+        val stateCap = maxOf(touchMinPx, budget - gpuCap - voltCap)
+        gpuPill.maxWidth = gpuCap
+        voltagePill.maxWidth = voltCap
+        deviceStateBadge.maxWidth = stateCap
+    }
+
+    /** Mutates an existing [GradientDrawable] in place to avoid per-tick GC churn. */
+    private fun updatePillBackground(
+        view: View,
+        color: Int,
+        cornerRadiusDp: Int,
+        strokeColor: Int = Color.TRANSPARENT,
+        strokeWidthDp: Int = 1
+    ) {
+        val bg = view.background as? GradientDrawable
+        if (bg != null) {
+            bg.setColor(color)
+            bg.cornerRadius = cornerRadiusDp * density
+            if (strokeWidthDp > 0) {
+                bg.setStroke((strokeWidthDp * density).roundToInt(), strokeColor)
+            }
+        } else {
+            view.background = makeCardBg(context, color, cornerRadiusDp, strokeColor, strokeWidthDp)
+        }
+    }
+
+    /**
+     * Tier 1A: Iconified 4-cluster Driving Telemetry Pill floating centered
+     * directly above the Tier 2 dock. Wraps cleanly to 2 rows on narrow
+     * screens (< 360dp) or enlarged font scale (>= 1.15).
+     */
+    private fun buildDrivingPill(root: FrameLayout) {
+        val sideM = sideMarginPx()
+        drivingStateView = TextView(context).apply {
+            textSize = 11f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            fontFeatureSettings = HudTokens.FONT_FEATURE_TABULAR
+            setTextColor(HudTokens.TEXT_PRIMARY)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            maxLines = 4
+            minHeight = dp(HudTokens.DRIVING_PILL_MIN_HEIGHT_DP)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_NONE
+            visibility = View.GONE
+            elevation = 4f * density
+            background = makeCardBg(
+                context,
+                HudTokens.surfaceSecondary(isNight),
+                HudTokens.DRIVING_PILL_RADIUS_DP,
+                HudTokens.BORDER_SECONDARY,
+                1
+            )
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                setMargins(sideM, 0, sideM, dp(52))
+            }
+            addOnLayoutChangeListener { v, _, top, _, bottom, _, oldTop, _, oldBottom ->
+                if ((bottom - top) != (oldBottom - oldTop)) {
+                    v.post { refreshBottomMargins() }
+                }
+            }
+            accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(
+                    host: View,
+                    info: android.view.accessibility.AccessibilityNodeInfo
+                ) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    val raw = lastRawDrivingLabel
+                    if (raw != null) {
+                        info.contentDescription = HudTokens.describeDrivingLabel(raw)
+                    }
+                }
+            }
+        }
+        root.addView(drivingStateView)
+    }
+
+    /**
+     * Tier 1B bottom-left cluster (Spec 5A): My RAV4 pill stacked 6dp above
+     * the Speedometer pill + Settings button row.
+     */
+    private fun buildBottomLeftControls(root: FrameLayout) {
+        val sideM = sideMarginPx()
+        bottomLeftControls = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.START
+            layoutParams = FrameLayout.LayoutParams(-2, -2).apply {
+                gravity = Gravity.BOTTOM or Gravity.START
+                setMargins(sideM, 0, 0, dp(52))
+            }
+            addOnLayoutChangeListener { v, _, top, _, bottom, _, oldTop, _, oldBottom ->
+                if ((bottom - top) != (oldBottom - oldTop)) {
+                    v.post { refreshBottomMargins() }
+                }
+            }
+        }
+
+        // My RAV4 pill (Bogala Connect only): 28dp visual pill inside 48dp touch wrapper.
+        rav4CarIconView = TextView(context).apply {
+            text = "\uD83D\uDE97 My RAV4"
+            textSize = 12f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(HudTokens.TEXT_PRIMARY)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            setSingleLine(true)
+            elevation = 4f * density
+            background = makeCardBg(
+                context,
+                HudTokens.surfaceSecondary(isNight),
+                HudTokens.VEHICLE_PILL_RADIUS_DP,
+                HudTokens.BORDER_SECONDARY,
+                1
+            )
+            setPadding(dp(10), 0, dp(10), 0)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                dp(HudTokens.VEHICLE_PILL_HEIGHT_DP)
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.START
+            }
+            isClickable = false
+            isFocusable = false
+        }
+        rav4TouchWrapper = FrameLayout(context).apply {
+            visibility = View.GONE
+            minimumHeight = dp(HudTokens.PHONE.minTouchTargetDp)
+            minimumWidth = dp(HudTokens.PHONE.minTouchTargetDp)
+            setPadding(0, dp(14), 0, dp(6))
+            clipToPadding = false
+            contentDescription = "My RAV4 car icon, tap for top-down view"
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { showRav4Popup() }
+            addView(rav4CarIconView)
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                gravity = Gravity.START
+            }
+        }
+        bottomLeftControls.addView(rav4TouchWrapper)
+
+        val speedRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(-2, -2)
+        }
+
+        // Speedometer pill: 48dp height, 64dp min-width, 26sp Bold tnum + 11sp mph.
+        speedCard = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = makeCardBg(
+                context,
+                HudTokens.surfacePrimary(isNight),
+                HudTokens.SPEED_PILL_RADIUS_DP,
+                HudTokens.BORDER_PRIMARY,
+                1
+            )
+            elevation = 8f * density
+            minimumWidth = dp(HudTokens.SPEED_PILL_MIN_WIDTH_DP)
+            setPadding(dp(12), 0, dp(12), 0)
+            contentDescription = "Current speed"
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(HudTokens.SPEED_PILL_HEIGHT_DP)
+            )
+            setOnClickListener { onSpeedCardClick() }
+
+            speedValView = TextView(context).apply {
+                text = "0"
+                textSize = HudTokens.PHONE.speedTextSp
+                typeface = Typeface.create("sans-serif", Typeface.BOLD)
+                fontFeatureSettings = HudTokens.FONT_FEATURE_TABULAR
+                setTextColor(HudTokens.TEXT_PRIMARY)
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+                setSingleLine(true)
+            }
+            addView(speedValView)
+
+            speedUnitView = TextView(context).apply {
+                text = "mph"
+                textSize = 11f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(HudTokens.TEXT_SECONDARY)
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+                setSingleLine(true)
+                setPadding(dp(4), dp(6), 0, 0)
+            }
+            addView(speedUnitView)
+        }
+        speedRow.addView(speedCard)
+
+        // Settings gear button paired beside speedometer (44dp visual circle in 48dp touch target).
+        settingsBtn = SettingsGearView(context).apply {
+            elevation = 4f * density
+            contentDescription = "Settings"
+            layoutParams = LinearLayout.LayoutParams(
+                dp(HudTokens.RAIL_BUTTON_TOUCH_DP),
+                dp(HudTokens.RAIL_BUTTON_TOUCH_DP)
+            ).apply {
+                setMargins(dp(6), 0, 0, 0)
+            }
+            setOnClickListener { onSettingsClick() }
+        }
+        speedRow.addView(settingsBtn)
+
+        bottomLeftControls.addView(speedRow)
+        root.addView(bottomLeftControls)
     }
 
     /**
@@ -473,88 +770,53 @@ class HudOverlay(
     }
 
     /**
-     * attachTo, bottom-right stack (extracted 2026-11-08): alt-routes, GPS-feed, compass, speed limit + source, speed card, settings gear.
+     * Right rail stack (Spec 2 & 5A): alt-routes, GPS-feed, mute, compass
+     * (44dp visual circles in 48dp touch targets), speed limit + blue offset
+     * badge (46x56 + 6 + 46x34 inside 48x96dp), and provenance source label.
      */
     private fun buildSpeedCluster(root: FrameLayout) {
-        // Bottom-Right: Vertical Stack (Alt Routes -> Compass (North-up) -> Speed Limit -> Speedometer -> Settings)
-
-        // Compass, Speed Limit, and Current Speed moved up; Settings Gear placed at the bottom
-
+        val sideM = sideMarginPx()
+        val railBtnPx = dp(HudTokens.RAIL_BUTTON_TOUCH_DP)
         speedContainer = LinearLayout(context).apply {
-
             orientation = LinearLayout.VERTICAL
-
             gravity = Gravity.CENTER_HORIZONTAL
-
             layoutParams = FrameLayout.LayoutParams(-2, -2).apply {
-
                 gravity = Gravity.BOTTOM or Gravity.END
-
-                setMargins(0, 0, dp(16), dp(32))
-
+                setMargins(0, 0, sideM, dp(52))
             }
-
         }
-
-
-
-        // Uniformly sized right-side control column: each widget is exactly 60dp x 60dp (+25% increase)
 
         altRoutesBtn = AltRouteView(context).apply {
-
-            elevation = 6f * density
-
-            layoutParams = LinearLayout.LayoutParams(dp(60), dp(60)).apply {
-
+            elevation = 4f * density
+            layoutParams = LinearLayout.LayoutParams(railBtnPx, railBtnPx).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-
                 setMargins(0, 0, 0, dp(8))
-
             }
-
             visibility = View.GONE
-
             setOnClickListener { onAltRoutesClick() }
-
         }
-
         speedContainer.addView(altRoutesBtn)
 
-
-
-        // GPS Sharing indicator button (Feature: GPS Icon on top of North Up / Head Up icon)
-
         gpsFeedBtn = GpsSharingView(context).apply {
-
-            elevation = 6f * density
-
-            layoutParams = LinearLayout.LayoutParams(dp(60), dp(60)).apply {
-
+            elevation = 4f * density
+            layoutParams = LinearLayout.LayoutParams(railBtnPx, railBtnPx).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-
                 setMargins(0, 0, 0, dp(8))
-
             }
-
             visibility = View.GONE
-
             setOnClickListener {
-
-                android.widget.Toast.makeText(context, "Phone is sharing GPS with comma", android.widget.Toast.LENGTH_SHORT).show()
-
+                android.widget.Toast.makeText(
+                    context, "Phone is sharing GPS with comma",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
             }
-
         }
-
         speedContainer.addView(gpsFeedBtn)
 
-
-
-        // Mute above North (Paramesh 2026-12-14): order alt routes,
-        // satellite, mute, north, speed limit, speed, sun/settings.
+        // Mute above North (Paramesh 2026-12-14).
         muteBtn = MuteButtonView(context).apply {
-            elevation = 6f * density
-            layoutParams = LinearLayout.LayoutParams(dp(60), dp(60)).apply {
+            elevation = 4f * density
+            layoutParams = LinearLayout.LayoutParams(railBtnPx, railBtnPx).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
                 setMargins(0, 0, 0, dp(8))
             }
@@ -583,249 +845,63 @@ class HudOverlay(
         speedContainer.addView(muteBtn)
 
         compassView = CompassView(context).apply {
-
-            elevation = 6f * density
-
-            layoutParams = LinearLayout.LayoutParams(dp(60), dp(60)).apply {
-
+            elevation = 4f * density
+            layoutParams = LinearLayout.LayoutParams(railBtnPx, railBtnPx).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-
                 setMargins(0, 0, 0, dp(8))
-
             }
-
             setOnClickListener { onCompassClick() }
-
         }
-
         speedContainer.addView(compassView)
 
-
-
         speedLimitSign = SpeedLimitSignView(context).apply {
-
             elevation = 6f * density
-
-            layoutParams = LinearLayout.LayoutParams(dp(60), dp(104)).apply {
-
+            layoutParams = LinearLayout.LayoutParams(
+                dp(HudTokens.RAIL_BUTTON_TOUCH_DP),
+                dp(
+                    HudTokens.PHONE.speedLimitHeightDp +
+                        HudTokens.OFFSET_BADGE_GAP_DP +
+                        HudTokens.OFFSET_BADGE_HEIGHT_DP
+                )
+            ).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-
-                setMargins(0, 0, 0, dp(8))
-
+                setMargins(0, 0, 0, dp(4))
             }
-
             setOnClickListener { onSpeedCardClick() }
-
-            // Offsets glance (Feature 19): long-press shows the comma's
-
-            // current SLC offset table, read fresh, read-only.
-
             if (onSpeedLimitLongPress != null) {
-
                 setOnLongClickListener {
-
                     onSpeedLimitLongPress.invoke()
-
                     true
-
                 }
-
             }
-
         }
-
         speedContainer.addView(speedLimitSign)
 
-
-
-        // Provenance label under the sign (Feature 5): "comma" when the
-
-        // comma's payload carried the limit, "route" when it came from the
-
-        // route's Mapbox annotations; hidden when there is no limit.
-
+        // Provenance label under the sign (Feature 5): "comma" / "route" / "bogala".
         speedLimitSourceView = TextView(context).apply {
-
             textSize = 10f
-
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-
-            setTextColor(COLOR_TEXT_MUTED)
-
+            setTextColor(HudTokens.TEXT_PRIMARY)
+            background = makeCardBg(
+                context,
+                HudTokens.surfaceSecondary(isNight),
+                8,
+                HudTokens.BORDER_SECONDARY,
+                1
+            )
+            setPadding(dp(6), dp(2), dp(6), dp(2))
             gravity = Gravity.CENTER
-
             includeFontPadding = false
-
             setSingleLine(true)
-
             visibility = View.GONE
-
             layoutParams = LinearLayout.LayoutParams(
-
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-
                 LinearLayout.LayoutParams.WRAP_CONTENT
-
             ).apply {
-
                 gravity = Gravity.CENTER_HORIZONTAL
-
-                setMargins(0, 0, 0, dp(8))
-
             }
-
         }
-
         speedContainer.addView(speedLimitSourceView)
-
-        // Watcher driving state + lane suggestion (Bogala
-        // connect): shared label with the car HUD; hidden when
-        // unknown/stale/toggle-off, never covers search/controls
-        // (it lives in the right speed column, below the sign).
-        drivingStateView = TextView(context).apply {
-            textSize = 10f
-            typeface = Typeface.create(
-                "sans-serif-medium", Typeface.NORMAL
-            )
-            setTextColor(COLOR_TEXT_MUTED)
-            gravity = Gravity.CENTER
-            includeFontPadding = false
-            maxLines = 5
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            visibility = View.GONE
-            background = makeCardBg(
-                context, COLOR_SURFACE_DARK, 12, COLOR_BORDER_DARK, 1
-            )
-            setPadding(dp(6), dp(4), dp(6), dp(4))
-            layoutParams = LinearLayout.LayoutParams(
-                dp(170), LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                setMargins(0, 0, 0, dp(8))
-            }
-        }
-        speedContainer.addView(drivingStateView)
-
-        // My RAV4 car icon (Bogala Connect only, phone): tap
-        // opens the top-down popup; hidden toggle-off. Car
-        // surface keeps host rules (no popup on AA).
-        rav4CarIconView = TextView(context).apply {
-            text = "\uD83D\uDE97 My RAV4"
-            textSize = 12f
-            typeface = Typeface.create(
-                "sans-serif-medium", Typeface.BOLD
-            )
-            setTextColor(COLOR_TEXT_MUTED)
-            gravity = Gravity.CENTER
-            includeFontPadding = false
-            visibility = View.GONE
-            background = makeCardBg(
-                context, COLOR_SURFACE_DARK, 16, COLOR_BORDER_DARK, 1
-            )
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            minHeight = dp(48)
-            minWidth = dp(48)
-            contentDescription = "My RAV4 car icon, tap for top-down view"
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                setMargins(0, 0, 0, dp(8))
-            }
-            setOnClickListener { showRav4Popup() }
-        }
-        speedContainer.addView(rav4CarIconView)
-
-
-
-        speedCard = LinearLayout(context).apply {
-
-            orientation = LinearLayout.VERTICAL
-
-            gravity = Gravity.CENTER
-
-            background = makeCardBg(context, COLOR_SURFACE_DARK, 24, COLOR_BORDER_DARK, 1)
-
-            elevation = 6f * density
-
-            setPadding(0, 0, 0, dp(1))
-
-            layoutParams = LinearLayout.LayoutParams(dp(60), dp(60)).apply {
-
-                gravity = Gravity.CENTER_HORIZONTAL
-
-                setMargins(0, 0, 0, dp(8))
-
-            }
-
-            setOnClickListener { onSpeedCardClick() }
-
-
-
-            speedValView = TextView(context).apply {
-
-                text = "0"
-
-                textSize = 22f
-
-                typeface = Typeface.create("sans-serif", Typeface.BOLD)
-
-                setTextColor(Color.WHITE)
-
-                gravity = Gravity.CENTER
-
-                includeFontPadding = false
-
-                setSingleLine(true)
-
-            }
-
-            addView(speedValView)
-
-
-
-            speedUnitView = TextView(context).apply {
-
-                text = "mph"
-
-                textSize = 12f
-
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-
-                setTextColor(COLOR_TEXT_MUTED)
-
-                gravity = Gravity.CENTER
-
-                includeFontPadding = false
-
-                setSingleLine(true)
-
-            }
-
-            addView(speedUnitView)
-
-        }
-
-        speedContainer.addView(speedCard)
-
-
-
-        settingsBtn = SettingsGearView(context).apply {
-
-            elevation = 6f * density
-
-            layoutParams = LinearLayout.LayoutParams(dp(60), dp(60)).apply {
-
-                gravity = Gravity.CENTER_HORIZONTAL
-
-            }
-
-            setOnClickListener { onSettingsClick() }
-
-        }
-
-        speedContainer.addView(settingsBtn)
 
         root.addView(speedContainer)
     }
@@ -848,9 +924,17 @@ class HudOverlay(
 
             gravity = Gravity.CENTER
 
-            background = makeCardBg(context, COLOR_SURFACE_DARK, 22, COLOR_BORDER_DARK, 1)
+            background = makeCardBg(
+                context,
+                HudTokens.surfacePrimary(isNight),
+                22,
+                HudTokens.BORDER_PRIMARY,
+                1
+            )
 
             elevation = 8f * density
+
+            minimumHeight = dp(HudTokens.PHONE.minTouchTargetDp)
 
             setPadding(dp(18), dp(10), dp(18), dp(10))
 
@@ -860,7 +944,7 @@ class HudOverlay(
 
                 gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
 
-                setMargins(0, 0, 0, dp(80))
+                setMargins(0, 0, 0, dp(108))
 
             }
 
@@ -934,27 +1018,68 @@ class HudOverlay(
 
     /** Single writer of the bottom-anchored controls' bottom margins. */
     private fun refreshBottomMargins() {
-        for (view in listOf(bottomLeftContainer, speedContainer, recenterBtn)) {
-            val lp = view.layoutParams as? FrameLayout.LayoutParams ?: continue
-            val base = (view.tag as? Int) ?: 0
-            val target = if (view === recenterBtn) {
-                // Addendum 132: when a notification stack lifts the
-                // bottom cluster, the centred Re-center pill rides
-                // above the cluster's badge/pill row (48dp ≈ the
-                // 34dp row plus a gap) instead of covering it.
-                recenterBottomMargin(base, lastNavInsetPx, bottomStackClearancePx, dp(48))
+        val dockBase = (bottomLeftContainer.tag as? Int) ?: dp(10)
+        val dockBottom = stackedBottomMargin(dockBase, lastNavInsetPx, bottomStackClearancePx)
+        setBottomMargin(bottomLeftContainer, dockBottom)
+
+        val dockFootprint = if (bottomLeftContainer.visibility == View.VISIBLE) {
+            val h = bottomLeftContainer.height.takeIf { it > 0 }
+                ?: dp(HudTokens.PHONE.minTouchTargetDp)
+            h + dp(8)
+        } else 0
+        val drivingBottom = dockBottom + dockFootprint
+        if (::drivingStateView.isInitialized) {
+            setBottomMargin(drivingStateView, drivingBottom)
+        }
+
+        val drivingFootprint = if (::drivingStateView.isInitialized &&
+            drivingStateView.visibility == View.VISIBLE
+        ) {
+            val h = drivingStateView.height.takeIf { it > 0 }
+                ?: dp(HudTokens.DRIVING_PILL_MIN_HEIGHT_DP)
+            h + dp(6)
+        } else 0
+        val tier1Bottom = drivingBottom + drivingFootprint
+        if (::bottomLeftControls.isInitialized) {
+            setBottomMargin(bottomLeftControls, tier1Bottom)
+        }
+        setBottomMargin(speedContainer, tier1Bottom)
+
+        val bottomLeftControlsH = if (::bottomLeftControls.isInitialized &&
+            bottomLeftControls.visibility == View.VISIBLE
+        ) {
+            val measured = bottomLeftControls.height
+            if (measured > 0) {
+                measured
             } else {
-                stackedBottomMargin(base, lastNavInsetPx, bottomStackClearancePx)
+                val speedH = dp(HudTokens.SPEED_PILL_HEIGHT_DP)
+                val rav4H = if (::rav4TouchWrapper.isInitialized &&
+                    rav4TouchWrapper.visibility == View.VISIBLE
+                ) dp(HudTokens.PHONE.minTouchTargetDp) else 0
+                speedH + rav4H
             }
-            if (lp.bottomMargin != target) {
-                lp.bottomMargin = target
-                view.layoutParams = lp
-            }
+        } else 0
+        val recenterClearance = maxOf(dp(56), bottomLeftControlsH + dp(8))
+        val recenterBase = (recenterBtn.tag as? Int) ?: dp(108)
+        val recenterTarget = maxOf(
+            recenterBottomMargin(recenterBase, lastNavInsetPx, bottomStackClearancePx, dp(48)),
+            tier1Bottom + recenterClearance
+        )
+        setBottomMargin(recenterBtn, recenterTarget)
+    }
+
+    private fun setBottomMargin(view: View, target: Int) {
+        val lp = view.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (lp.bottomMargin != target) {
+            lp.bottomMargin = target
+            view.layoutParams = lp
         }
     }
 
     private fun applySystemBarInsets(root: FrameLayout) {
-        val bottomAnchored = listOf(bottomLeftContainer, speedContainer, recenterBtn)
+        val bottomAnchored = listOf(
+            bottomLeftContainer, drivingStateView, bottomLeftControls, speedContainer, recenterBtn
+        )
         bottomAnchored.forEach { baseBottomMargin(it) }
         androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             lastNavInsetPx = insets.getInsets(
@@ -973,8 +1098,12 @@ class HudOverlay(
     fun updateRav4BodyState() {
         if (!::rav4CarIconView.isInitialized) return
         val body = NavStateManager.watcherBodyStateForDisplay()
-        rav4CarIconView.visibility =
-            if (body == null) View.GONE else View.VISIBLE
+        val vis = if (body == null) View.GONE else View.VISIBLE
+        val visChanged = ::rav4TouchWrapper.isInitialized &&
+            rav4TouchWrapper.visibility != vis
+        rav4CarIconView.visibility = vis
+        if (::rav4TouchWrapper.isInitialized) rav4TouchWrapper.visibility = vis
+        if (visChanged) refreshBottomMargins()
         if (body == null) {
             rav4Popup?.dismiss()
             rav4Popup = null
@@ -1055,7 +1184,8 @@ class HudOverlay(
                         if (left) Gravity.LEFT else Gravity.RIGHT
                     // Default below search+chips+banner until
                     // MainActivity reports measured bottoms.
-                    setMargins(dp(12), dp(222), dp(12), 0)
+                    val sideM = sideMarginPx()
+                    setMargins(sideM, dp(222), sideM, 0)
                 }
             }
         blinkerBsmLeftView = corner(left = true)
@@ -1137,15 +1267,51 @@ class HudOverlay(
 
         isSpeeding = limMph > 0 && curMph > limMph
 
+        val curWidthDp = screenWidthDp()
+        val curFontScale = context.resources.configuration.fontScale
+        if (curWidthDp != lastDockWidthDp || curFontScale != lastDockFontScale) {
+            syncDockLayoutForConfig()
+        }
+
         if (::drivingStateView.isInitialized) {
             val drivingLabel = NavStateManager.watcherDrivingLabel()
             if (drivingLabel == null) {
+                val wasVisible = drivingStateView.visibility == View.VISIBLE
                 drivingStateView.visibility = View.GONE
+                lastRawDrivingLabel = null
+                lastDrivingWidthDp = -1
+                lastDrivingFontScale = -1f
+                if (wasVisible) refreshBottomMargins()
             } else {
-                if (drivingStateView.text != drivingLabel) {
-                    drivingStateView.text = drivingLabel
+                val wasHidden = drivingStateView.visibility != View.VISIBLE
+                val widthDp = screenWidthDp()
+                val fontScale = context.resources.configuration.fontScale
+                if (drivingLabel != lastRawDrivingLabel ||
+                    widthDp != lastDrivingWidthDp ||
+                    fontScale != lastDrivingFontScale
+                ) {
+                    lastRawDrivingLabel = drivingLabel
+                    lastDrivingWidthDp = widthDp
+                    lastDrivingFontScale = fontScale
+                    val formatted = HudTokens.formatDrivingPillLines(
+                        drivingLabel, widthDp, fontScale
+                    )
+                    val wrapped = formatted.contains('\n')
+                    updatePillBackground(
+                        drivingStateView,
+                        HudTokens.surfaceSecondary(isNight),
+                        if (wrapped) HudTokens.DRIVING_PILL_WRAPPED_RADIUS_DP
+                        else HudTokens.DRIVING_PILL_RADIUS_DP,
+                        HudTokens.BORDER_SECONDARY
+                    )
+                    drivingStateView.text = styleDrivingLabel(formatted)
+                    drivingStateView.contentDescription =
+                        if (accessibilityManager?.isEnabled == true) {
+                            HudTokens.describeDrivingLabel(drivingLabel)
+                        } else null
                 }
                 drivingStateView.visibility = View.VISIBLE
+                if (wasHidden) refreshBottomMargins()
             }
         }
 
@@ -1215,17 +1381,111 @@ class HudOverlay(
 
 
 
+    private fun styleDrivingLabel(formatted: String): CharSequence {
+        val ssb = SpannableStringBuilder(formatted)
+        val len = formatted.length
+        var i = 0
+        while (i < len) {
+            val c = formatted[i]
+            when (c) {
+                '│' -> ssb.setSpan(
+                    ForegroundColorSpan(HudTokens.TEXT_MUTED),
+                    i, i + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                '◀', '▶' -> {
+                    val unknown = i + 1 < len && formatted[i + 1] == '?'
+                    val col = if (unknown) HudTokens.TEXT_MUTED
+                        else HudTokens.DRIVING_SIGNAL_ACTIVE
+                    ssb.setSpan(
+                        ForegroundColorSpan(col),
+                        i, if (unknown) i + 2 else i + 1,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                }
+                '◁', '▷' -> ssb.setSpan(
+                    ForegroundColorSpan(HudTokens.DRIVING_SIGNAL_IDLE),
+                    i, i + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                '●' -> ssb.setSpan(
+                    ForegroundColorSpan(HudTokens.DRIVING_BSM_ACTIVE),
+                    i, i + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                '○' -> ssb.setSpan(
+                    ForegroundColorSpan(HudTokens.DRIVING_BSM_IDLE),
+                    i, i + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+            i++
+        }
+        val firstLineEnd = formatted.indexOf('\n').let { if (it < 0) len else it }
+        val noLeadIdx = formatted.indexOf("No lead")
+        if (noLeadIdx >= 0 && noLeadIdx + 7 <= firstLineEnd) {
+            ssb.setSpan(
+                ForegroundColorSpan(HudTokens.TEXT_MUTED),
+                noLeadIdx, noLeadIdx + 7, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        } else {
+            val mphIdx = formatted.indexOf(" mph")
+            if (mphIdx > 0 && mphIdx + 4 <= firstLineEnd) {
+                val start = formatted.lastIndexOf(' ', mphIdx - 1).let {
+                    if (it < 0) 0 else it + 1
+                }
+                ssb.setSpan(
+                    ForegroundColorSpan(HudTokens.DRIVING_LEAD_LOCKED),
+                    start, mphIdx + 4, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+        }
+        tintKinematic(ssb, formatted, "a ", isAccel = true)
+        tintKinematic(ssb, formatted, "d ", isAccel = false)
+        return ssb
+    }
+
+    private fun tintKinematic(
+        ssb: SpannableStringBuilder,
+        text: String,
+        prefix: String,
+        isAccel: Boolean
+    ) {
+        var searchFrom = 0
+        while (searchFrom < text.length) {
+            val idx = text.indexOf(prefix, searchFrom)
+            if (idx < 0) return
+            val atBoundary = idx == 0 || text[idx - 1] == ' ' || text[idx - 1] == '\n'
+            val valStart = idx + prefix.length
+            var valEnd = valStart
+            while (valEnd < text.length && !text[valEnd].isWhitespace()) valEnd++
+            val parsed = if (atBoundary && valEnd > valStart) {
+                text.substring(valStart, valEnd).toDoubleOrNull()
+            } else null
+            if (parsed != null) {
+                // Dim the "a" / "d" prefix per spec section 4.
+                ssb.setSpan(
+                    ForegroundColorSpan(HudTokens.TEXT_MUTED),
+                    idx, idx + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                val tint = if (isAccel) {
+                    when {
+                        parsed > 0.2 -> HudTokens.DRIVING_ACCEL_POS
+                        parsed < -0.3 -> HudTokens.DRIVING_DECEL_WARN
+                        else -> null
+                    }
+                } else {
+                    if (parsed > 0.3) HudTokens.DRIVING_DECEL_WARN else null
+                }
+                if (tint != null) {
+                    ssb.setSpan(
+                        ForegroundColorSpan(tint),
+                        valStart, valEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                }
+                return
+            }
+            searchFrom = idx + 1
+        }
+    }
+
     private fun updateSpeedCardAppearance() {
-
-        val cardBg = if (isNight) COLOR_SURFACE_DARK else Color.WHITE
-
-        val borderCol = if (isNight) COLOR_BORDER_DARK else COLOR_BORDER_LIGHT
-
-        val textCol = if (isNight) Color.WHITE else COLOR_TEXT_PRIMARY_LIGHT
-
-        val mutedCol = if (isNight) COLOR_TEXT_MUTED else COLOR_TEXT_MUTED_LIGHT
-
-
 
         if (isSpeeding) {
 
@@ -1233,15 +1493,23 @@ class HudOverlay(
 
             speedUnitView.setTextColor(0xEEFFFFFF.toInt())
 
-            speedCard.background = makeCardBg(context, 0xFFD93025.toInt(), 24)
+            speedCard.background = makeCardBg(
+                context, 0xFFD93025.toInt(), HudTokens.SPEED_PILL_RADIUS_DP
+            )
 
         } else {
 
-            speedValView.setTextColor(textCol)
+            speedValView.setTextColor(HudTokens.TEXT_PRIMARY)
 
-            speedUnitView.setTextColor(mutedCol)
+            speedUnitView.setTextColor(HudTokens.TEXT_SECONDARY)
 
-            speedCard.background = makeCardBg(context, cardBg, 24, borderCol, 1)
+            speedCard.background = makeCardBg(
+                context,
+                HudTokens.surfacePrimary(isNight),
+                HudTokens.SPEED_PILL_RADIUS_DP,
+                HudTokens.BORDER_PRIMARY,
+                1
+            )
 
         }
 
@@ -1269,13 +1537,13 @@ class HudOverlay(
 
         }
 
-        val surfaceBg = if (isNight) COLOR_SURFACE_DARK else Color.WHITE
+        val surfaceBg = HudTokens.surfaceSecondary(isNight)
 
-        val borderCol = if (isNight) COLOR_BORDER_DARK else COLOR_BORDER_LIGHT
+        val borderCol = HudTokens.BORDER_SECONDARY
 
-        val normalText = if (isNight) Color.WHITE else COLOR_TEXT_PRIMARY_LIGHT
+        val normalText = HudTokens.TEXT_PRIMARY
 
-        val selBg = if (isNight) 0xFF1A73E8.toInt() else 0xFF1A73E8.toInt()
+        val selBg = 0xFF1A73E8.toInt()
 
 
 
@@ -1343,51 +1611,67 @@ class HudOverlay(
 
         isNight = night
 
-        val cardBg = if (night) COLOR_SURFACE_DARK else Color.WHITE
+        val primaryBg = HudTokens.surfacePrimary(night)
+        val secondaryBg = HudTokens.surfaceSecondary(night)
 
-        val borderCol = if (night) COLOR_BORDER_DARK else COLOR_BORDER_LIGHT
+        if (::bottomLeftContainer.isInitialized) {
+            updatePillBackground(
+                bottomLeftContainer,
+                secondaryBg,
+                if (dockWrapped) HudTokens.DRIVING_PILL_WRAPPED_RADIUS_DP
+                else HudTokens.DOCK_RADIUS_DP,
+                HudTokens.BORDER_SECONDARY
+            )
+        }
 
-        val textCol = if (night) Color.WHITE else COLOR_TEXT_PRIMARY_LIGHT
+        statusLabelView.setTextColor(HudTokens.TEXT_PRIMARY)
 
-        val blueAccent = if (night) COLOR_GOOGLE_BLUE_DARK else COLOR_GOOGLE_BLUE_LIGHT
+        if (::drivingStateView.isInitialized) {
+            val wrapped = drivingStateView.text?.contains('\n') == true
+            updatePillBackground(
+                drivingStateView,
+                secondaryBg,
+                if (wrapped) HudTokens.DRIVING_PILL_WRAPPED_RADIUS_DP
+                else HudTokens.DRIVING_PILL_RADIUS_DP,
+                HudTokens.BORDER_SECONDARY
+            )
+        }
 
-
-
-        statusPill.background = makeCardBg(context, cardBg, 20, borderCol, 1)
-
-        statusLabelView.setTextColor(textCol)
+        if (::speedLimitSourceView.isInitialized) {
+            speedLimitSourceView.background = makeCardBg(
+                context, secondaryBg, 8, HudTokens.BORDER_SECONDARY, 1
+            )
+        }
 
         if (::rav4CarIconView.isInitialized) {
-            rav4CarIconView.background =
-                makeCardBg(context, cardBg, 16, borderCol, 1)
-            rav4CarIconView.setTextColor(textCol)
+            rav4CarIconView.background = makeCardBg(
+                context, secondaryBg, HudTokens.VEHICLE_PILL_RADIUS_DP, HudTokens.BORDER_SECONDARY, 1
+            )
+            rav4CarIconView.setTextColor(HudTokens.TEXT_PRIMARY)
         }
 
         settingsBtn.applyTheme(night)
 
         if (::voltagePill.isInitialized) {
-
-            voltagePill.background = makeCardBg(context, cardBg, 14, borderCol, 1)
-
             val currentV = NavStateManager.latestPower?.voltageV
-
             if (currentV != null && currentV > 1.0 && currentV < 11.9) {
-
                 voltagePill.setTextColor(COLOR_ACCENT_AMBER)
-
             } else {
-
-                voltagePill.setTextColor(textCol)
-
+                voltagePill.setTextColor(HudTokens.TEXT_PRIMARY)
             }
+        }
 
+        if (::gpuPill.isInitialized) {
+            gpuPill.setTextColor(
+                HudTokens.gpuThermalAccent(gpuPill.text.toString(), latestGpuReporting)
+            )
         }
 
         updateSpeedCardAppearance()
 
-        recenterBtn.background = makeCardBg(context, cardBg, 22, borderCol, 1)
+        recenterBtn.background = makeCardBg(context, primaryBg, 22, HudTokens.BORDER_PRIMARY, 1)
 
-        recenterBtn.setTextColor(blueAccent)
+        recenterBtn.setTextColor(COLOR_GOOGLE_BLUE_DARK)
 
         compassView.applyTheme(night)
         if (::muteBtn.isInitialized) muteBtn.applyTheme(night)
@@ -1427,102 +1711,82 @@ class HudOverlay(
      * opens the software dialog; otherwise it shows the car state
      * (Parked / Driving / Standby) with its usual tap.
      */
+    private fun setDeviceBadgeVisible(visible: Boolean) {
+        val vis = if (visible) View.VISIBLE else View.GONE
+        deviceStateBadge.visibility = vis
+        if (::deviceStateTouchWrapper.isInitialized) deviceStateTouchWrapper.visibility = vis
+        if (::deviceStateDivider.isInitialized) deviceStateDivider.visibility = vis
+    }
+
+    private fun applyDeviceStateBadge(
+        label: String,
+        textColor: Int,
+        bgColor: Int,
+        borderColor: Int,
+        onClick: () -> Unit
+    ) {
+        deviceStateBadge.text = label
+        deviceStateBadge.setTextColor(textColor)
+        updatePillBackground(deviceStateBadge, bgColor, 10, borderColor)
+        setDeviceBadgeVisible(true)
+        if (::deviceStateTouchWrapper.isInitialized) {
+            deviceStateTouchWrapper.contentDescription = label
+            deviceStateTouchWrapper.setOnClickListener { onClick() }
+        }
+    }
+
     private fun renderDeviceStateBadge() {
-
         if (!::deviceStateBadge.isInitialized) return
-
         if (updatePending) {
-
-            deviceStateBadge.text = "⬆️ Updating…"
-
-            deviceStateBadge.setTextColor(COLOR_ACCENT_AMBER)
-
-            deviceStateBadge.background = makeCardBg(context, COLOR_BADGE_AMBER_BG, 14, COLOR_ACCENT_AMBER, 1)
-
-            deviceStateBadge.visibility = View.VISIBLE
-
-            deviceStateBadge.setOnClickListener { onUpdateBadgeClick?.invoke() }
-
+            applyDeviceStateBadge(
+                label = "⬆️ Updating…",
+                textColor = COLOR_ACCENT_AMBER,
+                bgColor = HudTokens.withAlpha(COLOR_BADGE_AMBER_BG, 210),
+                borderColor = COLOR_ACCENT_AMBER,
+                onClick = { onUpdateBadgeClick?.invoke() }
+            )
             return
-
         }
-
         if (updateReady) {
-
-            deviceStateBadge.text = "⬆️ Update ready"
-
-            deviceStateBadge.setTextColor(COLOR_ACCENT_AMBER)
-
-            deviceStateBadge.background = makeCardBg(context, COLOR_BADGE_AMBER_BG, 14, COLOR_ACCENT_AMBER, 1)
-
-            deviceStateBadge.visibility = View.VISIBLE
-
-            deviceStateBadge.setOnClickListener { onUpdateBadgeClick?.invoke() }
-
+            applyDeviceStateBadge(
+                label = "⬆️ Update ready",
+                textColor = COLOR_ACCENT_AMBER,
+                bgColor = HudTokens.withAlpha(COLOR_BADGE_AMBER_BG, 210),
+                borderColor = COLOR_ACCENT_AMBER,
+                onClick = { onUpdateBadgeClick?.invoke() }
+            )
             return
-
         }
-
-        deviceStateBadge.setOnClickListener { onStatusClick() }
-
         val state = lastDeviceState
-
         if (state.isNullOrBlank()) {
-
-            deviceStateBadge.visibility = View.GONE
-
+            setDeviceBadgeVisible(false)
             return
-
         }
-
         val s = state.trim().lowercase()
-
         when (s) {
-
-            "parked", "offroad" -> {
-
-                deviceStateBadge.text = "🅿️ ${s.replaceFirstChar { it.uppercase() }}"
-
-                deviceStateBadge.setTextColor(COLOR_ACCENT_AMBER)
-
-                deviceStateBadge.background = makeCardBg(context, COLOR_BADGE_AMBER_BG, 14, COLOR_ACCENT_AMBER, 1)
-
-                deviceStateBadge.visibility = View.VISIBLE
-
-            }
-
-            "driving", "started", "engaged" -> {
-
-                deviceStateBadge.text = "🚗 ${s.replaceFirstChar { it.uppercase() }}"
-
-                deviceStateBadge.setTextColor(COLOR_ACCENT_GREEN)
-
-                deviceStateBadge.background = makeCardBg(context, COLOR_BADGE_GREEN_BG, 14, COLOR_ACCENT_GREEN, 1)
-
-                deviceStateBadge.visibility = View.VISIBLE
-
-            }
-
-            "standby" -> {
-
-                deviceStateBadge.text = "⏸️ Standby"
-
-                deviceStateBadge.setTextColor(COLOR_ACCENT_CYAN)
-
-                deviceStateBadge.background = makeCardBg(context, 0xEE0B2535.toInt(), 14, COLOR_ACCENT_CYAN, 1)
-
-                deviceStateBadge.visibility = View.VISIBLE
-
-            }
-
-            else -> {
-
-                deviceStateBadge.visibility = View.GONE
-
-            }
-
+            "parked", "offroad" -> applyDeviceStateBadge(
+                label = "🅿️ ${s.replaceFirstChar { it.uppercase() }}",
+                textColor = COLOR_ACCENT_AMBER,
+                bgColor = HudTokens.withAlpha(COLOR_BADGE_AMBER_BG, 210),
+                borderColor = COLOR_ACCENT_AMBER,
+                onClick = { onStatusClick() }
+            )
+            "driving", "started", "engaged" -> applyDeviceStateBadge(
+                label = "🚗 ${s.replaceFirstChar { it.uppercase() }}",
+                textColor = COLOR_ACCENT_GREEN,
+                bgColor = HudTokens.withAlpha(COLOR_BADGE_GREEN_BG, 210),
+                borderColor = COLOR_ACCENT_GREEN,
+                onClick = { onStatusClick() }
+            )
+            "standby" -> applyDeviceStateBadge(
+                label = "⏸️ Standby",
+                textColor = COLOR_ACCENT_CYAN,
+                bgColor = 0xD20B2535.toInt(),
+                borderColor = COLOR_ACCENT_CYAN,
+                onClick = { onStatusClick() }
+            )
+            else -> setDeviceBadgeVisible(false)
         }
-
     }
 
 
@@ -1534,6 +1798,7 @@ class HudOverlay(
         val target = if (present) View.VISIBLE else View.GONE
         if (bottomLeftContainer.visibility != target) {
             bottomLeftContainer.visibility = target
+            refreshBottomMargins()
         }
     }
 
@@ -1560,7 +1825,7 @@ class HudOverlay(
 
             } else {
 
-                voltagePill.setTextColor(if (isNight) Color.WHITE else COLOR_TEXT_PRIMARY_LIGHT)
+                voltagePill.setTextColor(HudTokens.TEXT_PRIMARY)
 
             }
 
@@ -1571,21 +1836,18 @@ class HudOverlay(
 
 
     /** GPU pill text from the layer-2 parse of the last monitor
-     *  payload; amber when the dock reports nothing (same honesty
-     *  rule as the voltage pill's low-voltage amber). */
+     *  payload; thermal tint for reported temp, amber when dock reports nothing. */
     fun updateGpu(gpu: GpuStatus?) {
         if (!::gpuPill.isInitialized) return
-        if (gpuPill.visibility != View.VISIBLE)
+        if (gpuPill.visibility != View.VISIBLE) {
             gpuPill.visibility = View.VISIBLE
+            if (::gpuDivider.isInitialized) gpuDivider.visibility = View.VISIBLE
+        }
         val pillText = gpu?.pillText() ?: "GPU —"
         if (gpuPill.text != pillText) gpuPill.text = pillText
-        // The pill's surface is the dark card color in BOTH themes, so
-        // its text stays white — the light theme's dark primary text
-        // on that dark pill was unreadable (found on-device
-        // 2026-11-21, Addendum 127). Amber still marks a dock that
-        // reports nothing.
+        latestGpuReporting = gpu == null || gpu.egpuReporting
         gpuPill.setTextColor(
-            if (gpu != null && !gpu.egpuReporting) COLOR_ACCENT_AMBER else Color.WHITE
+            HudTokens.gpuThermalAccent(pillText, latestGpuReporting)
         )
     }
 
@@ -1594,14 +1856,18 @@ class HudOverlay(
     fun updateGpuCommaConnect(text: String?) {
         if (!::gpuPill.isInitialized) return
         if (text == null) {
-            if (gpuPill.visibility != View.GONE)
+            if (gpuPill.visibility != View.GONE) {
                 gpuPill.visibility = View.GONE
+                if (::gpuDivider.isInitialized) gpuDivider.visibility = View.GONE
+            }
         } else {
-            if (gpuPill.visibility != View.VISIBLE)
+            if (gpuPill.visibility != View.VISIBLE) {
                 gpuPill.visibility = View.VISIBLE
+                if (::gpuDivider.isInitialized) gpuDivider.visibility = View.VISIBLE
+            }
             if (gpuPill.text != text) gpuPill.text = text
-            if (gpuPill.currentTextColor != Color.WHITE)
-                gpuPill.setTextColor(Color.WHITE)
+            latestGpuReporting = true
+            gpuPill.setTextColor(HudTokens.gpuThermalAccent(text, reporting = true))
         }
     }
 
@@ -1909,100 +2175,58 @@ class StatusDotView(context: Context) : View(context) {
 
 class SettingsGearView(context: Context) : View(context) {
 
+    private val density = resources.displayMetrics.density
+
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-
         style = Paint.Style.FILL
-
-        color = 0xFF1E1F20.toInt()
-
+        color = HudTokens.SURFACE_SECONDARY_DARK
     }
 
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-
         style = Paint.Style.STROKE
-
-        strokeWidth = 1.5f
-
-        color = 0xFF3C4043.toInt()
-
+        strokeWidth = 1f * density
+        color = HudTokens.BORDER_SECONDARY
     }
 
     private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-
         style = Paint.Style.STROKE
-
-        strokeWidth = 2.2f * resources.displayMetrics.density
-
+        strokeWidth = 2.0f * density
         strokeCap = Paint.Cap.ROUND
-
-        color = 0xFFE3E3E3.toInt()
-
+        color = HudTokens.TEXT_PRIMARY
     }
-
-
 
     fun applyTheme(night: Boolean) {
-
-        bgPaint.color = if (night) 0xFF1E1F20.toInt() else Color.WHITE
-
-        borderPaint.color = if (night) 0xFF3C4043.toInt() else 0xFFDADCE0.toInt()
-
-        iconPaint.color = if (night) 0xFFE3E3E3.toInt() else 0xFF3C4043.toInt()
-
+        bgPaint.color = HudTokens.surfaceSecondary(night)
+        borderPaint.color = HudTokens.BORDER_SECONDARY
+        iconPaint.color = HudTokens.TEXT_PRIMARY
         invalidate()
-
     }
 
-
-
     override fun onDraw(canvas: Canvas) {
-
         val cx = width / 2f
-
         val cy = height / 2f
-
-        val r = min(cx, cy) - 1.5f
-
+        val r = min(min(cx, cy) - 1.5f, (HudTokens.RAIL_BUTTON_VISUAL_DP / 2f) * density)
+        if (r <= 0f) return
         canvas.drawCircle(cx, cy, r, bgPaint)
-
         canvas.drawCircle(cx, cy, r, borderPaint)
 
-
-
         // Draw crisp Material gear icon
-
-        val gearR = r * 0.30f
-
+        val gearR = r * 0.28f
         val toothInner = r * 0.34f
-
         val toothOuter = r * 0.46f
-
         canvas.drawCircle(cx, cy, gearR, iconPaint)
-
         for (i in 0 until 8) {
-
             val angle = Math.toRadians(i * 45.0)
-
             val cosA = cos(angle).toFloat()
-
             val sinA = sin(angle).toFloat()
-
             canvas.drawLine(
-
                 cx + cosA * toothInner,
-
                 cy + sinA * toothInner,
-
                 cx + cosA * toothOuter,
-
                 cy + sinA * toothOuter,
-
                 iconPaint
-
             )
-
         }
-
     }
 
 }
