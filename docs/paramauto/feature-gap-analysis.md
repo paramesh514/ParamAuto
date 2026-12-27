@@ -15,7 +15,7 @@ inspected_at: "2026-10-31"
 # Galaxy Web vs ParamAuto: Feature Parity & Gap Analysis
 
 **Date:** October 31, 2026  
-**Audited Target:** `http://192.168.68.21:8082/#/` (StarPilot Galaxy v0.11.3) vs `d:\ParamAuto` (ParamAuto)  
+**Audited Target:** `http://192.168.1.21:8082/#/` (StarPilot Galaxy v0.11.3) vs `d:\ParamAuto` (ParamAuto)  
 **Goal:** Map every feature in the Galaxy web interface against what is currently implemented in ParamAuto, highlight missing capabilities, and provide an actionable roadmap for closing the gap.
 
 ---

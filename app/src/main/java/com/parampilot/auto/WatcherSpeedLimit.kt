@@ -762,7 +762,10 @@ class WatcherTokenStore(
 class WatcherSpeedLimitPoller(
     private val snapshot: () -> Snapshot,
     private val token: () -> String?,
-    private val onAllHostsFailed: () -> Unit = {}
+    private val onAllHostsFailed: () -> Unit = {},
+    /** Successful 8080 contact at this host: caller persists
+     *  the learned host (DHCP relearn). */
+    private val onHostSuccess: (String) -> Unit = {}
 ) {
     data class Snapshot(
         val mode: String?,
@@ -993,6 +996,7 @@ class WatcherSpeedLimitPoller(
         if (reading == null && driving == null &&
             bodyState == null
         ) {
+            // Not a watcher payload: no learned-host proof.
             NavStateManager.clearWatcherBodyState(
                 "8080 payload has no body fields"
             )
@@ -1002,8 +1006,14 @@ class WatcherSpeedLimitPoller(
             )
             return
         }
-        // Speed limit: Local/Bluetooth ungated (Bogala-connect
-        // toggle gates driving state only, per Paramesh).
+        // Proven watcher contact: relearn this host.
+        usedHost?.let { onHostSuccess(it) }
+        // Speed limit: Local/Bluetooth ungated (applySpeedLimit
+        // is true there; Bogala-connect toggle gates driving
+        // state only, per Paramesh). In Comma Connect/Cloud
+        // applySpeedLimit is false by design: 8080 is fetched
+        // for driving/body only and the speed-limit source is
+        // unchanged.
         if (afterDecision.applySpeedLimit && reading != null) {
             NavStateManager.applyWatcherSpeedLimit(reading, applyNow)
         }

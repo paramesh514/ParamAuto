@@ -2,17 +2,17 @@
 okf_version: "0.2"
 type: Audit Reference
 title: "StarPilot Galaxy Web Application Live Functionality Audit"
-description: "Comprehensive functional audit of StarPilot Galaxy (v0.11.3 / build 7.0) inspected live at http://192.168.68.21:8082/#/, analyzing all 14 capability areas and 97 frontend modules."
+description: "Comprehensive functional audit of StarPilot Galaxy (v0.11.3 / build 7.0) inspected live at http://192.168.1.21:8082/#/, analyzing all 14 capability areas and 97 frontend modules."
 tags: [galaxy, audit, starpilot, comma, web, functionalities]
 status: stable
 trust_tier: authoritative
-verified_against: "http://192.168.68.21:8082/#/"
+verified_against: "http://192.168.1.21:8082/#/"
 inspected_at: "2026-10-31"
 ---
 
 # StarPilot Galaxy Web Application Live Functionality Audit
 
-**Target URL:** `http://192.168.68.21:8082/#/`  
+**Target URL:** `http://192.168.1.21:8082/#/`  
 **Inspection Date:** October 31, 2026  
 **Hardware / System:** Comma 3/3X (`ParamCar`, Toyota RAV4), StarPilot Galaxy v0.11.3 / Build 7.0  
 **Backend:** BaseHTTP/0.6 Python 3.12.3 on port 8082  
@@ -23,7 +23,7 @@ inspected_at: "2026-10-31"
 ## 1. Architectural & Interface Overview
 
 The Galaxy web interface is the full dashboard, vehicle control, telemetry monitor, and settings suite served directly by the comma device. It operates across three distinct modes:
-1. **Local Mode (`local`):** Direct LAN or comma Wi-Fi hotspot connection (`192.168.68.x:8082` or `172.31.254.1:8082`). Grants full authenticated access automatically (`localAccess: true`) without password prompts.
+1. **Local Mode (`local`):** Direct LAN or comma Wi-Fi hotspot connection (`192.168.1.x:8082` or `172.31.254.1:8082`). Grants full authenticated access automatically (`localAccess: true`) without password prompts.
 2. **Cloud Mode (`preview` / `remote`):** Remote reverse tunnel via `https://galaxy.firestar.link/<slug>`. Requires password authentication via `POST /api/auth/login`.
 3. **Bluetooth LE Mode:** Proxied over RFCOMM / GATT BLE bridge by companion apps (high-bandwidth features like live video streams and raw file uploads are disabled).
 

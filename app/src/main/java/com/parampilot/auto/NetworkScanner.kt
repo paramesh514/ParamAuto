@@ -24,6 +24,10 @@ class NetworkScanner(
 
     private var lastDiagnosticMs = 0L
 
+    /** Unified learned host (host+source+timestamp): tried
+     *  first, relearned on DHCP change. */
+    val learnedStore = LearnedCommaHostStore(context)
+
     private fun postDiagnostic(msg: String) {
         val now = System.currentTimeMillis()
         if (now - lastDiagnosticMs >= 250L) {
@@ -34,11 +38,11 @@ class NetworkScanner(
 
     /**
      * Finds the first verified comma IP across all active subnets (Wi-Fi and Hotspot):
-     * user-provided/last-scanned/cached first, then connected ARP/hotspot clients, then fast priority candidates on all subnets, then full subnet scans.
+     * last-known/cached/user-provided/last-scanned first, then connected ARP/hotspot clients, then dynamic Wi-Fi gateway, then full subnet scans.
      */
     fun discover(cachedIp: String? = null): String? {
         val found = discoverScoped(cachedIp)
-        if (found != null) rememberLastKnown(found)
+        if (found != null) rememberLastKnown(found, LearnedCommaHost.Source.DISCOVERY)
         return found
     }
 
@@ -58,11 +62,14 @@ class NetworkScanner(
 
         // 1. First try the saved last-known IPs (Wi-Fi scope, then Hotspot scope),
         // then cached / user-provided / last-scanned — scan only if none answers.
-        val priorityIps = LanScanScope.firstTryIps(
-            plan,
-            lastKnownIp(LanScanScope.Scope.WIFI),
-            lastKnownIp(LanScanScope.Scope.HOTSPOT),
-            listOf(cachedIp, userIp, lastScanned)
+        val priorityIps = LearnedCommaHost.order(
+            learnedFirstHost(plan),
+            LanScanScope.firstTryIps(
+                plan,
+                lastKnownIp(LanScanScope.Scope.WIFI),
+                lastKnownIp(LanScanScope.Scope.HOTSPOT),
+                listOf(cachedIp, userIp, lastScanned)
+            )
         )
 
         for (ip in priorityIps) {
@@ -83,33 +90,20 @@ class NetworkScanner(
             }
         }
 
-        // 3. Fast priority candidates across all active subnets (both Wi-Fi and Hotspot)
-        val bases = localSubnetBases()
-        val fastCandidates = LinkedHashSet<String>()
-        getWifiGateway()?.let { fastCandidates.add(it) }
-
-        for (base in bases) {
-            fastCandidates.add("$base.21")
-            fastCandidates.add("$base.14")
-            fastCandidates.add("$base.9")
-            fastCandidates.add("$base.13")
-            fastCandidates.add("$base.15")
-            fastCandidates.add("$base.1")
-            fastCandidates.add("$base.2")
-            for (i in 3..30) {
-                fastCandidates.add("$base.$i")
-            }
-        }
-
-        for (cand in fastCandidates) {
+        // 3. Dynamic Wi-Fi gateway (runtime-derived), unless
+        // already probed above.
+        val gateway = LearnedCommaHost.normalize(getWifiGateway())
+            ?.takeIf { it !in priorityIps && it !in arpClients }
+        if (gateway != null) {
             if (!isRunning()) return null
-            postDiagnostic("Checking candidate $cand:$PORT...")
-            if (isPortOpen(cand) && verifyComma(cand)) {
-                return cand
+            postDiagnostic("Checking gateway $gateway:$PORT...")
+            if (isPortOpen(gateway) && verifyComma(gateway)) {
+                return gateway
             }
         }
 
         // 4. Scan all local subnets (both Wi-Fi and Hotspot)
+        val bases = localSubnetBases()
         if (bases.isEmpty()) {
             postDiagnostic("No active Wi-Fi or Hotspot subnets found")
             return null
@@ -257,14 +251,24 @@ class NetworkScanner(
      * only labelled when the address sits on that scope's active subnet —
      * an unverified or off-subnet address is never saved here.
      */
-    fun rememberLastKnown(ip: String?) {
-        val t = ip?.trim()
-        if (t.isNullOrEmpty() || GalaxyCloudHost.isCloudEndpoint(t)) return
+    fun rememberLastKnown(
+        ip: String?,
+        source: LearnedCommaHost.Source = LearnedCommaHost.Source.DISCOVERY,
+        recordLearned: Boolean = true
+    ) {
+        val t = LearnedCommaHost.normalize(ip) ?: return
+        // Unified learned record first (host+source+timestamp,
+        // journal on change): a verified contact relearns even
+        // when its scope slot cannot be labelled right now.
+        if (recordLearned) learnedStore.record(t, source)
         val scope = LanScanScope.scopeOf(t, scanPlan()) ?: return
         try {
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit().putString(lastKnownKey(scope), t).apply()
-            Log.i(TAG, "Saved last-known $scope comma IP: $t")
+            val prefs = context.getSharedPreferences(
+                PREFS_NAME, Context.MODE_PRIVATE)
+            if (prefs.getString(lastKnownKey(scope), null) != t) {
+                prefs.edit().putString(lastKnownKey(scope), t).apply()
+                Log.i(TAG, "Saved last-known $scope comma IP: $t")
+            }
         } catch (e: Exception) { Log.w(TAG, "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
     }
 
@@ -274,6 +278,22 @@ class NetworkScanner(
 
     private fun lastKnownKey(scope: LanScanScope.Scope): String =
         if (scope == LanScanScope.Scope.WIFI) KEY_LAST_WIFI_IP else KEY_LAST_HOTSPOT_IP
+
+    /**
+     * Learned host to try FIRST: only when it sits on an active
+     * subnet (or is CGNAT/Tailscale, routable off-subnet). An
+     * off-subnet learned host (home Wi-Fi while on the comma
+     * hotspot) must not cost a connect timeout ahead of the
+     * active subnet's candidates; it is still tried after them
+     * via the candidate list / full scan.
+     */
+    fun learnedFirstHost(
+        plan: LanScanScope.Plan = scanPlan()
+    ): String? {
+        val host = learnedStore.host() ?: return null
+        if (LanScanScope.scopeOf(host, plan) != null) return host
+        return if (LearnedCommaHost.isCgnat(host)) host else null
+    }
 
     private fun scanSubnet(base: String): String? {
         val pool = Executors.newFixedThreadPool(32)
@@ -361,13 +381,13 @@ class NetworkScanner(
     }
 
     /** Fast check of known LAN IPs to see if a comma has appeared locally on Wi-Fi or Hotspot. */
-    fun quickCheckLan(): String? {
-        val found = quickCheckLanScoped()
-        if (found != null) rememberLastKnown(found)
+    fun quickCheckLan(exclude: Set<String> = emptySet()): String? {
+        val found = quickCheckLanScoped(exclude)
+        if (found != null) rememberLastKnown(found, LearnedCommaHost.Source.QUICK_CHECK)
         return found
     }
 
-    private fun quickCheckLanScoped(): String? {
+    private fun quickCheckLanScoped(exclude: Set<String>): String? {
         // Same scan scope as discover(): with Wi-Fi and Hotspot both off there
         // is no local network to check, so don't probe anything.
         val plan = scanPlan()
@@ -391,18 +411,13 @@ class NetworkScanner(
         )
         candidates.addAll(getArpClients())
         getWifiGateway()?.let { candidates.add(it) }
+        // Learned host first (dynamic only: learned/last-known/
+        // saved/user/ARP/dynamic gateway — no fixed suffixes).
+        val ordered = LearnedCommaHost.order(learnedFirstHost(plan), candidates)
+            .filter { it !in exclude }
 
-        val bases = localSubnetBases()
-        for (base in bases) {
-            candidates.add("$base.16")
-            candidates.add("$base.21")
-            candidates.add("$base.14")
-            candidates.add("$base.9")
-            candidates.add("$base.13")
-            candidates.add("$base.15")
-            candidates.add("$base.1")
-        }
-        for (cand in candidates) {
+        for (cand in ordered) {
+            if (!isRunning()) return null
             if (isPortOpen(cand) && verifyComma(cand)) return cand
         }
         return null

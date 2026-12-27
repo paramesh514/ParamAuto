@@ -2,18 +2,18 @@
 okf_version: "0.2"
 type: API Reference
 title: "SecretGoodStarPilot Galaxy API Endpoint Reference"
-description: "Comprehensive HTTP REST API endpoint reference for StarPilot Galaxy running on comma devices, verified against live device at http://192.168.68.16:8082."
+description: "Comprehensive HTTP REST API endpoint reference for StarPilot Galaxy running on comma devices, verified against live device at http://192.168.1.16:8082."
 tags: [galaxy, api, starpilot, comma, parampilot]
 status: stable
 trust_tier: authoritative
-verified_against: "http://192.168.68.16:8082"
+verified_against: "http://192.168.1.16:8082"
 inspected_at: "2026-11-04"
 server_signature: "BaseHTTP/0.6 Python/3.12.3"
 ---
 
 # StarPilot Galaxy API Endpoint Reference
 
-Complete documentation of all HTTP endpoints provided by the **StarPilot Galaxy** backend server (running on the comma device at `http://192.168.68.16:8082` on LAN, or `http://172.31.254.1:8082` on comma Wi-Fi hotspot).
+Complete documentation of all HTTP endpoints provided by the **StarPilot Galaxy** backend server (running on the comma device at `http://192.168.1.16:8082` on LAN, or `http://172.31.254.1:8082` on comma Wi-Fi hotspot).
 
 All endpoints were live-inspected and verified on November 4, 2026 against the active comma device (`ParamCar`, Toyota RAV4 running StarPilot Galaxy v0.11.3 / build 7.0, branch `Dom`, installed commit `cb707259`, prepared commit `c08b3249`).
 
@@ -22,7 +22,7 @@ All endpoints were live-inspected and verified on November 4, 2026 against the a
 ## 1. Architectural & Authentication Overview
 
 ### 1.1 Base URLs & Networking
-- **LAN Access:** `http://192.168.68.16:8082` (or current LAN DHCP IP)
+- **LAN Access:** `http://192.168.1.16:8082` (or current LAN DHCP IP)
 - **Direct Hotspot Access:** `http://172.31.254.1:8082` (SSID: `TheGalaxy-XXXX`)
 - **Remote Reverse Tunnel:** `https://galaxy.firestar.link/<slug>` (frpc tunnel via FRP / WireGuard / Athena, active slug: `<device-slug>`)
 - **Local Bluetooth LE Bridge:** Proxied over RFCOMM / GATT BLE bridge by companion apps (certain high-bandwidth endpoints like video streaming and file uploads are disabled over BLE).
@@ -107,8 +107,8 @@ Lists all local network interfaces and IP addresses assigned to the comma device
   "addresses": [
     {
       "interface": "wlan0",
-      "label": "192.168.68.14 (wlan0)",
-      "url": "http://192.168.68.14:8082/"
+      "label": "192.168.1.14 (wlan0)",
+      "url": "http://192.168.1.14:8082/"
     }
   ],
   "reason": ""

@@ -142,6 +142,33 @@ class CommaClient(private val context: Context) {
         onDiagnostic = { notifyDiagnostic(it) }
     )
 
+    /** Unified learned comma host (host+source+timestamp). */
+    private val learnedStore: LearnedCommaHostStore
+        get() = scanner.learnedStore
+
+    /**
+     * One proven-contact funnel (review): every source that
+     * proves the comma at [rawHost] records the learned host
+     * and, when the host moved (or a legacy slot is stale),
+     * syncs lastLocalAccessIp + comma_ip/last_scanned +
+     * per-scope last-known — whichever transport contacts the
+     * new DHCP address first. Same-host steady state is
+     * throttled inside the store and writes nothing here.
+     */
+    private fun onProvenLanHost(
+        rawHost: String?, source: LearnedCommaHost.Source
+    ) {
+        val host = LearnedCommaHost.normalize(rawHost) ?: return
+        val decision = learnedStore.record(host, source)
+        if (decision is LearnedCommaHost.Decision.Learned ||
+            host != lastLocalAccessIp || getSavedIp() != host
+        ) {
+            lastLocalAccessIp = host
+            persistLearnedLocalIp(host)
+            scanner.rememberLastKnown(host, source, recordLearned = false)
+        }
+    }
+
     private val simListener = SimulationEngine.SimListener { packet ->
         if (SimulationEngine.isSimulating) {
             commaFound = true
@@ -191,17 +218,24 @@ class CommaClient(private val context: Context) {
                 // private host in order.
                 // Learned-from-comma first (bug 128: stale saved
                 // .8 was phone after DHCP, comma moved to .14).
-                learnedIps = listOf(
-                    getLearnedLocalIp(),
-                    NavStateManager.commaIp,
-                    commaIp,
-                    getUserLocalIp(),
-                    getLastScannedIp()
+                learnedIps = LearnedCommaHost.order(
+                    scanner.learnedFirstHost(),
+                    listOf(
+                        getLearnedLocalIp(),
+                        NavStateManager.commaIp,
+                        commaIp,
+                        getUserLocalIp(),
+                        getLastScannedIp()
+                    )
                 ),
                 bogalaConnectOn = NavStateManager.bogalaConnectEnabled
             )
         },
         token = { watcherTokenStore.token() },
+        onHostSuccess = { host ->
+            // Watcher 8080 proved this host.
+            onProvenLanHost(host, LearnedCommaHost.Source.WATCHER)
+        },
         onAllHostsFailed = {
             val now = android.os.SystemClock.elapsedRealtime()
             if ((lastWatcherRediscoverMs == 0L ||
@@ -415,6 +449,12 @@ class CommaClient(private val context: Context) {
                 TransportArbiter.Source.HEARTBEAT
             )
         }
+        if (ok && path == TransportHealth.Path.LOCAL) {
+            // Successful Galaxy-over-LAN contact relearns the
+            // host (throttled inside the store).
+            onProvenLanHost(
+                endpoint, LearnedCommaHost.Source.GALAXY_LOCAL)
+        }
         recordTransportBeat(
             path, ok,
             reachedIp = if (path == TransportHealth.Path.LOCAL) {
@@ -523,18 +563,28 @@ class CommaClient(private val context: Context) {
      */
     private fun beatLocalOnce(): String? {
         if (!scanner.lanScanAllowed()) return null
-        val candidates = LinkedHashSet<String>()
-        transportTable.local.localIp?.let { candidates.add(it) }
-        lastLocalAccessIp?.let { candidates.add(it) }
-        getSavedIp()?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }?.let { candidates.add(it) }
-        getLastScannedIp()?.let { candidates.add(it) }
-        getUserLocalIp()?.let { candidates.add(it) }
+        val plan = scanner.currentPlan()
+        val candidates = LearnedCommaHost.order(
+            scanner.learnedFirstHost(plan),
+            listOf(
+                transportTable.local.localIp,
+                lastLocalAccessIp,
+                getSavedIp(),
+                getLastScannedIp(),
+                getUserLocalIp()
+            ).filter {
+                it != null && (LanScanScope.scopeOf(it, plan) != null ||
+                    LearnedCommaHost.isCgnat(it))
+            }
+        )
         for (candidate in candidates) {
             if (scanner.isPortOpen(candidate) && scanner.verifyComma(candidate)) {
+                onProvenLanHost(
+                    candidate, LearnedCommaHost.Source.GALAXY_LOCAL)
                 return candidate
             }
         }
-        return scanner.quickCheckLan()
+        return scanner.quickCheckLan(candidates.toSet())
     }
 
     /**
@@ -668,7 +718,7 @@ class CommaClient(private val context: Context) {
             ips = retry.second
         }
         if (code == 200 && !ips.isNullOrEmpty()) {
-            applyLearnedLocalIps(ips)
+            applyLearnedLocalIps(ips, LearnedCommaHost.Source.GALAXY_CLOUD)
         }
         return code == 200
     }
@@ -2746,7 +2796,10 @@ class CommaClient(private val context: Context) {
      * (Addendum 157). Read-only: learning stays with the heartbeat
      * and failover paths that write [lastLocalAccessIp].
      */
-    fun getLearnedLocalIp(): String? = lastLocalAccessIp
+    fun getLearnedLocalIp(): String? =
+        // Unified store first: a scanner relearn must not be
+        // shadowed by a stale in-memory address.
+        learnedStore.host() ?: lastLocalAccessIp
 
     /**
      * The comma's CURRENT local IP (Addendum 181): the address
@@ -2850,7 +2903,7 @@ class CommaClient(private val context: Context) {
                 if (resp.status == 200) {
                     val ips = BleFailover.parseLocalAccessIps(JSONObject(resp.bodyText()))
                     if (ips.isNotEmpty()) {
-                        applyLearnedLocalIps(ips)
+                        applyLearnedLocalIps(ips, LearnedCommaHost.Source.BLE)
                     } else {
                         Log.d(TAG, "local-access over BLE reported no LAN address")
                     }
@@ -2894,16 +2947,31 @@ class CommaClient(private val context: Context) {
      * verified, so it may occupy the verified-finds slot. An
      * off-subnet report changes nothing — the old candidate stays.
      */
-    private fun applyLearnedLocalIps(reportedIps: List<String>) {
+    private fun applyLearnedLocalIps(
+        reportedIps: List<String>,
+        source: LearnedCommaHost.Source
+    ) {
         val candidate = HeartbeatLocalIp.candidate(
             reportedIps = reportedIps,
             plan = scanner.currentPlan(),
-            savedIp = lastLocalAccessIp ?: getSavedIp(),
+            savedIp = getLearnedLocalIp() ?: getSavedIp(),
             transport = NavStateManager.activeTransport
-        ) ?: return
-        lastLocalAccessIp = candidate
-        persistLearnedLocalIp(candidate)
-        scanner.rememberLastKnown(candidate)
+        )
+        if (candidate == null) {
+            // No slot change (already saved / off-subnet), but a
+            // reported on-subnet address is still successful
+            // contact: refresh learned source+timestamp.
+            reportedIps.firstOrNull {
+                LanScanScope.scopeOf(it, scanner.currentPlan()) != null
+            }?.let { onProvenLanHost(it, source) }
+                ?: reportedIps.firstOrNull {
+                    // CGNAT/Tailscale only: routable off-subnet.
+                    // An off-subnet RFC1918 report changes nothing.
+                    LearnedCommaHost.isCgnat(it)
+                }?.let { onProvenLanHost(it, source) }
+            return
+        }
+        onProvenLanHost(candidate, source)
         // Transport table: the learned address is handed to the
         // Local transport (Param, 2026-11-29) — Local targets it on
         // its next beat and must prove it before it counts healthy.
@@ -2925,7 +2993,8 @@ class CommaClient(private val context: Context) {
             try {
                 val ips = fetchCloudLocalAccessIps()
                 if (!ips.isNullOrEmpty()) {
-                    applyLearnedLocalIps(ips)
+                    applyLearnedLocalIps(
+                        ips, LearnedCommaHost.Source.GALAXY_CLOUD)
                 }
             } catch (e: Exception) {
                 Log.d(TAG, "local-access learn over Cloud failed: ${e.message}")
