@@ -6,7 +6,7 @@
 **Status:** Approved Specification  
 **Design Language:** Google Material 3 (Material You) + Google Maps / Gemini / Drive Automotive Styling  
 **Target Platform:** Android Auto (`androidx.car.app`) + Android Companion (`com.parampilot.auto`)  
-**Backend:** StarPilot Galaxy HTTP REST API (`http://192.168.68.14:8082` / `http://172.31.254.1:8082` / `https://galaxy.firestar.link/<slug>`)  
+**Backend:** StarPilot Galaxy HTTP REST API (`http://192.168.1.14:8082` / `http://172.31.254.1:8082` / `https://galaxy.firestar.link/<slug>`)  
 **Data Flow Rule:** **Comma -> Phone -> Android Auto Head Unit** (strictly unidirectional display to head unit).
 
 ---

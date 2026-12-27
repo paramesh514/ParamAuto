@@ -5,7 +5,7 @@ The app no longer listens for UDP broadcasts. It discovers the comma on the
 local network (scan for port 8082, verify /api/device/status) and polls
 GET /api/params/all once per second. This script mirrors that from a PC:
 
-    python3 tools/listen.py --host 192.168.68.9
+    python3 tools/listen.py --host 192.168.1.9
 
 Prints the nav instruction, speed limit and band offset the app would show.
 Also polls the comma's battery voltage from /api/system/monitor every 3 s.

@@ -29,11 +29,14 @@ import org.json.JSONObject
  *  discarded. Local destination presence must not gate it. */
 object CommaConnectDisplayPolicy {
     data class Decision(val showRoute: Boolean, val showBanner: Boolean, val carMarkerLive: Boolean)
-    fun decide(mode: String, snap: AthenaNavSyncPolicy.Snapshot, hasLocalDestination: Boolean, athenaPresent: Boolean): Decision {
+    fun decide(mode: String, snap: AthenaNavSyncPolicy.Snapshot, hasLocalDestination: Boolean, athenaPresent: Boolean, externalConfirmed: Boolean = false): Decision {
         val cc = mode == CommaClient.MODE_COMMA_CONNECT
         val routing = snap.phase == AthenaNavSyncPolicy.Phase.ROUTING
+        // Bug 128: comma routing with no local destination is
+        // external/stale until user confirms; never auto-guide.
+        val guidanceAllowed = hasLocalDestination || externalConfirmed
         return Decision(
-            showRoute = cc && routing && snap.routeCoordinates.size >= 2,
+            showRoute = cc && routing && guidanceAllowed && snap.routeCoordinates.size >= 2,
             // Live bug 124 (2026-12-26): WAITING/IDLE must never
             // raise the maneuver banner. It anchored at the same
             // top offset as search and covered the search bar +
@@ -41,7 +44,7 @@ object CommaConnectDisplayPolicy {
             // template to navigating, hiding Search/Home/Work.
             // Waiting is compact status (chip/pill), not a banner;
             // only real ROUTING guidance earns the banner.
-            showBanner = cc && routing,
+            showBanner = cc && routing && guidanceAllowed,
             carMarkerLive = cc && athenaPresent && (snap.gpsFix || routing || snap.commaGps != null)
         )
     }
@@ -53,6 +56,119 @@ object CommaConnectDisplayPolicy {
      *  no local destination hides the search bar. */
     fun bannerTopOffsetPx(searchBottomPx: Int, defaultPx: Int, gapPx: Int): Int =
         if (searchBottomPx > 0) searchBottomPx + gapPx else defaultPx
+}
+
+/** Confirmation gate for comma destinations not started by
+ *  ParamAuto (bug 128: stale comma destination auto-guided,
+ *  ETA X could not clear it). Pure; owner lock in NavStateManager. */
+class ExternalCommaDestinationGate {
+    data class Offer(val signature: Int, val distanceRemainingM: Double?,
+        val timeRemainingS: Double?, val maneuverText: String) {
+        fun summaryText(): String {
+            val parts = buildList {
+                distanceRemainingM?.takeIf { it.isFinite() && it >= 0.0 }?.let {
+                    add("${AthenaNavSyncPolicy.formatDistance(it)} left") }
+                timeRemainingS?.takeIf { it.isFinite() && it > 0.0 }?.let {
+                    add(AthenaNavSyncPolicy.formatDuration(it)) }
+            }
+            return if (parts.isEmpty()) "active route" else parts.joinToString(", ")
+        }
+    }
+    var pendingOffer: Offer? = null; private set
+    var confirmedSignature: Int? = null; private set
+    private var confirmedEndpoint: GpsPosition? = null
+    var dismissedSignature: Int? = null; private set
+    private var dismissedRemainingM: Double? = null
+    var clearInFlight: Boolean = false; private set
+
+    fun effectiveSignature(snap: AthenaNavSyncPolicy.Snapshot): Int {
+        if (snap.routeSignature != 0) return snap.routeSignature
+        val h = "${snap.maneuverText}|${snap.maneuverSecondaryText}".hashCode()
+        return if (h != 0) h else -1
+    }
+    fun isConfirmed(snap: AthenaNavSyncPolicy.Snapshot): Boolean {
+        if (snap.phase != AthenaNavSyncPolicy.Phase.ROUTING) return false
+        val c = confirmedSignature ?: return false
+        if (effectiveSignature(snap) == c) return true
+        val a = confirmedEndpoint; val b = snap.routeCoordinates.lastOrNull()
+        return a != null && b != null &&
+            AthenaGpsSyncPolicy.distanceM(a, b) <= SAME_ENDPOINT_TOLERANCE_M
+    }
+    fun onSnapshot(snap: AthenaNavSyncPolicy.Snapshot,
+        hasLocalDestination: Boolean): String? {
+        if (snap.phase != AthenaNavSyncPolicy.Phase.ROUTING) {
+            val had = pendingOffer != null || confirmedSignature != null ||
+                dismissedSignature != null
+            pendingOffer = null; confirmedSignature = null; confirmedEndpoint = null
+            // STOPPED is local poller lifecycle, not comma
+            // clearance: preserve dismissed (review r3).
+            if (!clearInFlight &&
+                snap.phase != AthenaNavSyncPolicy.Phase.STOPPED) {
+                dismissedSignature = null; dismissedRemainingM = null }
+            return if (had) "comma external dest: reset (phase=${snap.phase})" else null
+        }
+        if (hasLocalDestination) { pendingOffer = null; return null }
+        val sig = effectiveSignature(snap)
+        if (isConfirmed(snap)) {
+            confirmedSignature = sig
+            snap.routeCoordinates.lastOrNull()?.let { confirmedEndpoint = it }
+            pendingOffer = null; return null
+        }
+        if (dismissedSignature == sig && !clearInFlight) {
+            val prev = dismissedRemainingM; val cur = snap.distanceRemainingM
+            if (prev != null && cur != null && cur > prev + NEW_TRIP_JUMP_M) {
+                dismissedSignature = null; dismissedRemainingM = null
+            } else {
+                if (cur != null && (prev == null || cur < prev)) dismissedRemainingM = cur
+                pendingOffer = null; return null
+            }
+        }
+        if (dismissedSignature == sig) { pendingOffer = null; return null }
+        val prevSig = pendingOffer?.signature
+        pendingOffer = Offer(sig, snap.distanceRemainingM,
+            snap.timeRemainingS, snap.maneuverText)
+        return if (prevSig != sig)
+            "comma external dest: suppressed pending confirmation sig=$sig " +
+            "remainingM=${snap.distanceRemainingM?.toInt() ?: -1} source=comma-external"
+        else null
+    }
+    fun confirm(sig: Int, endpoint: GpsPosition?): Boolean {
+        if (pendingOffer?.signature != sig && confirmedSignature != sig) return false
+        confirmedSignature = sig; confirmedEndpoint = endpoint
+        dismissedSignature = null; dismissedRemainingM = null; pendingOffer = null
+        return true
+    }
+    fun dismiss(sig: Int, remainingM: Double?) {
+        if (pendingOffer?.signature == sig) pendingOffer = null
+        if (confirmedSignature == sig) { confirmedSignature = null; confirmedEndpoint = null }
+        dismissedSignature = sig; dismissedRemainingM = remainingM
+    }
+    fun beginClear(sig: Int, remainingM: Double?) {
+        clearInFlight = true; dismiss(sig, remainingM)
+    }
+    fun finishClear(sig: Int, ok: Boolean) {
+        clearInFlight = false
+        // Keep dismissed until comma-observed non-ROUTING
+        // (onSnapshot resets) or remaining jump: lagging
+        // ROUTING poll must not re-offer just-cleared trip.
+        if (dismissedSignature == null) dismissedSignature = sig
+    }
+    fun onLocalDestinationStarted() {
+        pendingOffer = null; confirmedSignature = null; confirmedEndpoint = null
+        dismissedSignature = null; dismissedRemainingM = null
+    }
+    fun onUserCleared(snap: AthenaNavSyncPolicy.Snapshot) {
+        if (clearInFlight) return
+        pendingOffer = null; confirmedSignature = null; confirmedEndpoint = null
+        if (snap.phase == AthenaNavSyncPolicy.Phase.ROUTING) {
+            dismissedSignature = effectiveSignature(snap)
+            dismissedRemainingM = snap.distanceRemainingM
+        } else { dismissedSignature = null; dismissedRemainingM = null }
+    }
+    companion object {
+        const val SAME_ENDPOINT_TOLERANCE_M = 50.0
+        const val NEW_TRIP_JUMP_M = 500.0
+    }
 }
 
 /** Paramesh rules (2026-12-26): "If comma connect is online
@@ -616,6 +732,7 @@ object AthenaNavSync {
     private val lock = Any()
     @Volatile private var generation = 0L
     @Volatile private var thread: Thread? = null
+    val isRunning: Boolean get() = thread?.isAlive == true
     @Volatile private var lastPhoneGps: GpsPosition? = null
     @Volatile private var lastPhoneGpsAtMs = 0L
 
@@ -927,7 +1044,13 @@ object AthenaNavSync {
 
     private fun publish(context: Context) {
         val dest = NavStateManager.activeDestination
-        NavStateManager.activeTurnCue = snapshot.cue(dest?.name)
+        val allowed = NavStateManager
+            .commaConnectDisplayDecision(snapshot).showBanner
+        NavStateManager.activeTurnCue = when {
+            allowed -> snapshot.cue(dest?.name)
+            dest == null -> null
+            else -> NavStateManager.activeTurnCue
+        }
         NavStateManager.notifyChanged()
     }
 

@@ -27,7 +27,7 @@ class IssueBatch5Test {
     @Test
     fun galaxyHostsScoped() {
         assertTrue(PrivateHostPolicy.isGalaxyBridgeHostAllowed("galaxy.firestar.link"))
-        assertTrue(PrivateHostPolicy.isGalaxyBridgeHostAllowed("192.168.68.9"))
+        assertTrue(PrivateHostPolicy.isGalaxyBridgeHostAllowed("192.168.1.9"))
         assertFalse(PrivateHostPolicy.isGalaxyBridgeHostAllowed("abc.firestar.link"))
         assertFalse(PrivateHostPolicy.isGalaxyBridgeHostAllowed("evilfirestar.link"))
         assertFalse(PrivateHostPolicy.isGalaxyBridgeHostAllowed(".firestar.link"))
@@ -35,9 +35,9 @@ class IssueBatch5Test {
         // Navigation: tunnel HTTPS only, LAN http/https.
         assertTrue(PrivateHostPolicy.isGalaxyNavigationAllowed("https", "galaxy.firestar.link"))
         assertFalse(PrivateHostPolicy.isGalaxyNavigationAllowed("http", "galaxy.firestar.link"))
-        assertTrue(PrivateHostPolicy.isGalaxyNavigationAllowed("http", "192.168.68.9"))
+        assertTrue(PrivateHostPolicy.isGalaxyNavigationAllowed("http", "192.168.1.9"))
         assertFalse(PrivateHostPolicy.isGalaxyNavigationAllowed("https", "example.com"))
-        assertFalse(PrivateHostPolicy.isGalaxyNavigationAllowed("file", "192.168.68.9"))
+        assertFalse(PrivateHostPolicy.isGalaxyNavigationAllowed("file", "192.168.1.9"))
     }
 
     @Test

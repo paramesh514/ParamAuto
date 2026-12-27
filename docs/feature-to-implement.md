@@ -77,7 +77,7 @@ In [`MainActivity.onCreate()`](app/src/main/java/com/parampilot/auto/MainActivit
 
 ### 1.3 Sequential LAN Discovery Bottleneck (Up to 18 Seconds Delay)
 - In [`NetworkScanner.discover()`](app/src/main/java/com/parampilot/auto/NetworkScanner.kt#L39-L111), before the parallel full-subnet sweep runs, the scanner builds a `fastCandidates` list ([`NetworkScanner.kt:73-92`](app/src/main/java/com/parampilot/auto/NetworkScanner.kt#L73-L92)).
-- For every subnet in `localSubnetBases()` (typically 3–4 subnets: active Wi-Fi subnet + `192.168.43` + `172.31.254` + `192.168.68`), it adds `.21, .14, .9, .13, .15, .1, .2` plus `3..30` (`30 IPs × 4 subnets = ~120 IPs`).
+- For every subnet in `localSubnetBases()` (typically 3–4 subnets: active Wi-Fi subnet + `192.168.43` + `172.31.254` + the phone's Wi-Fi subnet), it adds `.21, .14, .9, .13, .15, .1, .2` plus `3..30` (`30 IPs × 4 subnets = ~120 IPs`).
 - **It probes all ~120 `fastCandidates` sequentially in a single-threaded `for` loop** ([`NetworkScanner.kt:85-92`](app/src/main/java/com/parampilot/auto/NetworkScanner.kt#L85-L92)) with `SCAN_TIMEOUT_MS = 150` ms per IP!
 - When the user is away from the Comma Wi-Fi (e.g., relying on BLE or cellular) or on a non-standard IP, `fastCandidates` blocks for **`120 × 150 ms = ~18 seconds`** before `tryAutoLocalDiscovery()` finishes and allows `runStartupConnectionSequence()` ([`CommaClient.kt:956-965`](app/src/main/java/com/parampilot/auto/CommaClient.kt#L956-L965)) to fall back to Bluetooth or Cloud!
 - Additionally, [`NetworkScanner.verifyComma(ip)`](app/src/main/java/com/parampilot/auto/NetworkScanner.kt#L235-L277) probes up to 5 HTTP endpoints sequentially with 800 ms connect + 800 ms read timeouts each.

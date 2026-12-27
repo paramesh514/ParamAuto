@@ -556,6 +556,14 @@ object AthenaNavSender {
             // athena forever. Transient network/5xx keeps session.
             store.setSessionActive(false)
         }
+        // Bug 128: clear stopped sync; restart CC read-back
+        // unless auth-fatal, else external dest invisible.
+        val authFatal = result.httpCode == 401 ||
+            result.httpCode == 403 || result.unknownDongle
+        if (!authFatal && NavStateManager.connectionMode ==
+            CommaClient.MODE_COMMA_CONNECT) {
+            AthenaNavSync.startIfCommaConnect(context)
+        }
         // Permanent clear failure settles locally (no STUCK
         // retry that would fall through to Galaxy).
         if (!result.ok && permanent) result.copy(ok = true) else result

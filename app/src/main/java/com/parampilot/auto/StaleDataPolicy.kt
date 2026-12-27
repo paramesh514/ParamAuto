@@ -20,12 +20,28 @@ object StaleDataPolicy {
 
     const val DEFAULT_MS: Long = 5_000L
     const val BLUETOOTH_MS: Long = 15_000L
+    // Athena polls ~5s, presence TTL 180s (bug 128 red dot:
+    // Galaxy packet age painted CC offline while athena live).
+    const val ATHENA_LIVE_NOW_MS: Long = 5_000L
+    const val ATHENA_STALE_MS: Long = 30_000L
+    const val ATHENA_OFFLINE_MS: Long = 180_000L
+
+    enum class Transport { GALAXY_LAN, BLUETOOTH, ATHENA }
 
     fun staleAfterMs(isBluetooth: Boolean): Long =
-        if (isBluetooth) BLUETOOTH_MS else DEFAULT_MS
+        staleAfterMs(if (isBluetooth) Transport.BLUETOOTH else Transport.GALAXY_LAN)
+
+    fun staleAfterMs(transport: Transport): Long = when (transport) {
+        Transport.GALAXY_LAN -> DEFAULT_MS
+        Transport.BLUETOOTH -> BLUETOOTH_MS
+        Transport.ATHENA -> ATHENA_STALE_MS
+    }
 
     fun isStale(ageMs: Long?, isBluetooth: Boolean): Boolean =
-        ageMs != null && ageMs >= staleAfterMs(isBluetooth)
+        isStale(ageMs, if (isBluetooth) Transport.BLUETOOTH else Transport.GALAXY_LAN)
+
+    fun isStale(ageMs: Long?, transport: Transport): Boolean =
+        ageMs != null && ageMs >= staleAfterMs(transport)
 
     /** Freshness band for a packet age — the ONE banding every
      *  surface uses (audit finding 37: the phone HUD used to hardcode
@@ -33,8 +49,17 @@ object StaleDataPolicy {
      *  Bluetooth links the AA ribbon correctly graded LIVE). */
     enum class Band { LIVE_NOW, LIVE, STALE, OFFLINE }
 
-    fun band(ageMs: Long, isBluetooth: Boolean): Band {
-        val staleAt = staleAfterMs(isBluetooth)
+    fun band(ageMs: Long, isBluetooth: Boolean): Band =
+        band(ageMs, if (isBluetooth) Transport.BLUETOOTH else Transport.GALAXY_LAN)
+
+    fun band(ageMs: Long, transport: Transport): Band {
+        if (transport == Transport.ATHENA) return when {
+            ageMs < ATHENA_LIVE_NOW_MS -> Band.LIVE_NOW
+            ageMs < ATHENA_STALE_MS -> Band.LIVE
+            ageMs < ATHENA_OFFLINE_MS -> Band.STALE
+            else -> Band.OFFLINE
+        }
+        val staleAt = staleAfterMs(transport)
         return when {
             ageMs < 1_500L -> Band.LIVE_NOW
             ageMs < staleAt -> Band.LIVE

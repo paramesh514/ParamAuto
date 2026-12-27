@@ -9,8 +9,8 @@ import org.junit.Test
 class ChipRecenterPolicyTest {
 
     @Test fun collapsedTransportOnly() {
-        assertEquals("Local", CommaChipPolicy.collapsed("192.168.68.14"))
-        assertEquals("Local (Offline)", CommaChipPolicy.collapsed("192.168.68.14 (Offline)"))
+        assertEquals("Local", CommaChipPolicy.collapsed("192.168.1.14"))
+        assertEquals("Local (Offline)", CommaChipPolicy.collapsed("192.168.1.14 (Offline)"))
         assertEquals("Bluetooth", CommaChipPolicy.collapsed("Bluetooth"))
         assertEquals("Bluetooth (Offline)", CommaChipPolicy.collapsed("Bluetooth (Offline)"))
         assertEquals("Galaxy Cloud", CommaChipPolicy.collapsed("Cloud"))
@@ -30,7 +30,7 @@ class ChipRecenterPolicyTest {
         assertEquals(
             "Local · Internet",
             CommaChipPolicy.expanded(
-                "192.168.68.14", CommaInternetState.State.ONLINE, false, ""
+                "192.168.1.14", CommaInternetState.State.ONLINE, false, ""
             )
         )
     }

@@ -195,9 +195,9 @@ class AllModesFunctionalTest {
         val origin = SgGalaxyClient.originFor(slugUrl)
         assertEquals("https://galaxy.firestar.link", origin)
 
-        val localUrl = "http://192.168.68.14:8082/api/test"
+        val localUrl = "http://192.168.1.14:8082/api/test"
         val localOrigin = SgGalaxyClient.originFor(localUrl)
-        assertEquals("http://192.168.68.14:8082", localOrigin)
+        assertEquals("http://192.168.1.14:8082", localOrigin)
     }
 
     @Test
@@ -254,20 +254,20 @@ class AllModesFunctionalTest {
 
     @Test
     fun testLocalModeAutoScanAndFallbackPriority() {
-        val scannedIp: String? = "192.168.68.14"
-        val userProvidedIp: String? = "192.168.68.50"
-        val lastScannedIp: String? = "192.168.68.9"
+        val scannedIp: String? = "192.168.1.14"
+        val userProvidedIp: String? = "192.168.1.50"
+        val lastScannedIp: String? = "192.168.1.9"
 
         val effectiveWhenFound = scannedIp ?: userProvidedIp ?: lastScannedIp
-        assertEquals("192.168.68.14", effectiveWhenFound)
+        assertEquals("192.168.1.14", effectiveWhenFound)
 
         val scannedNone: String? = null
         val effectiveWhenNotFound = scannedNone ?: userProvidedIp ?: lastScannedIp
-        assertEquals("192.168.68.50", effectiveWhenNotFound)
+        assertEquals("192.168.1.50", effectiveWhenNotFound)
 
         val userProvidedEmpty: String? = null
         val effectiveWhenNoUser = scannedNone ?: userProvidedEmpty ?: lastScannedIp
-        assertEquals("192.168.68.9", effectiveWhenNoUser)
+        assertEquals("192.168.1.9", effectiveWhenNoUser)
     }
 
     @Test
@@ -327,11 +327,11 @@ class AllModesFunctionalTest {
 
     @Test
     fun testBleFailoverCandidateOrdering() {
-        val candidates = BleFailover.candidateOrder("192.168.68.16", "192.168.68.9")
-        assertEquals(listOf("192.168.68.16", "192.168.68.9"), candidates)
+        val candidates = BleFailover.candidateOrder("192.168.1.16", "192.168.1.9")
+        assertEquals(listOf("192.168.1.16", "192.168.1.9"), candidates)
 
         // Ignore cloud URLs in candidate order
-        val withCloud = BleFailover.candidateOrder("https://galaxy.firestar.link", "192.168.68.16")
-        assertEquals(listOf("192.168.68.16"), withCloud)
+        val withCloud = BleFailover.candidateOrder("https://galaxy.firestar.link", "192.168.1.16")
+        assertEquals(listOf("192.168.1.16"), withCloud)
     }
 }

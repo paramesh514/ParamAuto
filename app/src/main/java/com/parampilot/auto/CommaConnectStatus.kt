@@ -192,6 +192,13 @@ object CommaConnectStatus {
     private val lock = Any()
     @Volatile private var generation = 0L
     @Volatile private var thread: Thread? = null
+    val isRunning: Boolean get() = thread?.isAlive == true
+
+    private fun clearSnapshotForDeadPoller() {
+        synchronized(lock) { snapshot = CommaConnectStatusPolicy.Snapshot() }
+        NavStateManager.latestPower = null
+        NavStateManager.clearAthenaContact()
+    }
 
     fun start(context: Context) {
         val app = context.applicationContext
@@ -236,8 +243,17 @@ object CommaConnectStatus {
                 if (AthenaNavSyncPolicy.isPermanentError(device.httpCode, device.methodNotFound, device.unknownDongle)) {
                     ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                         "comma connect status: permanent error http=${device.httpCode ?: "-"}, stopping")
-                    NavStateManager.clearAthenaContact(); return
+                    NavStateManager.noteAthenaError(
+                        "permanent_http_${device.httpCode ?: "-"}")
+                    clearSnapshotForDeadPoller(); return
                 }
+                NavStateManager.noteAthenaError(
+                    "http_${device.httpCode ?: "-"}_${device.userMessage}")
+                if (errors == 1) ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "comma connect status: poll failed " +
+                    "http=${device.httpCode ?: "-"} " +
+                    "reason=${device.userMessage}, backing off")
                 sleep(AthenaNavSyncPolicy.pollDelayMs(errors)); continue
             }
             errors = 0
@@ -256,7 +272,9 @@ object CommaConnectStatus {
             if (secondaryPermanent != null) {
                 ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                     "comma connect status: permanent error http=${secondaryPermanent.httpCode ?: "-"}, stopping")
-                return
+                NavStateManager.noteAthenaError(
+                    "permanent_http_${secondaryPermanent.httpCode ?: "-"}")
+                clearSnapshotForDeadPoller(); return
             }
             val parsed = CommaConnectStatusPolicy.parse(
                 device.payload, peripheral.payload, selfdrive.payload, gps.payload,

@@ -99,6 +99,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
      * 142); a change forces a template rebuild so the card appears
      * and clears without waiting for a navigation event. */
     private var lastNoticeText: String? = ""
+    private var lastPendingExternalSig: Int? = null
     private var lastHostActionsJournaled: String? = null
 
     /** I-37: notice text the driver dismissed; the same text
@@ -223,7 +224,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     .isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
                 if (EndRouteFlow.hostStopIsUserCancel(
                         foreground,
-                        NavStateManager.activeDestination != null,
+                        NavStateManager.activeDestination != null ||
+                            NavStateManager
+                                .hasConfirmedExternalCommaDestination(),
                         isCarNavActive, hostStopped)) {
                     ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                         "host ETA X: onStopNavigation -> instant cancel")
@@ -276,9 +279,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         if (NavStateManager.commaConnectMode) {
             // Mode: car nav only when comma is ROUTING;
             // waiting keeps idle Search/Home/Work, no phone ETA.
-            CommaConnectDisplayPolicy.decide(
-                NavStateManager.connectionMode, AthenaNavSync.snapshot,
-                false, NavStateManager.athenaPresent).showBanner
+            NavStateManager.commaConnectDisplayDecision().showBanner
         } else {
             NavStateManager.activeDestination != null
         }
@@ -339,6 +340,17 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val noticeText = currentNoticeText()
         if (noticeText != lastNoticeText) {
             lastNoticeText = noticeText
+            forceInvalidate = true
+        }
+        val pendingSig = NavStateManager
+            .pendingExternalCommaOffer()?.signature
+        if (pendingSig != lastPendingExternalSig) {
+            if (pendingSig != null) {
+                CarToast.makeText(carContext,
+                    "Comma has a destination — Resume or Clear",
+                    CarToast.LENGTH_LONG).show()
+            }
+            lastPendingExternalSig = pendingSig
             forceInvalidate = true
         }
 
@@ -671,6 +683,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             // Presence expiry must tick on AA even when MainActivity
             // is stopped; flip notifies listeners -> redraw.
             NavStateManager.refreshCommaPresence()
+            NavStateManager.evaluateFreshness()
             // Lockout gate advances on AA even with phone UI
             // stopped; transition notifies phone listeners.
             NavStateManager.refreshPhoneLockout()
@@ -2004,6 +2017,22 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     private fun stopNavigation(advanceToNextStop: Boolean = false) {
         if (NavStateManager.endRouteState ==
             EndRouteConfidence.State.ENDING) return
+        val externalSig = NavStateManager.externalCommaSignatureToClear()
+        if (externalSig != null && !advanceToNextStop &&
+            !SimulationEngine.isSimulating) {
+            NavStateManager.clearExternalCommaDestinationAsync(
+                externalSig, carContext) { ok, message ->
+                mainHandler.post {
+                    CarToast.makeText(carContext,
+                        if (ok) "Comma destination cleared"
+                        else "Couldn't clear: $message",
+                        CarToast.LENGTH_LONG).show()
+                    invalidate()
+                }
+            }
+            teardownNavigationUi()
+            return
+        }
         if (!advanceToNextStop) {
             pendingAdvanceStops = null
             WaypointQueue.clear(carContext.applicationContext)
@@ -2016,7 +2045,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         }
         val queuedStop = NavStateManager.isActiveDestinationQueued()
         // Athena trip: background athena clear even with no Galaxy.
-        if (!AthenaNavSender.sessionActive(carContext) && EndRouteFlow.decide(
+        if (!AthenaNavSender.sessionActive(carContext) &&
+            !NavStateManager.commaConnectMode && EndRouteFlow.decide(
                 commaConnected = !SimulationEngine.isSimulating &&
                     NavStateManager.isConnected,
                 isQueued = queuedStop,
@@ -2046,7 +2076,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         val endpoint = client.commaIp ?: GalaxyLinks.HOTSPOT_GATEWAY
         val sg = NavStateManager.isSgGalaxy
         val cookie = client.getGalaxyCookie()
-        val isAthenaTrip = AthenaNavSender.sessionActive(carContext)
+        val isAthenaTrip = AthenaNavSender.sessionActive(carContext) ||
+            NavStateManager.commaConnectMode
         try {
             teardownNavigationUi()
         } catch (e: Exception) {
@@ -2599,8 +2630,42 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             // full Search/Home/Work, compact APP_ICON only (a
             // missing strip throws in build() and the fallback
             // Search strip hung over the map, 2026-12-14).
+            val pendingExternal =
+                NavStateManager.pendingExternalCommaOffer()
             val hostActions = CarCompactMode.hostActions(compact, hasNav = false)
-            val actionStrip = if (hostActions == listOf(CarHostAction.APP_ICON)) {
+            val actionStrip = if (pendingExternal != null && !compact) {
+                // Bug 128 car confirm/clear without phone unlock.
+                val sig = pendingExternal.signature
+                ActionStrip.Builder()
+                    .addAction(Action.Builder().setTitle("Resume")
+                        .setOnClickListener {
+                            NavStateManager
+                                .confirmExternalCommaDestination(sig)
+                            invalidate()
+                        }.build())
+                    .addAction(Action.Builder().setTitle("Clear")
+                        .setOnClickListener {
+                            NavStateManager
+                                .clearExternalCommaDestinationAsync(
+                                    sig, carContext) { ok, message ->
+                                    mainHandler.post {
+                                        CarToast.makeText(carContext,
+                                            if (ok) "Comma destination cleared"
+                                            else "Couldn't clear: $message",
+                                            CarToast.LENGTH_LONG).show()
+                                        invalidate()
+                                    }
+                                }
+                            invalidate()
+                        }.build())
+                    .addAction(Action.Builder().setTitle("Not now")
+                        .setOnClickListener {
+                            NavStateManager
+                                .dismissExternalCommaDestination(sig)
+                            invalidate()
+                        }.build())
+                    .build()
+            } else if (hostActions == listOf(CarHostAction.APP_ICON)) {
                 appIconStrip
             } else {
                 val b = ActionStrip.Builder()

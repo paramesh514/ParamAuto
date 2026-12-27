@@ -1922,10 +1922,9 @@ class CarMapRenderer {
 
 
     private fun staleDataAgeMs(): Long? {
-        val ageMs = NavStateManager.dataAgeMs() ?: return null
-        val isBluetooth = NavStateManager.activeTransport ==
-            NavStateManager.TransportType.BLUETOOTH
-        return if (StaleDataPolicy.isStale(ageMs, isBluetooth))
+        val f = NavStateManager.evaluateFreshness()
+        val ageMs = f.ageMs ?: return null
+        return if (StaleDataPolicy.isStale(ageMs, f.transport))
             ageMs else null
     }
 

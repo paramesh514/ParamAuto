@@ -19,7 +19,7 @@ and closed with Escape only. Baseline for comparison: the Dom-era audits
 
 Device state at audit: Parked · Remote connection. Branch **Dom**, version **7.0**,
 commit `efe875ffd6fb`. Vehicle TOYOTA_RAV4_TSS2_2022, Imperial units. LAN
-192.168.68.13 (wlan0). Last drive Oct 27 22:10–22:26, 1.1 mi, 3% engaged, model
+192.168.1.13 (wlan0). Last drive Oct 27 22:10–22:26, 1.1 mi, 3% engaged, model
 Regret Driven Framework V4 (Small).
 
 Only **14 settings differ from SG defaults** (Troubleshoot "Changed settings" view):
