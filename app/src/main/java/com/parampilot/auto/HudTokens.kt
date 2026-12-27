@@ -17,6 +17,13 @@ object HudTokens {
 
     enum class BadgeVisualState { OFF, IDLE, SIGNAL, BSM }
 
+    /**
+     * Single source of truth for modern UI gating: modern HUD layout and
+     * visual tokens apply ONLY when Bogala Connect is enabled; when OFF,
+     * phone and car surfaces preserve the legacy (129) layout/behavior.
+     */
+    fun modernEnabled(): Boolean = NavStateManager.bogalaConnectEnabled
+
     // -------------------------------------------------------------------------
     // 1. Surface, Translucency & Depth System
     // -------------------------------------------------------------------------
@@ -75,11 +82,117 @@ object HudTokens {
 
     const val FONT_FEATURE_TABULAR = "tnum"
 
-    fun surfacePrimary(isNight: Boolean): Int =
-        if (isNight) SURFACE_PRIMARY_DARK else SURFACE_PRIMARY_DAY
+    /** Legacy (Bogala Connect OFF) opaque surfaces, borders & typography (129). */
+    const val LEGACY_SURFACE_DARK: Int = 0xFF1E1F20.toInt()
+    const val LEGACY_SURFACE_LIGHT: Int = 0xFFFFFFFF.toInt()
+    const val LEGACY_SURFACE_CHIP_DARK: Int = 0xFF28292A.toInt()
+    const val LEGACY_SURFACE_CHIP_LIGHT: Int = 0xFFF1F3F4.toInt()
+    const val LEGACY_BORDER_DARK: Int = 0xFF3C4043.toInt()
+    const val LEGACY_BORDER_LIGHT: Int = 0xFFDADCE0.toInt()
+    const val LEGACY_TEXT_PRIMARY_DARK: Int = 0xFFFFFFFF.toInt()
+    const val LEGACY_TEXT_PRIMARY_DARK_SOFT: Int = 0xFFE3E3E3.toInt()
+    const val LEGACY_TEXT_PRIMARY_LIGHT: Int = 0xFF202124.toInt()
+    const val LEGACY_TEXT_MUTED_DARK: Int = 0xFF9AA0A6.toInt()
+    const val LEGACY_TEXT_MUTED_LIGHT: Int = 0xFF5F6368.toInt()
+    const val LEGACY_ICON_LIGHT: Int = 0xFF3C4043.toInt()
+    const val LEGACY_ACCENT_BLUE_DARK: Int = 0xFF8AB4F8.toInt()
+    const val LEGACY_ACCENT_BLUE_LIGHT: Int = 0xFF1A73E8.toInt()
+    const val LEGACY_SPEED_LIMIT_BG: Int = 0xFFFFFFFF.toInt()
+    const val LEGACY_SPEED_LIMIT_BORDER_PHONE: Int = 0xFF151515.toInt()
+    const val LEGACY_SPEED_LIMIT_BORDER_CAR: Int = 0xFF1F1F1F.toInt()
+    const val LEGACY_OFFSET_BADGE_BORDER: Int = 0xFF4285F4.toInt()
+    const val LEGACY_OFFSET_BADGE_TEXT: Int = 0xFFA8C7FA.toInt()
+    const val LEGACY_SHADOW_CAR: Int = 0x44000000
 
-    fun surfaceSecondary(isNight: Boolean): Int =
-        if (isNight) SURFACE_SECONDARY_DARK else SURFACE_SECONDARY_DAY
+    fun surfacePrimary(isNight: Boolean, modern: Boolean = true): Int =
+        if (modern) {
+            if (isNight) SURFACE_PRIMARY_DARK else SURFACE_PRIMARY_DAY
+        } else {
+            if (isNight) LEGACY_SURFACE_DARK else LEGACY_SURFACE_LIGHT
+        }
+
+    fun surfaceSecondary(isNight: Boolean, modern: Boolean = true): Int =
+        if (modern) {
+            if (isNight) SURFACE_SECONDARY_DARK else SURFACE_SECONDARY_DAY
+        } else {
+            if (isNight) LEGACY_SURFACE_DARK else LEGACY_SURFACE_LIGHT
+        }
+
+    fun borderPrimary(isNight: Boolean, modern: Boolean = true): Int =
+        if (modern) BORDER_PRIMARY
+        else if (isNight) LEGACY_BORDER_DARK else LEGACY_BORDER_LIGHT
+
+    fun borderSecondary(isNight: Boolean, modern: Boolean = true): Int =
+        if (modern) BORDER_SECONDARY
+        else if (isNight) LEGACY_BORDER_DARK else LEGACY_BORDER_LIGHT
+
+    fun textPrimary(isNight: Boolean, modern: Boolean = true): Int =
+        if (modern) TEXT_PRIMARY
+        else if (isNight) LEGACY_TEXT_PRIMARY_DARK else LEGACY_TEXT_PRIMARY_LIGHT
+
+    fun textPrimarySoft(isNight: Boolean, modern: Boolean = true): Int =
+        if (modern) TEXT_PRIMARY
+        else if (isNight) LEGACY_TEXT_PRIMARY_DARK_SOFT else LEGACY_TEXT_PRIMARY_LIGHT
+
+    fun textSecondary(isNight: Boolean, modern: Boolean = true): Int =
+        if (modern) TEXT_SECONDARY
+        else if (isNight) LEGACY_TEXT_MUTED_DARK else LEGACY_TEXT_MUTED_LIGHT
+
+    fun textMuted(isNight: Boolean, modern: Boolean = true): Int =
+        if (modern) TEXT_MUTED
+        else if (isNight) LEGACY_TEXT_MUTED_DARK else LEGACY_TEXT_MUTED_LIGHT
+
+    fun accentBlue(isNight: Boolean, modern: Boolean = true): Int =
+        if (modern) LEGACY_ACCENT_BLUE_DARK
+        else if (isNight) LEGACY_ACCENT_BLUE_DARK else LEGACY_ACCENT_BLUE_LIGHT
+
+    fun legacyChipSurface(isNight: Boolean): Int =
+        if (isNight) LEGACY_SURFACE_CHIP_DARK else LEGACY_SURFACE_CHIP_LIGHT
+
+    fun legacyIconColor(isNight: Boolean): Int =
+        if (isNight) LEGACY_TEXT_PRIMARY_DARK_SOFT else LEGACY_ICON_LIGHT
+
+    /**
+     * Pure gate deciding whether active search result rows in [TopSearchBar]
+     * must be re-bound on theme/mode transitions: recolors visible non-empty
+     * search results when idle or when interim rows are already rendered under
+     * an in-flight spinner, while avoiding stale re-renders when only the
+     * spinner is showing (Addendum 183).
+     */
+    fun shouldRerenderActiveSearchResults(
+        resultsVisible: Boolean,
+        hasQueryText: Boolean,
+        hasCachedResults: Boolean,
+        searchLoading: Boolean,
+        renderedRowCount: Int
+    ): Boolean = resultsVisible && hasQueryText && hasCachedResults &&
+        (!searchLoading || renderedRowCount > 0)
+
+    fun bannerBgColor(opaqueColor: Int, modern: Boolean): Int =
+        if (modern) withAlpha(opaqueColor, 238) else opaqueColor
+
+    fun bannerBorderColor(modern: Boolean): Int =
+        if (modern) BORDER_PRIMARY else 0
+
+    fun bannerBorderWidthDp(modern: Boolean): Int =
+        if (modern) 1 else 0
+
+    fun speedLimitBg(modern: Boolean): Int =
+        if (modern) SPEED_LIMIT_BG else LEGACY_SPEED_LIMIT_BG
+
+    fun speedLimitBorder(formFactor: FormFactor, modern: Boolean): Int =
+        if (modern) SPEED_LIMIT_BORDER
+        else if (formFactor == FormFactor.PHONE) LEGACY_SPEED_LIMIT_BORDER_PHONE
+        else LEGACY_SPEED_LIMIT_BORDER_CAR
+
+    fun offsetBadgeBorder(modern: Boolean): Int =
+        if (modern) OFFSET_BADGE_BORDER else LEGACY_OFFSET_BADGE_BORDER
+
+    fun offsetBadgeText(modern: Boolean): Int =
+        if (modern) TEXT_PRIMARY else LEGACY_OFFSET_BADGE_TEXT
+
+    fun fontFeatureTabular(modern: Boolean): String? =
+        if (modern) FONT_FEATURE_TABULAR else null
 
     /** Combine an opaque ARGB color with a target 0..255 alpha (pure JVM). */
     fun withAlpha(color: Int, alpha: Int): Int {
@@ -174,19 +287,94 @@ object HudTokens {
         offsetBadgeGapDp = 4
     )
 
-    fun specFor(formFactor: FormFactor): FormFactorSpec = when (formFactor) {
-        FormFactor.PHONE -> PHONE
-        FormFactor.CAR_FULL -> CAR_FULL
-        FormFactor.CAR_COMPACT -> CAR_COMPACT
-    }
+    val LEGACY_PHONE = FormFactorSpec(
+        formFactor = FormFactor.PHONE,
+        safeMarginDp = 12,
+        badgeIdleDp = 0,
+        badgeSignalDp = 0,
+        badgeBsmDp = 0,
+        badgeSlotDp = 0,
+        speedLimitWidthDp = 60,
+        speedLimitHeightDp = 104,
+        speedLimitRadiusDp = 6,
+        speedTextSp = 22f,
+        speedLimitTextSp = 18f,
+        minTouchTargetDp = 42,
+        speedBoxWidthDp = 60,
+        speedBoxHeightDp = 60,
+        offsetBadgeHeightDp = 0,
+        speedClusterSpacingDp = 8,
+        offsetBadgeGapDp = 0
+    )
 
-    /** Phone horizontal safe margin: 12dp standard, 16dp on >= 412dp widths. */
-    fun phoneSideMarginDp(screenWidthDp: Int): Int =
-        if (screenWidthDp >= 412) 16 else PHONE.safeMarginDp
+    val LEGACY_CAR_FULL = FormFactorSpec(
+        formFactor = FormFactor.CAR_FULL,
+        safeMarginDp = 12,
+        badgeIdleDp = 0,
+        badgeSignalDp = 0,
+        badgeBsmDp = 0,
+        badgeSlotDp = 0,
+        speedLimitWidthDp = 46,
+        speedLimitHeightDp = 58,
+        speedLimitRadiusDp = 6,
+        speedTextSp = 30f,
+        speedLimitTextSp = 26f,
+        minTouchTargetDp = 56,
+        speedBoxWidthDp = 58,
+        speedBoxHeightDp = 56,
+        offsetBadgeHeightDp = 26,
+        speedClusterSpacingDp = 8,
+        offsetBadgeGapDp = 2
+    )
 
-    /** Badge diameter in dp for a form factor and visual state. */
-    fun badgeSizeDp(formFactor: FormFactor, state: BadgeVisualState): Int {
-        val spec = specFor(formFactor)
+    val LEGACY_CAR_COMPACT = FormFactorSpec(
+        formFactor = FormFactor.CAR_COMPACT,
+        safeMarginDp = 12,
+        badgeIdleDp = 0,
+        badgeSignalDp = 0,
+        badgeBsmDp = 0,
+        badgeSlotDp = 0,
+        speedLimitWidthDp = 46,
+        speedLimitHeightDp = 58,
+        speedLimitRadiusDp = 6,
+        speedTextSp = 30f,
+        speedLimitTextSp = 26f,
+        minTouchTargetDp = 56,
+        speedBoxWidthDp = 58,
+        speedBoxHeightDp = 56,
+        offsetBadgeHeightDp = 26,
+        speedClusterSpacingDp = 8,
+        offsetBadgeGapDp = 2
+    )
+
+    fun specFor(formFactor: FormFactor, modern: Boolean = true): FormFactorSpec =
+        if (modern) {
+            when (formFactor) {
+                FormFactor.PHONE -> PHONE
+                FormFactor.CAR_FULL -> CAR_FULL
+                FormFactor.CAR_COMPACT -> CAR_COMPACT
+            }
+        } else {
+            when (formFactor) {
+                FormFactor.PHONE -> LEGACY_PHONE
+                FormFactor.CAR_FULL -> LEGACY_CAR_FULL
+                FormFactor.CAR_COMPACT -> LEGACY_CAR_COMPACT
+            }
+        }
+
+    /** Phone horizontal safe margin: modern uses 12dp / 16dp (>= 412dp); legacy keeps 12dp. */
+    fun phoneSideMarginDp(screenWidthDp: Int, modern: Boolean = true): Int =
+        if (!modern) LEGACY_PHONE.safeMarginDp
+        else if (screenWidthDp >= 412) 16 else PHONE.safeMarginDp
+
+    /** Badge diameter in dp for a form factor and visual state; always 0 when Bogala OFF. */
+    fun badgeSizeDp(
+        formFactor: FormFactor,
+        state: BadgeVisualState,
+        modern: Boolean = true
+    ): Int {
+        if (!modern) return 0
+        val spec = specFor(formFactor, modern = true)
         return when (state) {
             BadgeVisualState.OFF -> 0
             BadgeVisualState.IDLE -> spec.badgeIdleDp
@@ -231,6 +419,77 @@ object HudTokens {
     const val SPEED_PILL_HEIGHT_DP = 48
     const val SPEED_PILL_MIN_WIDTH_DP = 64
     const val SPEED_PILL_RADIUS_DP = 24
+
+    /** Legacy (Bogala Connect OFF) phone geometry constants (129). */
+    const val LEGACY_SEARCH_BAR_HEIGHT_DP = 50
+    const val LEGACY_SEARCH_BAR_RADIUS_DP = 25
+    const val LEGACY_QUICK_CHIP_HEIGHT_DP = 34
+    const val LEGACY_QUICK_CHIP_RADIUS_DP = 18
+    const val LEGACY_RAIL_BUTTON_DP = 60
+    const val LEGACY_RAIL_BUTTON_MEASURE_DP = 42
+    const val LEGACY_SPEED_LIMIT_WIDTH_DP = 60
+    const val LEGACY_SPEED_LIMIT_HEIGHT_DP = 104
+    const val LEGACY_SPEED_LIMIT_MEASURE_W_DP = 44
+    const val LEGACY_SPEED_LIMIT_MEASURE_H_DP = 78
+    const val LEGACY_DOCK_PILL_HEIGHT_DP = 34
+    const val LEGACY_STATUS_PILL_RADIUS_DP = 20
+    const val LEGACY_SPEED_CARD_SIZE_DP = 60
+    const val LEGACY_SPEED_CARD_RADIUS_DP = 24
+    const val LEGACY_TRIP_INFO_RADIUS_DP = 28
+    const val LEGACY_TRIP_INFO_BTN_DP = 42
+
+    fun searchBarHeightDp(modern: Boolean): Int =
+        if (modern) SEARCH_BAR_HEIGHT_DP else LEGACY_SEARCH_BAR_HEIGHT_DP
+
+    fun searchBarRadiusDp(modern: Boolean): Int =
+        if (modern) SEARCH_BAR_RADIUS_DP else LEGACY_SEARCH_BAR_RADIUS_DP
+
+    fun quickChipRadiusDp(modern: Boolean): Int =
+        if (modern) QUICK_CHIP_RADIUS_DP else LEGACY_QUICK_CHIP_RADIUS_DP
+
+    fun quickChipTouchHeightDp(modern: Boolean): Int =
+        if (modern) PHONE.minTouchTargetDp else LEGACY_QUICK_CHIP_HEIGHT_DP
+
+    fun railButtonSizeDp(modern: Boolean): Int =
+        if (modern) RAIL_BUTTON_TOUCH_DP else LEGACY_RAIL_BUTTON_DP
+
+    fun railButtonDefaultMeasureDp(modern: Boolean): Int =
+        if (modern) RAIL_BUTTON_TOUCH_DP else LEGACY_RAIL_BUTTON_MEASURE_DP
+
+    fun dockHeightDp(modern: Boolean): Int =
+        if (modern) PHONE.minTouchTargetDp else LEGACY_DOCK_PILL_HEIGHT_DP
+
+    fun dockRadiusDp(modern: Boolean): Int =
+        if (modern) DOCK_RADIUS_DP else LEGACY_STATUS_PILL_RADIUS_DP
+
+    fun speedBoxWidthDp(formFactor: FormFactor, modern: Boolean): Int =
+        specFor(formFactor, modern).speedBoxWidthDp
+
+    fun speedBoxHeightDp(formFactor: FormFactor, modern: Boolean): Int =
+        specFor(formFactor, modern).speedBoxHeightDp
+
+    fun speedCardRadiusDp(modern: Boolean): Int =
+        if (modern) SPEED_PILL_RADIUS_DP else LEGACY_SPEED_CARD_RADIUS_DP
+
+    fun speedLimitSignWidthDp(modern: Boolean): Int =
+        if (modern) RAIL_BUTTON_TOUCH_DP else LEGACY_SPEED_LIMIT_WIDTH_DP
+
+    fun speedLimitSignHeightDp(modern: Boolean): Int =
+        if (modern) (PHONE.speedLimitHeightDp + OFFSET_BADGE_GAP_DP + OFFSET_BADGE_HEIGHT_DP)
+        else LEGACY_SPEED_LIMIT_HEIGHT_DP
+
+    fun speedLimitDefaultMeasureWidthDp(modern: Boolean): Int =
+        if (modern) RAIL_BUTTON_TOUCH_DP else LEGACY_SPEED_LIMIT_MEASURE_W_DP
+
+    fun speedLimitDefaultMeasureHeightDp(modern: Boolean): Int =
+        if (modern) (PHONE.speedLimitHeightDp + OFFSET_BADGE_GAP_DP + OFFSET_BADGE_HEIGHT_DP)
+        else LEGACY_SPEED_LIMIT_MEASURE_H_DP
+
+    fun tripInfoRadiusDp(modern: Boolean): Int =
+        if (modern) 20 else LEGACY_TRIP_INFO_RADIUS_DP
+
+    fun tripInfoButtonSizeDp(modern: Boolean): Int =
+        if (modern) PHONE.minTouchTargetDp else LEGACY_TRIP_INFO_BTN_DP
 
     /** Narrow / large-font threshold for 2-row Driving Pill fallback. */
     const val DRIVING_WRAP_WIDTH_DP = 360

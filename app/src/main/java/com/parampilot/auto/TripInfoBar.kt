@@ -45,18 +45,74 @@ class TripInfoBar(
     private lateinit var closeBtn: CloseCircleButtonView
     private var shareBtn: TextView? = null
     private var isNight: Boolean = true
+    private var appliedModern: Boolean? = null
     private var lastAnnouncedEtaMin: Int = Int.MIN_VALUE / 2
 
+    private fun syncModernModeIfNeeded() {
+        if (!::container.isInitialized) return
+        val modern = HudTokens.modernEnabled()
+        if (appliedModern != modern) {
+            applyStyle(isNight, modern)
+        }
+    }
+
+    private fun applyStyle(night: Boolean, modern: Boolean) {
+        isNight = night
+        appliedModern = modern
+        if (!::container.isInitialized) return
+        val bgCard = HudTokens.surfacePrimary(night, modern)
+        val borderColor = HudTokens.borderPrimary(night, modern)
+        container.background = HudOverlay.makeCardBg(
+            ctx, bgCard, HudTokens.tripInfoRadiusDp(modern), borderColor, 1
+        )
+        container.elevation = (if (modern) 8f else 12f) * den
+        if (modern) {
+            container.setPadding(dp(16), dp(10), dp(12), dp(10))
+        } else {
+            container.setPadding(dp(20), dp(12), dp(14), dp(12))
+        }
+
+        val timeColor = if (modern || night) COLOR_GMAPS_TIME_DARK else COLOR_GMAPS_TIME_LIGHT
+        val secondaryColor = HudTokens.textSecondary(night, modern)
+        val tnum = HudTokens.fontFeatureTabular(modern)
+        primaryTimeText.fontFeatureSettings = tnum
+        primaryTimeText.setTextColor(timeColor)
+        secondaryMetaText.fontFeatureSettings = tnum
+        secondaryMetaText.setTextColor(secondaryColor)
+
+        val btnSize = dp(HudTokens.tripInfoButtonSizeDp(modern))
+        shareBtn?.let { btn ->
+            btn.setTextColor(secondaryColor)
+            val lp = btn.layoutParams as? LinearLayout.LayoutParams
+            val leftM = dp(if (modern) 4 else 8)
+            if (lp != null && (lp.width != btnSize || lp.height != btnSize || lp.leftMargin != leftM)) {
+                lp.width = btnSize
+                lp.height = btnSize
+                lp.setMargins(leftM, 0, 0, 0)
+                btn.layoutParams = lp
+            }
+        }
+        val closeLp = closeBtn.layoutParams as? LinearLayout.LayoutParams
+        val closeLeftM = dp(if (modern) 8 else 12)
+        if (closeLp != null && (closeLp.width != btnSize || closeLp.height != btnSize || closeLp.leftMargin != closeLeftM)) {
+            closeLp.width = btnSize
+            closeLp.height = btnSize
+            closeLp.setMargins(closeLeftM, 0, 0, 0)
+            closeBtn.layoutParams = closeLp
+        }
+        closeBtn.applyTheme(night)
+    }
+
     fun attachTo(dock: LinearLayout) {
-        container = LinearLayout(ctx).apply {
+        container = object : LinearLayout(ctx) {
+            override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+                super.onWindowFocusChanged(hasWindowFocus)
+                if (hasWindowFocus) syncModernModeIfNeeded()
+            }
+        }.apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            background = HudOverlay.makeCardBg(
-                ctx, HudTokens.surfacePrimary(isNight), 20, HudTokens.BORDER_PRIMARY, 1
-            )
-            elevation = 8f * den
-            setPadding(dp(16), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -75,8 +131,6 @@ class TripInfoBar(
             text = "-- min"
             textSize = 22f
             typeface = Typeface.create("sans-serif", Typeface.BOLD)
-            fontFeatureSettings = HudTokens.FONT_FEATURE_TABULAR
-            setTextColor(COLOR_GMAPS_TIME_DARK)
             includeFontPadding = false
             setSingleLine(true)
             maxLines = 1
@@ -88,8 +142,6 @@ class TripInfoBar(
             text = "-- mi · --:--"
             textSize = 14f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            fontFeatureSettings = HudTokens.FONT_FEATURE_TABULAR
-            setTextColor(HudTokens.TEXT_SECONDARY)
             includeFontPadding = false
             setSingleLine(true)
             maxLines = 1
@@ -99,51 +151,35 @@ class TripInfoBar(
         infoCol.addView(secondaryMetaText)
         container.addView(infoCol)
 
-        // Share ETA (Google-Maps standard), left of the X (48dp touch target).
+        // Share ETA (Google-Maps standard), left of the X.
         if (onShareClick != null) {
             shareBtn = TextView(ctx).apply {
                 text = "↗"
                 textSize = 20f
                 gravity = Gravity.CENTER
-                setTextColor(HudTokens.TEXT_SECONDARY)
                 contentDescription = "Share ETA"
-                layoutParams = LinearLayout.LayoutParams(
-                    dp(HudTokens.PHONE.minTouchTargetDp),
-                    dp(HudTokens.PHONE.minTouchTargetDp)
-                ).apply {
-                    setMargins(dp(4), 0, 0, 0)
-                }
+                layoutParams = LinearLayout.LayoutParams(0, 0)
                 setOnClickListener { onShareClick.invoke() }
             }
             container.addView(shareBtn)
         }
         closeBtn = CloseCircleButtonView(ctx).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                dp(HudTokens.PHONE.minTouchTargetDp),
-                dp(HudTokens.PHONE.minTouchTargetDp)
-            ).apply {
-                setMargins(dp(8), 0, 0, 0)
-            }
+            layoutParams = LinearLayout.LayoutParams(0, 0)
             setOnClickListener { onCloseClick() }
         }
         container.addView(closeBtn)
 
+        applyStyle(isNight, HudTokens.modernEnabled())
         dock.addView(container)
     }
 
     fun applyTheme(night: Boolean) {
-        isNight = night
-        container.background = HudOverlay.makeCardBg(
-            ctx, HudTokens.surfacePrimary(night), 20, HudTokens.BORDER_PRIMARY, 1
-        )
-        primaryTimeText.setTextColor(COLOR_GMAPS_TIME_DARK)
-        secondaryMetaText.setTextColor(HudTokens.TEXT_SECONDARY)
-        closeBtn.applyTheme(night)
-        shareBtn?.setTextColor(HudTokens.TEXT_SECONDARY)
+        applyStyle(night, HudTokens.modernEnabled())
     }
 
     /** Updates the trip info display with route duration and distance. */
     fun update(durationMin: Int, distanceMiles: Double) {
+        syncModernModeIfNeeded()
         // ETA ticks must not chatter via live region;
         // the throttled announce below owns this state.
         container.accessibilityLiveRegion =
@@ -183,6 +219,7 @@ class TripInfoBar(
      *  Nothing to share yet. No-op when unchanged; TalkBack
      *  announces only on transition, never per tick. */
     fun showWaiting(primary: String, secondary: String) {
+        syncModernModeIfNeeded()
         val changed = container.visibility != View.VISIBLE ||
             primaryTimeText.text != primary ||
             secondaryMetaText.text != secondary
@@ -202,7 +239,10 @@ class TripInfoBar(
         container.contentDescription = "$primary. $secondary"
     }
 
-    fun show() { container.visibility = View.VISIBLE }
+    fun show() {
+        syncModernModeIfNeeded()
+        container.visibility = View.VISIBLE
+    }
 
     fun hide() { container.visibility = View.GONE }
 
@@ -216,6 +256,8 @@ class TripInfoBar(
 /** Speaker icon button: waves when voice on, red slash when muted. */
 class MuteButtonView(context: Context) : View(context) {
     private var muted = false
+    private var isNight: Boolean = true
+    private var lastModern: Boolean? = null
     private val density = resources.displayMetrics.density
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL; color = HudTokens.SURFACE_SECONDARY_DARK
@@ -243,6 +285,29 @@ class MuteButtonView(context: Context) : View(context) {
     init {
         isFocusable = true
         isClickable = true
+        syncStyle(HudTokens.modernEnabled())
+    }
+
+    private fun syncStyle(modern: Boolean) {
+        lastModern = modern
+        if (modern) {
+            bgPaint.color = HudTokens.surfaceSecondary(isNight, modern = true)
+            borderPaint.color = HudTokens.BORDER_SECONDARY
+            borderPaint.strokeWidth = 1f * density
+            fgPaint.color = HudTokens.TEXT_PRIMARY
+            strokePaint.color = HudTokens.TEXT_PRIMARY
+            strokePaint.strokeWidth = 1.8f * density
+            slashPaint.strokeWidth = 2.4f * density
+        } else {
+            bgPaint.color = HudTokens.legacyChipSurface(isNight)
+            borderPaint.color = HudTokens.borderSecondary(isNight, modern = false)
+            borderPaint.strokeWidth = 1.5f
+            val fg = HudTokens.legacyIconColor(isNight)
+            fgPaint.color = fg
+            strokePaint.color = fg
+            strokePaint.strokeWidth = 2f * density
+            slashPaint.strokeWidth = 2.6f * density
+        }
     }
 
     fun setVoiceEnabled(enabled: Boolean) {
@@ -262,37 +327,65 @@ class MuteButtonView(context: Context) : View(context) {
 
     var onDetachCallback: (() -> Unit)? = null
     fun applyTheme(night: Boolean) {
-        bgPaint.color = HudTokens.surfaceSecondary(night)
-        borderPaint.color = HudTokens.BORDER_SECONDARY
-        fgPaint.color = HudTokens.TEXT_PRIMARY
-        strokePaint.color = HudTokens.TEXT_PRIMARY
+        isNight = night
+        syncStyle(HudTokens.modernEnabled())
         invalidate()
     }
     override fun onDraw(canvas: Canvas) {
+        val modern = HudTokens.modernEnabled()
+        if (lastModern != modern) syncStyle(modern)
         val cx = width / 2f; val cy = height / 2f
-        val r = min(min(cx, cy) - 1.5f, (HudTokens.RAIL_BUTTON_VISUAL_DP / 2f) * density)
+        val r = if (modern) {
+            min(min(cx, cy) - 1.5f, (HudTokens.RAIL_BUTTON_VISUAL_DP / 2f) * density)
+        } else {
+            min(cx, cy) - 1f
+        }
         if (r <= 0f) return
         canvas.drawCircle(cx, cy, r, bgPaint)
         canvas.drawCircle(cx, cy, r, borderPaint)
-        val s = r / 22f
-        val speaker = speakerPath.apply { reset()
-            moveTo(cx - 8f * s, cy - 3.2f * s)
-            lineTo(cx - 3.5f * s, cy - 3.2f * s)
-            lineTo(cx + 1.8f * s, cy - 7.2f * s)
-            lineTo(cx + 1.8f * s, cy + 7.2f * s)
-            lineTo(cx - 3.5f * s, cy + 3.2f * s)
-            lineTo(cx - 8f * s, cy + 3.2f * s)
-            close()
-        }
-        canvas.drawPath(speaker, fgPaint)
-        if (muted) {
-            canvas.drawLine(cx - 8.5f * s, cy + 8.5f * s,
-                cx + 8.5f * s, cy - 8.5f * s, slashPaint)
+        if (modern) {
+            val s = r / 22f
+            val speaker = speakerPath.apply { reset()
+                moveTo(cx - 8f * s, cy - 3.2f * s)
+                lineTo(cx - 3.5f * s, cy - 3.2f * s)
+                lineTo(cx + 1.8f * s, cy - 7.2f * s)
+                lineTo(cx + 1.8f * s, cy + 7.2f * s)
+                lineTo(cx - 3.5f * s, cy + 3.2f * s)
+                lineTo(cx - 8f * s, cy + 3.2f * s)
+                close()
+            }
+            canvas.drawPath(speaker, fgPaint)
+            if (muted) {
+                canvas.drawLine(cx - 8.5f * s, cy + 8.5f * s,
+                    cx + 8.5f * s, cy - 8.5f * s, slashPaint)
+            } else {
+                for (i in 1..2) {
+                    val rr = (3.6f + i * 3.1f) * s
+                    canvas.drawArc(cx + 1.8f * s - rr, cy - rr,
+                        cx + 1.8f * s + rr, cy + rr, -55f, 110f, false, strokePaint)
+                }
+            }
         } else {
-            for (i in 1..2) {
-                val rr = (3.6f + i * 3.1f) * s
-                canvas.drawArc(cx + 1.8f * s - rr, cy - rr,
-                    cx + 1.8f * s + rr, cy + rr, -55f, 110f, false, strokePaint)
+            val d = density
+            val speaker = speakerPath.apply { reset()
+                moveTo(cx - 9f * d, cy - 3.5f * d)
+                lineTo(cx - 4f * d, cy - 3.5f * d)
+                lineTo(cx + 2f * d, cy - 8f * d)
+                lineTo(cx + 2f * d, cy + 8f * d)
+                lineTo(cx - 4f * d, cy + 3.5f * d)
+                lineTo(cx - 9f * d, cy + 3.5f * d)
+                close()
+            }
+            canvas.drawPath(speaker, fgPaint)
+            if (muted) {
+                canvas.drawLine(cx - 10f * d, cy + 10f * d,
+                    cx + 10f * d, cy - 10f * d, slashPaint)
+            } else {
+                for (i in 1..2) {
+                    val rr = (4f + i * 3.5f) * d
+                    canvas.drawArc(cx + 2f * d - rr, cy - rr,
+                        cx + 2f * d + rr, cy + rr, -55f, 110f, false, strokePaint)
+                }
             }
         }
     }
@@ -302,6 +395,8 @@ class MuteButtonView(context: Context) : View(context) {
  * Clean circular Close (✕) icon button matching Google Maps bottom navigation bar.
  */
 class CloseCircleButtonView(context: Context) : View(context) {
+    private var isNight: Boolean = true
+    private var lastModern: Boolean? = null
     private val density = resources.displayMetrics.density
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -320,25 +415,48 @@ class CloseCircleButtonView(context: Context) : View(context) {
     }
 
     init {
+        syncStyle(HudTokens.modernEnabled())
         contentDescription = "End navigation"
     }
 
-    fun applyTheme(@Suppress("UNUSED_PARAMETER") night: Boolean) {
-        bgPaint.color = 0x38EF4444
-        borderPaint.color = 0x66FCA5A5
-        crossPaint.color = HudTokens.TEXT_PRIMARY
+    private fun syncStyle(modern: Boolean) {
+        lastModern = modern
+        if (modern) {
+            bgPaint.color = 0x38EF4444
+            borderPaint.color = 0x66FCA5A5
+            borderPaint.strokeWidth = 1f * density
+            crossPaint.color = HudTokens.TEXT_PRIMARY
+            crossPaint.strokeWidth = 2.2f * density
+        } else {
+            bgPaint.color = HudTokens.legacyChipSurface(isNight)
+            borderPaint.color = HudTokens.borderSecondary(isNight, modern = false)
+            borderPaint.strokeWidth = 1.5f
+            crossPaint.color = HudTokens.legacyIconColor(isNight)
+            crossPaint.strokeWidth = 2.4f * density
+        }
+    }
+
+    fun applyTheme(night: Boolean) {
+        isNight = night
+        syncStyle(HudTokens.modernEnabled())
         invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {
+        val modern = HudTokens.modernEnabled()
+        if (lastModern != modern) syncStyle(modern)
         val cx = width / 2f
         val cy = height / 2f
-        val r = min(min(cx, cy) - 1.5f, (HudTokens.RAIL_BUTTON_VISUAL_DP / 2f) * density)
+        val r = if (modern) {
+            min(min(cx, cy) - 1.5f, (HudTokens.RAIL_BUTTON_VISUAL_DP / 2f) * density)
+        } else {
+            min(cx, cy) - 1f
+        }
         if (r <= 0f) return
         canvas.drawCircle(cx, cy, r, bgPaint)
         canvas.drawCircle(cx, cy, r, borderPaint)
 
-        val d = r * 0.32f
+        val d = r * (if (modern) 0.32f else 0.34f)
         canvas.drawLine(cx - d, cy - d, cx + d, cy + d, crossPaint)
         canvas.drawLine(cx + d, cy - d, cx - d, cy + d, crossPaint)
     }

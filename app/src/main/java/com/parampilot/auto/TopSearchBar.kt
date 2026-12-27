@@ -47,8 +47,41 @@ class TopSearchBar(
 
     private val density = context.resources.displayMetrics.density
     private fun dp(v: Int) = (v * density).roundToInt()
+    private val typefaceMedium: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    private val typefaceNormal: Typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+
+    private fun updateLinearLayoutParams(
+        view: View,
+        width: Int,
+        height: Int,
+        leftMargin: Int = 0,
+        topMargin: Int = 0,
+        rightMargin: Int = 0,
+        bottomMargin: Int = 0
+    ) {
+        val lp = view.layoutParams as? LinearLayout.LayoutParams ?: return
+        if (lp.width != width || lp.height != height ||
+            lp.leftMargin != leftMargin || lp.topMargin != topMargin ||
+            lp.rightMargin != rightMargin || lp.bottomMargin != bottomMargin
+        ) {
+            lp.width = width
+            lp.height = height
+            lp.setMargins(leftMargin, topMargin, rightMargin, bottomMargin)
+            view.layoutParams = lp
+        }
+    }
+
+    private fun updateFrameLayoutParams(view: View, width: Int, height: Int) {
+        val lp = view.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (lp.width != width || lp.height != height) {
+            lp.width = width
+            lp.height = height
+            view.layoutParams = lp
+        }
+    }
 
     private lateinit var searchIconView: PlaceVectorIconView
+    private lateinit var searchIconWrapper: FrameLayout
     private lateinit var searchInput: EditText
     private lateinit var clearBtn: TextView
     private lateinit var micBtn: PlaceVectorIconView
@@ -63,6 +96,7 @@ class TopSearchBar(
     private lateinit var resultsCard: ScrollView
     private lateinit var resultsList: LinearLayout
     private lateinit var searchLoadingRow: LinearLayout
+    private lateinit var searchLoadingText: TextView
 
     /** True while a network search is in flight: the spinner row sits
      * above any interim (cached / starred) rows so they are not
@@ -73,6 +107,16 @@ class TopSearchBar(
     private var isUserTyping: Boolean = false
     private var isProgrammaticUpdate: Boolean = false
     private lateinit var rootContainer: LinearLayout
+    private var appliedModern: Boolean? = null
+    private var currentNight: Boolean = true
+
+    private fun syncModernModeIfNeeded() {
+        if (!::searchBarLayout.isInitialized) return
+        val modern = HudTokens.modernEnabled()
+        if (appliedModern != modern) {
+            applyStyle(currentNight, modern)
+        }
+    }
 
     private var lastRenderedResults: List<NavDestination> = emptyList()
 
@@ -100,14 +144,19 @@ class TopSearchBar(
 
     fun attachTo(root: FrameLayout) {
         val isNight = ThemeManager.isNightMode(context)
-        val widthDp = (context.resources.displayMetrics.widthPixels / density).roundToInt()
-        val sideM = dp(HudTokens.phoneSideMarginDp(widthDp))
+        currentNight = isNight
+        val modern = HudTokens.modernEnabled()
 
-        rootContainer = LinearLayout(context).apply {
+        rootContainer = object : LinearLayout(context) {
+            override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+                super.onWindowFocusChanged(hasWindowFocus)
+                if (hasWindowFocus) syncModernModeIfNeeded()
+            }
+        }.apply {
             orientation = LinearLayout.VERTICAL
             isFocusable = true
             isFocusableInTouchMode = true
-            setPadding(sideM, dp(42), sideM, 0)
+            setPadding(0, dp(42), 0, 0)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -116,24 +165,15 @@ class TopSearchBar(
             }
         }
 
-        // 1. Unified Pill Search Bar (48dp height, 24dp radius, SurfacePrimary glass)
-        val touchTargetPx = dp(HudTokens.PHONE.minTouchTargetDp)
+        // 1. Floating Pill Search Bar (modern: 48dp/24dp glass; legacy: 50dp/25dp opaque)
         val searchBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = HudOverlay.makeCardBg(
-                context,
-                HudTokens.surfacePrimary(isNight),
-                HudTokens.SEARCH_BAR_RADIUS_DP,
-                HudTokens.BORDER_PRIMARY,
-                1
-            )
             elevation = 8f * density
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(HudTokens.SEARCH_BAR_HEIGHT_DP)
+                0
             )
-            setPadding(dp(2), 0, dp(4), 0)
             setOnClickListener {
                 searchInput.requestFocus()
                 if (searchInput.text.isNullOrEmpty()) {
@@ -144,15 +184,14 @@ class TopSearchBar(
         searchBarLayout = searchBar
 
         searchIconView = PlaceVectorIconView(context, PlaceVectorIconView.IconKind.SEARCH, withCircle = false).apply {
-            applyTheme(isNight)
-            layoutParams = FrameLayout.LayoutParams(dp(20), dp(20)).apply {
+            layoutParams = FrameLayout.LayoutParams(0, 0).apply {
                 gravity = Gravity.CENTER
             }
             isClickable = false
             isFocusable = false
         }
-        val searchIconWrapper = FrameLayout(context).apply {
-            layoutParams = LinearLayout.LayoutParams(touchTargetPx, touchTargetPx)
+        searchIconWrapper = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 0)
             contentDescription = "Search destinations"
             isClickable = true
             isFocusable = true
@@ -172,16 +211,10 @@ class TopSearchBar(
         searchInput = EditText(context).apply {
             hint = "Search here"
             contentDescription = "Search here"
-            setHintTextColor(HudTokens.TEXT_MUTED)
-            setTextColor(HudTokens.TEXT_PRIMARY)
-            textSize = 15f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             background = null
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_SEARCH
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f).apply {
-                setMargins(0, 0, dp(4), 0)
-            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f)
 
             setOnClickListener {
                 if (text.isNullOrEmpty()) {
@@ -234,10 +267,11 @@ class TopSearchBar(
         clearBtn = TextView(context).apply {
             text = "✕"
             textSize = 15f
-            setTextColor(HudTokens.TEXT_SECONDARY)
             contentDescription = "Clear or close search"
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(touchTargetPx, touchTargetPx)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
             visibility = View.GONE
             setOnClickListener {
                 if (searchInput.text.isNullOrEmpty()) {
@@ -253,11 +287,10 @@ class TopSearchBar(
         }
         searchBar.addView(clearBtn)
 
-        // Voice search (Feature 18): 24dp visual mic icon inside 48dp touch target;
-        // hidden entirely when no recognizer is installed.
+        // Voice search (Feature 18): modern 24dp mic inside 48dp touch target;
+        // legacy 26dp mic directly; hidden when no recognizer is installed.
         micBtn = PlaceVectorIconView(context, PlaceVectorIconView.IconKind.MIC, withCircle = false).apply {
-            applyTheme(isNight)
-            layoutParams = FrameLayout.LayoutParams(dp(24), dp(24)).apply {
+            layoutParams = FrameLayout.LayoutParams(0, 0).apply {
                 gravity = Gravity.CENTER
             }
             isClickable = false
@@ -265,7 +298,7 @@ class TopSearchBar(
         }
         micBtnWrapper = FrameLayout(context).apply {
             contentDescription = "Voice search"
-            layoutParams = LinearLayout.LayoutParams(touchTargetPx, touchTargetPx)
+            layoutParams = LinearLayout.LayoutParams(0, 0)
             isClickable = true
             isFocusable = true
             // I-33: queryIntentActivities is a binder round-trip;
@@ -289,9 +322,6 @@ class TopSearchBar(
         queuedRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = HudOverlay.makeCardBg(
-                context, HudTokens.surfacePrimary(isNight), 16, HudOverlay.COLOR_ACCENT_AMBER, 1
-            )
             elevation = 6f * density
             setPadding(dp(12), dp(7), dp(8), dp(7))
             layoutParams = LinearLayout.LayoutParams(
@@ -305,8 +335,7 @@ class TopSearchBar(
         }
         queuedLabel = TextView(context).apply {
             textSize = 13f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(HudTokens.TEXT_PRIMARY)
+            typeface = typefaceMedium
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f)
@@ -321,7 +350,7 @@ class TopSearchBar(
         })
         rootContainer.addView(queuedRow)
 
-        // 2. Quick Shortcut Chips Row (34dp visual pill inside 48dp touch height).
+        // 2. Quick Shortcut Chips Row
         quickChipsRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
@@ -335,14 +364,10 @@ class TopSearchBar(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                // 1dp + 7dp top touch padding inside each chip wrapper = 8dp visual gap.
-                setMargins(0, dp(1), 0, 0)
-            }
+            )
             addView(quickChipsRow)
         }
         rootContainer.addView(quickChipsScroll)
-        rebuildQuickChips()
 
         // 3. Google Maps Suggestions Dropdown Sheet
         resultsList = LinearLayout(context).apply {
@@ -354,6 +379,10 @@ class TopSearchBar(
         // search runs, so fast cached/starred rows are visibly interim.
         // It lives OUTSIDE resultsList (which showResults clears) in a
         // shared column inside the card.
+        searchLoadingText = TextView(context).apply {
+            text = "Searching…"
+            textSize = 13f
+        }
         searchLoadingRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -366,13 +395,7 @@ class TopSearchBar(
                     }
                 }
             )
-            addView(
-                TextView(context).apply {
-                    text = "Searching…"
-                    setTextColor(HudTokens.TEXT_SECONDARY)
-                    textSize = 13f
-                }
-            )
+            addView(searchLoadingText)
         }
         val resultsColumn = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -380,9 +403,6 @@ class TopSearchBar(
             addView(resultsList)
         }
         resultsCard = ScrollView(context).apply {
-            background = HudOverlay.makeCardBg(
-                context, HudTokens.surfacePrimary(isNight), 20, HudTokens.BORDER_PRIMARY, 1
-            )
             elevation = 10f * density
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
@@ -395,6 +415,8 @@ class TopSearchBar(
         }
         rootContainer.addView(resultsCard)
 
+        applyStyle(isNight, modern)
+
         rootContainer.addOnLayoutChangeListener { v, _, top, _, bottom,
                 _, oldTop, _, oldBottom ->
             if (top != oldTop || bottom != oldBottom) {
@@ -405,19 +427,51 @@ class TopSearchBar(
         root.addView(rootContainer)
     }
 
-    private fun rebuildQuickChips(isNight: Boolean = ThemeManager.isNightMode(context)) {
+    private fun rebuildQuickChips(
+        isNight: Boolean = ThemeManager.isNightMode(context),
+        modern: Boolean = HudTokens.modernEnabled()
+    ) {
         if (!::quickChipsRow.isInitialized) return
         quickChipsRow.removeAllViews()
-        val chipBg = HudTokens.surfaceSecondary(isNight)
-        val chipBorder = HudTokens.BORDER_SECONDARY
-        val chipText = HudTokens.TEXT_PRIMARY
+        val chipBg = HudTokens.surfaceSecondary(isNight, modern)
+        val chipBorder = HudTokens.borderSecondary(isNight, modern)
+        val chipText = HudTokens.textPrimarySoft(isNight, modern)
+        val chipRadius = HudTokens.quickChipRadiusDp(modern)
 
-        fun makeQuickChip(label: String, kind: PlaceVectorIconView.IconKind, onClick: () -> Unit): FrameLayout {
+        fun makeQuickChip(label: String, kind: PlaceVectorIconView.IconKind, onClick: () -> Unit): View {
+            if (!modern) {
+                return LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = HudOverlay.makeCardBg(context, chipBg, chipRadius, chipBorder, 1)
+                    elevation = 4f * density
+                    setPadding(dp(12), dp(6), dp(14), dp(6))
+                    layoutParams = LinearLayout.LayoutParams(-2, dp(HudTokens.LEGACY_QUICK_CHIP_HEIGHT_DP)).apply {
+                        setMargins(0, 0, dp(8), 0)
+                    }
+                    addView(PlaceVectorIconView(context, kind, withCircle = false).apply {
+                        applyTheme(isNight)
+                        layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply {
+                            setMargins(0, 0, dp(6), 0)
+                        }
+                    })
+                    addView(TextView(context).apply {
+                        text = label
+                        textSize = 13f
+                        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                        setTextColor(chipText)
+                        setSingleLine(true)
+                        includeFontPadding = false
+                    })
+                    contentDescription = label
+                    setOnClickListener { onClick() }
+                }
+            }
             val visualPill = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 background = HudOverlay.makeCardBg(
-                    context, chipBg, HudTokens.QUICK_CHIP_RADIUS_DP, chipBorder, 1
+                    context, chipBg, chipRadius, chipBorder, 1
                 )
                 elevation = 4f * density
                 setPadding(dp(12), 0, dp(12), 0)
@@ -504,15 +558,19 @@ class TopSearchBar(
     }
 
     fun showInitialSuggestions() {
+        syncModernModeIfNeeded()
+        renderInitialSuggestions(ThemeManager.isNightMode(context), HudTokens.modernEnabled())
+    }
+
+    private fun renderInitialSuggestions(isNight: Boolean, modern: Boolean) {
         // The suggestions home replaces any search state — a spinner
         // left over from an abandoned query must not hang over it.
         searchLoading = false
         if (::searchLoadingRow.isInitialized) searchLoadingRow.visibility = View.GONE
         resultsList.removeAllViews()
-        val isNight = ThemeManager.isNightMode(context)
-        val textPrimary = HudTokens.TEXT_PRIMARY
-        val textMuted = HudTokens.TEXT_SECONDARY
-        val accentBlue = HudOverlay.COLOR_GOOGLE_BLUE_DARK
+        val textPrimary = HudTokens.textPrimarySoft(isNight, modern)
+        val textMuted = HudTokens.textSecondary(isNight, modern)
+        val accentBlue = HudTokens.accentBlue(isNight, modern)
 
         val gps = NavStateManager.currentGps
 
@@ -847,6 +905,18 @@ class TopSearchBar(
     }
 
     fun showResults(destinations: List<NavDestination>) {
+        showResultsInternal(
+            destinations,
+            ThemeManager.isNightMode(context),
+            HudTokens.modernEnabled()
+        )
+    }
+
+    private fun showResultsInternal(
+        destinations: List<NavDestination>,
+        isNight: Boolean,
+        modern: Boolean
+    ) {
         // I-48: favorites/recents matching any word chunk of the
         // typed/voice query are offered with the network results —
         // and still offered when the whole-phrase network search
@@ -883,8 +953,8 @@ class TopSearchBar(
             resultsList.removeAllViews()
             return
         }
-        resultsList.removeAllViews()
         if (merged.isEmpty()) {
+            resultsList.removeAllViews()
             // A search still in flight keeps the card open with just
             // the spinner — an empty card here would read as "no
             // results" while the real answer is still coming.
@@ -897,11 +967,22 @@ class TopSearchBar(
             return
         }
 
-        val isNight = ThemeManager.isNightMode(context)
-        val textPrimary = HudTokens.TEXT_PRIMARY
-        val textMuted = HudTokens.TEXT_SECONDARY
+        renderResultRows(merged, isNight, modern)
+        resultsCard.visibility = View.VISIBLE
+        quickChipsScroll.visibility = View.GONE
+        refreshSearchChrome()
+    }
 
-        for (dest in merged) {
+    private fun renderResultRows(
+        destinations: List<NavDestination>,
+        isNight: Boolean,
+        modern: Boolean
+    ) {
+        resultsList.removeAllViews()
+        val textPrimary = HudTokens.textPrimarySoft(isNight, modern)
+        val textMuted = HudTokens.textSecondary(isNight, modern)
+
+        for (dest in destinations) {
             // Star state = saved on the comma (Addendum 158).
             val isStarred = CommaPlaces.isFavorite(NavStateManager.commaFavorites, dest)
             val row = createDestinationRow(
@@ -916,9 +997,6 @@ class TopSearchBar(
             )
             resultsList.addView(row)
         }
-        resultsCard.visibility = View.VISIBLE
-        quickChipsScroll.visibility = View.GONE
-        refreshSearchChrome()
     }
 
     /** Feature 10: the offline-queue chip; null hides it. Tapping it (or its ✕) cancels via [onCancel]. */
@@ -941,24 +1019,43 @@ class TopSearchBar(
     }
 
     fun refreshSuggestions(isNight: Boolean = ThemeManager.isNightMode(context)) {
+        val modern = HudTokens.modernEnabled()
+        if (::searchBarLayout.isInitialized && appliedModern != modern) {
+            applyStyle(isNight, modern)
+            return
+        }
+        refreshRenderedPanel(isNight, modern)
+    }
+
+    private fun refreshRenderedPanel(isNight: Boolean, modern: Boolean) {
         // Addendum 183 (agy F3): callable before attachTo() (e.g. the
         // onStart catch-up) — rebuildQuickChips already guards itself;
         // the panel reads below need their own guards.
-        if (!::searchInput.isInitialized || !::resultsCard.isInitialized) {
-            rebuildQuickChips(isNight)
-            return
-        }
-        rebuildQuickChips(isNight)
-        if (searchInput.text.isNullOrEmpty()) {
+        rebuildQuickChips(isNight, modern)
+        if (!::searchInput.isInitialized || !::resultsCard.isInitialized) return
+        val hasQueryText = !searchInput.text.isNullOrEmpty()
+        if (!hasQueryText) {
             if (resultsCard.visibility == View.VISIBLE || searchInput.hasFocus()) {
-                showInitialSuggestions()
+                renderInitialSuggestions(isNight, modern)
             }
             // Addendum 183 (agy F3): while a search is in flight the
             // card shows "Searching…" — re-rendering the PREVIOUS
-            // query's results under the spinner is stale; the fresh
-            // results replace them when they land.
-        } else if (!searchLoading && lastRenderedResults.isNotEmpty() && resultsCard.visibility == View.VISIBLE) {
-            showResults(lastRenderedResults)
+            // query's results under the spinner is stale; however, if
+            // interim rows are already displayed we re-bind them so
+            // theme/mode toggles never leave stale text colors.
+        } else if (HudTokens.shouldRerenderActiveSearchResults(
+                resultsVisible = resultsCard.visibility == View.VISIBLE,
+                hasQueryText = hasQueryText,
+                hasCachedResults = lastRenderedResults.isNotEmpty(),
+                searchLoading = searchLoading,
+                renderedRowCount = resultsList.childCount
+            )
+        ) {
+            if (isUserTyping && !searchLoading) {
+                showResultsInternal(lastRenderedResults, isNight, modern)
+            } else if (resultsList.childCount > 0) {
+                renderResultRows(lastRenderedResults, isNight, modern)
+            }
         }
     }
 
@@ -1065,6 +1162,7 @@ class TopSearchBar(
     }
 
     fun setVisible(vis: Boolean) {
+        if (vis) syncModernModeIfNeeded()
         val target = if (vis) View.VISIBLE else View.GONE
         if (rootContainer.visibility == target) return
         rootContainer.visibility = target
@@ -1127,24 +1225,122 @@ class TopSearchBar(
         } catch (e: Exception) { android.util.Log.w("ParamAuto", "Ignored failure: ${e.javaClass.simpleName}: ${e.message}") }
     }
 
-    fun applyTheme(night: Boolean) {
-        val barBg = HudTokens.surfacePrimary(night)
+    private fun applyStyle(night: Boolean, modern: Boolean) {
+        currentNight = night
+        appliedModern = modern
+        if (!::searchBarLayout.isInitialized) return
+        val widthDp = (context.resources.displayMetrics.widthPixels / density).roundToInt()
+        val sideM = dp(HudTokens.phoneSideMarginDp(widthDp, modern))
+        rootContainer.setPadding(sideM, rootContainer.paddingTop, sideM, rootContainer.paddingBottom)
+
+        val barBg = HudTokens.surfacePrimary(night, modern)
+        val border = HudTokens.borderPrimary(night, modern)
         searchBarLayout.background = HudOverlay.makeCardBg(
-            context, barBg, HudTokens.SEARCH_BAR_RADIUS_DP, HudTokens.BORDER_PRIMARY, 1
+            context, barBg, HudTokens.searchBarRadiusDp(modern), border, 1
         )
+        updateLinearLayoutParams(
+            searchBarLayout,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            dp(HudTokens.searchBarHeightDp(modern))
+        )
+        if (modern) {
+            searchBarLayout.setPadding(dp(2), 0, dp(4), 0)
+        } else {
+            searchBarLayout.setPadding(dp(14), 0, dp(12), 0)
+        }
+
+        if (::searchIconWrapper.isInitialized) {
+            val wrapPx = dp(if (modern) HudTokens.PHONE.minTouchTargetDp else 24)
+            updateLinearLayoutParams(
+                searchIconWrapper,
+                wrapPx,
+                wrapPx,
+                rightMargin = if (modern) 0 else dp(10)
+            )
+            val iconPx = dp(if (modern) 20 else 24)
+            updateFrameLayoutParams(searchIconView, iconPx, iconPx)
+        }
         searchIconView.applyTheme(night)
-        if (::micBtn.isInitialized) micBtn.applyTheme(night)
-        searchInput.setTextColor(HudTokens.TEXT_PRIMARY)
-        searchInput.setHintTextColor(HudTokens.TEXT_MUTED)
-        resultsCard.background = HudOverlay.makeCardBg(
-            context, barBg, 20, HudTokens.BORDER_PRIMARY, 1
+
+        searchInput.setTextColor(HudTokens.textPrimarySoft(night, modern))
+        searchInput.setHintTextColor(HudTokens.textMuted(night, modern))
+        searchInput.textSize = if (modern) 15f else 16f
+        searchInput.typeface = if (modern) typefaceMedium else typefaceNormal
+        updateLinearLayoutParams(
+            searchInput,
+            0,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            rightMargin = if (modern) dp(4) else 0
         )
-        if (::queuedRow.isInitialized) {
-            queuedRow.background = HudOverlay.makeCardBg(
-                context, barBg, 16, HudOverlay.COLOR_ACCENT_AMBER, 1
+
+        if (::clearBtn.isInitialized) {
+            clearBtn.setTextColor(if (modern) HudTokens.TEXT_SECONDARY else HudOverlay.COLOR_TEXT_MUTED)
+            if (modern) {
+                val touchTargetPx = dp(HudTokens.PHONE.minTouchTargetDp)
+                clearBtn.gravity = Gravity.CENTER
+                clearBtn.setPadding(0, 0, 0, 0)
+                updateLinearLayoutParams(clearBtn, touchTargetPx, touchTargetPx)
+            } else {
+                clearBtn.gravity = Gravity.TOP or Gravity.START
+                clearBtn.setPadding(dp(10), dp(8), dp(8), dp(8))
+                updateLinearLayoutParams(
+                    clearBtn,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+        }
+
+        if (::micBtnWrapper.isInitialized && ::micBtn.isInitialized) {
+            val wrapPx = dp(if (modern) HudTokens.PHONE.minTouchTargetDp else 26)
+            updateLinearLayoutParams(
+                micBtnWrapper,
+                wrapPx,
+                wrapPx,
+                leftMargin = if (modern) 0 else dp(2)
+            )
+            val micPx = dp(if (modern) 24 else 26)
+            updateFrameLayoutParams(micBtn, micPx, micPx)
+            micBtn.applyTheme(night)
+        }
+
+        if (::quickChipsScroll.isInitialized) {
+            // Modern: 1dp + 7dp top touch padding inside each chip wrapper = 8dp visual gap.
+            updateLinearLayoutParams(
+                quickChipsScroll,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                leftMargin = if (modern) 0 else dp(2),
+                topMargin = dp(if (modern) 1 else 8),
+                rightMargin = if (modern) 0 else dp(2)
             )
         }
-        refreshSuggestions(night)
+
+        if (::searchLoadingText.isInitialized) {
+            searchLoadingText.setTextColor(
+                if (modern) HudTokens.TEXT_SECONDARY else HudOverlay.COLOR_TEXT_MUTED
+            )
+        }
+
+        resultsCard.background = HudOverlay.makeCardBg(
+            context, barBg, 20, border, 1
+        )
+        if (::queuedRow.isInitialized) {
+            val queuedBg = if (modern) barBg else HudOverlay.COLOR_SURFACE_DARK
+            queuedRow.background = HudOverlay.makeCardBg(
+                context, queuedBg, 16, HudOverlay.COLOR_ACCENT_AMBER, 1
+            )
+        }
+        if (::queuedLabel.isInitialized) {
+            queuedLabel.setTextColor(
+                if (modern) HudTokens.TEXT_PRIMARY else HudTokens.LEGACY_TEXT_PRIMARY_DARK_SOFT
+            )
+        }
+        refreshRenderedPanel(night, modern)
+    }
+
+    fun applyTheme(night: Boolean) {
+        applyStyle(night, HudTokens.modernEnabled())
     }
 
     private fun shortcutSubtitle(gps: GpsPosition?, dest: NavDestination): String? {
@@ -1185,6 +1381,7 @@ class PlaceVectorIconView(
         }
 
     private var isNight: Boolean = true
+    private var lastModern: Boolean? = null
     private val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = 0xFF28292A.toInt()
@@ -1203,20 +1400,27 @@ class PlaceVectorIconView(
     private val path = Path()
     private val rectScratch = RectF()
 
-    fun applyTheme(night: Boolean) {
-        isNight = night
-        circlePaint.color = 0x26FFFFFF
+    private fun syncColors(modern: Boolean) {
+        lastModern = modern
+        circlePaint.color = if (modern) 0x26FFFFFF else HudTokens.legacyChipSurface(isNight)
         val baseCol = when (kind) {
-            IconKind.HOME, IconKind.WORK -> 0xFF8AB4F8.toInt()
+            IconKind.HOME, IconKind.WORK -> HudTokens.accentBlue(isNight, modern)
             IconKind.STAR_FILLED -> 0xFFFBBC04.toInt()
-            else -> HudTokens.TEXT_SECONDARY
+            else -> HudTokens.textSecondary(isNight, modern)
         }
         strokePaint.color = baseCol
         fillPaint.color = baseCol
+    }
+
+    fun applyTheme(night: Boolean) {
+        isNight = night
+        syncColors(HudTokens.modernEnabled())
         invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {
+        val modern = HudTokens.modernEnabled()
+        if (lastModern != modern) syncColors(modern)
         val cx = width / 2f
         val cy = height / 2f
         val r = min(cx, cy)
