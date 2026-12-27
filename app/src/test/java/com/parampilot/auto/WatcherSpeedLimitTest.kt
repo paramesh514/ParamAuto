@@ -341,6 +341,25 @@ class WatcherSpeedLimitTest {
         assertFalse(WatcherSpeedLimit.drivingGate(false, local).first)
         assertTrue(WatcherSpeedLimit.drivingGate(true, local).first)
         assertFalse(WatcherSpeedLimit.drivingGate(true, cloud).first)
+        // Bug 128: Bogala ON polls 8080 driving-only in CC/Cloud.
+        val ccOn = WatcherSpeedLimit.decide(
+            CommaClient.MODE_COMMA_CONNECT, none,
+            noComma = false, bogalaConnectOn = true)
+        assertEquals(fetch, ccOn.endpoint)
+        assertFalse(ccOn.applySpeedLimit)
+        assertTrue(WatcherSpeedLimit.drivingGate(true, ccOn).first)
+        val cloudOn = WatcherSpeedLimit.decide(
+            CommaClient.MODE_CLOUD, NavStateManager.TransportType.CLOUD,
+            noComma = false, bogalaConnectOn = true)
+        assertEquals(fetch, cloudOn.endpoint)
+        assertFalse(cloudOn.applySpeedLimit)
+        assertEquals(noFetch, WatcherSpeedLimit.decide(
+            CommaClient.MODE_PHONE_ONLY, none,
+            noComma = false, bogalaConnectOn = true).endpoint)
+        assertEquals(noFetch, WatcherSpeedLimit.decide(
+            CommaClient.MODE_COMMA_CONNECT, none,
+            noComma = true, bogalaConnectOn = true).endpoint)
+        assertTrue(local.applySpeedLimit)
         // Speed limit decision itself is toggle-independent.
         assertEquals(fetch, local.endpoint)
     }

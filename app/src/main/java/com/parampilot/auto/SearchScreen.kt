@@ -699,7 +699,8 @@ class SearchScreen(
             ).show()
             return
         }
-        NavStateManager.markDestinationSelected(dest)
+        NavStateManager.markDestinationSelected(dest,
+            NavStateManager.NavStartSource.CAR_SEARCH)
         val feederTarget = client.getEffectiveNavigationEndpoint()
         if (NavStateManager.usePhoneLocationToComma && !feederTarget.isNullOrBlank()) {
             PhoneGpsFeeder.start(feederTarget)

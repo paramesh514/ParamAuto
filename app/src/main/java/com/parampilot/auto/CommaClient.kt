@@ -175,7 +175,11 @@ class CommaClient(private val context: Context) {
     private val watcherTokenStore: WatcherTokenStore by lazy {
         WatcherTokenStore.create(context)
     }
-    private val watcherSpeedLimitPoller = WatcherSpeedLimitPoller(
+    @Volatile private var lastWatcherRediscoverMs = 0L
+    @Volatile private var watcherRediscoverBackoffMs = 60_000L
+    private val watcherRediscoverInFlight =
+        java.util.concurrent.atomic.AtomicBoolean(false)
+    private val watcherSpeedLimitPoller: WatcherSpeedLimitPoller = WatcherSpeedLimitPoller(
         snapshot = {
             WatcherSpeedLimitPoller.Snapshot(
                 mode = getConnectionMode(),
@@ -185,17 +189,49 @@ class CommaClient(private val context: Context) {
                 // Most-current first: the live endpoint before
                 // learned/saved fallbacks; the poller tries each
                 // private host in order.
+                // Learned-from-comma first (bug 128: stale saved
+                // .8 was phone after DHCP, comma moved to .14).
                 learnedIps = listOf(
+                    getLearnedLocalIp(),
                     NavStateManager.commaIp,
                     commaIp,
-                    getLearnedLocalIp(),
                     getUserLocalIp(),
                     getLastScannedIp()
                 ),
                 bogalaConnectOn = NavStateManager.bogalaConnectEnabled
             )
         },
-        token = { watcherTokenStore.token() }
+        token = { watcherTokenStore.token() },
+        onAllHostsFailed = {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if ((lastWatcherRediscoverMs == 0L ||
+                now - lastWatcherRediscoverMs >
+                    watcherRediscoverBackoffMs) &&
+                watcherRediscoverInFlight.compareAndSet(false, true)) {
+                lastWatcherRediscoverMs = now
+                Thread({
+                    try {
+                    val found = scanner.discover(getLastScannedIp())
+                    if (found == null) {
+                        watcherRediscoverBackoffMs = minOf(
+                            watcherRediscoverBackoffMs * 2, 900_000L)
+                    }
+                    if (found != null) {
+                        watcherRediscoverBackoffMs = 60_000L
+                        lastLocalAccessIp = found
+                        persistLearnedLocalIp(found)
+                        ConnectionJournal.record(
+                            ConnectionJournal.CAT_NAV,
+                            "watcher rediscovery: comma LAN $found")
+                        wakeWatcherSpeedLimitPoller()
+                    }
+                    } finally {
+                        watcherRediscoverInFlight.set(false)
+                    }
+                }, "watcher-rediscover").apply {
+                    isDaemon = true; start() }
+            }
+        }
     )
 
     /** Decrypt-valid check (cached): a corrupted blob must not
@@ -223,7 +259,7 @@ class CommaClient(private val context: Context) {
             "bogala connect toggle " +
                 if (enabled) {
                     "ON: watcher driving state + lane suggestion + " +
-                        "My RAV4 top-down active on Local/Bluetooth"
+                        "My RAV4 top-down active on learned LAN 8080 (incl. Comma Connect/Cloud)"
                 } else {
                     "OFF: driving state gated off (speed limit " +
                         "still Local/Bluetooth)"
@@ -1801,6 +1837,9 @@ class CommaClient(private val context: Context) {
 
                 override fun onAvailable(network: Network) {
                     updatePhoneInternet(null)
+                    watcherRediscoverBackoffMs = 60_000L
+                    lastWatcherRediscoverMs = 0L
+                    watcherSpeedLimitPoller.wake()
                     if (getConnectionMode() == MODE_AUTO && NavStateManager.activeTransport != NavStateManager.TransportType.IP) {
                         Log.i(TAG, "Network available — checking for Local comma")
                         Thread({

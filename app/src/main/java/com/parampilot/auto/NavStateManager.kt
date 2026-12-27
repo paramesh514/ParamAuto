@@ -390,6 +390,20 @@ object NavStateManager {
         set(value) {
             val previous = activeDestinationBacking
             activeDestinationBacking = value
+            if (value != null && previous?.isSameAs(value) != true) {
+                // Every nav start journaled, incl. direct
+                // assignments (shared/multi-stop/adoption).
+                synchronized(externalGateLock) {
+                    externalCommaGate.onLocalDestinationStarted() }
+                noteNavigationStart(when {
+                    value.commaLabel == "home" -> NavStartSource.PHONE_HOME
+                    value.commaLabel == "work" -> NavStartSource.PHONE_WORK
+                    value.commaId != null -> NavStartSource.PHONE_FAVORITE
+                    value.source == "simulation" -> NavStartSource.SIMULATION
+                    value.source == "comma" -> NavStartSource.COMMA_SNAPSHOT
+                    else -> NavStartSource.UNKNOWN
+                }, value)
+            }
             val ctx = appContext ?: return
             when {
                 value == null -> ActiveTripStore.clear(ctx)
@@ -432,6 +446,9 @@ object NavStateManager {
         if (activeTurnCue == null) {
             activeTurnCue = "Head toward ${record.destination.name}"
         }
+        synchronized(externalGateLock) {
+            externalCommaGate.onLocalDestinationStarted() }
+        noteNavigationStart(NavStartSource.RESTORE, record.destination)
         ConnectionJournal.record(
             ConnectionJournal.CAT_NAV,
             "AA/app open: restored navigation to ${record.destination.name}"
@@ -576,7 +593,134 @@ object NavStateManager {
         return false
     }
 
-    fun markDestinationSelected(dest: NavDestination) {
+
+    enum class NavStartSource(val tag: String) {
+        PHONE_SEARCH("phone-search"), PHONE_HOME("phone-home"),
+        PHONE_WORK("phone-work"), PHONE_FAVORITE("phone-favorite"),
+        PHONE_PIN("phone-pin"), PHONE_SHARED("phone-shared"),
+        NOTIFICATION_CONFIRMED("notification-confirmed"),
+        CAR_SEARCH("car-search"), CAR_HOME("car-home"),
+        CAR_WORK("car-work"), CAR_FAVORITE("car-favorite"),
+        COMMA_EXTERNAL_CONFIRMED("comma-external-confirmed"),
+        COMMA_SNAPSHOT("comma-snapshot"), RESTORE("restore"),
+        QUEUE_RESTORE("queue-restore"), MULTI_STOP("multi-stop"),
+        SIMULATION("simulation"), UNKNOWN("unknown")
+    }
+    private val navStartLock = Any()
+    @Volatile private var lastJournaledStartKey: String? = null
+    @Volatile private var lastJournaledStartAtMs: Long = 0L
+
+    /** Destination source journal at every nav start (bug 128). */
+    fun noteNavigationStart(source: NavStartSource, destName: String,
+        providerSource: String = "") {
+        val clean = destName.ifBlank { "(unnamed)" }
+        val key = "$clean|$connectionMode"
+        val now = monoNowMs()
+        synchronized(navStartLock) {
+            if (key == lastJournaledStartKey &&
+                now - lastJournaledStartAtMs < 3_000L) return
+            lastJournaledStartKey = key
+            lastJournaledStartAtMs = now
+        }
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "nav start: source=${source.tag} name=\"$clean\" " +
+            "provider=${providerSource.ifBlank { "-" }} mode=$connectionMode")
+    }
+    fun noteNavigationStart(source: NavStartSource, dest: NavDestination) =
+        noteNavigationStart(source, dest.name, dest.source)
+
+    private val externalGateLock = Any()
+    private val externalCommaGate = ExternalCommaDestinationGate()
+
+    fun commaConnectDisplayDecision(
+        snap: AthenaNavSyncPolicy.Snapshot = AthenaNavSync.snapshot
+    ): CommaConnectDisplayPolicy.Decision {
+        val confirmed = synchronized(externalGateLock) {
+            externalCommaGate.isConfirmed(snap) }
+        return CommaConnectDisplayPolicy.decide(connectionMode, snap,
+            activeDestination != null, athenaPresent,
+            externalConfirmed = confirmed)
+    }
+    fun pendingExternalCommaOffer(): ExternalCommaDestinationGate.Offer? =
+        if (!commaConnectMode || activeDestination != null) null
+        else synchronized(externalGateLock) { externalCommaGate.pendingOffer }
+    fun confirmExternalCommaDestination(sig: Int): Boolean {
+        val snap = AthenaNavSync.snapshot
+        val ok = synchronized(externalGateLock) {
+            externalCommaGate.confirm(sig, snap.routeCoordinates.lastOrNull()) }
+        if (ok) {
+            synchronized(stateLock) { clearEndRouteLatch() }
+            noteNewDestination()
+            noteNavigationStart(NavStartSource.COMMA_EXTERNAL_CONFIRMED,
+                snap.maneuverSecondaryText.ifBlank {
+                    snap.maneuverText.ifBlank { "Comma destination" } },
+                providerSource = "athena")
+            setCommaConnectDisplay(snap)
+            activeTurnCue = snap.cue(null)
+            notifyChanged()
+        }
+        return ok
+    }
+    fun dismissExternalCommaDestination(sig: Int) {
+        val snap = AthenaNavSync.snapshot
+        synchronized(externalGateLock) {
+            externalCommaGate.dismiss(sig, snap.distanceRemainingM) }
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "comma external dest: dismissed (Not now) sig=$sig")
+        setCommaConnectDisplay(snap); notifyChanged()
+    }
+    fun beginClearExternalCommaDestination(sig: Int) {
+        val snap = AthenaNavSync.snapshot
+        synchronized(externalGateLock) {
+            externalCommaGate.beginClear(sig, snap.distanceRemainingM) }
+        setCommaConnectDisplay(snap); notifyChanged()
+    }
+    fun finishClearExternalCommaDestination(
+        sig: Int, ok: Boolean, reason: String) {
+        synchronized(externalGateLock) {
+            externalCommaGate.finishClear(sig, ok) }
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "comma external dest: clear " +
+            (if (ok) "ok" else "failed ($reason)") + " sig=$sig")
+        notifyChanged()
+    }
+    fun hasConfirmedExternalCommaDestination(): Boolean =
+        commaConnectMode && activeDestination == null &&
+            commaConnectDisplayDecision().showBanner
+
+    /** Shared external clear phone+car (review r1). */
+    fun clearExternalCommaDestinationAsync(
+        sig: Int, context: android.content.Context,
+        onDone: (Boolean, String) -> Unit) {
+        beginClearExternalCommaDestination(sig)
+        val appCtx = context.applicationContext
+        val (_, latch) = beginBackgroundCommaClear()
+        executeBackgroundCommaClear(latch) {
+            val res = try {
+                AthenaNavSender.clear(appCtx)
+            } catch (e: Exception) {
+                AthenaNavClient.Result(false,
+                    AthenaNavClient.METHOD_CLEAR, null,
+                    e.javaClass.simpleName, 0L)
+            }
+            finishClearExternalCommaDestination(
+                sig, res.ok, res.userMessage)
+            onDone(res.ok, res.userMessage)
+        }
+    }
+
+    /** ETA X / end route with no local destination but external
+     *  comma routing: signature to clear, else null (bug 128). */
+    fun externalCommaSignatureToClear(): Int? {
+        if (!commaConnectMode || activeDestination != null) return null
+        val snap = AthenaNavSync.snapshot
+        if (snap.phase != AthenaNavSyncPolicy.Phase.ROUTING) return null
+        return synchronized(externalGateLock) {
+            externalCommaGate.effectiveSignature(snap) }
+    }
+
+    fun markDestinationSelected(dest: NavDestination,
+        source: NavStartSource = NavStartSource.UNKNOWN) {
         destinationGenerationCounter.incrementAndGet()
         // Multi-stop queue lifetime (r4 HIGH): every destination
         // start clears a leftover waypoint queue unless it is the
@@ -585,6 +729,17 @@ object NavStateManager {
         // and external intents; MainActivity's apply paths gate too.
         appContext?.let { WaypointQueue.onDestinationStart(it, dest.name) }
         hostParkedNavigation = false
+        synchronized(externalGateLock) {
+            externalCommaGate.onLocalDestinationStarted() }
+        val inferred = if (source != NavStartSource.UNKNOWN) source
+            else when {
+                dest.commaLabel == "home" -> NavStartSource.PHONE_HOME
+                dest.commaLabel == "work" -> NavStartSource.PHONE_WORK
+                dest.commaId != null -> NavStartSource.PHONE_FAVORITE
+                dest.source == "simulation" -> NavStartSource.SIMULATION
+                else -> NavStartSource.PHONE_SEARCH
+            }
+        noteNavigationStart(inferred, dest)
         activeDestination = dest
         destinationSelectedAtMs = System.currentTimeMillis()
         destinationSnapshotConfirmed = false
@@ -1592,9 +1747,12 @@ object NavStateManager {
     fun setCommaConnectDisplay(
         snap: AthenaNavSyncPolicy.Snapshot
     ) {
+        val gateLog = synchronized(externalGateLock) {
+            externalCommaGate.onSnapshot(snap, activeDestination != null) }
+        if (gateLog != null) ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV, gateLog)
         commaConnectRoute = if (
-            snap.phase == AthenaNavSyncPolicy.Phase.ROUTING &&
-            snap.routeCoordinates.size >= 2
+            commaConnectDisplayDecision(snap).showRoute
         ) {
             routeOptionFromApi(
                 id = COMMA_CONNECT_ROUTE_ID,
@@ -2533,6 +2691,7 @@ object NavStateManager {
         val wasStale = lastAthenaContactElapsedMs == 0L ||
             now - lastAthenaContactElapsedMs > ATHENA_FRESH_MS
         lastAthenaContactElapsedMs = now
+        lastAthenaErrorReason = null
         if (connectionMode == CommaClient.MODE_COMMA_CONNECT) commaFound = true
         if (wasStale) {
             ConnectionJournal.record(ConnectionJournal.CAT_TRANSPORT,
@@ -2564,9 +2723,7 @@ object NavStateManager {
             connectionMode)
 
     val commaConnectLive: Boolean
-        get() = CommaConnectDisplayPolicy.decide(
-            connectionMode, AthenaNavSync.snapshot,
-            activeDestination != null, athenaPresent).carMarkerLive
+        get() = commaConnectDisplayDecision().carMarkerLive
 
     fun noteCommaContact(transport: TransportType) {
         stampCommaContact(transport)
@@ -2618,7 +2775,8 @@ object NavStateManager {
                 "phone routing off (comma getMessage only)"
             else if (commaConnectMode)
                 "phone routing gate: comma connect presence stale, " +
-                    "phone routing still off (comma_connect mode)"
+                    "phone routing still off (comma_connect mode) " +
+                    "athenaAgeMs=${athenaContactAgeMs() ?: -1}"
             else "phone routing gate: not comma connect mode, " +
                 "phone routing allowed")
         return true
@@ -2663,6 +2821,7 @@ object NavStateManager {
 
     /** Journals presence flips (called on contact + 1s ticker). */
     fun refreshCommaPresence(notify: Boolean = true): Boolean {
+        evaluateFreshness()
         val ccFlipped = journalCcGateTransition()
         val (present, flipped) = synchronized(presenceLock) {
             val p = isConnected
@@ -2975,6 +3134,60 @@ object NavStateManager {
     fun dataAgeMs(): Long? {
         val t = lastPacketReceivedAtMs
         return if (t == 0L) null else (System.currentTimeMillis() - t).coerceAtLeast(0L)
+    }
+
+    fun athenaContactAgeMs(nowMonoMs: Long = monoNowMs()): Long? {
+        val last = lastAthenaContactElapsedMs
+        if (last <= 0L) return null
+        val age = nowMonoMs - last
+        return if (age >= 0L) age else null
+    }
+
+    data class FreshnessResult(
+        val ageMs: Long?,
+        val transport: StaleDataPolicy.Transport,
+        val band: StaleDataPolicy.Band?,
+        val source: String
+    )
+    @Volatile private var lastFreshnessJournalKey: String? = null
+    @Volatile var lastAthenaErrorReason: String? = null
+        private set
+    fun noteAthenaError(reason: String?) {
+        lastAthenaErrorReason = reason }
+
+    /** One freshness decision phone+car (bug 128 red dot: CC
+     *  mode must grade athena contact, never Galaxy packet age). */
+    fun evaluateFreshness(
+        nowMonoMs: Long = monoNowMs()): FreshnessResult {
+        val res = if (commaConnectMode) {
+            val age = athenaContactAgeMs(nowMonoMs)
+            FreshnessResult(age, StaleDataPolicy.Transport.ATHENA,
+                age?.let { StaleDataPolicy.band(
+                    it, StaleDataPolicy.Transport.ATHENA) }, "athena")
+        } else {
+            val isBt = activeTransport == TransportType.BLUETOOTH
+            val transport = if (isBt) StaleDataPolicy.Transport.BLUETOOTH
+                else StaleDataPolicy.Transport.GALAXY_LAN
+            val age = dataAgeMs()
+            FreshnessResult(age, transport,
+                age?.let { StaleDataPolicy.band(it, transport) },
+                "galaxy-${activeTransport.name.lowercase()}")
+        }
+        val key = "$connectionMode|${res.source}|${res.band ?: "NONE"}"
+        val transition = synchronized(navStartLock) {
+            if (key == lastFreshnessJournalKey) false
+            else { lastFreshnessJournalKey = key; true }
+        }
+        if (transition) {
+            ConnectionJournal.record(ConnectionJournal.CAT_TRANSPORT,
+                "presence freshness: mode=$connectionMode " +
+                "source=${res.source} band=${res.band ?: "NONE"} " +
+                "ageMs=${res.ageMs ?: -1} athenaPresent=$athenaPresent " +
+                "reason=${lastAthenaErrorReason ?: "none"} " +
+                "pollersAlive=${AthenaNavSync.isRunning}/" +
+                "${CommaConnectStatus.isRunning}")
+        }
+        return res
     }
 
     val selectedRoute: RouteOption?
@@ -3376,6 +3589,9 @@ object NavStateManager {
     }
 
     fun clear() {
+        synchronized(externalGateLock) {
+            externalCommaGate.onUserCleared(AthenaNavSync.snapshot) }
+        commaConnectRoute = null
         lastKnownSpeedLimitMph = 0; lastKnownSpeedLimitAtMs = 0L
         lastJournaledNoLimitKey = null
         ManeuverStabilizer.reset()
@@ -3561,8 +3777,7 @@ object NavStateManager {
     fun getEffectiveManeuver(pkt: TelemetryPacket? = null): NavManeuver {
         val ccSnap = AthenaNavSync.snapshot
         if (!(navClearedByUser && activeDestination == null) &&
-            CommaConnectDisplayPolicy.decide(connectionMode, ccSnap,
-                activeDestination != null, athenaPresent).showBanner &&
+            commaConnectDisplayDecision(ccSnap).showBanner &&
             ccSnap.phase == AthenaNavSyncPolicy.Phase.ROUTING) {
             return NavManeuver(valid = true,
                 type = ccSnap.maneuverType.ifBlank { "straight" },

@@ -66,55 +66,49 @@ object WatcherSpeedLimit {
 
     enum class Endpoint { COMMA_8080, NONE }
 
-    data class Decision(val endpoint: Endpoint, val reason: String)
+    data class Decision(
+        val endpoint: Endpoint,
+        val reason: String,
+        /** False = poll 8080 for Bogala driving/body only
+         *  (CC/Cloud), speed-limit source unchanged (bug 128). */
+        val applySpeedLimit: Boolean = endpoint == Endpoint.COMMA_8080
+    )
 
-    /**
-     * Pure transport policy: which endpoint (if any) serves the
-     * watcher limit. [mode] is the stored connection mode
-     * (CommaClient.MODE_* / SunnyBle.MODE); AUTO follows the
-     * heartbeat-identified [transport]. No-comma / phone-only and
-     * Cloud / Comma Connect never fetch 8080.
-     */
     fun decide(
         mode: String?,
         transport: NavStateManager.TransportType,
-        noComma: Boolean
+        noComma: Boolean,
+        bogalaConnectOn: Boolean = false
     ): Decision = when {
         noComma || mode == CommaClient.MODE_PHONE_ONLY ->
-            Decision(Endpoint.NONE, "phone-only/no comma")
+            Decision(Endpoint.NONE, "phone-only/no comma", false)
         mode == CommaClient.MODE_LOCAL ->
-            Decision(Endpoint.COMMA_8080, "local mode")
+            Decision(Endpoint.COMMA_8080, "local mode", true)
         mode == CommaClient.MODE_BLUETOOTH || mode == SunnyBle.MODE ->
-            Decision(
-                Endpoint.COMMA_8080,
-                "bluetooth mode (learned local IP)"
-            )
-        mode == CommaClient.MODE_CLOUD ->
-            Decision(
-                Endpoint.NONE,
-                "galaxy cloud: existing behavior, 8080 is local only"
-            )
+            Decision(Endpoint.COMMA_8080,
+                "bluetooth mode (learned local IP)", true)
         mode == CommaClient.MODE_COMMA_CONNECT ->
-            Decision(
-                Endpoint.NONE,
-                "comma connect: existing behavior, 8080 is local only"
-            )
-        // AUTO (and any unknown stored value): the active transport
-        // decides; no transport yet means no guess and no traffic.
+            if (bogalaConnectOn) Decision(Endpoint.COMMA_8080,
+                "comma connect + bogala connect (learned local IP, driving only)", false)
+            else Decision(Endpoint.NONE,
+                "comma connect: bogala off, 8080 is local only", false)
+        mode == CommaClient.MODE_CLOUD ->
+            if (bogalaConnectOn) Decision(Endpoint.COMMA_8080,
+                "galaxy cloud + bogala connect (learned local IP, driving only)", false)
+            else Decision(Endpoint.NONE,
+                "galaxy cloud: existing behavior, 8080 is local only", false)
         transport == NavStateManager.TransportType.IP ->
-            Decision(Endpoint.COMMA_8080, "auto + local transport")
+            Decision(Endpoint.COMMA_8080, "auto + local transport", true)
         transport == NavStateManager.TransportType.BLUETOOTH ->
-            Decision(
-                Endpoint.COMMA_8080,
-                "auto + bluetooth transport (learned local IP)"
-            )
+            Decision(Endpoint.COMMA_8080,
+                "auto + bluetooth transport (learned local IP)", true)
         transport == NavStateManager.TransportType.CLOUD ->
-            Decision(
-                Endpoint.NONE,
-                "auto + cloud transport: existing behavior"
-            )
+            if (bogalaConnectOn) Decision(Endpoint.COMMA_8080,
+                "auto + cloud + bogala connect (learned local IP, driving only)", false)
+            else Decision(Endpoint.NONE,
+                "auto + cloud transport: existing behavior", false)
         else ->
-            Decision(Endpoint.NONE, "no active local/bluetooth transport")
+            Decision(Endpoint.NONE, "no active local/bluetooth transport", false)
     }
 
     /** One watcher reading; null fields are honest unknowns. */
@@ -767,7 +761,8 @@ class WatcherTokenStore(
  */
 class WatcherSpeedLimitPoller(
     private val snapshot: () -> Snapshot,
-    private val token: () -> String?
+    private val token: () -> String?,
+    private val onAllHostsFailed: () -> Unit = {}
 ) {
     data class Snapshot(
         val mode: String?,
@@ -864,9 +859,10 @@ class WatcherSpeedLimitPoller(
 
         val snap = snapshot()
         val decision = WatcherSpeedLimit.decide(
-            snap.mode, snap.transport, snap.noComma
+            snap.mode, snap.transport, snap.noComma, snap.bogalaConnectOn
         )
-        val decisionKey = "${decision.endpoint}:${decision.reason}"
+        val decisionKey =
+            "${decision.endpoint}:${decision.applySpeedLimit}:${decision.reason}"
         if (decisionKey != lastDecisionKey) {
             lastDecisionKey = decisionKey
             failureStreak = 0
@@ -882,10 +878,13 @@ class WatcherSpeedLimitPoller(
                         "none (${decision.reason})"
                     }
             )
-            if (decision.endpoint == WatcherSpeedLimit.Endpoint.NONE) {
+            if (decision.endpoint == WatcherSpeedLimit.Endpoint.NONE ||
+                !decision.applySpeedLimit) {
                 NavStateManager.clearWatcherSpeedLimit(
                     decision.reason, now
                 )
+            }
+            if (decision.endpoint == WatcherSpeedLimit.Endpoint.NONE) {
                 NavStateManager.clearWatcherDrivingState(
                     decision.reason
                 )
@@ -915,6 +914,7 @@ class WatcherSpeedLimitPoller(
                 "no learned private comma IP for 8080 " +
                     "(transport=${snap.transport})"
             )
+            if (!decision.applySpeedLimit) onAllHostsFailed()
             return
         }
         lastGateKey = null
@@ -937,16 +937,22 @@ class WatcherSpeedLimitPoller(
         }
         if (body == null) {
             failureStreak++
+            val capMs = if (decision.applySpeedLimit) MAX_BACKOFF_MS
+                else DRIVING_ONLY_MAX_BACKOFF_MS
             val backoffMs = minOf(
                 WatcherSpeedLimit.POLL_MS shl
-                    minOf(failureStreak - 1, 3),
-                MAX_BACKOFF_MS
+                    minOf(failureStreak - 1, 5),
+                capMs
             )
             nextAttemptMs = System.currentTimeMillis() + backoffMs
             journalFailure(
                 "$lastError (tried ${hosts.joinToString(",")}; " +
                     "retry in ${backoffMs / 1000}s)"
             )
+            if (!decision.applySpeedLimit &&
+                lastError?.contains("auth rejected") != true) {
+                onAllHostsFailed()
+            }
             return
         }
         failureStreak = 0
@@ -967,7 +973,8 @@ class WatcherSpeedLimitPoller(
         if (!isCurrent(gen)) return
         val after = snapshot()
         val afterDecision = WatcherSpeedLimit.decide(
-            after.mode, after.transport, after.noComma
+            after.mode, after.transport, after.noComma,
+            after.bogalaConnectOn
         )
         if (afterDecision.endpoint !=
             WatcherSpeedLimit.Endpoint.COMMA_8080
@@ -997,7 +1004,7 @@ class WatcherSpeedLimitPoller(
         }
         // Speed limit: Local/Bluetooth ungated (Bogala-connect
         // toggle gates driving state only, per Paramesh).
-        if (reading != null) {
+        if (afterDecision.applySpeedLimit && reading != null) {
             NavStateManager.applyWatcherSpeedLimit(reading, applyNow)
         }
         val (drivingAllowed, drivingReason) =
@@ -1122,6 +1129,7 @@ class WatcherSpeedLimitPoller(
 
     private companion object {
         const val MAX_BACKOFF_MS = 60_000L
+        const val DRIVING_ONLY_MAX_BACKOFF_MS = 60_000L
         const val TIMEOUT_MS = 1_500
         const val MAX_BODY_BYTES = 256 * 1024
     }

@@ -499,9 +499,16 @@ class CommaConnectBanner124Test {
 
     @Test fun routingBannersBelowSearchWithFullText() {
         val s = snap(AthenaNavSyncPolicy.Phase.ROUTING)
-        val d = CommaConnectDisplayPolicy.decide(
+        // Bug 128: external routing suppressed until confirmed.
+        val suppressed = CommaConnectDisplayPolicy.decide(
             CommaClient.MODE_COMMA_CONNECT, s,
             hasLocalDestination = false, athenaPresent = true)
+        assertFalse(suppressed.showBanner)
+        assertFalse(suppressed.showRoute)
+        val d = CommaConnectDisplayPolicy.decide(
+            CommaClient.MODE_COMMA_CONNECT, s,
+            hasLocalDestination = false, athenaPresent = true,
+            externalConfirmed = true)
         assertTrue(d.showBanner); assertTrue(d.showRoute)
         // Below measured search stack; default slot when hidden.
         assertEquals(508, CommaConnectDisplayPolicy
@@ -634,4 +641,87 @@ class CommaConnectRoutingPolicyTest {
     }
 
 
+}
+
+class Bugfix128ExternalCommaGateTest {
+    private fun routingSnap(sig: Int = 12345, remainM: Double? = 3.0,
+        endLat: Double = 33.6) = AthenaNavSyncPolicy.Snapshot(
+        phase = AthenaNavSyncPolicy.Phase.ROUTING,
+        maneuverText = "Your destination is on the left",
+        distanceRemainingM = remainM, timeRemainingS = 60.0,
+        routePoints = 2, routeSignature = sig,
+        routeCoordinates = listOf(
+            GpsPosition(33.599, -112.1, hasFix = true),
+            GpsPosition(endLat, -112.1, hasFix = true)),
+        gpsFix = true)
+
+    @Test fun unconfirmedExternalSuppressedUntilConfirmed() {
+        val gate = ExternalCommaDestinationGate()
+        val snap = routingSnap()
+        assertTrue(gate.onSnapshot(snap, false)!!.contains("suppressed"))
+        assertEquals(12345, gate.pendingOffer!!.signature)
+        assertFalse(gate.isConfirmed(snap))
+        assertTrue(gate.confirm(12345, snap.routeCoordinates.last()))
+        assertNull(gate.pendingOffer)
+        assertTrue(gate.isConfirmed(snap))
+    }
+    @Test fun localDestinationResumesWithoutPrompt() {
+        val gate = ExternalCommaDestinationGate()
+        assertNull(gate.onSnapshot(routingSnap(), true))
+        assertNull(gate.pendingOffer)
+    }
+    @Test fun signatureZeroFailClosed() {
+        val gate = ExternalCommaDestinationGate()
+        gate.onSnapshot(routingSnap(sig = 0), false)
+        assertTrue(gate.pendingOffer!!.signature != 0)
+    }
+    @Test fun dismissedSameEndpointRestartReprompts() {
+        val gate = ExternalCommaDestinationGate()
+        val old = routingSnap(sig = 555, remainM = 100.0)
+        gate.onSnapshot(old, false); gate.dismiss(555, 100.0)
+        gate.onSnapshot(old, false); assertNull(gate.pendingOffer)
+        gate.onSnapshot(routingSnap(sig = 555, remainM = 4000.0), false)
+        assertEquals(555, gate.pendingOffer!!.signature)
+        gate.dismiss(555, 4000.0)
+        gate.onSnapshot(AthenaNavSyncPolicy.Snapshot(
+            phase = AthenaNavSyncPolicy.Phase.CLEARED), false)
+        gate.onSnapshot(old, false)
+        assertEquals(555, gate.pendingOffer!!.signature)
+    }
+    @Test fun clearFailureKeepsSuppressed() {
+        val gate = ExternalCommaDestinationGate()
+        val snap = routingSnap(sig = 321, remainM = 50.0)
+        gate.onSnapshot(snap, false); gate.beginClear(321, 50.0)
+        assertNull(gate.pendingOffer)
+        gate.finishClear(321, ok = false)
+        gate.onSnapshot(snap, false)
+        assertNull(gate.pendingOffer)
+        assertFalse(gate.isConfirmed(snap))
+    }
+    @Test fun stoppedPreservesDismissedUntilCommaClears() {
+        val gate = ExternalCommaDestinationGate()
+        val snap = routingSnap(sig = 999, remainM = 50.0)
+        gate.onSnapshot(snap, false); gate.beginClear(999, 50.0)
+        gate.onSnapshot(AthenaNavSyncPolicy.Snapshot(
+            phase = AthenaNavSyncPolicy.Phase.STOPPED), false)
+        gate.finishClear(999, ok = true)
+        gate.onSnapshot(snap, false)
+        assertNull(gate.pendingOffer)
+        gate.onSnapshot(AthenaNavSyncPolicy.Snapshot(
+            phase = AthenaNavSyncPolicy.Phase.CLEARED), false)
+        gate.onSnapshot(snap, false)
+        assertEquals(999, gate.pendingOffer!!.signature)
+    }
+    @Test fun athenaFreshnessBands() {
+        val t = StaleDataPolicy.Transport.ATHENA
+        assertEquals(StaleDataPolicy.Band.LIVE_NOW,
+            StaleDataPolicy.band(4_999L, t))
+        assertEquals(StaleDataPolicy.Band.LIVE,
+            StaleDataPolicy.band(10_000L, t))
+        assertFalse(StaleDataPolicy.isStale(12_000L, t))
+        assertEquals(StaleDataPolicy.Band.STALE,
+            StaleDataPolicy.band(30_000L, t))
+        assertEquals(StaleDataPolicy.Band.OFFLINE,
+            StaleDataPolicy.band(180_000L, t))
+    }
 }

@@ -1605,50 +1605,37 @@ class HudOverlay(
         }
     }
 
-    fun updateFreshness(lastPacketAtMs: Long) {
-
-        if (lastPacketAtMs == 0L) {
-
+    fun updateFreshness(
+        result: NavStateManager.FreshnessResult =
+            NavStateManager.evaluateFreshness()) {
+        val ageMs = result.ageMs
+        val band = result.band
+        if (ageMs == null || band == null) {
             latestFreshnessText = "Waiting for comma data"
-
             freshnessDotOverride = null
-
         } else {
-
-            val ageMs = (System.currentTimeMillis() - lastPacketAtMs).coerceAtLeast(0L)
-
-            val ageSec = ageMs / 1000
-
             val ageText = StaleDataPolicy.ageText(ageMs)
-
-            // Bands come from StaleDataPolicy (transport-aware) — the
-            // same standard the AA stale ribbon uses.
-            val isBt = NavStateManager.activeTransport ==
-                NavStateManager.TransportType.BLUETOOTH
-
-            when (StaleDataPolicy.band(ageMs, isBt)) {
-
-                StaleDataPolicy.Band.LIVE_NOW -> { latestFreshnessText = "LIVE"; freshnessDotOverride = null }
-
-                StaleDataPolicy.Band.LIVE -> { latestFreshnessText = "LIVE \u00B7 ${ageText}"; freshnessDotOverride = null }
-
-                StaleDataPolicy.Band.STALE -> { latestFreshnessText = "STALE \u00B7 ${ageText}"; freshnessDotOverride = COLOR_ACCENT_AMBER }
-
-                StaleDataPolicy.Band.OFFLINE -> { latestFreshnessText = "OFFLINE \u00B7 ${ageText}"; freshnessDotOverride = COLOR_ACCENT_RED }
-
+            when (band) {
+                StaleDataPolicy.Band.LIVE_NOW -> {
+                    latestFreshnessText = "LIVE"
+                    freshnessDotOverride = null }
+                StaleDataPolicy.Band.LIVE -> {
+                    latestFreshnessText = "LIVE · $ageText"
+                    freshnessDotOverride = null }
+                StaleDataPolicy.Band.STALE -> {
+                    latestFreshnessText = "STALE · $ageText"
+                    freshnessDotOverride = COLOR_ACCENT_AMBER }
+                StaleDataPolicy.Band.OFFLINE -> {
+                    latestFreshnessText = "OFFLINE · $ageText"
+                    freshnessDotOverride = COLOR_ACCENT_RED }
             }
-
         }
-
         refreshUnifiedStatusPill()
         if (rav4Popup?.isShowing == true) {
             updateRav4BodyState()
             rav4PopupView?.invalidate()
         }
-
     }
-
-
 
     fun updateStatus(commaIp: String?, commaFound: Boolean, isGalaxyCloud: Boolean = false, isScanning: Boolean = false) {
 

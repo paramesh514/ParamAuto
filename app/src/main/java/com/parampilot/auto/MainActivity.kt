@@ -101,6 +101,13 @@ class MainActivity : Activity() {
         snap: AthenaNavSyncPolicy.Snapshot
     ) {
         if (!::turnBanner.isInitialized) return
+        if (!NavStateManager.commaConnectDisplayDecision(snap)
+                .showBanner) {
+            turnBanner.updateCommaConnect(
+                AthenaNavSyncPolicy.Snapshot(
+                    phase = AthenaNavSyncPolicy.Phase.STOPPED), 0)
+            return
+        }
         val density = resources.displayMetrics.density
         val searchBottom = if (::topBar.isInitialized) {
             topBar.occupiedBottomPx()
@@ -344,7 +351,7 @@ class MainActivity : Activity() {
             // strand overlay (v104 no-AA/speed-0 report).
             updateDrivingLockout()
             if (::hud.isInitialized) {
-                hud.updateFreshness(NavStateManager.lastPacketReceivedAtMs)
+                hud.updateFreshness(NavStateManager.evaluateFreshness())
                 hud.setCommaPresent(NavStateManager.refreshCommaPresence())
                 // Corner badges expire on time even when
                 // packets pause (no 10s poll lag).
@@ -370,6 +377,7 @@ class MainActivity : Activity() {
             // Destination picked up from another map app's
             // notification: offer it once, never auto-navigate.
             maybeOfferExternalMapNav()
+            maybeOfferExternalCommaDestination()
             maybeCheckRouteSync()
             } catch (e: Exception) {
                 // updateDrivingLockout fails open itself; an
@@ -406,6 +414,7 @@ class MainActivity : Activity() {
         if (!activityResumed || isFinishing || isDestroyed) return
         if (drivingLockoutShown) return
         if (externalNavDialog?.isShowing == true ||
+            externalCommaDialog?.isShowing == true ||
             multiStopDialog?.isShowing == true ||
             sharedDestinationDialog?.isShowing == true
         ) return
@@ -439,6 +448,72 @@ class MainActivity : Activity() {
                 topBar.submitExternalQuery(dest)
             }
             .create().also { DialogRegistry.show(it) }
+    }
+
+    /** Bug 128: comma-external destination confirmation.
+     *  Never auto-guide; Resume/Clear/Not now, lockout-safe. */
+    private fun maybeOfferExternalCommaDestination() {
+        val offer = NavStateManager.pendingExternalCommaOffer()
+        if (offer == null) {
+            if (externalCommaDialog?.isShowing == true) {
+                externalCommaDialog?.dismiss()
+                externalCommaDialog = null
+            }
+            return
+        }
+        if (!activityResumed || isFinishing || isDestroyed) return
+        if (drivingLockoutShown) return
+        if (externalCommaDialog?.isShowing == true &&
+            externalCommaDialogSig != offer.signature) {
+            externalCommaDialog?.dismiss(); externalCommaDialog = null
+        }
+        if (externalCommaDialog?.isShowing == true ||
+            externalNavDialog?.isShowing == true ||
+            multiStopDialog?.isShowing == true ||
+            sharedDestinationDialog?.isShowing == true) return
+        var handled = false
+        val sig = offer.signature
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Comma has a destination")
+            .setMessage("Your comma is guiding a destination " +
+                "(${offer.summaryText()}). Resume showing guidance " +
+                "in ParamAuto, or clear it on the comma?")
+            .setPositiveButton("Resume guidance") { _, _ ->
+                handled = true; externalCommaDialog = null
+                NavStateManager.confirmExternalCommaDestination(sig)
+            }
+            .setNegativeButton("Clear destination") { _, _ ->
+                handled = true; externalCommaDialog = null
+                clearExternalCommaDestinationAsync(sig)
+            }
+            .setNeutralButton("Not now") { _, _ ->
+                handled = true; externalCommaDialog = null
+                NavStateManager.dismissExternalCommaDestination(sig)
+            }
+            .setOnCancelListener {
+                externalCommaDialog = null
+                if (!handled)
+                    NavStateManager.dismissExternalCommaDestination(sig)
+            }
+            .create()
+        if (DialogRegistry.show(dlg)) {
+            externalCommaDialog = dlg
+            externalCommaDialogSig = sig
+        }
+    }
+
+    private fun clearExternalCommaDestinationAsync(sig: Int) {
+        NavStateManager.clearExternalCommaDestinationAsync(
+            sig, this) { ok, message ->
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this@MainActivity,
+                        if (ok) "Comma destination cleared"
+                        else "Couldn't clear comma destination: $message",
+                        Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     /**
@@ -1674,6 +1749,7 @@ class MainActivity : Activity() {
         // Dialogs die with the activity; an unconsumed external
         // offer stays pending for the next activity (r4 HIGH).
         externalNavDialog?.dismiss(); externalNavDialog = null
+        externalCommaDialog?.dismiss(); externalCommaDialog = null
         multiStopDialog?.dismiss(); multiStopDialog = null
         sharedDestinationDialog?.dismiss(); sharedDestinationDialog = null
         if (::hud.isInitialized) hud.dismissPopups()
@@ -1982,7 +2058,7 @@ class MainActivity : Activity() {
             )
         }
         hud.updateDeviceState(
-            CommaConnectStatus.snapshot.takeIf { NavStateManager.connectionMode == CommaClient.MODE_COMMA_CONNECT && it.isFresh(android.os.SystemClock.elapsedRealtime(), NavStateManager.ATHENA_FRESH_MS) }
+            CommaConnectStatus.snapshot.takeIf { NavStateManager.athenaPresent && it.isFresh(android.os.SystemClock.elapsedRealtime(), NavStateManager.ATHENA_FRESH_MS) }
                 ?.let { if (it.engaged == true) "engaged" else if (it.started == true) "driving" else "parked" }
                 ?: NavStateManager.deviceState)
         hud.updateVoltage(NavStateManager.latestPower)
@@ -2005,7 +2081,7 @@ class MainActivity : Activity() {
         if (NavStateManager.commaConnectMode) {
             val snap = CommaConnectStatus.snapshot
             // updatedAtMs is elapsedRealtime-based (poller).
-            val fresh = snap.isFresh(
+            val fresh = NavStateManager.athenaPresent && snap.isFresh(
                 android.os.SystemClock.elapsedRealtime(),
                 NavStateManager.ATHENA_FRESH_MS)
             hud.updateGpuCommaConnect(
@@ -2729,15 +2805,15 @@ class MainActivity : Activity() {
             // >= 0: at the arrival boundary (0 m / 0 s)
             // keep showing ETA instead of flickering back
             // to "route not ready" (re-review LOW 6).
-            if (snap.phase == AthenaNavSyncPolicy.Phase.ROUTING &&
+            val decision = NavStateManager
+                .commaConnectDisplayDecision(snap)
+            if (decision.showBanner &&
                 remainM != null && remainM >= 0 &&
                 remainS != null && remainS >= 0) {
                 tripInfoBar.update(
                     maxOf(1, (remainS / 60).toInt()),
                     remainM * Units.METERS_TO_MILES)
-            } else if (dest != null ||
-                snap.phase == AthenaNavSyncPolicy.Phase.WAITING ||
-                snap.phase == AthenaNavSyncPolicy.Phase.ROUTING) {
+            } else if (dest != null || decision.showBanner) {
                 // OFFROAD alone (no dest) shows no bar; ROUTING
                 // without remaining totals still shows waiting.
                 val (primary, secondary) = snap.etaWaitingText(
@@ -3639,6 +3715,14 @@ class MainActivity : Activity() {
         // still has to reach the comma, so it bypasses the nothing-to-end
         // shortcut below.
         val retryingStuck = NavStateManager.endRouteState == EndRouteConfidence.State.STUCK
+        val externalSig = NavStateManager.externalCommaSignatureToClear()
+        if (externalSig != null && !SimulationEngine.isSimulating) {
+            clearExternalCommaDestinationAsync(externalSig)
+            clearNavigation(notifySharedState = true,
+                sendClearToComma = false)
+            onEnded?.invoke()
+            return
+        }
         if ((activeDestination == null && !retryingStuck) || SimulationEngine.isSimulating) {
             // Nothing on the comma to confirm (or a simulated trip): the
             // plain local clear is the whole operation.
@@ -3653,7 +3737,8 @@ class MainActivity : Activity() {
         // Athena trip: comma holds the destination in the cloud, so
         // cancel must clear athena in the background even when no
         // Galaxy is connected.
-        if (AthenaNavSender.sessionActive(this)) {
+        if (AthenaNavSender.sessionActive(this) ||
+            NavStateManager.commaConnectMode) {
             runCommaEndRoute(onEnded)
             return
         }
@@ -3702,7 +3787,8 @@ class MainActivity : Activity() {
         val sg = NavStateManager.isSgGalaxy
         // Captured once: background clear must not re-read session
         // state another action may have changed meanwhile.
-        val isAthenaTrip = AthenaNavSender.sessionActive(this)
+        val isAthenaTrip = AthenaNavSender.sessionActive(this) ||
+            NavStateManager.commaConnectMode
         // Immediate local cancel (the whole point): route, banner,
         // ETA and lockout clear before any comma round-trip.
         try {
@@ -5976,6 +6062,8 @@ class MainActivity : Activity() {
     // Separate fields (r4 HIGH): an external-map offer must never
     // dismiss a multi-stop or shared-destination confirmation.
     private var externalNavDialog: AlertDialog? = null
+    private var externalCommaDialog: AlertDialog? = null
+    private var externalCommaDialogSig: Int? = null
     private var multiStopDialog: AlertDialog? = null
     private var sharedDestinationDialog: AlertDialog? = null
 
