@@ -2134,19 +2134,105 @@ class HudOverlay(
             )
             else -> setDeviceBadgeVisible(false)
         }
+        if (commaStatusOnly) setDeviceBadgeVisible(false)
     }
 
+    private var commaStatusOnly = false
+    private var offlineChipText: String? = null
+    private val hiddenByStatusOnly = java.util.WeakHashMap<View, Int>()
 
 
     /** Standalone: GPU/voltage/device/status pills are comma UI —
-     *  hidden entirely until fresh comma contact. */
-    fun setCommaPresent(present: Boolean) {
+     *  hidden entirely until fresh comma contact, except in Comma
+     *  Connect offline where only the transport status chip stays
+     *  visible with honest offline/waiting text. */
+    fun setCommaPresent(present: Boolean, offlineChipText: String? = null) {
         if (!::bottomLeftContainer.isInitialized) return
-        val target = if (present) View.VISIBLE else View.GONE
-        if (bottomLeftContainer.visibility != target) {
-            bottomLeftContainer.visibility = target
+        val statusOnly = !present && !offlineChipText.isNullOrBlank()
+        val nextChipText = if (statusOnly) offlineChipText else null
+        val containerTarget = if (present || statusOnly) View.VISIBLE else View.GONE
+        val containerChanged = bottomLeftContainer.visibility != containerTarget
+        val modeChanged = commaStatusOnly != statusOnly
+        val textChanged = this.offlineChipText != nextChipText
+        commaStatusOnly = statusOnly
+        this.offlineChipText = nextChipText
+        if (containerChanged) {
+            bottomLeftContainer.visibility = containerTarget
+        }
+        val childVisibilityChanged = if (statusOnly) {
+            applyStatusOnlyVisibility()
+        } else if (modeChanged) {
+            restoreStatusOnlyHiddenViews()
+            true
+        } else {
+            false
+        }
+        if (textChanged || modeChanged) {
+            refreshUnifiedStatusPill()
+        }
+        if (containerChanged || modeChanged || childVisibilityChanged) {
             refreshBottomMargins()
         }
+    }
+
+    /** Walk statusPill ancestors in place (no per-tick list
+     *  allocation, review r2): keep only the pill chain visible. */
+    private fun applyStatusOnlyVisibility(): Boolean {
+        if (!::bottomLeftContainer.isInitialized || !::statusPill.isInitialized) return false
+        // Verify ancestry before mutating any sibling.
+        var probe = statusPill.parent as? android.view.ViewGroup
+        var inContainer = false
+        while (probe != null) {
+            if (probe === bottomLeftContainer) { inContainer = true; break }
+            probe = probe.parent as? android.view.ViewGroup
+        }
+        if (!inContainer) return false
+        var changed = false
+        var keep: View = statusPill
+        var parent = statusPill.parent as? android.view.ViewGroup
+        while (parent != null) {
+            for (i in 0 until parent.childCount) {
+                val child = parent.getChildAt(i)
+                if (child === keep) {
+                    if (child.visibility != View.VISIBLE) {
+                        child.visibility = View.VISIBLE
+                        changed = true
+                    }
+                } else if (child.visibility != View.GONE) {
+                    if (!hiddenByStatusOnly.containsKey(child)) {
+                        hiddenByStatusOnly[child] = child.visibility
+                    }
+                    child.visibility = View.GONE
+                    changed = true
+                }
+            }
+            if (parent === bottomLeftContainer) break
+            keep = parent
+            parent = parent.parent as? android.view.ViewGroup
+        }
+        return changed
+    }
+
+    private fun isSiblingOfStatusPillChain(view: View): Boolean {
+        if (!::statusPill.isInitialized) return false
+        var cur: android.view.ViewParent? = statusPill.parent
+        while (cur is android.view.ViewGroup) {
+            if (view.parent === cur) return true
+            if (cur === bottomLeftContainer) break
+            cur = cur.parent
+        }
+        return false
+    }
+
+    private fun restoreStatusOnlyHiddenViews() {
+        if (hiddenByStatusOnly.isEmpty()) return
+        for ((view, priorVisibility) in hiddenByStatusOnly) {
+            if (isSiblingOfStatusPillChain(view) &&
+                view.visibility != priorVisibility) {
+                view.visibility = priorVisibility
+            }
+        }
+        hiddenByStatusOnly.clear()
     }
 
     fun updateVoltage(power: PowerState?) {
@@ -2163,6 +2249,7 @@ class HudOverlay(
 
 
         if (::voltagePill.isInitialized) {
+            if (commaStatusOnly) voltagePill.visibility = View.GONE
 
             voltagePill.text = "🔋 ${vNum}V"
 
@@ -2187,7 +2274,7 @@ class HudOverlay(
     fun updateGpu(gpu: GpuStatus?) {
         if (!::gpuPill.isInitialized) return
         val modern = HudTokens.modernEnabled()
-        if (gpuPill.visibility != View.VISIBLE) {
+        if (!commaStatusOnly && gpuPill.visibility != View.VISIBLE) {
             gpuPill.visibility = View.VISIBLE
             if (modern && ::gpuDivider.isInitialized) gpuDivider.visibility = View.VISIBLE
         }
@@ -2211,7 +2298,7 @@ class HudOverlay(
                 if (::gpuDivider.isInitialized) gpuDivider.visibility = View.GONE
             }
         } else {
-            if (gpuPill.visibility != View.VISIBLE) {
+            if (!commaStatusOnly && gpuPill.visibility != View.VISIBLE) {
                 gpuPill.visibility = View.VISIBLE
                 if (modern && ::gpuDivider.isInitialized) gpuDivider.visibility = View.VISIBLE
             }
@@ -2362,15 +2449,16 @@ class HudOverlay(
                 else "Comma status, tap to expand") +
                     ", long-press for connection mode"
         }
+        val baseConnectionText = offlineChipText ?: latestConnectionText
         val chipText = (if (chipExpanded) {
             CommaChipPolicy.expanded(
-                latestConnectionText,
+                baseConnectionText,
                 CommaInternetState.current(),
-                isSharing,
+                isSharing && !commaStatusOnly,
                 latestFreshnessText
             )
         } else {
-            CommaChipPolicy.collapsed(latestConnectionText)
+            CommaChipPolicy.collapsed(baseConnectionText)
         }) + if (chipExpanded) " ▾" else " ▸"
         if (statusLabelView.text != chipText) statusLabelView.text = chipText
 
@@ -2384,7 +2472,7 @@ class HudOverlay(
 
         if (!::gpsFeedBtn.isInitialized) return
 
-        val targetVis = if (GpsFeedIndicator.shouldShow(isSharing)) View.VISIBLE else View.GONE
+        val targetVis = if (!commaStatusOnly && GpsFeedIndicator.shouldShow(isSharing)) View.VISIBLE else View.GONE
 
         if (gpsFeedBtn.visibility != targetVis) {
 

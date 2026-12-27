@@ -494,14 +494,13 @@ object AthenaNavSyncPolicy {
         if (errorStreak <= 0) BASE_POLL_MS
         else minOf(MAX_POLL_MS, BASE_POLL_MS shl minOf(errorStreak, 4))
 
-    /** Auth/method/unknown-dongle errors never heal by polling:
-     *  stop. 404-offline (comma asleep) is transient. */
+    /** Only proven auth (401/403) or JSON-RPC method-not-found
+     *  never heal by polling: stop. 404 (comma offline/asleep)
+     *  is transient and retries with backoff. */
     fun isPermanentError(
-        httpCode: Int?, methodNotFound: Boolean,
-        unknownDongle: Boolean = false
+        httpCode: Int?, methodNotFound: Boolean
     ): Boolean =
-        methodNotFound || unknownDongle ||
-            httpCode == 401 || httpCode == 403
+        methodNotFound || httpCode == 401 || httpCode == 403
 
     fun formatDistance(meters: Double): String =
         if (meters < 160) {
@@ -864,31 +863,10 @@ object AthenaNavSync {
                 dongle, jwt, "navInstruction", GET_MESSAGE_TIMEOUT_MS
             )
             if (gen != generation) return
-            val failure = listOf(instruction).firstOrNull { !it.ok }
+            val failure = if (!instruction.ok) instruction else null
             if (failure != null) {
-                if (AthenaNavSyncPolicy.isPermanentError(
-                        failure.httpCode, failure.methodNotFound,
-                        failure.unknownDongle
-                    )
-                ) {
-                    ConnectionJournal.record(
-                        ConnectionJournal.CAT_NAV,
-                        "athena sync: permanent error " +
-                            "http=${failure.httpCode ?: "-"} " +
-                            "methodNotFound=${failure.methodNotFound}, stopping"
-                    )
-                    NavStateManager.clearAthenaContact(); stopIfCurrent(gen, "permanent error")
-                    return
-                }
-                errorStreak++
-                if (errorStreak == 1) {
-                    ConnectionJournal.record(
-                        ConnectionJournal.CAT_NAV,
-                        "athena sync: poll failed http=" +
-                            "${failure.httpCode ?: "-"} rpc=" +
-                            "${failure.sanitizedRpcMessage() ?: "-"}, backing off"
-                    )
-                }
+                errorStreak = onPollFailure(gen, failure, errorStreak)
+                if (errorStreak < 0) return
                 sleep(AthenaNavSyncPolicy.pollDelayMs(errorStreak))
                 continue
             }
@@ -915,20 +893,13 @@ object AthenaNavSync {
             if (partialFailure != null) {
                 // Transient route/device blip must not read as
                 // comma cleared the destination.
-                if (AthenaNavSyncPolicy.isPermanentError(
-                        partialFailure.httpCode,
-                        partialFailure.methodNotFound,
-                        partialFailure.unknownDongle
-                    )
-                ) {
-                    NavStateManager.clearAthenaContact(); stopIfCurrent(gen, "permanent error")
-                    return
-                }
-                errorStreak++
+                errorStreak = onPollFailure(gen, partialFailure, errorStreak)
+                if (errorStreak < 0) return
                 sleep(AthenaNavSyncPolicy.pollDelayMs(errorStreak))
                 continue
             }
             errorStreak = 0
+            NavStateManager.clearNavMethodUnsupported()
             if (instruction.serviceNotPublishing) {
                 if (!journaledNotPublishing) {
                     journaledNotPublishing = true
@@ -1040,6 +1011,57 @@ object AthenaNavSync {
             }
             sleep(AthenaNavSyncPolicy.BASE_POLL_MS)
         }
+    }
+
+    /** Permanent (auth/method) stops polling: returns -1.
+     *  Transient (incl. 404 comma asleep) backs off: returns the
+     *  new error streak. methodNotFound means the comma ANSWERED
+     *  (nav-alpha RPC unsupported): presence stays, never flap to
+     *  offline (review r1). Generation claimed before mutating
+     *  shared state so a stale poller cannot clobber a newer one. */
+    private fun onPollFailure(
+        gen: Long, failure: AthenaNavClient.Result, errorStreak: Int
+    ): Int {
+        if (AthenaNavSyncPolicy.isPermanentError(
+                failure.httpCode, failure.methodNotFound)
+        ) {
+            if (!stopIfCurrent(gen, "permanent error")) return -1
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "athena sync: permanent error " +
+                    "http=${failure.httpCode ?: "-"} " +
+                    "methodNotFound=${failure.methodNotFound}, stopping"
+            )
+            if (failure.methodNotFound) {
+                NavStateManager.noteNavMethodUnsupported()
+                NavStateManager.noteAthenaAliveWithoutAge()
+            } else {
+                NavStateManager.noteAthenaError(
+                    "permanent_http_${failure.httpCode ?: "-"}")
+                NavStateManager.clearAthenaContact()
+            }
+            NavStateManager.notifyChanged()
+            return -1
+        }
+        if (gen != generation) return -1
+        val streak = errorStreak + 1
+        NavStateManager.noteAthenaError(
+            "http_${failure.httpCode ?: "-"}")
+        if (streak == 1) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "athena sync: poll failed http=" +
+                    "${failure.httpCode ?: "-"} rpc=" +
+                    "${failure.sanitizedRpcMessage() ?: "-"} " +
+                    "reason=${failure.userMessage}, backing off")
+        }
+        // Notify on first failure and on every backoff tick while
+        // presence has expired, so chip age/state stays honest
+        // without waiting for an unrelated tick (review r1).
+        if (streak == 1 || !NavStateManager.athenaPresent) {
+            NavStateManager.notifyChanged()
+        }
+        return streak
     }
 
     private fun publish(context: Context) {

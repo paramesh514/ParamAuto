@@ -2581,7 +2581,10 @@ class CarMapRenderer {
             built
         } else hitState
 
-        val transportLabel = when (NavStateManager.connectionMode) {
+        val ccOfflineChip = NavStateManager.commaConnectOfflineChip()
+        val transportLabel = if (ccOfflineChip.show) {
+            ccOfflineChip.carText
+        } else when (NavStateManager.connectionMode) {
             CommaClient.MODE_COMMA_CONNECT -> "Comma Connect"
             SunnyBle.MODE -> "Bluetooth"
             "phone_only", "none" -> "Phone only"
@@ -2605,6 +2608,7 @@ class CarMapRenderer {
         layoutHash = layoutHash * 31 + expanded.hashCode()
         layoutHash = layoutHash * 31 +
             NavStateManager.activeTransport.ordinal
+        layoutHash = layoutHash * 31 + transportLabel.hashCode()
         layoutHash = layoutHash * 31 + transportOk.hashCode()
         layoutHash = layoutHash * 31 + internet.ordinal
         layoutHash = layoutHash * 31 + gpsOk.hashCode()

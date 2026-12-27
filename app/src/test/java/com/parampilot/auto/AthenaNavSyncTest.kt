@@ -85,11 +85,10 @@ class AthenaNavSyncTest {
         assertTrue(AthenaNavSyncPolicy.isPermanentError(401, false))
         assertTrue(AthenaNavSyncPolicy.isPermanentError(403, false))
         assertTrue(AthenaNavSyncPolicy.isPermanentError(200, true))
+        // HTTP 404 is always transient (comma asleep/offline via athena).
         assertFalse(AthenaNavSyncPolicy.isPermanentError(404, false))
-        // 404 unknown-dongle (body not offline) is permanent;
-        // 404-offline above stays transient.
-        assertTrue(AthenaNavSyncPolicy.isPermanentError(
-            404, false, unknownDongle = true))
+        assertFalse(AthenaNavSyncPolicy.isPermanentError(500, false))
+        assertFalse(AthenaNavSyncPolicy.isPermanentError(503, false))
         assertFalse(AthenaNavSyncPolicy.isPermanentError(null, false))
     }
 

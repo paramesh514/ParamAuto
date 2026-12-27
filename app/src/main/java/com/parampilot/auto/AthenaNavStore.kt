@@ -46,10 +46,15 @@ class AthenaNavStore(
 
     fun setLearnedDongleId(dongleId: String?) {
         val clean = dongleId?.trim()?.ifEmpty { null }
-        prefs.edit().apply {
-            if (clean == null) remove(KEY_LEARNED_DONGLE)
-            else putString(KEY_LEARNED_DONGLE, clean)
-        }.apply()
+        synchronized(historyLock) {
+            val clearContact = (manualDongleId() ?: clean) != dongleId()
+            prefs.edit().apply {
+                if (clean == null) remove(KEY_LEARNED_DONGLE)
+                else putString(KEY_LEARNED_DONGLE, clean)
+                if (clearContact) remove(KEY_LAST_ATHENA_CONTACT_WALL_MS)
+            }.apply()
+            if (clearContact) bumpContactHistoryVersionLocked()
+        }
     }
 
     fun learnedDongleSuffix(): String? =
@@ -65,9 +70,14 @@ class AthenaNavStore(
 
     fun setDongleId(dongleId: String?) {
         val clean = dongleId?.trim()?.ifEmpty { null }
-        prefs.edit().apply {
-            if (clean == null) remove(KEY_DONGLE) else putString(KEY_DONGLE, clean)
-        }.apply()
+        synchronized(historyLock) {
+            val clearContact = (clean ?: learnedDongleId()) != dongleId()
+            prefs.edit().apply {
+                if (clean == null) remove(KEY_DONGLE) else putString(KEY_DONGLE, clean)
+                if (clearContact) remove(KEY_LAST_ATHENA_CONTACT_WALL_MS)
+            }.apply()
+            if (clearContact) bumpContactHistoryVersionLocked()
+        }
     }
 
     fun jwt(): String? = readEncrypted(KEY_JWT)
@@ -76,7 +86,13 @@ class AthenaNavStore(
     fun setJwt(jwt: String?): Boolean {
         val clean = jwt?.trim()?.ifEmpty { null }
         if (clean == null) {
-            prefs.edit().remove(KEY_JWT).apply()
+            synchronized(historyLock) {
+                prefs.edit()
+                    .remove(KEY_JWT)
+                    .remove(KEY_LAST_ATHENA_CONTACT_WALL_MS)
+                    .apply()
+                bumpContactHistoryVersionLocked()
+            }
             return true
         }
         val encrypted = try {
@@ -84,7 +100,19 @@ class AthenaNavStore(
         } catch (e: Exception) {
             return false
         }
-        prefs.edit().putString(KEY_JWT, encrypted).apply()
+        // Decrypt outside historyLock (Keystore crypto); inside,
+        // recheck ciphertext unchanged before trusting compare.
+        val storedBefore = prefs.getString(KEY_JWT, null)
+        val prev = if (storedBefore != null) readEncrypted(KEY_JWT) else null
+        synchronized(historyLock) {
+            val changed = prefs.getString(KEY_JWT, null) != storedBefore ||
+                prev != clean
+            prefs.edit().apply {
+                putString(KEY_JWT, encrypted)
+                if (changed) remove(KEY_LAST_ATHENA_CONTACT_WALL_MS)
+            }.apply()
+            if (changed) bumpContactHistoryVersionLocked()
+        }
         return true
     }
 
@@ -147,16 +175,43 @@ class AthenaNavStore(
         prefs.edit().putBoolean(KEY_SESSION, active).apply()
     }
 
+    /** Wall-clock ms of last successful athena contact for the
+     *  current dongle/JWT, or 0L if unknown/cleared. */
+    fun lastAthenaContactWallMs(): Long =
+        prefs.getLong(KEY_LAST_ATHENA_CONTACT_WALL_MS, 0L)
+
+    fun setLastAthenaContactWallMs(
+        wallMs: Long, expectedHistoryVersion: Long? = null
+    ) {
+        synchronized(historyLock) {
+            if (expectedHistoryVersion != null &&
+                expectedHistoryVersion != contactHistoryVersion) return
+            if (wallMs <= 0L) {
+                prefs.edit().remove(KEY_LAST_ATHENA_CONTACT_WALL_MS).apply()
+            } else if (wallMs > lastAthenaContactWallMs() ||
+                lastAthenaContactWallMs() > wallMs + 60_000L) {
+                // Second clause: NTP backward jump poisoned future
+                // stamp; recover instead of locking out (r5).
+                prefs.edit()
+                    .putLong(KEY_LAST_ATHENA_CONTACT_WALL_MS, wallMs).apply()
+            }
+        }
+    }
+
     fun clearAll() {
-        prefs.edit()
-            .remove(KEY_DONGLE)
-            .remove(KEY_JWT)
-            .remove(KEY_MAPBOX)
-            .remove(KEY_PREFERENCE)
-            .remove(KEY_SESSION)
-            .remove(KEY_LEARNED_DONGLE)
-            .remove(KEY_LEARNED_SUFFIX)
-            .apply()
+        synchronized(historyLock) {
+            prefs.edit()
+                .remove(KEY_DONGLE)
+                .remove(KEY_JWT)
+                .remove(KEY_MAPBOX)
+                .remove(KEY_PREFERENCE)
+                .remove(KEY_SESSION)
+                .remove(KEY_LEARNED_DONGLE)
+                .remove(KEY_LEARNED_SUFFIX)
+                .remove(KEY_LAST_ATHENA_CONTACT_WALL_MS)
+                .apply()
+            bumpContactHistoryVersionLocked()
+        }
     }
 
     companion object {
@@ -168,6 +223,46 @@ class AthenaNavStore(
         private const val KEY_SESSION = "athena_session_active"
         private const val KEY_LEARNED_DONGLE = "learned_dongle_id"
         private const val KEY_LEARNED_SUFFIX = "learned_dongle_suffix"
+        private const val KEY_LAST_ATHENA_CONTACT_WALL_MS = "last_athena_contact_wall_ms"
+
+        private val historyVersion = java.util.concurrent.atomic.AtomicLong(0L)
+        private val historyLock = Any()
+
+        /** Monotonic counter bumped when credential changes or clearAll
+         *  wipe last-contact history so NavStateManager drops its cache. */
+        val contactHistoryVersion: Long get() = historyVersion.get()
+
+        private fun bumpContactHistoryVersionLocked() {
+            historyVersion.incrementAndGet()
+        }
+
+        /** Unencrypted Long only: no Keystore/cipher construction,
+         *  safe on UI/render thread (review r1). */
+        fun readLastAthenaContactWallMs(context: Context): Long =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getLong(KEY_LAST_ATHENA_CONTACT_WALL_MS, 0L)
+
+        /** Version-guarded write without constructing the store /
+         *  cipher (review r2). */
+        fun writeLastAthenaContactWallMs(
+            context: Context, wallMs: Long, expectedHistoryVersion: Long
+        ) {
+            if (wallMs <= 0L) return
+            synchronized(historyLock) {
+                if (expectedHistoryVersion != contactHistoryVersion) return
+                val prefs = context.getSharedPreferences(
+                    PREFS, Context.MODE_PRIVATE)
+                // Monotonic: older in-flight write never wins (r4),
+                // unless stored is far-future NTP poison (r5).
+                val stored = prefs.getLong(
+                    KEY_LAST_ATHENA_CONTACT_WALL_MS, 0L)
+                if (wallMs > stored || stored > wallMs + 60_000L) {
+                    prefs.edit()
+                        .putLong(KEY_LAST_ATHENA_CONTACT_WALL_MS, wallMs)
+                        .apply()
+                }
+            }
+        }
 
         fun create(context: Context): AthenaNavStore = AthenaNavStore(
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE),

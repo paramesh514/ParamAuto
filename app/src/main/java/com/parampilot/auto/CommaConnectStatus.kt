@@ -214,6 +214,14 @@ object CommaConnectStatus {
         ConnectionJournal.record(ConnectionJournal.CAT_NAV, "comma connect status: polling started")
     }
 
+    /** Claim generation before mutating shared state on permanent
+     *  error, so a stale poller cannot clobber a newer one (r2).
+     *  No self-interrupt: caller returns right after. */
+    private fun claimStop(gen: Long): Boolean = synchronized(lock) {
+        if (gen != generation) false
+        else { generation++; thread = null; true }
+    }
+
     fun stop() {
         synchronized(lock) {
             generation++; thread?.interrupt(); thread = null
@@ -240,20 +248,38 @@ object CommaConnectStatus {
             if (gen != generation) return
             if (!device.ok) {
                 errors++
-                if (AthenaNavSyncPolicy.isPermanentError(device.httpCode, device.methodNotFound, device.unknownDongle)) {
+                if (AthenaNavSyncPolicy.isPermanentError(device.httpCode, device.methodNotFound)) {
+                    if (!claimStop(gen)) return
                     ConnectionJournal.record(ConnectionJournal.CAT_NAV,
                         "comma connect status: permanent error http=${device.httpCode ?: "-"}, stopping")
-                    NavStateManager.noteAthenaError(
-                        "permanent_http_${device.httpCode ?: "-"}")
-                    clearSnapshotForDeadPoller(); return
+                    if (device.methodNotFound) {
+                        // Comma answered; deviceState unsupported
+                        // (not nav-alpha). Presence stays; nav
+                        // unsupported is AthenaNavSync's call (r4).
+                        NavStateManager.noteAthenaAliveWithoutAge()
+                        synchronized(lock) { snapshot = CommaConnectStatusPolicy.Snapshot() }
+                        NavStateManager.latestPower = null
+                    } else {
+                        NavStateManager.noteAthenaError(
+                            "permanent_http_${device.httpCode ?: "-"}")
+                        clearSnapshotForDeadPoller()
+                    }
+                    NavStateManager.notifyChanged()
+                    return
                 }
+                if (gen != generation) return
                 NavStateManager.noteAthenaError(
-                    "http_${device.httpCode ?: "-"}_${device.userMessage}")
-                if (errors == 1) ConnectionJournal.record(
-                    ConnectionJournal.CAT_NAV,
-                    "comma connect status: poll failed " +
-                    "http=${device.httpCode ?: "-"} " +
-                    "reason=${device.userMessage}, backing off")
+                    "http_${device.httpCode ?: "-"}")
+                if (errors == 1) {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "comma connect status: poll failed " +
+                        "http=${device.httpCode ?: "-"} " +
+                        "reason=${device.userMessage}, backing off")
+                }
+                if (errors == 1 || !NavStateManager.athenaPresent) {
+                    NavStateManager.notifyChanged()
+                }
                 sleep(AthenaNavSyncPolicy.pollDelayMs(errors)); continue
             }
             errors = 0
@@ -266,16 +292,10 @@ object CommaConnectStatus {
             val selfdrive = client.getMessage(dongle, jwt, "selfdriveState", 2000)
             val gps = client.getMessage(dongle, jwt, "gpsLocationExternal", 2000)
             if (gen != generation) return
-            val secondaryPermanent = listOf(peripheral, selfdrive, gps)
-                .firstOrNull { !it.ok && AthenaNavSyncPolicy.isPermanentError(
-                    it.httpCode, it.methodNotFound, it.unknownDongle) }
-            if (secondaryPermanent != null) {
-                ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-                    "comma connect status: permanent error http=${secondaryPermanent.httpCode ?: "-"}, stopping")
-                NavStateManager.noteAthenaError(
-                    "permanent_http_${secondaryPermanent.httpCode ?: "-"}")
-                clearSnapshotForDeadPoller(); return
-            }
+            // Secondary failures preserve previous sections (below);
+            // they never stop the poller or clear presence: device
+            // already answered this cycle, and a real auth failure
+            // stops on the next device poll (review r1).
             val parsed = CommaConnectStatusPolicy.parse(
                 device.payload, peripheral.payload, selfdrive.payload, gps.payload,
                 dongle.takeLast(4), android.os.SystemClock.elapsedRealtime()

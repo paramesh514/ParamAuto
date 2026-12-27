@@ -22,6 +22,7 @@ object CommaChipPolicy {
         return stock.let { suffix -> when {
             t.isEmpty() -> "Offline"
             IP_LIKE.matches(t) -> if (t.contains("Offline")) "Local (Offline)" else "Local"
+            t.startsWith("Comma Connect offline") -> t
             t.startsWith("Comma Connect") -> if (t.contains("Offline")) "Comma Connect (Offline)" else "Comma Connect"
             t.startsWith("Bluetooth") -> if (t.contains("Offline")) "Bluetooth (Offline)" else "Bluetooth"
             t.startsWith("Phone only") -> "Phone only"
@@ -70,4 +71,78 @@ object AutoRecenterPolicy {
     ): Boolean =
         deviatedAtMs > 0L && !isTracking && !overviewActive &&
             nowMs >= deviatedAtMs && nowMs - deviatedAtMs >= DELAY_MS
+}
+
+/**
+ * Shared phone + car policy for the honest Comma Connect offline chip:
+ * shows only in Comma Connect mode while [athenaPresent] is false so
+ * an asleep/unreachable comma never renders as a silent blank HUD.
+ */
+object CommaConnectOfflineChipPolicy {
+    const val MAX_REPORTABLE_AGE_MS = 30L * 24 * 60 * 60 * 1000L
+
+    data class Decision(
+        val show: Boolean,
+        val phoneText: String = "",
+        val carText: String = ""
+    )
+
+    private val HIDDEN = Decision(show = false)
+    private val WAITING = Decision(
+        show = true,
+        phoneText = "Comma Connect offline · waiting",
+        carText = "CC offline"
+    )
+    private val AUTH_ERROR = Decision(
+        show = true,
+        phoneText = "Comma Connect offline · check JWT in Settings",
+        carText = "CC check JWT"
+    )
+    private val METHOD_NOT_FOUND = Decision(
+        show = true,
+        phoneText = "Comma Connect offline · comma nav not available",
+        carText = "CC nav N/A"
+    )
+
+    fun isAuthPermanentReason(errorReason: String?): Boolean {
+        val r = errorReason?.trim() ?: return false
+        return r == "permanent_http_401" || r == "permanent_http_403"
+    }
+
+    /** Compact age label (m / h / d; never "720m"). Negative or >30d -> null. */
+    fun formatAge(ageMs: Long?): String? {
+        if (ageMs == null || ageMs < 0L || ageMs > MAX_REPORTABLE_AGE_MS) return null
+        val minutes = ageMs / 60_000L
+        return when {
+            minutes < 1L -> "<1m"
+            minutes < 60L -> "${minutes}m"
+            minutes < 24L * 60L -> "${minutes / 60L}h"
+            else -> "${minutes / (24L * 60L)}d"
+        }
+    }
+
+    fun evaluate(
+        connectionMode: String,
+        athenaPresent: Boolean,
+        lastContactAgeMs: Long?,
+        errorReason: String?,
+        navMethodUnsupported: Boolean = false
+    ): Decision {
+        if (connectionMode != CommaClient.MODE_COMMA_CONNECT || athenaPresent) {
+            return HIDDEN
+        }
+        if (isAuthPermanentReason(errorReason)) {
+            return AUTH_ERROR
+        }
+        // Age first: asleep comma shows how long, even when nav
+        // RPC unsupported. Nav N/A only when age unknown (r2).
+        // Separate flag, not errorReason: 404s overwrite that.
+        val age = formatAge(lastContactAgeMs)
+            ?: return if (navMethodUnsupported) METHOD_NOT_FOUND else WAITING
+        return Decision(
+            show = true,
+            phoneText = "Comma Connect offline · last $age ago",
+            carText = "CC off · $age"
+        )
+    }
 }

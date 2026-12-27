@@ -39,11 +39,6 @@ class AthenaNavClient(
         val methodNotFound: Boolean = false,
         /** getMessage cereal payload (result envelope), else null. */
         val payload: JSONObject? = null,
-        /** HTTP 404 whose body does NOT say offline: athena has
-         *  no such dongle (wrong ID / unpaired). Permanent —
-         *  polling must stop, not retry-toast. 404-offline is
-         *  transient (comma asleep). */
-        val unknownDongle: Boolean = false,
         /** JSON-RPC error message (http 200 can still carry
          *  one); journaled sanitized so "poll failed http=200"
          *  is never a mystery again (live 125). */
@@ -162,16 +157,12 @@ class AthenaNavClient(
                     "from jwt.comma.ai for the account this comma is paired to")
         }
         if (code == 404) {
-            val offline = response.body.contains("offline", true) ||
-                response.body.contains("not online", true)
+            // Athena returns HTTP 404 for offline/asleep devices
+            // even without "offline" in the body: treat as transient
+            // so pollers keep retrying until the comma wakes.
             return failure(method, code, latency,
-                if (offline) {
-                    "Comma is offline/asleep — destination not sent"
-                } else {
-                    "Athena doesn't know that dongle ID (HTTP 404) — " +
-                        "check the ID and that the comma is paired to " +
-                        "your account"
-                }, unknownDongle = !offline)
+                "Comma is offline/asleep or unreachable via athena (HTTP 404) — " +
+                    "will keep retrying; if it never connects, check dongle ID and pairing")
         }
         if (code !in 200..299) {
             return failure(method, code, latency,
@@ -263,10 +254,10 @@ class AthenaNavClient(
 
     private fun failure(
         method: String, httpCode: Int?, latency: Long, message: String,
-        methodNotFound: Boolean = false, unknownDongle: Boolean = false,
+        methodNotFound: Boolean = false,
         rpcMessage: String? = null
     ) = Result(false, method, httpCode, message, latency,
-        methodNotFound = methodNotFound, unknownDongle = unknownDongle,
+        methodNotFound = methodNotFound,
         rpcMessage = rpcMessage)
 
     companion object {
@@ -547,19 +538,24 @@ object AthenaNavSender {
         ConnectionJournal.record(
             ConnectionJournal.CAT_NAV, result.journalLine(dongle)
         )
-        val permanent = !store.isConfigured() || result.methodNotFound ||
-            result.httpCode == 401 || result.httpCode == 403 ||
-            (result.httpCode == 404 &&
-                !result.userMessage.contains("offline", ignoreCase = true))
-        if (result.ok || !store.isConfigured() || permanent) {
+        val permanent = !store.isConfigured() ||
+            AthenaNavSyncPolicy.isPermanentError(
+                result.httpCode, result.methodNotFound
+            )
+        if (result.ok || permanent) {
             // Permanent failure: don't wedge cancel X retrying
-            // athena forever. Transient network/5xx keeps session.
+            // athena forever. Transient 404/network/5xx keeps session.
             store.setSessionActive(false)
         }
         // Bug 128: clear stopped sync; restart CC read-back
         // unless auth-fatal, else external dest invisible.
-        val authFatal = result.httpCode == 401 ||
-            result.httpCode == 403 || result.unknownDongle
+        val authFatal = result.httpCode == 401 || result.httpCode == 403
+        if (authFatal) {
+            NavStateManager.noteAthenaError(
+                "permanent_http_${result.httpCode}")
+            NavStateManager.clearAthenaContact()
+            NavStateManager.notifyChanged()
+        }
         if (!authFatal && NavStateManager.connectionMode ==
             CommaClient.MODE_COMMA_CONNECT) {
             AthenaNavSync.startIfCommaConnect(context)

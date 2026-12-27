@@ -138,9 +138,16 @@ class AthenaNavAlphaTest {
     }
 
     @Test fun unknownDongle404() {
-        val r = resultFor(404, "{}")
-        assertFalse(r.ok)
-        assertTrue(r.userMessage.contains("dongle"))
+        for (body in listOf("", "{}", "Not Found", """{"error":"device offline"}""")) {
+            val r = resultFor(404, body)
+            assertFalse(r.ok)
+            assertEquals(404, r.httpCode)
+            assertFalse(r.methodNotFound)
+            assertFalse(AthenaNavSyncPolicy.isPermanentError(r.httpCode, r.methodNotFound))
+            assertTrue(r.userMessage.contains("offline", ignoreCase = true))
+            assertTrue(r.userMessage.contains("retry", ignoreCase = true))
+            assertTrue(r.userMessage.contains("dongle", ignoreCase = true))
+        }
     }
 
     @Test fun methodNotFoundNamesNavAlpha() {

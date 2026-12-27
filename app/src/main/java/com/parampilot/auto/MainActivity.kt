@@ -2042,7 +2042,11 @@ class MainActivity : Activity() {
             isGalaxyCloud = client?.isGalaxyCloud ?: NavStateManager.isGalaxyCloud,
             isScanning = client?.isScanningNow() ?: false
         )
-        hud.setCommaPresent(NavStateManager.isConnected)
+        val ccOfflineChip = NavStateManager.commaConnectOfflineChip()
+        hud.setCommaPresent(
+            present = NavStateManager.isConnected,
+            offlineChipText = if (ccOfflineChip.show) ccOfflineChip.phoneText else null
+        )
         hud.updateRav4BodyState()
         updateBlinkerBsmTop()
         hud.updateDrivingHud()
