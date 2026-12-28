@@ -2686,13 +2686,91 @@ object NavStateManager {
     /** elapsedRealtime base: wall-clock/NTP jumps must not
      *  hold or drop athena presence (re-review LOW 5). */
     @Volatile private var lastAthenaContactElapsedMs = 0L
+    /** Wall-clock ms of last successful athena contact (persisted
+     *  throttled in AthenaNavStore; survives clearAthenaContact
+     *  and process death so offline chip can report age). */
+    @Volatile private var lastAthenaContactWallMs = 0L
+    @Volatile private var lastAthenaPersistElapsedMs = 0L
+    @Volatile private var persistedAthenaContactLoaded = false
+    @Volatile private var cachedAthenaHistoryVersion =
+        AthenaNavStore.contactHistoryVersion
+    /** Nav-alpha RPC unsupported on this comma (methodNotFound =
+     *  comma answered, so presence stays; separate from
+     *  lastAthenaErrorReason which 404s overwrite). Cleared by a
+     *  successful nav poll or credential change. */
+    @Volatile var navMethodUnsupported: Boolean = false
+        private set
+    fun noteNavMethodUnsupported() {
+        synchronized(presenceLock) {
+            syncContactHistoryLocked()
+            navMethodUnsupported = true
+        }
+    }
+    fun clearNavMethodUnsupported() {
+        synchronized(presenceLock) {
+            syncContactHistoryLocked()
+            navMethodUnsupported = false
+        }
+    }
+
+    /** Comma answered but RPC unsupported: presence alive without
+     *  stamping/persisting last-contact age, so nav N/A stays
+     *  reachable and real prior age is preserved (review r3). */
+    fun noteAthenaAliveWithoutAge() {
+        synchronized(presenceLock) {
+            syncContactHistoryLocked()
+            lastAthenaContactElapsedMs = monoNowMs()
+            lastAthenaErrorReason = null
+        }
+        if (connectionMode == CommaClient.MODE_COMMA_CONNECT) commaFound = true
+        refreshCommaPresence()
+    }
+
+    /** Credential/dongle change invalidation, caller holds
+     *  presenceLock. Must run before any path stamps new-version
+     *  state, else stale nav-unsupported/auth-error leak (r2). */
+    private fun syncContactHistoryLocked(): Long {
+        val currentVersion = AthenaNavStore.contactHistoryVersion
+        if (cachedAthenaHistoryVersion != currentVersion) {
+            lastAthenaContactWallMs = 0L
+            lastAthenaPersistElapsedMs = 0L
+            lastAthenaErrorReason = null
+            navMethodUnsupported = false
+            cachedAthenaHistoryVersion = currentVersion
+        }
+        return currentVersion
+    }
     fun noteAthenaContact() {
         val now = monoNowMs()
-        val wasStale = lastAthenaContactElapsedMs == 0L ||
-            now - lastAthenaContactElapsedMs > ATHENA_FRESH_MS
-        lastAthenaContactElapsedMs = now
-        lastAthenaErrorReason = null
+        val wallNow = System.currentTimeMillis()
+        var wasStale = false
+        var persistCtx: android.content.Context? = null
+        var persistVersion = -1L
+        synchronized(presenceLock) {
+            val syncedVersion = syncContactHistoryLocked()
+            lastAthenaErrorReason = null
+            wasStale = lastAthenaContactElapsedMs == 0L ||
+                now - lastAthenaContactElapsedMs > ATHENA_FRESH_MS
+            lastAthenaContactElapsedMs = now
+            lastAthenaContactWallMs = wallNow
+            cachedAthenaHistoryVersion = syncedVersion
+            persistedAthenaContactLoaded = true
+            val ctx = appContext
+            if (ctx != null && (wasStale || lastAthenaPersistElapsedMs == 0L ||
+                now - lastAthenaPersistElapsedMs >= ATHENA_PERSIST_INTERVAL_MS)
+            ) {
+                lastAthenaPersistElapsedMs = now
+                persistCtx = ctx
+                persistVersion = cachedAthenaHistoryVersion
+            }
+        }
         if (connectionMode == CommaClient.MODE_COMMA_CONNECT) commaFound = true
+        persistCtx?.let { ctx ->
+            // Version-guarded: a credential change between lock
+            // release and this write must not resurrect old age.
+            AthenaNavStore.writeLastAthenaContactWallMs(
+                ctx, wallNow, persistVersion)
+        }
         if (wasStale) {
             ConnectionJournal.record(ConnectionJournal.CAT_TRANSPORT,
                 "comma present: fresh contact source=athena")
@@ -2700,6 +2778,7 @@ object NavStateManager {
         refreshCommaPresence()
     }
     const val ATHENA_FRESH_MS = 180_000L
+    const val ATHENA_PERSIST_INTERVAL_MS = 60_000L
     val athenaPresent: Boolean
         get() {
             val last = lastAthenaContactElapsedMs
@@ -2749,10 +2828,12 @@ object NavStateManager {
         }
     }
 
-    /** Endpoint changed / explicit disconnect: prior contact proves
-     *  nothing about the new endpoint. */
+    /** Revokes live athena presence immediately (freshness band
+     *  will not read LIVE) while retaining last-contact wall-clock
+     *  age so the offline chip can still report how long ago it
+     *  was seen. */
     fun clearAthenaContact() {
-        lastAthenaContactElapsedMs = 0L
+        synchronized(presenceLock) { lastAthenaContactElapsedMs = 0L }
         refreshCommaPresence()
     }
 
@@ -2782,12 +2863,18 @@ object NavStateManager {
         return true
     }
     fun clearCommaContact() {
-        lastAthenaContactElapsedMs = 0L
-        journalCcGateTransition()
         synchronized(presenceLock) {
+            lastAthenaContactElapsedMs = 0L
+            // Wall-clock last-contact age is preserved (same comma;
+            // only credential/dongle change invalidates it, via
+            // contactHistoryVersion) so in-process and post-restart
+            // age agree (review r1).
+            lastAthenaErrorReason = null
+            navMethodUnsupported = false
             lastCommaContactAtMs.clear()
             clearCommaInternetReportsLocked()
         }
+        journalCcGateTransition()
     }
 
     /** Monotonic connection epoch: bumped whenever internet
@@ -2971,8 +3058,10 @@ object NavStateManager {
      *  where android.os.SystemClock is a stub. */
     private fun monoNowMs(): Long = try {
         android.os.SystemClock.elapsedRealtime()
+            .takeIf { it > 0L }
+            ?: (System.nanoTime() / 1_000_000L).coerceAtLeast(1L)
     } catch (_: RuntimeException) {
-        System.nanoTime() / 1_000_000L
+        (System.nanoTime() / 1_000_000L).coerceAtLeast(1L)
     }
 
     /** Single mutation path for device state. Blank/null
@@ -3143,6 +3232,53 @@ object NavStateManager {
         return if (age >= 0L) age else null
     }
 
+    /** Wall-clock age since last successful athena contact (survives
+     *  clearAthenaContact and process death; cached after one prefs read).
+     *  Negative or >30d returns null (unknown). */
+    fun lastKnownAthenaContactAgeMs(
+        nowWallMs: Long = System.currentTimeMillis()
+    ): Long? = synchronized(presenceLock) {
+        readLastContactAgeLocked(nowWallMs)
+    }
+
+    /** Caller holds presenceLock. Syncs credential history,
+     *  lazy-loads persisted stamp once, clamps age sanity. */
+    private fun readLastContactAgeLocked(nowWallMs: Long): Long? {
+        val version = syncContactHistoryLocked()
+        if (!persistedAthenaContactLoaded) {
+            appContext?.let { ctx ->
+                // Direct prefs Long read: no Keystore/cipher
+                // construction on UI/render thread.
+                lastAthenaContactWallMs =
+                    AthenaNavStore.readLastAthenaContactWallMs(ctx)
+                cachedAthenaHistoryVersion = version
+                persistedAthenaContactLoaded = true
+            }
+        }
+        val wall = lastAthenaContactWallMs
+        if (wall <= 0L) return null
+        val age = nowWallMs - wall
+        return if (age in 0L..CommaConnectOfflineChipPolicy.MAX_REPORTABLE_AGE_MS) age else null
+    }
+
+    /** Atomic offline-chip decision under presenceLock so
+     *  phone/car never tear (review r5/r6). */
+    fun commaConnectOfflineChip(
+        nowWallMs: Long = System.currentTimeMillis()
+    ): CommaConnectOfflineChipPolicy.Decision =
+        synchronized(presenceLock) {
+            CommaConnectOfflineChipPolicy.evaluate(
+                connectionMode = connectionMode,
+                athenaPresent = athenaPresent,
+                lastContactAgeMs = readLastContactAgeLocked(nowWallMs),
+                errorReason = lastAthenaErrorReason,
+                navMethodUnsupported = navMethodUnsupported,
+                savedNextPending = appContext?.let {
+                    AthenaNavStore.create(it).savedNextPending()
+                } ?: false
+            )
+        }
+
     data class FreshnessResult(
         val ageMs: Long?,
         val transport: StaleDataPolicy.Transport,
@@ -3153,7 +3289,17 @@ object NavStateManager {
     @Volatile var lastAthenaErrorReason: String? = null
         private set
     fun noteAthenaError(reason: String?) {
-        lastAthenaErrorReason = reason }
+        synchronized(presenceLock) {
+            syncContactHistoryLocked()
+            // A surviving poller's transient 404/timeout must not
+            // erase the other poller's permanent auth signal (r2).
+            val current = lastAthenaErrorReason
+            if (CommaConnectOfflineChipPolicy.isAuthPermanentReason(current) &&
+                !CommaConnectOfflineChipPolicy.isAuthPermanentReason(reason)
+            ) return
+            lastAthenaErrorReason = reason
+        }
+    }
 
     /** One freshness decision phone+car (bug 128 red dot: CC
      *  mode must grade athena contact, never Galaxy packet age). */

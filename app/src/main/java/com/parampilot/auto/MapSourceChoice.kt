@@ -94,6 +94,35 @@ object MapSourceChoice {
             "commaLocal=$isLocalIpConnected vectorToggle=$useVectorMap"
 
     /**
+     * Journal line naming the car (Android Auto) base-map tile source,
+     * the ordered [plan] that governs fallback, and presence-only
+     * Mapbox/Comma eligibility flags (never token/key/IP values), so
+     * an OSM or Comma fallback is diagnosable from the journal
+     * (release Log.i is stripped).
+     */
+    fun carTileSourceJournalLine(
+        bitmapSource: String,
+        hasToken: Boolean,
+        usePhoneMapboxKey: Boolean,
+        isCommaLan: Boolean,
+        plan: List<AaSource> = aaPlan(isCommaLan, hasToken)
+    ): String {
+        val sourceLabel = bitmapSource.trim().ifEmpty { "NONE" }
+        val planLabel = plan.joinToString(",") { it.name }
+        return "car map tile source=$sourceLabel plan=[$planLabel] " +
+            "hasToken=$hasToken usePhoneMapboxKey=$usePhoneMapboxKey " +
+            "isCommaLan=$isCommaLan"
+    }
+
+    /**
+     * Journal line for a car Mapbox Static HTTP failure (emitted once
+     * per failure streak). Records only the HTTP status code — never
+     * the token, URL, or response body.
+     */
+    fun carMapboxFailureJournalLine(httpCode: Int): String =
+        "car map mapbox fetch failed: http=$httpCode"
+
+    /**
      * Single source of truth for resolving the effective Mapbox access token.
      * Both Phone and Android Auto must call this to ensure identical gating and precedence:
      * - If [NavStateManager.usePhoneMapboxKey] is FALSE, returns null (Mapbox completely disabled).

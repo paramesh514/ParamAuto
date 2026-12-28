@@ -326,20 +326,27 @@ object CarControlRail {
     fun blinkerBsmCornerRects(
         area: CarVisibleArea, minTop: Float = area.top
     ): BlinkerBsmCorners? {
-        val d = minOf(76f, area.height * 0.16f)
+        val d = minOf(HudTokens.CAR_FULL.badgeSlotDp.toFloat(), area.height * 0.16f)
         if (d < 44f) return null
         val top = blinkerMinTop(area, minTop)
-        // Host TBT card right edge: reported inset when the
-        // host gives one, else its usual width — at least
-        // 360px so 800x480 cards are never clipped.
+        // Host TBT card right edge: reported inset when the host gives one,
+        // else its usual width — capped at half the visible width so narrow /
+        // split-screen AA surfaces (<= 540px) still place both badges cleanly.
+        val halfW = area.width / 2f
         val cardRight = if (area.hostCardInset) area.left
-            else area.left + maxOf(
-                360f, minOf(440f, area.width * 0.36f)
+            else area.left + minOf(
+                halfW,
+                maxOf(360f, minOf(440f, area.width * 0.36f))
             )
-        // Idle top-zone card (when present) ends at
-        // left+392; badge starts past it on narrow surfaces.
+        // Idle top-zone card (when present) uses the same half-width
+        // cap as idleCardLayout so narrower / dock-inset surfaces
+        // do not over-reserve and collide leftX into rightX.
         val idleRight = if (!area.hostCardInset) {
-            area.left + EDGE + IDLE_CARD_MAX_W
+            val idleW = minOf(
+                IDLE_CARD_MAX_W,
+                (halfW - 2f * EDGE).coerceAtLeast(0f)
+            )
+            area.left + EDGE + idleW
         } else 0f
         val leftX = maxOf(cardRight, idleRight) + 16f
         val rightX = area.right - EDGE - d
@@ -361,8 +368,11 @@ object CarControlRail {
     fun blinkerBsmCompactRects(
         area: CarVisibleArea, minTop: Float = area.top
     ): BlinkerBsmCorners? {
-        val d = minOf(64f, area.width * 0.16f,
-            area.height * 0.14f)
+        val d = minOf(
+            HudTokens.CAR_COMPACT.badgeSlotDp.toFloat(),
+            area.width * 0.16f,
+            area.height * 0.14f
+        )
         if (d < 40f) return null
         val cy = area.top + area.height * 0.44f
         val top = maxOf(cy - d / 2f, blinkerMinTop(area, minTop))

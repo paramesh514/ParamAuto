@@ -2042,7 +2042,11 @@ class MainActivity : Activity() {
             isGalaxyCloud = client?.isGalaxyCloud ?: NavStateManager.isGalaxyCloud,
             isScanning = client?.isScanningNow() ?: false
         )
-        hud.setCommaPresent(NavStateManager.isConnected)
+        val ccOfflineChip = NavStateManager.commaConnectOfflineChip()
+        hud.setCommaPresent(
+            present = NavStateManager.isConnected,
+            offlineChipText = if (ccOfflineChip.show) ccOfflineChip.phoneText else null
+        )
         hud.updateRav4BodyState()
         updateBlinkerBsmTop()
         hud.updateDrivingHud()
@@ -3622,14 +3626,43 @@ class MainActivity : Activity() {
             // navigation ends (Param, 2026-11-03); on failure it stops.
             // Surface a recorded feeder error (e.g. the comma's 403 on a
             // cloud endpoint) once.
+            // Param 2026-12-27: Galaxy Cloud first, then Comma
+            // Connect (official navigation API, offline queue).
+            var cloudFallbackResult: AthenaNavClient.Result? = null
+            if (!ok &&
+                NavStateManager.activeTransport ==
+                NavStateManager.TransportType.CLOUD &&
+                AthenaNavStore.create(this).isConfigured()
+            ) {
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    TransportFallbackPolicy.destinationOrder(
+                        ConnectivityMode.AUTO,
+                        NavStateManager.TransportType.CLOUD,
+                        commaConnectConfigured = true
+                    ).journalLine() +
+                        " cloud destination send failed"
+                )
+                cloudFallbackResult = AthenaNavSender.send(
+                    this, dest, cloudFallback = true
+                )
+            }
             val feederError = PhoneGpsFeeder.lastError
-            if (ok) PhoneGpsFeeder.startNavigationSession(target) else PhoneGpsFeeder.stopIfNothingNeedsSharing("destination send failed", includeEntry = true)
+            if (ok || cloudFallbackResult?.ok == true) PhoneGpsFeeder.startNavigationSession(target) else PhoneGpsFeeder.stopIfNothingNeedsSharing("destination send failed", includeEntry = true)
             runOnUiThread {
-                if (ok) clearQueueIfMatches(dest)
+                if (ok || cloudFallbackResult?.ok == true) {
+                    clearQueueIfMatches(dest)
+                    cloudFallbackResult?.let {
+                        Toast.makeText(
+                            this@MainActivity, it.userMessage,
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
                 if (feederError != null) {
                     Toast.makeText(this@MainActivity, feederError, Toast.LENGTH_LONG).show()
                 }
-                if (!ok) {
+                if (!ok && cloudFallbackResult?.ok != true) {
                     // Offline queue (Feature 10, reworked in Addendum
                     // 122): when the comma is simply unreachable and the
                     // destination queued, the phone keeps navigating

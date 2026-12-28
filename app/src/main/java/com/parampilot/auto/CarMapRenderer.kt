@@ -222,6 +222,11 @@ class CarMapRenderer {
     private val railScratchRect = RectF()
     // Car-thread painter (phone view owns its own instance).
     private val blinkerBsmPainter = BlinkerBsmPainter()
+    // Packed key for throttled car blinker/BSM badge gate journaling
+    // (bug 129): zero allocations in steady state, journals only on
+    // reason/state transition.
+    private val lastBlinkerBsmJournalKey =
+        java.util.concurrent.atomic.AtomicLong(0L)
     private val railShadowRect = RectF()
     private val railScratchPath = Path()
     /** Rising-edge urgent-alert tracker: More auto-collapses
@@ -289,6 +294,47 @@ class CarMapRenderer {
     /** Last Mapbox static attempt (any outcome), for MapSourceChoice's retry rule. */
     @Volatile
     private var lastMapboxAttemptMs: Long? = null
+
+    /**
+     * Packed key of the last journaled car tile source/plan state
+     * (bitmap source ordinal + hasToken + usePhoneMapboxKey +
+     * isCommaLan), or [Int.MIN_VALUE] before the first record.
+     * Zero allocations in steady state; journals only on change.
+     */
+    private val lastTileSourceJournalKey =
+        java.util.concurrent.atomic.AtomicInteger(Int.MIN_VALUE)
+
+    /** True while an ongoing Mapbox HTTP failure streak has already
+     *  been journaled; cleared on HTTP 200 Mapbox load or when no
+     *  token is active. */
+    private val mapboxFailStreakJournaled = AtomicBoolean(false)
+
+    private fun isCommaLanConnected(): Boolean =
+        NavStateManager.activeTransport != NavStateManager.TransportType.BLUETOOTH &&
+            NavStateManager.commaFound && NavStateManager.commaIp != null
+
+    private fun journalCarTileSourceIfChanged(
+        source: BitmapSource,
+        hasToken: Boolean,
+        usePhoneMapboxKey: Boolean,
+        isCommaLan: Boolean
+    ) {
+        val key = (source.ordinal shl 3) or
+            (if (hasToken) 4 else 0) or
+            (if (usePhoneMapboxKey) 2 else 0) or
+            (if (isCommaLan) 1 else 0)
+        if (lastTileSourceJournalKey.get() == key) return
+        if (lastTileSourceJournalKey.getAndSet(key) == key) return
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            MapSourceChoice.carTileSourceJournalLine(
+                bitmapSource = source.name,
+                hasToken = hasToken,
+                usePhoneMapboxKey = usePhoneMapboxKey,
+                isCommaLan = isCommaLan
+            )
+        )
+    }
 
     @Volatile
     private var lastFetchLat: Double = 0.0
@@ -605,8 +651,7 @@ class CarMapRenderer {
         val polylineChanged = routePolyline != lastFetchPolyline
 
         val mapboxToken = token?.takeIf { it.isNotBlank() }
-        val isCommaLan = NavStateManager.activeTransport != NavStateManager.TransportType.BLUETOOTH &&
-            NavStateManager.commaFound && NavStateManager.commaIp != null
+        val isCommaLan = isCommaLanConnected()
 
         val now = System.currentTimeMillis()
         // Layer-2 retry rule (MapSourceChoice): with a token in play,
@@ -915,24 +960,34 @@ class CarMapRenderer {
             "https://api.mapbox.com/styles/v1/mapbox/%s/static/%s%.5f,%.5f,%d,%d,%d/1200x600?access_token=%s",
             styleId, pathPart, centerLng, centerLat, z, b, pitch, token
         )
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 4000
-            readTimeout = 5000
-            useCaches = true
-            setRequestProperty("User-Agent", "ParamAuto/1.0")
-        }
+        var conn: HttpURLConnection? = null
         try {
-            if (conn.responseCode != 200) {
-                val errBody = try { conn.errorStream?.reader()?.readText() } catch (_: Exception) { null }
-                android.util.Log.w("CarMapRenderer", "Mapbox HTTP ${conn.responseCode}: $errBody (url=${urlStr.replace(token, token.take(6) + "...")})")
+            val connection = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 4000
+                readTimeout = 5000
+                useCaches = true
+                setRequestProperty("User-Agent", "ParamAuto/1.0")
+            }
+            conn = connection
+            val responseCode = connection.responseCode
+            if (responseCode != 200) {
+                val errBody = try { connection.errorStream?.reader()?.readText() } catch (_: Exception) { null }
+                android.util.Log.w("CarMapRenderer", "Mapbox HTTP $responseCode: $errBody (url=${urlStr.replace(token, token.take(6) + "...")})")
+                if (mapboxFailStreakJournaled.compareAndSet(false, true)) {
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        MapSourceChoice.carMapboxFailureJournalLine(responseCode)
+                    )
+                }
                 return false
             }
             UsageCounters.count(UsageCounters.MAPBOX_STATIC)
-            val bytes = conn.inputStream.use { it.readBytes() }
+            val bytes = connection.inputStream.use { it.readBytes() }
             val opts = BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.RGB_565
             }
             val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return false
+            mapboxFailStreakJournaled.set(false)
             MapFrameDiskCache.putBytes(key, bytes)
             staticImageCache.put(key, bmp)
             setCachedMapBitmap(bmp, BitmapSource.MAPBOX)
@@ -940,8 +995,17 @@ class CarMapRenderer {
             android.util.Log.i("CarMapRenderer", "Mapbox tile loaded: ${bmp.width}x${bmp.height}")
             onBitmapReady()
             return true
+        } catch (e: java.io.IOException) {
+            android.util.Log.w("CarMapRenderer", "Mapbox I/O failure: ${e.javaClass.simpleName}")
+            if (mapboxFailStreakJournaled.compareAndSet(false, true)) {
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "car map mapbox fetch failed: io=${e.javaClass.simpleName}"
+                )
+            }
+            return false
         } finally {
-            conn.disconnect()
+            conn?.disconnect()
         }
     }
 
@@ -1390,6 +1454,16 @@ class CarMapRenderer {
             )
             maxOf(anchorCover, baseCover * 1.12f + 0.04f).coerceIn(1f, 2.9f)
         } else anchorCover.coerceIn(1f, 2.9f)
+        val hasToken = !token.isNullOrBlank()
+        if (!hasToken && mapboxFailStreakJournaled.get()) {
+            mapboxFailStreakJournaled.set(false)
+        }
+        journalCarTileSourceIfChanged(
+            source = if (hasBitmap) bmpSource else BitmapSource.NONE,
+            hasToken = hasToken,
+            usePhoneMapboxKey = NavStateManager.usePhoneMapboxKey,
+            isCommaLan = isCommaLanConnected()
+        )
         if (hasPosition) {
             requestMapUpdate(lat, lng, zoom, bearing, token, isNight,
                 polyline, isNorthUp, onNeedRedraw)
@@ -1623,7 +1697,8 @@ class CarMapRenderer {
                 NavStateManager.latestPacket?.speedLimit?.source, speedLimitMph
             ),
             speedLimitStale = speedLimitMph <= 0 && NavStateManager.lastKnownSpeedLimitMph > 0,
-            drivingLabel = NavStateManager.watcherDrivingLabel()
+            drivingLabel = NavStateManager.watcherDrivingLabel(),
+            compact = compact
         )
 
         // Urgent alerts computed once: rising-edge More
@@ -2324,6 +2399,58 @@ class CarMapRenderer {
      * between host turn card and ETA bar; More panel fills
      * the same gap. NavScreen hit-tests the same rects.
      */
+    private fun journalBlinkerBsmHiddenState(bogalaOn: Boolean) {
+        val key = if (bogalaOn) 2L else 1L
+        if (lastBlinkerBsmJournalKey.getAndSet(key) == key) return
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            if (bogalaOn) {
+                "car blinker/BSM hidden: state=null (stale/no data/all unknown)"
+            } else {
+                "car blinker/BSM hidden: state=null (bogala toggle off)"
+            }
+        )
+    }
+
+    private fun journalBlinkerBsmHiddenRects(
+        area: CarVisibleArea, compact: Boolean
+    ) {
+        val w = if (area.width.isFinite()) {
+            area.width.roundToInt().coerceIn(0, 0xFFFF)
+        } else 0
+        val h = if (area.height.isFinite()) {
+            area.height.roundToInt().coerceIn(0, 0xFFFF)
+        } else 0
+        val key = (3L shl 56) or
+            ((if (compact) 1L else 0L) shl 48) or
+            ((if (area.hostCardInset) 1L else 0L) shl 47) or
+            (w.toLong() shl 16) or h.toLong()
+        if (lastBlinkerBsmJournalKey.getAndSet(key) == key) return
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "car blinker/BSM hidden: rects=null (surface too narrow/short " +
+                "w=$w h=$h compact=$compact hostInset=${area.hostCardInset})"
+        )
+    }
+
+    private fun journalBlinkerBsmDrawn(
+        state: BlinkerBsm.State, compact: Boolean
+    ) {
+        val key = (4L shl 56) or
+            ((if (compact) 1L else 0L) shl 48) or
+            (state.blinkerLeft.ordinal.toLong() shl 6) or
+            (state.blinkerRight.ordinal.toLong() shl 4) or
+            (state.bsmLeft.ordinal.toLong() shl 2) or
+            state.bsmRight.ordinal.toLong()
+        if (lastBlinkerBsmJournalKey.getAndSet(key) == key) return
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "car blinker/BSM drawn (${if (compact) "compact" else "full"}): " +
+                "indL=${state.blinkerLeft} indR=${state.blinkerRight} " +
+                "bsmL=${state.bsmLeft} bsmR=${state.bsmRight}"
+        )
+    }
+
     /**
      * Blinker/BSM corner badges: left just right of the
      * host TBT banner top area, right in the top-right
@@ -2334,28 +2461,40 @@ class CarMapRenderer {
         minTop: Float = area.top, compact: Boolean = false
     ) {
         val state = NavStateManager.blinkerBsmState()
-            ?: return
+        if (state == null) {
+            journalBlinkerBsmHiddenState(
+                NavStateManager.bogalaConnectEnabled
+            )
+            return
+        }
         val corners = if (compact) {
             CarControlRail.blinkerBsmCompactRects(area, minTop)
         } else {
             CarControlRail.blinkerBsmCornerRects(area, minTop)
-        } ?: return
+        }
+        if (corners == null) {
+            journalBlinkerBsmHiddenRects(area, compact)
+            return
+        }
+        journalBlinkerBsmDrawn(state, compact)
         // One timestamp both badges: hazard never splits
         // across a blink edge (review r6).
         val nowMs = System.currentTimeMillis()
+        val formFactor = if (compact) HudTokens.FormFactor.CAR_COMPACT
+            else HudTokens.FormFactor.CAR_FULL
         railScratchRect.set(
             corners.left.left, corners.left.top,
             corners.left.right, corners.left.bottom
         )
         blinkerBsmPainter.drawCorner(
-            canvas, railScratchRect, left = true, state, nowMs
+            canvas, railScratchRect, left = true, state, nowMs, formFactor
         )
         railScratchRect.set(
             corners.right.left, corners.right.top,
             corners.right.right, corners.right.bottom
         )
         blinkerBsmPainter.drawCorner(
-            canvas, railScratchRect, left = false, state, nowMs
+            canvas, railScratchRect, left = false, state, nowMs, formFactor
         )
     }
 
@@ -2442,7 +2581,10 @@ class CarMapRenderer {
             built
         } else hitState
 
-        val transportLabel = when (NavStateManager.connectionMode) {
+        val ccOfflineChip = NavStateManager.commaConnectOfflineChip()
+        val transportLabel = if (ccOfflineChip.show) {
+            ccOfflineChip.carText
+        } else when (NavStateManager.connectionMode) {
             CommaClient.MODE_COMMA_CONNECT -> "Comma Connect"
             SunnyBle.MODE -> "Bluetooth"
             "phone_only", "none" -> "Phone only"
@@ -2466,6 +2608,7 @@ class CarMapRenderer {
         layoutHash = layoutHash * 31 + expanded.hashCode()
         layoutHash = layoutHash * 31 +
             NavStateManager.activeTransport.ordinal
+        layoutHash = layoutHash * 31 + transportLabel.hashCode()
         layoutHash = layoutHash * 31 + transportOk.hashCode()
         layoutHash = layoutHash * 31 + internet.ordinal
         layoutHash = layoutHash * 31 + gpsOk.hashCode()

@@ -39,11 +39,6 @@ class AthenaNavClient(
         val methodNotFound: Boolean = false,
         /** getMessage cereal payload (result envelope), else null. */
         val payload: JSONObject? = null,
-        /** HTTP 404 whose body does NOT say offline: athena has
-         *  no such dongle (wrong ID / unpaired). Permanent —
-         *  polling must stop, not retry-toast. 404-offline is
-         *  transient (comma asleep). */
-        val unknownDongle: Boolean = false,
         /** JSON-RPC error message (http 200 can still carry
          *  one); journaled sanitized so "poll failed http=200"
          *  is never a mystery again (live 125). */
@@ -52,7 +47,10 @@ class AthenaNavClient(
          *  publishing (athenad TimeoutError, e.g. navd off
          *  while parked). Contact is fresh; payload is empty
          *  WAITING, not a poll failure / backoff. */
-        val serviceNotPublishing: Boolean = false
+        val serviceNotPublishing: Boolean = false,
+        /** Official navigation API: destination saved in comma
+         *  DB, retrieved on boot (comma offline at send). */
+        val savedNext: Boolean = false
     ) {
         /** Printable-ASCII, length-capped rpcMessage for
          *  journals; the one sanitizer every caller uses. */
@@ -64,6 +62,7 @@ class AthenaNavClient(
             "athena $method dongle=…${dongleId.takeLast(4)} " +
                 "result=${if (ok) "ok" else "fail"} http=${httpCode ?: "-"} " +
                 "latencyMs=$latencyMs" +
+                (if (savedNext) " saved_next=true" else "") +
                 (sanitizedRpcMessage()?.let { " rpc=$it" } ?: "")
     }
 
@@ -162,16 +161,12 @@ class AthenaNavClient(
                     "from jwt.comma.ai for the account this comma is paired to")
         }
         if (code == 404) {
-            val offline = response.body.contains("offline", true) ||
-                response.body.contains("not online", true)
+            // Athena returns HTTP 404 for offline/asleep devices
+            // even without "offline" in the body: treat as transient
+            // so pollers keep retrying until the comma wakes.
             return failure(method, code, latency,
-                if (offline) {
-                    "Comma is offline/asleep — destination not sent"
-                } else {
-                    "Athena doesn't know that dongle ID (HTTP 404) — " +
-                        "check the ID and that the comma is paired to " +
-                        "your account"
-                }, unknownDongle = !offline)
+                "Comma is offline/asleep or unreachable via athena (HTTP 404) — " +
+                    "will keep retrying; if it never connects, check dongle ID and pairing")
         }
         if (code !in 200..299) {
             return failure(method, code, latency,
@@ -263,10 +258,10 @@ class AthenaNavClient(
 
     private fun failure(
         method: String, httpCode: Int?, latency: Long, message: String,
-        methodNotFound: Boolean = false, unknownDongle: Boolean = false,
+        methodNotFound: Boolean = false,
         rpcMessage: String? = null
     ) = Result(false, method, httpCode, message, latency,
-        methodNotFound = methodNotFound, unknownDongle = unknownDongle,
+        methodNotFound = methodNotFound,
         rpcMessage = rpcMessage)
 
     companion object {
@@ -351,13 +346,28 @@ object AthenaNavSender {
 
     /** Athena activity gate for the current mode/software/engine. */
     fun gate(
-        context: Context, explicitTest: Boolean = false
+        context: Context, explicitTest: Boolean = false,
+        cloudFallback: Boolean = false
     ): ConnectivityModePolicy.AthenaGate {
         val store = AthenaNavStore.create(context)
         val mode = ConnectivityMode.parse(
             context.getSharedPreferences("comma_client", Context.MODE_PRIVATE)
                 .getString(CommaClient.KEY_CONNECTION_MODE, null)
         )
+        if (cloudFallback &&
+            (mode == ConnectivityMode.GALAXY_CLOUD ||
+                NavStateManager.activeTransport ==
+                NavStateManager.TransportType.CLOUD) &&
+            Onboarding.savedBranch(context) !=
+            Onboarding.Branch.NO_COMMA
+        ) {
+            // Param 2026-12-27: after Galaxy Cloud, try Comma
+            // Connect. Destination send only; Galaxy polling
+            // ownership unchanged.
+            return ConnectivityModePolicy.AthenaGate(
+                true, "galaxy cloud fallback to comma connect"
+            )
+        }
         return ConnectivityModePolicy.athenaGate(
             mode = mode,
             branch = Onboarding.savedBranch(context),
@@ -447,6 +457,7 @@ object AthenaNavSender {
     fun send(
         context: Context, dest: NavDestination, markSession: Boolean = true,
         explicitTest: Boolean = false,
+        cloudFallback: Boolean = false,
         isStale: () -> Boolean = { false }
     ): AthenaNavClient.Result {
         // A queued background clear (cancel X) must land before
@@ -460,7 +471,7 @@ object AthenaNavSender {
             )
         }
         val store = AthenaNavStore.create(context)
-        val gate = gate(context, explicitTest = explicitTest)
+        val gate = gate(context, explicitTest = explicitTest, cloudFallback = cloudFallback)
         if (!gate.allowed) {
             ConnectionJournal.record(
                 ConnectionJournal.CAT_NAV,
@@ -475,27 +486,81 @@ object AthenaNavSender {
         val dongle = store.dongleId().orEmpty()
         val jwt = store.jwt().orEmpty()
         val client = AthenaNavClient()
-        val sent = client.setDestination(
-            dongle, jwt, dest.latitude, dest.longitude
+        // Official navigation API (Param 2026-12-27): offline
+        // comma -> saved in DB, retrieved on boot (saved_next).
+        // Live data/guidance still needs comma online (athena
+        // getMessage sync below).
+        val api = CommaApiClient().setDestination(
+            jwt, dongle, dest.name,
+            dest.placeName.ifBlank { dest.name },
+            dest.latitude, dest.longitude
         )
+        val sent = when {
+            api.ok && api.value?.success == true ->
+                AthenaNavClient.Result(
+                    true, AthenaNavClient.METHOD_SET, api.httpCode,
+                    if (api.value.savedNext) {
+                        "Destination saved — waiting for comma to boot"
+                    } else {
+                        "Sent to comma — guidance starts while driving"
+                    },
+                    api.latencyMs,
+                    detail = if (api.value.savedNext) {
+                        "Comma is offline: destination saved in " +
+                            "comma connect and will be retrieved " +
+                            "when the comma boots. Live data and " +
+                            "guidance need the comma online."
+                    } else {
+                        "Destination sent via comma connect. " +
+                            "Guidance shows while driving with " +
+                            "Navigation (alpha) On."
+                    },
+                    savedNext = api.value.savedNext
+                )
+            api.ok -> AthenaNavClient.Result(
+                false, AthenaNavClient.METHOD_SET, api.httpCode,
+                "Comma connect did not accept the destination" +
+                    (api.value?.error?.let { ": $it" } ?: ""),
+                api.latencyMs
+            )
+            else -> AthenaNavClient.Result(
+                false, AthenaNavClient.METHOD_SET, api.httpCode,
+                api.userMessage, api.latencyMs
+            )
+        }
         ConnectionJournal.record(
             ConnectionJournal.CAT_NAV, sent.journalLine(dongle)
         )
-        // Presence only: send success = fresh athena contact,
-        // failure = stale. Routing authority is the mode
-        // (comma_connect never phone-routes), not presence.
         if (markSession && !isStale()) {
-            if (sent.ok) NavStateManager.noteAthenaContact()
-            else NavStateManager.clearAthenaContact()
+            if (sent.ok && !sent.savedNext) {
+                NavStateManager.noteAthenaContact()
+                store.setEverConnected()
+            } else if (sent.savedNext) {
+                // Offline but sticky: waiting-for-boot, never
+                // not-connected, never phone route.
+                NavStateManager.clearAthenaContact()
+                CommaConnectOfflineData.fetchAsync(context)
+            } else {
+                NavStateManager.clearAthenaContact()
+            }
         }
         if (!sent.ok && markSession) store.setSessionActive(false)
         if (sent.ok && markSession && !isStale()) {
             store.setSessionActive(true)
-            // Comma -> ParamAuto sync until arrival/cancel/offroad.
+            store.setSavedNextPending(sent.savedNext)
+            // Comma -> ParamAuto sync until arrival/cancel/offroad;
+            // saved_next polls retry until comma boots.
             AthenaNavSync.start(context)
         } else if (sent.ok && markSession && isStale()) {
-            // Cancelled/superseded while sending: undo on comma.
-            client.clearDestination(dongle, jwt)
+            // Cancelled/superseded while sending: undo. Saved
+            // next is consumed via GET next (removes from DB);
+            // live destination via athena clear.
+            if (sent.savedNext) {
+                CommaApiClient().nextDestination(jwt, dongle)
+                store.setSavedNextPending(false)
+            } else {
+                client.clearDestination(dongle, jwt)
+            }
             store.setSessionActive(false)
             return sent.copy(
                 ok = false,
@@ -504,7 +569,7 @@ object AthenaNavSender {
         }
         var result = sent
         val token = store.mapboxToken()
-        if (sent.ok && !isStale() && token != null &&
+        if (sent.ok && !sent.savedNext && !isStale() && token != null &&
             mapboxUnsupportedFor != dongle
         ) {
             val tokenResult = client.setMapboxToken(dongle, jwt, token)
@@ -541,25 +606,56 @@ object AthenaNavSender {
         AthenaNavSync.stop("local cancel")
         val store = AthenaNavStore.create(context)
         val dongle = store.dongleId().orEmpty()
-        val result = AthenaNavClient().clearDestination(
+        // Saved-next destination lives in comma DB: explicit
+        // user cancel consumes it via GET next (removes it),
+        // then athena clear for any live destination.
+        var savedNextCleared = false
+        if (store.savedNextPending()) {
+            val next = CommaApiClient().nextDestination(
+                store.jwt().orEmpty(), dongle
+            )
+            savedNextCleared = next.ok
+            if (next.ok) store.setSavedNextPending(false)
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "comma connect saved_next cancel consumed=" +
+                    savedNextCleared
+            )
+        }
+        val athenaResult = AthenaNavClient().clearDestination(
             dongle, store.jwt().orEmpty()
         )
+        val result = if (savedNextCleared && !athenaResult.ok &&
+            athenaResult.httpCode == 404
+        ) {
+            // Comma offline: saved destination removed from DB,
+            // nothing live to clear.
+            athenaResult.copy(
+                ok = true,
+                userMessage = "Saved destination cleared"
+            )
+        } else athenaResult
         ConnectionJournal.record(
             ConnectionJournal.CAT_NAV, result.journalLine(dongle)
         )
-        val permanent = !store.isConfigured() || result.methodNotFound ||
-            result.httpCode == 401 || result.httpCode == 403 ||
-            (result.httpCode == 404 &&
-                !result.userMessage.contains("offline", ignoreCase = true))
-        if (result.ok || !store.isConfigured() || permanent) {
+        val permanent = !store.isConfigured() ||
+            AthenaNavSyncPolicy.isPermanentError(
+                result.httpCode, result.methodNotFound
+            )
+        if (result.ok || permanent) {
             // Permanent failure: don't wedge cancel X retrying
-            // athena forever. Transient network/5xx keeps session.
+            // athena forever. Transient 404/network/5xx keeps session.
             store.setSessionActive(false)
         }
         // Bug 128: clear stopped sync; restart CC read-back
         // unless auth-fatal, else external dest invisible.
-        val authFatal = result.httpCode == 401 ||
-            result.httpCode == 403 || result.unknownDongle
+        val authFatal = result.httpCode == 401 || result.httpCode == 403
+        if (authFatal) {
+            NavStateManager.noteAthenaError(
+                "permanent_http_${result.httpCode}")
+            NavStateManager.clearAthenaContact()
+            NavStateManager.notifyChanged()
+        }
         if (!authFatal && NavStateManager.connectionMode ==
             CommaClient.MODE_COMMA_CONNECT) {
             AthenaNavSync.startIfCommaConnect(context)
