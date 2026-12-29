@@ -215,6 +215,44 @@ class SgGalaxyClient(
     fun postPhoneTrip(body: JSONObject): Pair<Int, JSONObject?> =
         postJson("/api/navigation/phone-trip", body)
 
+    /**
+     * StarPilot testing read-only lab slice (2026-12-29, testing
+     * c9e722c): experimental navigation setup, home-link status,
+     * ZeroG appearance. HTTP code preserved so 404 (older build)
+     * reads honestly in the UI; journal carries outcome only,
+     * never coordinates or payload contents.
+     */
+    fun fetchExperimentalNav(): Pair<Int, StarPilotLab.ExperimentalNav?> =
+        fetchLabSlice(PATH_NAV_EXPERIMENTAL, "experimental-nav") {
+            StarPilotLab.parseExperimental(it)
+        }
+
+    fun fetchHomeStatus(): Pair<Int, StarPilotLab.HomeStatus?> =
+        fetchLabSlice(PATH_HOME_STATUS, "home-status") {
+            StarPilotLab.parseHome(it)
+        }
+
+    fun fetchZeroGAppearance(): Pair<Int, StarPilotLab.ZeroGAppearance?> =
+        fetchLabSlice(PATH_ZEROG_APPEARANCE, "zerog-appearance") {
+            StarPilotLab.parseZeroG(it)
+        }
+
+    private fun <T> fetchLabSlice(
+        path: String, label: String, parse: (JSONObject) -> T
+    ): Pair<Int, T?> {
+        val (code, json) = getJsonWithCode(path)
+        // getRaw already journals every non-200; journal success
+        // (and 200-with-invalid-JSON) here, exactly once.
+        if (code == 200) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_HTTP,
+                "StarPilot lab $label " +
+                    if (json != null) "HTTP 200" else "invalid JSON"
+            )
+        }
+        return code to json?.let(parse)
+    }
+
     /** GET /api/galaxy/hotspot — the hotspot snapshot (see [HotspotState]). */
     fun fetchHotspot(): JSONObject? = getJson(PATH_GALAXY_HOTSPOT)
 
@@ -1383,6 +1421,9 @@ class SgGalaxyClient(
         private const val TIMEOUT_MS = 2500
         const val CLOUD_HOST = "galaxy.firestar.link"
         private const val PATH_NAV_STATUS = "/api/navigation/status"
+        private const val PATH_NAV_EXPERIMENTAL = "/api/navigation/experimental"
+        private const val PATH_HOME_STATUS = "/api/home/status"
+        private const val PATH_ZEROG_APPEARANCE = "/api/zerog/appearance"
         private const val PATH_NAV_ACTION = "/api/navigation/action"
         private const val PATH_CAMERAS_SNAPSHOT = "/api/cameras/snapshot"
         private const val PATH_CAMERAS_WHITE_BALANCE = "/api/cameras/white-balance"

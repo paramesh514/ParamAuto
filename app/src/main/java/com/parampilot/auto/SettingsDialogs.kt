@@ -1411,6 +1411,7 @@ class SettingsDialogs(private val activity: Activity) {
             "live_charts" -> LiveChartsDialog.show(activity, client)
             "backup" -> SettingsBackupDialog.show(activity, client)
             "speed_limit_maps" -> OfflineMapsDialog.show(activity, client)
+            "starpilot_lab" -> StarPilotLabDialog.show(activity, client)
             "recommended_settings" -> RecommendedSettingsDialog.show(activity, client)
         }
     }
@@ -2070,6 +2071,23 @@ class SettingsDialogs(private val activity: Activity) {
         ) {
             host.dismiss()
             OfflineMapsDialog.show(activity, client)
+        })
+        driveCard.addView(createDivider(pal))
+
+        // StarPilot lab (2026-12-29): read-only slice of testing's
+        // newest Galaxy endpoints — experimental navigation
+        // setup, home-link status, ZeroG appearance. Older builds
+        // answer 404 per section, shown honestly, never blank.
+        driveCard.addView(createSettingsRow(
+            iconKind = SettingsIconView.Kind.PULSE,
+            title = "StarPilot lab",
+            subtitle = "Experimental nav · home link · ZeroG · read-only",
+            iconTint = pal.accentAmber,
+            iconTileBg = pal.accentAmberTonalBg,
+            pal = pal
+        ) {
+            host.dismiss()
+            StarPilotLabDialog.show(activity, client)
         })
         body.addView(driveCard)
 

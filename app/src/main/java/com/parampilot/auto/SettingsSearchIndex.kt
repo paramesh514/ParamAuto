@@ -163,6 +163,10 @@ object SettingsSearchIndex {
         Entry(
             "speed_limit_maps", "Speed Limit Maps", "Comma",
             listOf("offline", "speed limit", "curve", "maps", "regions", "download")
+        ),
+        Entry(
+            "starpilot_lab", "StarPilot lab", "Comma",
+            listOf("starpilot", "experimental", "navigation", "home link", "zerog")
         )
     )
 
