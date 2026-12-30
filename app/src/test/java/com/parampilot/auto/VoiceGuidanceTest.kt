@@ -100,17 +100,20 @@ class VoiceGuidanceTest {
 
     @Test fun muteJournalDetailPerSource() {
         assertEquals(
-            "mute tapped (phone): voice guidance muted",
+            "sound tapped (phone): Mute",
             VoiceGuidancePrefs.journalDetail(
-                VoiceGuidancePrefs.Source.PHONE, false))
+                VoiceGuidancePrefs.Source.PHONE,
+                VoiceGuidancePrefs.SoundMode.MUTE))
         assertEquals(
-            "mute tapped (car): voice guidance on",
+            "sound tapped (car): Unmute",
             VoiceGuidancePrefs.journalDetail(
-                VoiceGuidancePrefs.Source.CAR, true))
+                VoiceGuidancePrefs.Source.CAR,
+                VoiceGuidancePrefs.SoundMode.UNMUTE))
         assertEquals(
-            "mute tapped (settings): voice guidance muted",
+            "sound tapped (settings): Alerts only",
             VoiceGuidancePrefs.journalDetail(
-                VoiceGuidancePrefs.Source.SETTINGS, false))
+                VoiceGuidancePrefs.Source.SETTINGS,
+                VoiceGuidancePrefs.SoundMode.ALERT))
     }
 
     @Test fun etaShareText() {

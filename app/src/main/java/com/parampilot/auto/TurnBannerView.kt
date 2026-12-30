@@ -528,7 +528,10 @@ class TurnBannerView(
             if (effective.distanceM > 0.0) {
                 distTv.textSize = 24f
                 distTv.text = fmtDist(effective.distanceM)
-                streetTv.text = targetRoad
+                val exitBanner = VoiceGuidanceController.highlightBanner
+                streetTv.text = if (exitBanner != null)
+                    "$exitBanner\n$targetRoad" else targetRoad
+                streetTv.maxLines = if (exitBanner != null) 3 else 1
                 streetTv.visibility = View.VISIBLE
             } else {
                 distTv.textSize = 20f
