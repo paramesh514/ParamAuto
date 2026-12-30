@@ -52,7 +52,7 @@ object PhoneOnlyNav {
         "comma_settings", "personality", "models_audio", "software",
         "health", "recordings", "cameras", "sentry", "crash_reports",
         "drive_history", "live_charts", "backup", "speed_limit_maps",
-        "recommended_settings", "spotify_music_pipe"
+        "recommended_settings", "spotify_music_pipe", "starpilot_lab"
     )
 
     fun settingVisible(id: String, commaConnected: Boolean): Boolean =
