@@ -90,6 +90,9 @@ dependencies {
     implementation 'androidx.core:core-ktx:1.13.1'
     implementation 'org.maplibre.gl:android-sdk:11.5.0'
     implementation 'com.squareup.okhttp3:okhttp:4.12.1'
+    // Play In-App Updates: authoritative per-user/track version check
+    // for update-available notifications (no bogala.in version file).
+    implementation 'com.google.android.play:app-update:2.1.0'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'
 }
