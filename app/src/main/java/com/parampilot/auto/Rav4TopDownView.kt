@@ -12,7 +12,7 @@ import kotlin.math.roundToInt
  * My RAV4 top-down card (Paramesh screenshot, 2026-12-26),
  * native canvas, phone only — Android Auto host/right-half
  * rules keep this off the car surface; shared state lives in
- * NavStateManager. Visible only when Bogala Connect is ON
+ * NavStateManager. Visible only when Param Connect (beta) is ON
  * (HudOverlay gates visibility; this view draws what it is
  * given and honest "?" for unknowns: TPMS not on CAN, only
  * FL belt proven, AC rear/fan undecoded).

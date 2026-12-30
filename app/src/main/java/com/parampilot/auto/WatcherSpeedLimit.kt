@@ -35,7 +35,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * watcher re-enables auth. The token is never required.
  *
  * Driving state (indicators/blindspot/accel/lead, same payload)
- * is gated by the "Bogala connect" Phone-data toggle (default
+ * is gated by the "Param Connect (beta)" Phone-data toggle (default
  * OFF, Paramesh 2026-12-26): toggle off = no driving-state
  * display and no driving-state application. The speed limit
  * itself stays Local/Bluetooth ungated — his wording gated
@@ -62,14 +62,20 @@ object WatcherSpeedLimit {
     /** Poll cadence: the limit changes per road segment, not per second. */
     const val POLL_MS = 10_000L
 
-    const val SOURCE_LABEL = "bogala"
+    const val SOURCE_LABEL = "param"
+
+    /** Legacy pre-rename tag, still accepted on read. */
+    const val LEGACY_SOURCE_LABEL = "bogala"
+
+    fun isWatcherSource(source: String?): Boolean =
+        source == SOURCE_LABEL || source == LEGACY_SOURCE_LABEL
 
     enum class Endpoint { COMMA_8080, NONE }
 
     data class Decision(
         val endpoint: Endpoint,
         val reason: String,
-        /** False = poll 8080 for Bogala driving/body only
+        /** False = poll 8080 for Param Connect (beta) driving/body only
          *  (CC/Cloud), speed-limit source unchanged (bug 128). */
         val applySpeedLimit: Boolean = endpoint == Endpoint.COMMA_8080
     )
@@ -89,12 +95,12 @@ object WatcherSpeedLimit {
                 "bluetooth mode (learned local IP)", true)
         mode == CommaClient.MODE_COMMA_CONNECT ->
             if (bogalaConnectOn) Decision(Endpoint.COMMA_8080,
-                "comma connect + bogala connect (learned local IP, driving only)", false)
+                "comma connect + Param Connect (beta) (learned local IP, driving only)", false)
             else Decision(Endpoint.NONE,
-                "comma connect: bogala off, 8080 is local only", false)
+                "comma connect: Param Connect (beta) off, 8080 is local only", false)
         mode == CommaClient.MODE_CLOUD ->
             if (bogalaConnectOn) Decision(Endpoint.COMMA_8080,
-                "galaxy cloud + bogala connect (learned local IP, driving only)", false)
+                "galaxy cloud + Param Connect (beta) (learned local IP, driving only)", false)
             else Decision(Endpoint.NONE,
                 "galaxy cloud: existing behavior, 8080 is local only", false)
         transport == NavStateManager.TransportType.IP ->
@@ -104,12 +110,12 @@ object WatcherSpeedLimit {
                 "auto + bluetooth transport (learned local IP)", true)
         transport == NavStateManager.TransportType.CLOUD ->
             if (bogalaConnectOn) Decision(Endpoint.COMMA_8080,
-                "auto + cloud + bogala connect (learned local IP, driving only)", false)
+                "auto + cloud + Param Connect (beta) (learned local IP, driving only)", false)
             else Decision(Endpoint.NONE,
                 "auto + cloud transport: existing behavior", false)
         else ->
             if (bogalaConnectOn) Decision(Endpoint.COMMA_8080,
-                "auto + no active transport + bogala connect (learned/hotspot IP, driving only)", false)
+                "auto + no active transport + Param Connect (beta) (learned/hotspot IP, driving only)", false)
             else Decision(Endpoint.NONE,
                 "no active local/bluetooth transport", false)
     }
@@ -381,7 +387,7 @@ object WatcherSpeedLimit {
         isStampFresh(state?.atMs, nowMs, DRIVING_FRESH_MS)
 
     /**
-     * Driving-state gate (Paramesh): Bogala-connect toggle ON
+     * Driving-state gate (Paramesh): Param Connect (beta) toggle ON
      * and a Local/Bluetooth 8080 decision. Toggle off means the
      * driving fields are neither applied nor displayed (the
      * speed-limit fetch on the same endpoint continues ungated).
@@ -391,10 +397,10 @@ object WatcherSpeedLimit {
         decision: Decision
     ): Pair<Boolean, String> = when {
         !bogalaConnectOn ->
-            false to "bogala connect toggle off"
+            false to "Param Connect (beta) toggle off"
         decision.endpoint != Endpoint.COMMA_8080 ->
             false to decision.reason
-        else -> true to "bogala connect on (${decision.reason})"
+        else -> true to "Param Connect (beta) on (${decision.reason})"
     }
 
     /**
@@ -540,7 +546,7 @@ object WatcherSpeedLimit {
  * the lead car is slower than limit - threshold (configurable,
  * default 5 mph), suggest switching lanes on phone + car. Same
  * decision both surfaces (shared business layer in
- * NavStateManager). Bogala-connect toggle ON only, fresh lead +
+ * NavStateManager). Param Connect (beta) toggle ON only, fresh lead +
  * fresh known limit only, blindspot/indicator context suppresses,
  * 60 s cooldown with re-arm when the condition clears.
  */
@@ -598,7 +604,7 @@ object LeadLaneSuggestion {
         armed: Boolean
     ): Decision {
         if (!inputs.bogalaConnectOn) {
-            return Decision(Kind.NONE, "bogala connect toggle off",
+            return Decision(Kind.NONE, "Param Connect (beta) toggle off",
                 rearm = true)
         }
         if (!inputs.drivingFresh) {
@@ -845,7 +851,7 @@ class WatcherSpeedLimitPoller(
          *  private host is tried in order (a stale first entry
          *  must not strand polling, review r1). */
         val learnedIps: List<String?>,
-        /** Bogala-connect toggle: gates driving state only. */
+        /** Param Connect (beta) toggle: gates driving state only. */
         val bogalaConnectOn: Boolean
     )
 
@@ -1079,7 +1085,7 @@ class WatcherSpeedLimitPoller(
         // Proven watcher contact: relearn this host.
         usedHost?.let { onHostSuccess(it) }
         // Speed limit: Local/Bluetooth ungated (applySpeedLimit
-        // is true there; Bogala-connect toggle gates driving
+        // is true there; Param Connect (beta) toggle gates driving
         // state only, per Paramesh). In Comma Connect/Cloud
         // applySpeedLimit is false by design: 8080 is fetched
         // for driving/body only and the speed-limit source is
@@ -1118,7 +1124,7 @@ class WatcherSpeedLimitPoller(
                 driving, applyNow
             )
         }
-        // My RAV4 top-down: same Bogala Connect gate; body
+        // My RAV4 top-down: same Param Connect (beta) gate; body
         // fields are neither applied nor displayed toggle-off.
         if (drivingAllowed) {
             if (bodyState != null) {

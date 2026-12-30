@@ -22,7 +22,7 @@ object SpeedHudPlacement {
     const val CLUSTER_W = 162f
     /** Compact sign 48 + spacing 8 + speed box 82, per CarSurfaceHudDrawer. */
     const val CLUSTER_W_COMPACT = 138f
-    /** Legacy (Bogala Connect OFF): sign 46 + spacing 8 + speed box 58. */
+    /** Legacy (Param Connect (beta) OFF): sign 46 + spacing 8 + speed box 58. */
     const val CLUSTER_W_LEGACY = 112f
     const val EDGE = 20f
     /** Provenance label ("comma"/"route") drawn below bottomY:
@@ -95,6 +95,6 @@ object SpeedHudPlacement {
     const val CLUSTER_H = 118f
     /** Compact sign 56 + gap 4 + offset box 26 + source label 16. */
     const val CLUSTER_H_COMPACT = 102f
-    /** Legacy (Bogala Connect OFF): sign 58 + gap 2 + offset box 26 + source label 16. */
+    /** Legacy (Param Connect (beta) OFF): sign 58 + gap 2 + offset box 26 + source label 16. */
     const val CLUSTER_H_LEGACY = 102f
 }

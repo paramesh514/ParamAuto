@@ -33,6 +33,7 @@ serves.
 - **Three ways to connect** — local network, Bluetooth bridge, or Galaxy
   Cloud, with automatic failover and a built-in connection log for
   troubleshooting
+- **Param Connect (beta)** — optional watcher driving state, blind-spot/indicator badges, slow-lead lane suggestion and My RAV4 top-down view
 - **Offline & key-free friendly** — offline map packs, and a key-free
   OpenStreetMap mode for Android Auto; bring your own Mapbox or Google key
   only if you want those providers

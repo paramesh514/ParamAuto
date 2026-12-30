@@ -15,7 +15,7 @@ import android.view.View
  *
  * One shared business-layer state feeds both surfaces: the
  * watcher driving state (comma:8080, Local/Bluetooth only),
- * gated by the Bogala Connect toggle. Null fields stay honest
+ * gated by the Param Connect (beta) toggle. Null fields stay honest
  * unknown ("?"), stale state hides the badges entirely — never
  * a fabricated off/clear. Style (Paramesh, 2026-12-26):
  * yellow blinking turn arrow; red blinking car for BSM.

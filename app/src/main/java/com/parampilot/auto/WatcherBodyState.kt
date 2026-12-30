@@ -9,7 +9,7 @@ import org.json.JSONObject
  * so ParamAuto decodes them locally with the same live-proven
  * bits — no watcher or bogala.in change needed.
  *
- * Shown ONLY when the Bogala Connect toggle is ON (same gate as
+ * Shown ONLY when the Param Connect (beta) toggle is ON (same gate as
  * driving state); toggle off = not parsed/applied/displayed.
  *
  * Honest unknowns, never faked:

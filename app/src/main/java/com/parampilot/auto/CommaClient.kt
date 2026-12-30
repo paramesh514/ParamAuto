@@ -284,7 +284,7 @@ class CommaClient(private val context: Context) {
     }
 
     /**
-     * Bogala connect toggle (Phone data, default OFF, persisted):
+     * Param Connect (beta) toggle (Phone data, default OFF, persisted):
      * gates watcher driving state + lead-lane suggestion only.
      * Speed limit stays Local/Bluetooth ungated.
      */
@@ -294,7 +294,7 @@ class CommaClient(private val context: Context) {
         NavStateManager.bogalaConnectEnabled = enabled
         ConnectionJournal.record(
             ConnectionJournal.CAT_NAV,
-            "bogala connect toggle " +
+            "Param Connect (beta) toggle " +
                 if (enabled) {
                     "ON: watcher driving state + lane suggestion + " +
                         "My RAV4 top-down active on learned LAN 8080 (incl. Comma Connect/Cloud)"
@@ -305,10 +305,10 @@ class CommaClient(private val context: Context) {
         )
         if (!enabled) {
             NavStateManager.clearWatcherDrivingState(
-                "bogala connect toggle off"
+                "Param Connect (beta) toggle off"
             )
             NavStateManager.clearWatcherBodyState(
-                "bogala connect toggle off"
+                "Param Connect (beta) toggle off"
             )
         }
         watcherSpeedLimitPoller.wake()

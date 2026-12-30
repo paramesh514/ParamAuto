@@ -2002,7 +2002,7 @@ object NavStateManager {
      * (speed_limit_at age < 120 s, gps_fix true). While fresh it
      * outranks the phone route-derived limit — every other writer
      * of [speedLimitMph] checks [watcherSpeedLimitFresh] first —
-     * and the packet source reads "bogala" (SpeedLimitSource).
+     * and the packet source reads "param" (legacy "bogala") (SpeedLimitSource).
      * Stale/null clears back to route/--, never a stale value.
      *
      * One immutable holder (review r1): mph/atMs/road are read
@@ -2077,7 +2077,7 @@ object NavStateManager {
         val changed = mph != prev?.mph ||
             reading.road != prev?.road ||
             speedLimitMph != mph ||
-            packetInfo?.source != WatcherSpeedLimit.SOURCE_LABEL ||
+            !WatcherSpeedLimit.isWatcherSource(packetInfo?.source) ||
             packetInfo?.offsetMs !=
                 getSlcOffsetMph(mph) / Units.MS_TO_MPH
         watcherState = WatcherState(
@@ -2096,7 +2096,7 @@ object NavStateManager {
                 ?: 0L) / 1000
             ConnectionJournal.record(
                 ConnectionJournal.CAT_NAV,
-                "speed limit: $mph mph source=bogala (watcher 8080" +
+                "speed limit: $mph mph source=${WatcherSpeedLimit.SOURCE_LABEL} (watcher 8080" +
                     (reading.source?.let { "/$it" } ?: "") +
                     ") road=${reading.road ?: "unknown"} " +
                     "age=${ageSec}s"
@@ -2118,8 +2118,8 @@ object NavStateManager {
         fallbackToRoute: Boolean = true
     ) {
         val oldWatcherMph = watcherState?.mph ?: 0
-        val packetWasBogala = latestPacket?.speedLimit?.source ==
-            WatcherSpeedLimit.SOURCE_LABEL
+        val packetWasBogala = WatcherSpeedLimit.isWatcherSource(
+            latestPacket?.speedLimit?.source)
         val wasApplied = oldWatcherMph > 0 || packetWasBogala
         watcherState = null
         if (!wasApplied) return
@@ -2187,7 +2187,7 @@ object NavStateManager {
     }
 
     /**
-     * Bogala connect (Phone data toggle, default OFF, persisted
+     * Param Connect (beta) (Phone data toggle, default OFF, persisted
      * by CommaClient): gates watcher driving state + lead-lane
      * suggestion only. Speed limit stays Local/Bluetooth ungated.
      */
@@ -2201,7 +2201,7 @@ object NavStateManager {
     var watcherDrivingState: WatcherSpeedLimit.DrivingState? = null
         private set
 
-    /** My RAV4 top-down body state (Bogala Connect only). */
+    /** My RAV4 top-down body state (Param Connect (beta) only). */
     @Volatile
     var watcherBodyState: WatcherBodyState.State? = null
         private set
@@ -2215,7 +2215,7 @@ object NavStateManager {
         state: WatcherBodyState.State
     ) {
         if (!bogalaConnectEnabled) {
-            clearWatcherBodyStateLocked("bogala connect toggle off")
+            clearWatcherBodyStateLocked("Param Connect (beta) toggle off")
             return
         }
         val prev = watcherBodyState
@@ -2260,7 +2260,7 @@ object NavStateManager {
         }
     }
 
-    /** Top-down view data: null unless Bogala Connect ON. */
+    /** Top-down view data: null unless Param Connect (beta) ON. */
     fun watcherBodyStateForDisplay(): WatcherBodyState.State? =
         if (bogalaConnectEnabled) watcherBodyState else null
 
@@ -2292,7 +2292,7 @@ object NavStateManager {
         nowMs: Long
     ) {
         if (!bogalaConnectEnabled) {
-            clearWatcherDrivingStateLocked("bogala connect toggle off")
+            clearWatcherDrivingStateLocked("Param Connect (beta) toggle off")
             return
         }
         if (!WatcherSpeedLimit.isDrivingFresh(state, nowMs)) {
@@ -2383,7 +2383,7 @@ object NavStateManager {
     @Volatile private var cachedBlinkerBsm: BlinkerCache? = null
 
     /**
-     * Shared phone+car blinker/BSM display state: Bogala
+     * Shared phone+car blinker/BSM display state: Param Connect (beta)
      * Connect ON + fresh watcher driving state only, else
      * null (hidden, honest unknown). Indicator/blindspot
      * transitions are journaled in applyWatcherDrivingState.
@@ -3568,7 +3568,7 @@ object NavStateManager {
         if (watcherNow != null) {
             // Watcher precedence (comma:8080): this packet replaced
             // latestPacket wholesale above, so re-stamp the watcher
-            // limit + "bogala" provenance onto it; the packet's own
+            // limit + "param" provenance onto it; the packet's own
             // PreviousSpeedLimit/route value must not overwrite the
             // comma watcher's fresher reading every poll.
             speedLimitMph = watcherNow.mph
@@ -3578,9 +3578,9 @@ object NavStateManager {
                 )
             }
         } else if (pkt.speedLimit.limitMs > 0.0 &&
-            pkt.speedLimit.source != WatcherSpeedLimit.SOURCE_LABEL &&
+            !WatcherSpeedLimit.isWatcherSource(pkt.speedLimit.source) &&
             !(usePhoneSpeedLimit && routeLimitSeries != null)) {
-            // A bogala-tagged packet here is an expired watcher
+            // A param-tagged (legacy bogala) packet here is an expired watcher
             // reading stamped before expiry (review r1): never
             // re-apply it as a payload limit.
             // PreviousSpeedLimit is the comma SLC's LAST accepted

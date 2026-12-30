@@ -6,7 +6,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Blinker/BSM shared state (Paramesh, 2026-12-26): Bogala
+ * Blinker/BSM shared state (Paramesh, 2026-12-26): Param Connect (beta)
  * Connect gate, freshness, honest unknown per side.
  */
 class BlinkerBsmTest {

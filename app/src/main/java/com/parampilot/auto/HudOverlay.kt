@@ -259,7 +259,7 @@ class HudOverlay(
     }
 
     /**
-     * Reconfigures the phone HUD between the legacy (129) layout when Bogala
+     * Reconfigures the phone HUD between the legacy (129) layout when Param Connect (beta)
      * Connect is OFF and the modern tiered glass layout when ON. Reuses all
      * existing view instances so toggle transitions are allocation-light and
      * require no Activity recreation.
@@ -703,7 +703,7 @@ class HudOverlay(
     /**
      * Constructs the bottom-left telemetry views once without mode-specific
      * hierarchy attachment or backgrounds; [applyLayoutMode] performs the
-     * single initial attachment and styling for the active Bogala Connect mode.
+     * single initial attachment and styling for the active Param Connect (beta) mode.
      * Still owned by [bottomLeftContainer] so [setCommaPresent] hides all
      * four comma pills together in standalone mode.
      */
@@ -996,7 +996,7 @@ class HudOverlay(
             }
         }
 
-        // My RAV4 pill (Bogala Connect only): 28dp visual pill inside 48dp touch wrapper.
+        // My RAV4 pill (Param Connect (beta) only): 28dp visual pill inside 48dp touch wrapper.
         rav4CarIconView = TextView(context).apply {
             text = "\uD83D\uDE97 My RAV4"
             textSize = 12f
@@ -1194,7 +1194,7 @@ class HudOverlay(
         }
         speedContainer.addView(speedLimitSign)
 
-        // Provenance label under the sign (Feature 5): "comma" / "route" / "bogala".
+        // Provenance label under the sign (Feature 5): "comma" / "route" / "param".
         speedLimitSourceView = TextView(context).apply {
             textSize = 10f
             typeface = typefaceMedium
@@ -1423,7 +1423,7 @@ class HudOverlay(
         rav4PopupView = null
     }
 
-    /** Car-icon tap: top-down popup (Bogala Connect only).
+    /** Car-icon tap: top-down popup (Param Connect (beta) only).
      *  DialogRegistry: no popup during driving lockout. */
     private fun showRav4Popup() {
         val body = NavStateManager.watcherBodyStateForDisplay()
@@ -1470,7 +1470,7 @@ class HudOverlay(
      * 2026-12-26): circular badge in each top corner below
      * search/banner — left = left signal+BSM L, right =
      * right signal+BSM R, BSM priority inside the badge.
-     * Bogala Connect only; GONE when toggle-off/stale.
+     * Param Connect (beta) only; GONE when toggle-off/stale.
      * Attached before search/banner so they can never cover
      * them; top margin is pushed below both by MainActivity
      * via [setBlinkerBsmTopPx].
@@ -1534,7 +1534,7 @@ class HudOverlay(
     }
 
     /**
-     * Blinker/BSM corner refresh (Bogala Connect gate +
+     * Blinker/BSM corner refresh (Param Connect (beta) gate +
      * freshness re-checked every call). Called from
      * updateSpeed and from MainActivity.updateStatus so
      * toggle-off/expiry hides the badges even when no speed

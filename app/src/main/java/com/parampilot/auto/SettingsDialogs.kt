@@ -9271,13 +9271,13 @@ class SettingsDialogs(private val activity: Activity) {
         // LAN-only no auth, Local/Bluetooth only — Cloud and
         // Comma Connect keep existing behavior, no bogala.in
         // fetch. Speed limit ungated; driving state + lead-lane
-        // suggestion gated by Bogala connect (default OFF).
+        // suggestion gated by Param Connect (beta) (default OFF).
         body.addView(createSectionHeader("COMMA WATCHER (8080)", pal))
         val watcherCard = createGroupCard(pal)
         watcherCard.addView(
             createSwitchRow(
                 iconKind = SettingsIconView.Kind.NAVIGATION,
-                title = "Bogala connect",
+                title = "Param Connect (beta)",
                 subtitle = "Why: shows watcher driving state " +
                     "(indicators, blind spot, lead car) and the " +
                     "slow-lead lane suggestion and the My RAV4 car " +
@@ -9311,12 +9311,12 @@ class SettingsDialogs(private val activity: Activity) {
             if (client?.hasWatcherSpeedLimitToken() == true) {
                 "Optional token saved. On Local/Bluetooth the " +
                     "app reads comma:8080 every 10s; a fresh " +
-                    "watcher limit shows as “bogala” and wins " +
+                    "watcher limit shows as “param” and wins " +
                     "over the phone route limit."
             } else {
                 "LAN no-auth: on Local/Bluetooth the app reads " +
                     "comma:8080 every 10s; a fresh watcher limit " +
-                    "shows as “bogala”. Token below is optional, " +
+                    "shows as “param”. Token below is optional, " +
                     "only if the watcher re-enables auth."
             }
         )
@@ -9369,7 +9369,7 @@ class SettingsDialogs(private val activity: Activity) {
                     watcherInput.setText("")
                     watcherStatus.text =
                         "Token saved. Watcher limit reads on " +
-                            "Local/Bluetooth (source “bogala”)."
+                            "Local/Bluetooth (source “param”)."
                 }
                 else -> watcherStatus.text =
                     "Could not encrypt/save the token."
@@ -9380,7 +9380,7 @@ class SettingsDialogs(private val activity: Activity) {
         watcherCard.addView(watcherNote(
             "Slow-lead lane suggestion: suggest switching lanes " +
                 "when lead speed is below limit minus this many " +
-                "mph (Bogala connect on, 60s cooldown)."
+                "mph (Param Connect (beta) on, 60s cooldown)."
         ))
         val thresholdInput = createInputBox(
             NavStateManager.leadLaneThresholdMph.toString(),
