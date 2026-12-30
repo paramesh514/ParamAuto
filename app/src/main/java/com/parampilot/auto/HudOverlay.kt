@@ -182,6 +182,7 @@ class HudOverlay(
     private lateinit var rav4CarIconView: TextView
     private var rav4Popup: android.app.AlertDialog? = null
     private var rav4PopupView: Rav4TopDownView? = null
+    private var rav4PopupTelemetry: TextView? = null
 
     private lateinit var speedCard: LinearLayout
 
@@ -1412,8 +1413,14 @@ class HudOverlay(
             rav4Popup?.dismiss()
             rav4Popup = null
             rav4PopupView = null
+                    rav4PopupTelemetry = null
         } else {
             rav4PopupView?.state = body
+            val t = NavStateManager.watcherCarScreenLabel()
+                ?: "Driving telemetry unavailable"
+            if (rav4PopupTelemetry?.text?.toString() != t) {
+                rav4PopupTelemetry?.text = t
+            }
         }
     }
 
@@ -1421,6 +1428,7 @@ class HudOverlay(
         rav4Popup?.dismiss()
         rav4Popup = null
         rav4PopupView = null
+                    rav4PopupTelemetry = null
     }
 
     /** Car-icon tap: top-down popup (Bogala Connect only).
@@ -1440,9 +1448,23 @@ class HudOverlay(
             android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.CENTER_HORIZONTAL
         )
+        val telemetry = android.widget.TextView(context).apply {
+            rav4PopupTelemetry = this
+            text = NavStateManager.watcherCarScreenLabel()
+                ?: "Driving telemetry unavailable"
+            textSize = 13f
+            fontFeatureSettings = HudTokens.FONT_FEATURE_TABULAR
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(8), dp(8), dp(4))
+        }
+        val column = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(view)
+            addView(telemetry)
+        }
         val scroll = android.widget.ScrollView(context).apply {
             setPadding(dp(12), dp(12), dp(12), dp(12))
-            addView(view)
+            addView(column)
         }
         lateinit var dialog: android.app.AlertDialog
         dialog = android.app.AlertDialog.Builder(context)
@@ -1452,6 +1474,7 @@ class HudOverlay(
                 if (rav4Popup === dialog) {
                     rav4Popup = null
                     rav4PopupView = null
+                    rav4PopupTelemetry = null
                 }
             }
             .create()
@@ -1582,7 +1605,7 @@ class HudOverlay(
         }
 
         if (::drivingStateView.isInitialized) {
-            val drivingLabel = NavStateManager.watcherDrivingLabel()
+            val drivingLabel = NavStateManager.watcherMapLabel()
             if (drivingLabel == null) {
                 val wasVisible = drivingStateView.visibility == View.VISIBLE
                 drivingStateView.visibility = View.GONE

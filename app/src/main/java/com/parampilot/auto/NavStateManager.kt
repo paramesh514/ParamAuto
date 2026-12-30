@@ -2422,6 +2422,31 @@ object NavStateManager {
     }
 
     /**
+     * Param Connect (beta) map-screen pill (phone + car map):
+     * gear while driving + destination-set only. Everything
+     * else lives on the car screen ([watcherCarScreenLabel]).
+     * OFF: legacy driving label, layout unchanged.
+     */
+    fun watcherMapLabel(
+        nowMs: Long = System.currentTimeMillis()
+    ): String? = ParamConnectLayout.mapLabel(
+        paramConnectOn = bogalaConnectEnabled,
+        gear = watcherBodyState?.takeUnless { it.isStale(nowMs) }?.gear,
+        destinationSet = activeDestination != null,
+        legacyLabel = if (bogalaConnectEnabled) null
+            else watcherDrivingLabel(nowMs)
+    )
+
+    /** Car-screen label: full telemetry, preserved. */
+    fun watcherCarScreenLabel(
+        nowMs: Long = System.currentTimeMillis()
+    ): String? = ParamConnectLayout.carScreenLabel(
+        bogalaConnectEnabled,
+        watcherBodyState?.takeUnless { it.isStale(nowMs) }?.gear,
+        activeDestination != null, watcherDrivingLabel(nowMs)
+    )
+
+    /**
      * Lane evidence for the suggestion journal: maneuver lane
      * guidance only (count/active/source), explicitly NOT the
      * car's current lane — no proven current-lane source exists

@@ -1697,7 +1697,7 @@ class CarMapRenderer {
                 NavStateManager.latestPacket?.speedLimit?.source, speedLimitMph
             ),
             speedLimitStale = speedLimitMph <= 0 && NavStateManager.lastKnownSpeedLimitMph > 0,
-            drivingLabel = NavStateManager.watcherDrivingLabel(),
+            drivingLabel = NavStateManager.watcherCarScreenLabel(),
             compact = compact
         )
 

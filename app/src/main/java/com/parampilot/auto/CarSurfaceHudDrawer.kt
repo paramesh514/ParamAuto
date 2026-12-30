@@ -256,8 +256,8 @@ class CarSurfaceHudDrawer {
         // Watcher driving state + lane suggestion (Bogala connect):
         // translucent glass capsule right-aligned above the speed HUD.
         if (!drivingLabel.isNullOrBlank()) {
-            val padX = 10f
-            val padY = 6f
+            val padX = if (modern) 14f else 10f
+            val padY = if (modern) 8f else 6f
             val drivingTextSize = if (compact) 13f else 14f
             drivingPaint.textSize = drivingTextSize
             drivingPaint.getFontMetrics(drivingFm)
@@ -300,12 +300,8 @@ class CarSurfaceHudDrawer {
             val pillW = cachedDrivingPillW
             val pillH = lines.size * lineH + padY * 2
             val left = maxOf(0f, right - pillW)
-            val top = if (signTop - pillH - 8f >= 2f) {
-                signTop - pillH - 8f
-            } else {
-                bottomY + 16f
-            }
-            val radius = if (lines.size > 1) 14f else 16f
+            val top = maxOf(2f, signTop - pillH - 8f)
+            val radius = if (!modern) (if (lines.size > 1) 14f else 16f) else if (lines.size > 1) 20f else 18f // modern pill
             shadowRect.set(left, top + 2f, right, top + pillH + 2f)
             canvas.drawRoundRect(shadowRect, radius, radius, cardDropShadow)
             drivingRect.set(left, top, right, top + pillH)
@@ -433,7 +429,7 @@ class CarSurfaceHudDrawer {
         compact: Boolean = false,
         modern: Boolean = true
     ) {
-        val radius = if (!modern) 14f else if (compact) 16f else 20f
+        val radius = if (!modern) 14f else if (compact) 20f else 26f // Tesla/sunny squircle
         cardRect.set(x, y, x + w, y + h)
         shadowRect.set(x, y + 2f, x + w, y + h + 2f)
         canvas.drawRoundRect(shadowRect, radius, radius, cardDropShadow)
