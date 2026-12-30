@@ -2488,7 +2488,7 @@ class SettingsDialogs(private val activity: Activity) {
                 Onboarding.Branch.OPENPILOT to
                     ("OpenPilot" to "Comma Connect"),
                 Onboarding.Branch.SUNNYPILOT to
-                    ("SunnyPilot" to "Comma Connect + Sunny BLE (dev, when proven)"),
+                    ("SunnyPilot" to "Comma Connect + Sunny BLE (dev/staging, when proven)"),
                 Onboarding.Branch.OTHER to
                     ("Other" to "Comma Connect; name your software below")
             )
@@ -2562,9 +2562,12 @@ class SettingsDialogs(private val activity: Activity) {
                 dialog.dismiss()
                 Thread({
                     Onboarding.saveSoftwareType(activity, branch, otherName)
+                    val sunnyGateOpen =
+                        branch == Onboarding.Branch.SUNNYPILOT &&
+                            SunnyBle.gateOpen(activity)
                     ConnectionJournal.record(ConnectionJournal.CAT_APP,
                         TransportActivation.journalLine(branch,
-                            SunnyBle.gateOpen(activity)))
+                            sunnyGateOpen))
                     when (branch) {
                         Onboarding.Branch.NO_COMMA -> {
                             // Phone-only: all comma transports
@@ -2598,7 +2601,7 @@ class SettingsDialogs(private val activity: Activity) {
                         }
                         else -> {
                             // OpenPilot/SunnyPilot/Other: Comma
-                            // Connect (+ Sunny BLE dev gate),
+                            // Connect (+ Sunny BLE dev/staging gate),
                             // Galaxy transports off.
                             BleBridgeClient.stopMaintainer()
                             // Unconditional: a leftover Galaxy mode
@@ -2685,8 +2688,8 @@ class SettingsDialogs(private val activity: Activity) {
                 ),
                 Triple(
                     SunnyBle.MODE,
-                    "Sunny BLE (dev)",
-                    "Local Connect BLE — sunnypilot dev only"
+                    "Sunny BLE",
+                    "Local Connect BLE — sunnypilot dev/staging"
                 ),
                 Triple(
                     CommaClient.MODE_COMMA_CONNECT,
@@ -2828,7 +2831,7 @@ class SettingsDialogs(private val activity: Activity) {
                 row.setOnClickListener {
                     // Disabled rows (transport not set up yet) do not
                     // take the tap — the row itself says what is missing.
-                    if (!TransportReadiness.modeSelectable(modeKey, hasBleKey, hasGalaxyUrl, hasGalaxyPassword)) {
+                    if (!TransportReadiness.modeSelectable(modeKey, hasBleKey, hasGalaxyUrl, hasGalaxyPassword, commaConnectReady)) {
                         return@setOnClickListener
                     }
                     selectedMode = modeKey
@@ -2875,13 +2878,19 @@ class SettingsDialogs(private val activity: Activity) {
                                 } else {
                                     "Remote access via galaxy.firestar.link"
                                 }
+                            SunnyBle.MODE ->
+                                TransportReadiness.modeBlockedReason(
+                                    modeKey, hasBleKey, hasGalaxyUrl,
+                                    hasGalaxyPassword, commaConnectReady
+                                ) ?: subtitleView.text
                             else -> subtitleView.text
                         }
                     }
                     badgeViews[modeKey]?.let { badge ->
                         when {
                             !selectable -> {
-                                badge.text = "Not set up"
+                                badge.text = if (modeKey == SunnyBle.MODE)
+                                    "Coming soon" else "Not set up"
                                 badge.visibility = View.VISIBLE
                             }
                             modeKey == selectedMode -> {
@@ -5005,7 +5014,7 @@ class SettingsDialogs(private val activity: Activity) {
                 card.addView(createSettingsRow(
                     iconKind = SettingsIconView.Kind.NAVIGATION,
                     title = "sunnypilot",
-                    subtitle = "Auto, Sunny BLE (dev-gated), " +
+                    subtitle = "Auto, Sunny BLE (dev/staging-gated), " +
                         "Comma Connect — no Galaxy modes",
                     pal = pal
                 ) {

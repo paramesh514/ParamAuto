@@ -5,8 +5,8 @@ package com.parampilot.auto
  * one connectivity modes" + "Show all connectivity modes for
  * starpilot and comma connect for other software").
  *
- * StarPilot shows every mode; other software (openpilot /
- * sunnypilot) shows Comma Connect only; no comma hides modes.
+ * StarPilot shows every mode; openpilot shows Comma Connect only;
+ * sunnypilot adds dev/staging-gated Sunny BLE; no comma hides modes.
  * Galaxy modes drive Star navigation, Comma Connect drives Stock
  * navigation — never both for one trip.
  */
@@ -16,7 +16,7 @@ enum class ConnectivityMode(val stored: String, val label: String) {
     GALAXY_LAN(CommaClient.MODE_LOCAL, "Galaxy LAN / Wi-Fi"),
     GALAXY_CLOUD(CommaClient.MODE_CLOUD, "Galaxy Cloud"),
     COMMA_CONNECT(CommaClient.MODE_COMMA_CONNECT, "Comma Connect"),
-    SUNNY_BLE(SunnyBle.MODE, "Sunny BLE (dev)");
+    SUNNY_BLE(SunnyBle.MODE, "Sunny BLE");
 
     val isGalaxy: Boolean get() = this in GALAXY_MODES
 
@@ -32,13 +32,13 @@ object ConnectivityModePolicy {
     /**
      * Modes per selected software (Param, 2026-12-25): Galaxy
      * and Sunny BLE never coexist. StarPilot: Auto + Galaxy +
-     * Comma Connect. Sunnypilot: Auto + Sunny BLE (dev-gated) +
+     * Comma Connect. Sunnypilot: Auto + Sunny BLE (dev/staging-gated) +
      * Comma Connect. Openpilot/legacy non-Star: Auto + Comma
      * Connect. No comma: hidden.
      */
     fun visibleModes(
         branch: Onboarding.Branch?,
-        sunnyDevProven: Boolean = false
+        sunnyBleProven: Boolean = false
     ): List<ConnectivityMode> = when (branch) {
         Onboarding.Branch.STAR_PILOT -> listOf(
             ConnectivityMode.AUTO,
@@ -49,7 +49,7 @@ object ConnectivityModePolicy {
         )
         Onboarding.Branch.SUNNYPILOT -> buildList {
             add(ConnectivityMode.AUTO)
-            if (sunnyDevProven) add(ConnectivityMode.SUNNY_BLE)
+            if (sunnyBleProven) add(ConnectivityMode.SUNNY_BLE)
             add(ConnectivityMode.COMMA_CONNECT)
         }
         Onboarding.Branch.OPENPILOT,
@@ -103,12 +103,17 @@ object ConnectivityModePolicy {
         }
 
     fun galaxyFeaturesAvailable(mode: ConnectivityMode): Boolean =
-        mode != ConnectivityMode.COMMA_CONNECT
+        mode.isGalaxy || mode == ConnectivityMode.AUTO
 
-    fun galaxyUnavailableReason(mode: ConnectivityMode): String? =
-        if (galaxyFeaturesAvailable(mode)) null else
+    fun galaxyUnavailableReason(mode: ConnectivityMode): String? = when {
+        galaxyFeaturesAvailable(mode) -> null
+        mode == ConnectivityMode.SUNNY_BLE ->
+            "Galaxy features unavailable in Sunny BLE mode — " +
+                "requires StarPilot"
+        else ->
             "Galaxy features unavailable in Comma Connect mode — " +
                 "destination and sync use comma connect (athena)"
+    }
 
     /**
      * Destination target under a connectivity mode. Forced Galaxy
@@ -125,6 +130,10 @@ object ConnectivityModePolicy {
     ): NavTargetPolicy.Resolution = when {
         mode.isGalaxy ->
             NavTargetPolicy.Resolution(NavTarget.GALAXY, "mode ${mode.stored}")
+        mode == ConnectivityMode.SUNNY_BLE ->
+            NavTargetPolicy.Resolution(
+                null, SunnyBle.PAIRING_PENDING_REASON
+            )
         mode == ConnectivityMode.COMMA_CONNECT ->
             if (athenaConfigured) {
                 NavTargetPolicy.Resolution(
@@ -199,14 +208,14 @@ enum class TransportKind { GALAXY_BLE, GALAXY_LAN, GALAXY_CLOUD, SUNNY_BLE, COMM
 object TransportActivation {
     fun activeTransports(
         branch: Onboarding.Branch?,
-        sunnyDevProven: Boolean = false
+        sunnyBleProven: Boolean = false
     ): Set<TransportKind> = when (branch) {
         Onboarding.Branch.STAR_PILOT -> setOf(
             TransportKind.GALAXY_BLE, TransportKind.GALAXY_LAN,
             TransportKind.GALAXY_CLOUD, TransportKind.COMMA_CONNECT
         )
         Onboarding.Branch.SUNNYPILOT -> buildSet {
-            if (sunnyDevProven) add(TransportKind.SUNNY_BLE)
+            if (sunnyBleProven) add(TransportKind.SUNNY_BLE)
             add(TransportKind.COMMA_CONNECT)
         }
         Onboarding.Branch.OPENPILOT,
@@ -223,17 +232,17 @@ object TransportActivation {
     fun switchDelta(
         from: Onboarding.Branch?,
         to: Onboarding.Branch?,
-        sunnyDevProven: Boolean = false
+        sunnyBleProven: Boolean = false
     ): Pair<Set<TransportKind>, Set<TransportKind>> {
-        val old = activeTransports(from, sunnyDevProven)
-        val new = activeTransports(to, sunnyDevProven)
+        val old = activeTransports(from, sunnyBleProven)
+        val new = activeTransports(to, sunnyBleProven)
         return (old - new) to (new - old)
     }
 
     fun journalLine(
-        branch: Onboarding.Branch?, sunnyDevProven: Boolean = false
+        branch: Onboarding.Branch?, sunnyBleProven: Boolean = false
     ): String = "transport activation software=" +
         "${branch?.name ?: "unknown"} active=" +
-        activeTransports(branch, sunnyDevProven)
+        activeTransports(branch, sunnyBleProven)
             .joinToString(",") { it.name }
 }

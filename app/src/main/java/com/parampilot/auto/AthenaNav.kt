@@ -385,6 +385,11 @@ object AthenaNavSender {
             context.getSharedPreferences("comma_client", Context.MODE_PRIVATE)
                 .getString(CommaClient.KEY_CONNECTION_MODE, null)
         )
+        if (mode == ConnectivityMode.SUNNY_BLE) {
+            return NavTargetPolicy.Resolution(
+                null, SunnyBle.PAIRING_PENDING_REASON
+            )
+        }
         val gate = gate(context)
         if (!gate.allowed) {
             // Galaxy/Sunny/No-comma transport owns navigation;

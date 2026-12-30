@@ -2165,8 +2165,7 @@ class CommaClient(private val context: Context) {
             commaFound = false
             notifyDiagnostic(
                 if (mode == SunnyBle.MODE) {
-                    "Sunny BLE mode — " + SunnyBle.DISABLED_REASON +
-                        " unless dev-proven and paired"
+                    SunnyBle.PAIRING_PENDING_REASON
                 } else {
                     "Comma Connect mode — Galaxy unavailable, " +
                         "destination/sync via comma connect"
