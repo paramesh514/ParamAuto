@@ -12,7 +12,7 @@ class ConnectivityModeTest {
 
     @Test fun starPilotShowsAllModes() {
         val modes = ConnectivityModePolicy.visibleModes(
-            Onboarding.Branch.STAR_PILOT, sunnyDevProven = true
+            Onboarding.Branch.STAR_PILOT, sunnyBleProven = true
         )
         assertEquals(5, modes.size)
         assertFalse(ConnectivityMode.SUNNY_BLE in modes)
@@ -304,21 +304,63 @@ class ForceOffroadTest {
 }
 
 class SunnyBleGateTest {
-    @Test fun gateHiddenWithoutDevProof() {
-        assertFalse(SunnyBle.devProven(false, null))
-        assertFalse(SunnyBle.devProven(false, "sunnypilot 0.9.8"))
+    @Test fun gateHiddenWithoutBleProof() {
+        assertFalse(SunnyBle.bleProven(false, null))
+        assertFalse(SunnyBle.bleProven(false, "sunnypilot 0.9.8"))
+        assertFalse(SunnyBle.bleProven(false, "2027.001.000"))
+        assertFalse(SunnyBle.bleProven(false, "sunnypilot device"))
+        assertFalse(SunnyBle.bleProven(false, "openpilot staging"))
+        assertFalse(SunnyBle.bleProven(false, "sunnypilot non-dev"))
+        assertFalse(SunnyBle.bleProven(false, "sunnypilot staging-off"))
+        assertFalse(SunnyBle.bleProven(false, ""))
+        assertFalse(SunnyBle.bleProven(false, "sunnypilot no dev"))
+        assertFalse(SunnyBle.bleProven(false, "sunnypilot staging_off"))
+        assertFalse(
+            ConnectivityModePolicy.galaxyFeaturesAvailable(
+                ConnectivityMode.SUNNY_BLE
+            )
+        )
+        assertFalse(
+            ConnectivityModePolicy.galaxyUnavailableReason(
+                ConnectivityMode.SUNNY_BLE
+            )!!.contains("Comma Connect")
+        )
+        val sunnyTarget = ConnectivityModePolicy.resolveTarget(
+            ConnectivityMode.SUNNY_BLE,
+            NavTargetPreference.ATHENA,
+            galaxyFresh = true, athenaConfigured = true
+        )
+        assertEquals(null, sunnyTarget.target)
+        assertTrue(sunnyTarget.reason.contains("pairing"))
+        assertFalse(
+            TransportReadiness.modeSelectable(
+                SunnyBle.MODE, true, true, true, true
+            )
+        )
+        assertTrue(
+            TransportReadiness.modeBlockedReason(
+                SunnyBle.MODE, true, true, true, true
+            )!!.contains("pairing")
+        )
         val modes = ConnectivityModePolicy.visibleModes(
-            Onboarding.Branch.SUNNYPILOT, sunnyDevProven = false
+            Onboarding.Branch.SUNNYPILOT, sunnyBleProven = false
         )
         assertFalse(ConnectivityMode.SUNNY_BLE in modes)
         assertTrue(ConnectivityMode.COMMA_CONNECT in modes)
     }
 
-    @Test fun gateShownWhenDevProven() {
-        assertTrue(SunnyBle.devProven(true, null))
-        assertTrue(SunnyBle.devProven(false, "sunnypilot dev"))
+    @Test fun gateShownWhenBleProven() {
+        assertTrue(SunnyBle.bleProven(true, null))
+        assertTrue(SunnyBle.bleProven(false, "sunnypilot dev"))
+        assertTrue(
+            SunnyBle.bleProven(
+                false, "sunnypilot v2027.001.000 (staging)"
+            )
+        )
+        assertTrue(SunnyBle.bleProven(false, "SunnyPilot-Staging"))
+        assertTrue(SunnyBle.bleProven(false, "sunnypilot dev 0.9.8"))
         val modes = ConnectivityModePolicy.visibleModes(
-            Onboarding.Branch.SUNNYPILOT, sunnyDevProven = true
+            Onboarding.Branch.SUNNYPILOT, sunnyBleProven = true
         )
         assertTrue(ConnectivityMode.SUNNY_BLE in modes)
         assertFalse(modes.any { it.isGalaxy })
@@ -326,12 +368,12 @@ class SunnyBleGateTest {
 
     @Test fun perSoftwareMatrixNoCrossFallback() {
         val star = ConnectivityModePolicy.visibleModes(
-            Onboarding.Branch.STAR_PILOT, sunnyDevProven = true
+            Onboarding.Branch.STAR_PILOT, sunnyBleProven = true
         )
         assertFalse(ConnectivityMode.SUNNY_BLE in star)
         assertTrue(star.any { it.isGalaxy })
         val open = ConnectivityModePolicy.visibleModes(
-            Onboarding.Branch.OPENPILOT, sunnyDevProven = true
+            Onboarding.Branch.OPENPILOT, sunnyBleProven = true
         )
         assertEquals(
             listOf(
@@ -399,7 +441,7 @@ class TransportActivationTest {
     @Test fun switchTearsDownOldTransports() {
         val (teardown, activate) = TransportActivation.switchDelta(
             Onboarding.Branch.STAR_PILOT,
-            Onboarding.Branch.SUNNYPILOT, sunnyDevProven = true
+            Onboarding.Branch.SUNNYPILOT, sunnyBleProven = true
         )
         assertTrue(TransportKind.GALAXY_BLE in teardown)
         assertTrue(TransportKind.SUNNY_BLE in activate)

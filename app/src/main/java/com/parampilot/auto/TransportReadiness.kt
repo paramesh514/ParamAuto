@@ -84,6 +84,8 @@ object TransportReadiness {
                 "Not set up — needs the Galaxy App Key. Connect over Local (LAN/hotspot) once and the app pairs it automatically; no password is entered."
             else -> null
         }
+        SunnyBle.MODE ->
+            SunnyBle.PAIRING_PENDING_REASON
         else -> null
     }
 

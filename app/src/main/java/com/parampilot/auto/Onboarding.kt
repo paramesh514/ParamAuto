@@ -116,7 +116,14 @@ object Onboarding {
             .edit().putBoolean(KEY_DONE, true).apply()
     }
 
+    private fun clearSunnyGateIfSwitched(context: Context, branch: Branch) {
+        if (branch != Branch.SUNNYPILOT && SunnyBle.gateOpen(context)) {
+            SunnyBle.clearSeen(context, "software switch to $branch")
+        }
+    }
+
     fun saveChoice(context: Context, branch: Branch, providers: Set<String>) {
+        clearSunnyGateIfSwitched(context, branch)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_BRANCH, branch.name)
@@ -170,6 +177,7 @@ object Onboarding {
     /** Software-type selector (Param, 2026-12-25): first
      *  Connectivity setting. Other carries a custom name. */
     fun saveSoftwareType(context: Context, branch: Branch, otherName: String = "") {
+        clearSunnyGateIfSwitched(context, branch)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(KEY_BRANCH, branch.name)
             .putString(KEY_OTHER_NAME, otherName.trim())
