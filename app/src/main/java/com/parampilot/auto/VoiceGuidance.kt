@@ -314,6 +314,11 @@ class VoiceGuidanceSpeaker(context: Context) {
     private var failedAtMs = 0L
     private var pending: String? = null
     private var pendingAtMs = 0L
+    /** When the alert condition triggered (tick start), for the
+     *  trigger->announce delay journal (Paramesh 2026-12-31). */
+    private var pendingTriggerMs = 0L
+    private var activeTriggerMs = 0L
+    private var activeSpeakCallMs = 0L
     private var tts: TextToSpeech? = null
     private var shutDown = false
 
@@ -354,7 +359,21 @@ class VoiceGuidanceSpeaker(context: Context) {
                 }
                 engine.setOnUtteranceProgressListener(
                     object : UtteranceProgressListener() {
-                        override fun onStart(utteranceId: String?) {}
+                        override fun onStart(utteranceId: String?) {
+                            synchronized(this@VoiceGuidanceSpeaker) {
+                                if (utteranceId == activeUtteranceId &&
+                                    activeTriggerMs > 0L) {
+                                    val now = System.currentTimeMillis()
+                                    ConnectionJournal.record(
+                                        ConnectionJournal.CAT_NAV,
+                                        "voice announce delay " +
+                                            "triggerToSpeakMs=" +
+                                            (activeSpeakCallMs - activeTriggerMs) +
+                                            " triggerToAnnounceMs=" +
+                                            (now - activeTriggerMs))
+                                }
+                            }
+                        }
                         override fun onDone(utteranceId: String?) =
                             abandonFocus(utteranceId)
                         @Deprecated("deprecated in API 21")
@@ -373,22 +392,24 @@ class VoiceGuidanceSpeaker(context: Context) {
                 failedAtMs = 0L
                 val queued = pending
                 val queuedAt = pendingAtMs
+                val queuedTrigger = pendingTriggerMs
                 pending = null
                 // A prompt queued through slow engine startup may
                 // already be past the turn; drop stale phrases.
                 if (queued != null &&
                     System.currentTimeMillis() - queuedAt <= PENDING_MAX_AGE_MS
-                ) speakLocked(queued)
+                ) speakLocked(queued, queuedTrigger)
             }
         }
     }
 
     @Synchronized
-    fun speak(text: String) {
+    fun speak(text: String, triggerMs: Long = System.currentTimeMillis()) {
         if (shutDown) return
         if (!ready) {
             pending = text
             pendingAtMs = System.currentTimeMillis()
+            pendingTriggerMs = triggerMs
             // Retry a failed engine at most every 30 s.
             if (failedAtMs > 0L &&
                 System.currentTimeMillis() - failedAtMs > RETRY_AFTER_MS
@@ -399,10 +420,10 @@ class VoiceGuidanceSpeaker(context: Context) {
             }
             return
         }
-        speakLocked(text)
+        speakLocked(text, triggerMs)
     }
 
-    private fun speakLocked(text: String) {
+    private fun speakLocked(text: String, triggerMs: Long) {
         if (!requestFocus()) {
             // Focus denied (e.g. phone call): do not speak over it.
             ConnectionJournal.record(
@@ -415,6 +436,8 @@ class VoiceGuidanceSpeaker(context: Context) {
         }
         val id = "$UTTERANCE_ID-${++utteranceSeq}"
         activeUtteranceId = id
+        activeTriggerMs = triggerMs
+        activeSpeakCallMs = System.currentTimeMillis()
         val result = tts?.speak(
             text, TextToSpeech.QUEUE_FLUSH, params, id
         ) ?: TextToSpeech.ERROR
@@ -442,6 +465,8 @@ class VoiceGuidanceSpeaker(context: Context) {
         // the focus of the utterance that replaced it.
         if (utteranceId != null && utteranceId != activeUtteranceId) return
         activeUtteranceId = null
+        activeTriggerMs = 0L
+        activeSpeakCallMs = 0L
         if (!focusHeld) return
         focusHeld = false
         try { audioManager?.abandonAudioFocusRequest(focusRequest) } catch (_: Exception) {}
@@ -486,13 +511,45 @@ class VoiceGuidanceSpeaker(context: Context) {
  * phrase and shut down after a minute with no destination, so an
  * arrival phrase is never cut off).
  */
+data class BlinkDecision(
+    val phrase: String,
+    val sideLeft: Boolean?,
+    val isFinal: Boolean,
+)
+
 object VoiceGuidanceController {
     private val announcer = VoiceGuidanceAnnouncer()
     val exitAnnouncer = ExitLaneAnnouncer()
     private var blinkKey: String? = null
+    private val turnBlinkAnnouncer = TurnBlinkAnnouncer()
+    /** Last time each blinker was seen ON: the lamp flashes and
+     *  the 1 Hz tick can alias the off phase, so ON latches 1.5 s. */
+    private var blinkerOnAtMs = LongArray(2)
     /** Car/phone highlight line: exit > turn > lead-slow. */
     @Volatile var highlightBanner: String? = null
         private set
+    /** Bigger alert icon on phone + car for 2-3 s when a blink
+     *  alert speaks (Paramesh 2026-12-31). Business-layer state;
+     *  phone scales its icon, car gets a bigger glyph bitmap. */
+    @Volatile var bigAlertUntilMs: Long = 0L
+        private set
+    /** Final level: big icon stays until correct blinker on. */
+    @Volatile var bigAlertHold: Boolean = false
+        private set
+    @Volatile var bigAlertLeft: Boolean? = null
+        private set
+    fun bigAlertActive(nowMs: Long = System.currentTimeMillis()): Boolean =
+        bigAlertHold || nowMs < bigAlertUntilMs
+    private fun markBigAlert(left: Boolean?, hold: Boolean = false) {
+        bigAlertUntilMs = System.currentTimeMillis() + 2_000L
+        bigAlertLeft = left
+        bigAlertHold = hold
+    }
+    private fun clearBigAlert() {
+        bigAlertHold = false
+        bigAlertUntilMs = 0L
+        bigAlertLeft = null
+    }
     private var speaker: VoiceGuidanceSpeaker? = null
     private var appContext: Context? = null
     private var started = false
@@ -527,16 +584,26 @@ object VoiceGuidanceController {
         handler.removeCallbacks(ticker)
         started = false
         announcer.reset()
+        exitAnnouncer.reset()
+        turnBlinkAnnouncer.reset()
+        blinkerOnAtMs[0] = 0L; blinkerOnAtMs[1] = 0L
+        highlightBanner = null
+        blinkKey = null
+        clearBigAlert()
         speaker?.shutdown()
         speaker = null
         noDestinationSinceMs = 0L
     }
 
     private fun tick() {
+        val triggerMs = System.currentTimeMillis()
         val ctx = appContext ?: return
         if (NavStateManager.activeDestination == null) {
             announcer.reset()
             exitAnnouncer.reset()
+            turnBlinkAnnouncer.reset()
+            blinkerOnAtMs[0] = 0L; blinkerOnAtMs[1] = 0L
+            clearBigAlert()
             highlightBanner = null
             blinkKey = null
             val sp = speaker ?: return
@@ -556,6 +623,9 @@ object VoiceGuidanceController {
             // never speak over it (review HIGH).
             announcer.reset()
             exitAnnouncer.reset()
+            turnBlinkAnnouncer.reset()
+            blinkerOnAtMs[0] = 0L; blinkerOnAtMs[1] = 0L
+            clearBigAlert()
             highlightBanner = null
             blinkKey = null
             speaker?.stopSpeaking()
@@ -580,45 +650,123 @@ object VoiceGuidanceController {
         val speedMs = NavStateManager.speedMs.takeIf {
             it.isFinite() && it > 0.0
         } ?: gps?.speed?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+        // Blink guidance: mandatory phone location + phone speed;
+        // comma location/distance is delayed (Paramesh 2026-12-31).
+        // currentGps is comma-overwritten, so use the dedicated
+        // phone fix, fresh only; stale phone GPS = no blink voice.
+        val phoneGps = NavStateManager.lastPhoneLocation?.takeIf {
+            it.hasFix && System.currentTimeMillis() -
+                NavStateManager.lastPhoneLocationAtMs <= 10_000L
+        }
+        val blinkManeuver = phoneGps?.let {
+            NavStateManager.blinkManeuver(it)
+        } ?: NavManeuver(valid = false)
+        val blinkSpeedMs = phoneGps?.speed?.takeIf {
+            it.isFinite() && it > 0.0
+        } ?: 0.0
         // Exit lane alert is ALERT category: speaks in Alert and
         // Unmute, ahead of routine guidance (Paramesh 2026-12-30).
         val driving = NavStateManager.watcherDrivingState
-        val bsmState = BlinkerBsm.from(
+        val rawBsm = BlinkerBsm.from(
             driving, NavStateManager.bogalaConnectEnabled,
             System.currentTimeMillis())
-        val left = ExitLaneAlert.sideLeft(maneuver)
-        val exitPhrase = if (left != null &&
-            ExitLaneAlert.isExitManeuver(maneuver)) {
+        if (rawBsm == null) { blinkerOnAtMs[0] = 0L; blinkerOnAtMs[1] = 0L }
+        val bsmState = rawBsm?.let { st ->
+            val now = System.currentTimeMillis()
+            // One side ON clears the other side's latch at once,
+            // so switching to the wrong blinker warns immediately.
+            if (st.blinkerLeft == BlinkerBsm.Side.ON &&
+                st.blinkerRight != BlinkerBsm.Side.ON) {
+                blinkerOnAtMs[0] = now; blinkerOnAtMs[1] = 0L
+            }
+            if (st.blinkerRight == BlinkerBsm.Side.ON &&
+                st.blinkerLeft != BlinkerBsm.Side.ON) {
+                blinkerOnAtMs[1] = now; blinkerOnAtMs[0] = 0L
+            }
+            if (st.blinkerLeft == BlinkerBsm.Side.ON &&
+                st.blinkerRight == BlinkerBsm.Side.ON) {
+                blinkerOnAtMs[0] = now; blinkerOnAtMs[1] = now
+            }
+            fun latched(side: BlinkerBsm.Side, idx: Int) =
+                if (side != BlinkerBsm.Side.ON &&
+                    now - blinkerOnAtMs[idx] in 0..1_500L)
+                    BlinkerBsm.Side.ON else side
+            st.copy(
+                blinkerLeft = latched(st.blinkerLeft, 0),
+                blinkerRight = latched(st.blinkerRight, 1))
+        }
+        // Correct blinker on: clear big icon + banner at once.
+        val holdLeft = bigAlertLeft
+        if (holdLeft != null &&
+            bsmState?.blinker(holdLeft) == BlinkerBsm.Side.ON) {
+            clearBigAlert()
+            highlightBanner = null
+        }
+        // Predict early: if the next maneuver hides an exit behind
+        // continue/merge steps, warn for that exit from the route
+        // lookahead instead of waiting until it becomes "next".
+        val nearTurn = BlinkPredict.isBlinkTurn(blinkManeuver) &&
+            blinkManeuver.distanceM > 0.0 &&
+            blinkManeuver.distanceM <= BlinkPredict.turnBlinkDistanceM(
+                blinkSpeedMs,
+                ExitLaneAlert.sideLeft(blinkManeuver)?.let {
+                    ExitLaneAlert.lanesUpTo(blinkManeuver, it) } ?: 0)
+        val exitManeuver = if (ExitLaneAlert.isExitManeuver(blinkManeuver)) {
+            blinkManeuver
+        } else if (nearTurn) {
+            null
+        } else {
+            phoneGps?.let { NavStateManager.upcomingExitManeuver(it) }
+        }
+        if (bigAlertHold &&
+            !(BlinkPredict.isBlinkTurn(blinkManeuver) &&
+                BlinkPredict.turnBlinkStage(blinkManeuver.distanceM) ==
+                    BlinkPredict.TurnBlinkStage.FINAL) &&
+            !(exitManeuver != null &&
+                exitAnnouncer.lastStage == ExitLaneAlert.Stage.FINAL)) {
+            clearBigAlert()
+        }
+        val left = exitManeuver?.let { ExitLaneAlert.sideLeft(it) }
+        val exitPhrase = if (left != null && exitManeuver != null) {
             exitAnnouncer.onTick(
-                maneuver,
+                exitManeuver,
                 bsmState?.bsm(left) ?: BlinkerBsm.Side.UNKNOWN,
                 bsmState?.blinker(left) ?: BlinkerBsm.Side.UNKNOWN,
-                canSpeak = soundMode.allowsAlert)
+                canSpeak = soundMode.allowsAlert,
+                speedMs = blinkSpeedMs,
+                wrongBlinkerOn =
+                    bsmState?.blinker(left) != BlinkerBsm.Side.ON &&
+                    bsmState?.blinker(!left) == BlinkerBsm.Side.ON)
         } else {
             exitAnnouncer.reset()
             null
         }
         highlightBanner = exitAnnouncer.banner
+        if (exitAnnouncer.banner != null) turnBlinkAnnouncer.reset()
         if (exitAnnouncer.banner != null) {
             // Exit outranks turn/lead-slow while in window.
             if (exitPhrase != null && soundMode.allowsAlert) {
                 announcer.onManeuver(maneuver, speedMs)
                 val sp = speaker ?: VoiceGuidanceSpeaker(ctx)
                     .also { speaker = it }
-                sp.speak(exitPhrase)
+                markBigAlert(left,
+                    hold = exitAnnouncer.lastStage ==
+                        ExitLaneAlert.Stage.FINAL)
+                sp.speak(exitPhrase, triggerMs)
                 return
             }
             if (!soundMode.allowsGuidance) return
         } else {
-            val blink = blinkAlertFor(maneuver, bsmState, speedMs,
-                canSpeak = soundMode.allowsAlert)
+            val blink = blinkAlertFor(blinkManeuver, bsmState,
+                blinkSpeedMs, canSpeak = soundMode.allowsAlert)
             if (blink != null && soundMode.allowsAlert) {
-                if (blink.startsWith("Turn ")) {
+                if (BlinkPredict.isBlinkTurn(blinkManeuver)) {
                     announcer.onManeuver(maneuver, speedMs)
                 }
                 val sp = speaker ?: VoiceGuidanceSpeaker(ctx)
                     .also { speaker = it }
-                sp.speak(blink)
+                markBigAlert(blink.sideLeft, hold = blink.isFinal)
+                sp.speak(blink.phrase, triggerMs)
                 return
             }
             if (!soundMode.allowsGuidance) return
@@ -626,7 +774,7 @@ object VoiceGuidanceController {
         if (!soundMode.allowsGuidance) return
         val phrase = announcer.onManeuver(maneuver, speedMs) ?: return
         val sp = speaker ?: VoiceGuidanceSpeaker(ctx).also { speaker = it }
-        sp.speak(phrase)
+        sp.speak(phrase, triggerMs)
     }
 
     /**
@@ -641,50 +789,96 @@ object VoiceGuidanceController {
         bsmState: BlinkerBsm.State?,
         speedMs: Double,
         canSpeak: Boolean = true,
-    ): String? {
+    ): BlinkDecision? {
         val mod = maneuver.modifier.lowercase()
         val turnLeft = when {
             mod.contains("left") -> true
             mod.contains("right") -> false
             else -> null
         }
-        val isTurn = maneuver.valid && turnLeft != null &&
-            !ExitLaneAlert.isExitManeuver(maneuver) &&
+        // Predicted early (Paramesh 2026-12-31): warn by seconds-
+        // to-turn at current speed, not the old 15 s approach cap.
+        val turnLanes = if (turnLeft != null)
+            ExitLaneAlert.lanesUpTo(maneuver, turnLeft) ?: 0 else 0
+        val blinkWindowM =
+            BlinkPredict.turnBlinkDistanceM(speedMs, turnLanes)
+        val isTurn = turnLeft != null &&
+            BlinkPredict.isBlinkTurn(maneuver) &&
+            BlinkPredict.directionVerified(maneuver, turnLeft) &&
             maneuver.distanceM > 0.0 &&
-            maneuver.distanceM <=
-                VoiceGuidanceAnnouncer.approachDistanceM(speedMs)
+            maneuver.distanceM <= blinkWindowM
+        if (maneuver.distanceM > 80.0 ||
+            !BlinkPredict.isBlinkTurn(maneuver)) {
+            turnBlinkAnnouncer.reset()
+        }
         if (isTurn && turnLeft != null) {
             val side = if (turnLeft) "LEFT" else "RIGHT"
             val blinkerOn = bsmState?.blinker(turnLeft) ==
                 BlinkerBsm.Side.ON
+            val wrongBlinkerOn = !blinkerOn &&
+                bsmState?.blinker(!turnLeft) == BlinkerBsm.Side.ON
             val occupied = bsmState?.bsm(turnLeft) ==
                 BlinkerBsm.Side.ON
+            val nearCta = maneuver.distanceM <= 300.0 * 0.3048
             highlightBanner = when {
                 occupied -> "⚠ TURN $side — vehicle in blind spot, wait"
-                blinkerOn -> "⚠ TURN $side"
-                else -> "⚠ TURN $side · " + BlinkAlert.banner(turnLeft)
+                blinkerOn -> null
+                wrongBlinkerOn && nearCta ->
+                    "⚠ TURN $side — wrong blinker on · " +
+                        BlinkAlert.banner(turnLeft)
+                nearCta -> "⚠ TURN $side · " + BlinkAlert.banner(turnLeft)
+                else -> "⚠ TURN $side ahead"
             }
-            if (occupied) return null
-            val key = "turn|${maneuver.type}|${maneuver.modifier}|" +
-                maneuver.street
-            if (canSpeak && !blinkerOn && key != blinkKey) {
-                blinkKey = key
+            if (occupied || blinkerOn) return null
+            // Voice: three feet-based levels (pre 100-200 ft,
+            // warn ~50 ft, final repeated). Banner above already
+            // highlighted from the predicted-time window.
+            val stage = BlinkPredict.turnBlinkStage(maneuver.distanceM)
+                ?: return null
+            val phrase = if (canSpeak) turnBlinkAnnouncer.onTick(
+                maneuver, turnLeft, wrongBlinkerOn) else null
+            if (phrase != null) {
                 ConnectionJournal.record(
                     ConnectionJournal.CAT_NAV,
-                    "blink alert turn side=$side distM=" +
-                        maneuver.distanceM.toInt())
-                return "Turn ${side.lowercase()} ahead. " +
-                    BlinkAlert.voice(turnLeft)
+                    "blink alert turn side=$side type=${maneuver.type}" +
+                        " modifier=${maneuver.modifier}" +
+                        " street=${maneuver.street} distM=" +
+                        maneuver.distanceM.toInt() +
+                        " speedMs=${"%.1f".format(java.util.Locale.US, speedMs)}" +
+                        " etaSec=" + (BlinkPredict.etaSec(
+                            maneuver.distanceM, speedMs)
+                            ?.let { "%.0f".format(java.util.Locale.US, it) }
+                            ?: "?") +
+                        " stage=$stage" +
+                        " wrongBlinkerOn=$wrongBlinkerOn")
+                return BlinkDecision(phrase, turnLeft,
+                    stage == BlinkPredict.TurnBlinkStage.FINAL)
             }
             return null
         }
         val suggestion = NavStateManager.activeLaneSuggestion
         if (suggestion != null) {
-            val left = BlinkAlert.sideFromMessage(suggestion)
+            // Never blink for a lead-slow lane change against an
+            // upcoming turn/exit on the other side.
+            val suggestLeft = BlinkAlert.sideFromMessage(suggestion)
+            val maneuverSide = ExitLaneAlert.sideLeft(maneuver)
+            if (suggestLeft != null && maneuverSide != null &&
+                suggestLeft != maneuverSide && maneuver.valid &&
+                maneuver.distanceM > 0.0 &&
+                maneuver.distanceM <= maxOf(blinkWindowM, 600.0)
+            ) {
+                highlightBanner = null
+                return null
+            }
+            val left = suggestLeft
             val blinkOk = left != null &&
                 bsmState?.bsm(left) != BlinkerBsm.Side.ON &&
                 bsmState?.blinker(left) != BlinkerBsm.Side.ON
             highlightBanner = if (left != null &&
+                bsmState?.blinker(left) == BlinkerBsm.Side.ON &&
+                bsmState?.bsm(left) != BlinkerBsm.Side.ON) {
+                null
+            } else if (left != null &&
                 bsmState?.bsm(left) == BlinkerBsm.Side.ON) {
                 "⚠ LEAD SLOW — vehicle in " +
                     (if (left) "left" else "right") +
@@ -703,8 +897,12 @@ object VoiceGuidanceController {
                 ConnectionJournal.record(
                     ConnectionJournal.CAT_NAV,
                     "blink alert lead-slow side=" +
-                        if (left) "left" else "right")
-                return "Lead car slow. " + BlinkAlert.voice(left)
+                        (if (left) "left" else "right") +
+                        " maneuverType=${maneuver.type}" +
+                        " maneuverDistM=${maneuver.distanceM.toInt()}" +
+                        " suggestion=$suggestion")
+                return BlinkDecision(
+                    "Lead car slow. " + BlinkAlert.voice(left), left, false)
             }
         }
         if (!isTurn && suggestion == null) {

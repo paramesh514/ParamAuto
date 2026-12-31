@@ -433,6 +433,13 @@ data class TelemetryPacket(
                 else -> null
             }
             val mbToken = root.optString("MapboxPublicKey", "").trim().ifEmpty { null }
+            // Car type for the car-screen image, when comma
+            // params carry it; absent = generic image.
+            listOf("CarFingerprint", "Fingerprint", "CarType")
+                .firstNotNullOfOrNull {
+                    if (root.isNull(it)) null
+                    else CarImagePolicy.clean(root.optString(it, ""))
+                }?.let { NavStateManager.updateCarType(it) }
 
             TelemetryPacket(
                 version = 3,

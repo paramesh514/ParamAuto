@@ -308,8 +308,9 @@ class WatcherSpeedLimitTest {
         assertTrue(WatcherSpeedLimit.isDrivingFresh(state, at + 29_999L))
         assertFalse(WatcherSpeedLimit.isDrivingFresh(state, at + 30_000L))
         val label = WatcherSpeedLimit.drivingLabel(state, at + 1_000L)!!
-        // Unknown blindspot left shows ?, lead 13.4 m/s = 30 mph.
-        assertTrue(label, label.contains("L? R●"))
+        // No-data blindspot left hidden (no "?"), lead 30 mph.
+        assertTrue(label, label.contains("🚘 R●"))
+        assertTrue(label, !label.contains("?"))
         assertTrue(label, label.contains("30 mph"))
         assertTrue(label, label.contains("◀"))
         assertNull(WatcherSpeedLimit.drivingLabel(state, at + 60_000L))
@@ -345,21 +346,21 @@ class WatcherSpeedLimitTest {
         // Bug 128: Param Connect (beta) ON polls 8080 driving-only in CC/Cloud.
         val ccOn = WatcherSpeedLimit.decide(
             CommaClient.MODE_COMMA_CONNECT, none,
-            noComma = false, bogalaConnectOn = true)
+            noComma = false, watcher8080On = true)
         assertEquals(fetch, ccOn.endpoint)
         assertFalse(ccOn.applySpeedLimit)
         assertTrue(WatcherSpeedLimit.drivingGate(true, ccOn).first)
         val cloudOn = WatcherSpeedLimit.decide(
             CommaClient.MODE_CLOUD, NavStateManager.TransportType.CLOUD,
-            noComma = false, bogalaConnectOn = true)
+            noComma = false, watcher8080On = true)
         assertEquals(fetch, cloudOn.endpoint)
         assertFalse(cloudOn.applySpeedLimit)
         assertEquals(noFetch, WatcherSpeedLimit.decide(
             CommaClient.MODE_PHONE_ONLY, none,
-            noComma = false, bogalaConnectOn = true).endpoint)
+            noComma = false, watcher8080On = true).endpoint)
         assertEquals(noFetch, WatcherSpeedLimit.decide(
             CommaClient.MODE_COMMA_CONNECT, none,
-            noComma = true, bogalaConnectOn = true).endpoint)
+            noComma = true, watcher8080On = true).endpoint)
         assertTrue(local.applySpeedLimit)
         // Speed limit decision itself is toggle-independent.
         assertEquals(fetch, local.endpoint)
@@ -370,21 +371,21 @@ class WatcherSpeedLimitTest {
         // yet must still poll 8080 driving-only when Param Connect (beta) is ON.
         val autoNoneOn = WatcherSpeedLimit.decide(
             CommaClient.MODE_AUTO, none,
-            noComma = false, bogalaConnectOn = true
+            noComma = false, watcher8080On = true
         )
         assertEquals(fetch, autoNoneOn.endpoint)
         assertFalse(autoNoneOn.applySpeedLimit)
         assertTrue(WatcherSpeedLimit.drivingGate(true, autoNoneOn).first)
 
         val nullModeNoneOn = WatcherSpeedLimit.decide(
-            null, none, noComma = false, bogalaConnectOn = true
+            null, none, noComma = false, watcher8080On = true
         )
         assertEquals(fetch, nullModeNoneOn.endpoint)
         assertFalse(nullModeNoneOn.applySpeedLimit)
 
         val autoCloudOn = WatcherSpeedLimit.decide(
             CommaClient.MODE_AUTO, cloud,
-            noComma = false, bogalaConnectOn = true
+            noComma = false, watcher8080On = true
         )
         assertEquals(fetch, autoCloudOn.endpoint)
         assertFalse(autoCloudOn.applySpeedLimit)
@@ -392,7 +393,7 @@ class WatcherSpeedLimitTest {
         // Param Connect (beta) OFF unchanged: no 8080 fetch without active local/BT.
         val autoNoneOff = WatcherSpeedLimit.decide(
             CommaClient.MODE_AUTO, none,
-            noComma = false, bogalaConnectOn = false
+            noComma = false, watcher8080On = false
         )
         assertEquals(noFetch, autoNoneOff.endpoint)
         assertFalse(autoNoneOff.applySpeedLimit)
@@ -402,14 +403,14 @@ class WatcherSpeedLimitTest {
             noFetch,
             WatcherSpeedLimit.decide(
                 CommaClient.MODE_AUTO, none,
-                noComma = true, bogalaConnectOn = true
+                noComma = true, watcher8080On = true
             ).endpoint
         )
         assertEquals(
             noFetch,
             WatcherSpeedLimit.decide(
                 CommaClient.MODE_PHONE_ONLY, none,
-                noComma = false, bogalaConnectOn = true
+                noComma = false, watcher8080On = true
             ).endpoint
         )
     }

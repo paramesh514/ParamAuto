@@ -47,8 +47,8 @@ object SettingsSearchIndex {
             listOf("mapbox", "google", "api key", "token", "keys", "usage", "key")
         ),
         Entry(
-            "providers", "Providers", "Maps",
-            listOf("map provider", "directions", "routing", "sources", "google", "mapbox", "osm", "engine")
+            "providers", "Map providers", "Maps",
+            listOf("map provider", "directions", "routing", "sources", "google", "mapbox", "osm", "engine", "priority", "rearrange", "traffic", "vector", "signals", "search", "speed limit", "offline", "cache", "tiles", "api key", "stop signs", "openfreemap")
         ),
         Entry(
             "phone_data", "Phone data", "Maps",
@@ -165,7 +165,7 @@ object SettingsSearchIndex {
             )
         ),
         Entry(
-            "speed_limit_maps", "Speed Limit Maps", "Comma",
+            "speed_limit_maps", "Speed Limit Maps", "Maps & navigation",
             listOf("offline", "speed limit", "curve", "maps", "regions", "download")
         ),
         Entry(

@@ -2681,7 +2681,8 @@ class MainActivity : Activity() {
             // on every transport (Addendum 176); the Cloud rule
             // gates only data sent TO the comma.
             phoneDataAllowed = true,
-            enabled = NavStateManager.phoneDirectionProviders
+            enabled = NavStateManager.phoneDirectionProviders,
+            order = NavStateManager.phoneProviderOrder
         )
         if (plan.isEmpty()) {
             PhoneGoogle.journalGateReason("route", googleGateReason)

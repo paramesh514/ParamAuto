@@ -58,17 +58,17 @@ class WatcherSseTest {
         val local = WatcherSpeedLimit.decide(
             CommaClient.MODE_LOCAL,
             NavStateManager.TransportType.IP, false,
-            bogalaConnectOn = false)
+            watcher8080On = false)
         assertTrue(WatcherSse.eligible(local))
         val cloudOff = WatcherSpeedLimit.decide(
             CommaClient.MODE_CLOUD,
             NavStateManager.TransportType.CLOUD, false,
-            bogalaConnectOn = false)
+            watcher8080On = false)
         assertFalse(WatcherSse.eligible(cloudOff))
         val cloudOn = WatcherSpeedLimit.decide(
             CommaClient.MODE_CLOUD,
             NavStateManager.TransportType.CLOUD, false,
-            bogalaConnectOn = true)
+            watcher8080On = true)
         assertTrue(WatcherSse.eligible(cloudOn))
     }
 

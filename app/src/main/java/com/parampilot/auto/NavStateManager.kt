@@ -2189,7 +2189,9 @@ object NavStateManager {
     /**
      * Param Connect (beta) (Phone data toggle, default OFF, persisted
      * by CommaClient): gates watcher driving state + lead-lane
-     * suggestion only. Speed limit stays Local/Bluetooth ungated.
+     * suggestion only. The non-map car screen and its body state
+     * are NOT gated by it (Paramesh, 2026-12-31). Speed limit
+     * stays Local/Bluetooth ungated.
      */
     @Volatile var bogalaConnectEnabled: Boolean = false
     /** Parallel transports enabled set (all run together). */
@@ -2215,11 +2217,27 @@ object NavStateManager {
     @Volatile var leadLaneThresholdMph: Int =
         LeadLaneSuggestion.DEFAULT_THRESHOLD_MPH
 
+    /** Car type/fingerprint from comma data, when available;
+     *  null = generic car image (never faked). */
+    @Volatile var carType: String? = null
+        private set
+
+    fun updateCarType(raw: String?) {
+        val cleaned = CarImagePolicy.clean(raw)
+        if (carType != cleaned) {
+            carType = cleaned
+            notifyChanged()
+        }
+    }
+
+    /** User-chosen car color (Settings), ARGB. */
+    @Volatile var carColorArgb: Int = CarImagePolicy.DEFAULT_COLOR
+
     @Volatile
     var watcherDrivingState: WatcherSpeedLimit.DrivingState? = null
         private set
 
-    /** My RAV4 top-down body state (Param Connect (beta) only). */
+    /** My RAV4 body state for the always-on car screen. */
     @Volatile
     var watcherBodyState: WatcherBodyState.State? = null
         private set
@@ -2232,10 +2250,7 @@ object NavStateManager {
     private fun applyWatcherBodyStateLocked(
         state: WatcherBodyState.State
     ) {
-        if (!bogalaConnectEnabled) {
-            clearWatcherBodyStateLocked("Param Connect (beta) toggle off")
-            return
-        }
+        updateCarType(state.carType ?: carType)
         val prev = watcherBodyState
         watcherBodyState = state
         // captured_at ticks every poll; only notify on real
@@ -2278,9 +2293,9 @@ object NavStateManager {
         }
     }
 
-    /** Top-down view data: null unless Param Connect (beta) ON. */
+    /** Car-screen body data: always, no Param Connect gate. */
     fun watcherBodyStateForDisplay(): WatcherBodyState.State? =
-        if (bogalaConnectEnabled) watcherBodyState else null
+        watcherBodyState
 
     /** Serializes driving apply/clear/expire/evaluate so a
      *  toggle-off clear cannot interleave with a poller apply
@@ -2475,19 +2490,24 @@ object NavStateManager {
     )
 
     /**
-     * Automatic phone screen (Param Connect beta ON only):
-     * car screen when non-driving + no destination, map when
-     * driving/moving or a destination is set. OFF = map
-     * (legacy). Shared decision; HudOverlay only renders it
+     * Automatic phone screen (comma gate, no Param Connect
+     * gate): car screen when parked/non-driving + no
+     * destination; map when No comma, driving/moving, or a
+     * destination is set.
+     * Shared decision; HudOverlay only renders it
      * and journals transitions. Re-evaluated on the existing
      * state-change events, never polled.
      */
+    /** Comma gate for non-map UI: false in No comma mode. */
+    fun hasComma(): Boolean = !PhoneOnlyNav.isNoComma(
+        savedBranchOrSync(), connectionMode)
+
     fun paramConnectScreen(
         nowMs: Long = System.currentTimeMillis()
     ): ParamConnectLayout.Screen {
         val body = watcherBodyState
         return ParamConnectLayout.screen(
-            paramConnectOn = bogalaConnectEnabled,
+            hasComma = hasComma(),
             hasBodyState = body != null,
             gear = body?.gear,
             gearFresh = body != null && !body.isStale(nowMs),
@@ -2503,24 +2523,33 @@ object NavStateManager {
         else watcherMapLabel(nowMs)
 
     /** One-line body summary for the auto car screen.
-     *  Fuel is not in the watcher payload the app reads, so
-     *  it stays an honest unknown, never estimated here. */
+     *  Available data only (Paramesh, 2026-12-31): a field
+     *  with no data is omitted, never "unknown"/"?". Null
+     *  when nothing is available to show. */
     fun watcherBodySummary(
         nowMs: Long = System.currentTimeMillis()
     ): String? {
         val s = watcherBodyStateForDisplay() ?: return null
-        val doors = when (s.allClosed) {
-            true -> "doors closed"
-            false -> "door/hatch OPEN"
-            null -> "doors unknown"
+        val parts = mutableListOf<String>()
+        when (s.allClosed) {
+            true -> parts += "doors closed"
+            false -> parts += "door/hatch OPEN"
+            null -> Unit
         }
-        val odo = s.odometerMiles?.let {
-            "%,d mi".format(java.util.Locale.US, it)
-        } ?: "odometer unknown"
-        val stale = if (s.isStale(nowMs)) " · last known" else ""
-        return "$doors · ${s.lockState} · gear " +
-            "${s.gear ?: "unknown"} · $odo · " +
-            "fuel unknown · ${s.ageLabel(nowMs)}$stale"
+        CarImagePolicy.cleanLockState(s.lockState)?.let {
+            parts += it
+        }
+        CarImagePolicy.clean(s.gear)?.let {
+            parts += "gear $it"
+        }
+        s.odometerMiles?.takeIf { it >= 0 }?.let {
+            parts += "%,d mi".format(java.util.Locale.US, it)
+        }
+        if (s.capturedAtMs != null) {
+            parts += s.ageLabel(nowMs) +
+                if (s.isStale(nowMs)) " · last known" else ""
+        }
+        return parts.joinToString(" · ").ifBlank { null }
     }
 
     /**
@@ -2754,6 +2783,12 @@ object NavStateManager {
     @Volatile
     var phoneDirectionProviders: Set<PhoneSourceOrder.Source> =
         PhoneSourceOrder.ORDER.toSet()
+
+    /** User drag-rearranged provider priority (all 3, most
+     *  preferred first); drives phone directions + speed limit. */
+    @Volatile
+    var phoneProviderOrder: List<PhoneSourceOrder.Source> =
+        PhoneSourceOrder.ORDER
 
     /** True while any of the comma's Google free limits is at/over
      *  the 95% switch threshold (Param, 2026-11-18): the phone then
@@ -4070,6 +4105,76 @@ object NavStateManager {
         return null
     }
 
+    /**
+     * Route lookahead for early exit prediction (Paramesh
+     * 2026-12-31: blink alerts late): the first exit/fork step
+     * ahead, even when continue/merge steps come first, so the
+     * exit-lane warning can start by predicted time-to-exit
+     * instead of waiting until the exit is the next maneuver.
+     * Stops at a real turn/roundabout/arrival before the exit:
+     * lane positioning for an exit beyond a turn is not yet
+     * relevant. Null when no route/exit within 4 miles.
+     */
+    fun upcomingExitManeuver(car: GpsPosition): NavManeuver? {
+        if (commaConnectMode) return null
+        if (navClearedByUser && activeDestination == null) return null
+        val dest = activeDestination ?: return null
+        val chosenRoute = commaSelectedRouteForActiveTrip()
+            ?: phoneGuidanceRoute() ?: return null
+        val points = chosenRoute.points
+        if (points.isEmpty()) return null
+        val geom = routeGeometryFor(chosenRoute, dest.name)
+        val steps = geom.steps
+        if (steps.isEmpty()) return null
+        val carIdx = locateCarIndex(geom, points, car)
+        val carOffsetM = GuidanceMath.haversineM(
+            car.latitude, car.longitude,
+            points[carIdx].latitude, points[carIdx].longitude)
+        for (stepIndex in steps.indices) {
+            val step = steps[stepIndex]
+            val loc = step.location ?: continue
+            val stepPtIdx = geom.stepPointIndex[stepIndex]
+            if (stepPtIdx < carIdx) continue
+            val directDist = GuidanceMath.haversineM(
+                car.latitude, car.longitude, loc.latitude, loc.longitude)
+            if (stepPtIdx == carIdx && directDist < 10.0) continue
+            val t = step.maneuverType.lowercase().trim()
+            val mod = step.maneuverModifier.lowercase().trim()
+            val isExit = !t.contains("roundabout") &&
+                !t.contains("rotary") &&
+                (t.contains("exit") || t.contains("off ramp") ||
+                    t.contains("off-ramp") || t.contains("off_ramp") ||
+                    t.contains("fork"))
+            if (!isExit) {
+                val isRealTurn = t == "turn" ||
+                    t.contains("roundabout") || t.contains("rotary") ||
+                    t == "arrive" || t == "end of road" ||
+                    mod.contains("uturn") || mod.contains("u-turn")
+                if (isRealTurn) return null
+                continue
+            }
+            if (mod.contains("left") == mod.contains("right")) continue
+            val aheadM = geom.stepAlongDist[stepIndex] - geom.cumDist[carIdx]
+            if (aheadM < 0.0) continue
+            val distM = kotlin.math.max(carOffsetM + aheadM, directDist)
+            if (distM <= 0.0 || distM > 4.0 * Units.METERS_PER_MILE) {
+                return null
+            }
+            return NavManeuver(
+                valid = true,
+                type = step.maneuverType.ifEmpty { "off ramp" },
+                modifier = step.maneuverModifier,
+                distanceM = distM,
+                street = step.street,
+                laneCount = step.lanes.size,
+                activeLaneIndex = step.lanes.indexOfFirst { it.active },
+                lanes = step.lanes,
+                laneSource = if (step.lanes.isNotEmpty()) "mapbox" else "none",
+            )
+        }
+        return null
+    }
+
     fun getEffectiveManeuver(pkt: TelemetryPacket? = null): NavManeuver {
         val ccSnap = AthenaNavSync.snapshot
         if (!(navClearedByUser && activeDestination == null) &&
@@ -4178,6 +4283,23 @@ object NavStateManager {
         val chosenRoute = commaSelectedRouteForActiveTrip() ?: phoneGuidanceRoute()
         val (m, src) = deriveFromRoute(dest, chosenRoute, car)
         return stabilized(m, src, dest, latestPacket?.nav, surfaceKey = "phone")
+    }
+
+    /**
+     * Blink guidance maneuver: mandatory phone location
+     * (Paramesh 2026-12-31: comma location is delayed, so blink
+     * timing must not use comma live distance). Route steps +
+     * phone GPS position only; never the comma instruction.
+     */
+    fun blinkManeuver(car: GpsPosition): NavManeuver {
+        if (navClearedByUser && activeDestination == null) {
+            return NavManeuver(valid = false)
+        }
+        val dest = activeDestination ?: return NavManeuver(valid = false)
+        val chosenRoute = commaSelectedRouteForActiveTrip()
+            ?: phoneGuidanceRoute()
+        val (m, _) = deriveFromRoute(dest, chosenRoute, car)
+        return m
     }
 
     /** Branches 2–3 of [getEffectiveManeuver], shared with

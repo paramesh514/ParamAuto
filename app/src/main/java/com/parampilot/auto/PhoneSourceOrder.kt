@@ -28,8 +28,43 @@ object PhoneSourceOrder {
 
     enum class Source { GOOGLE, MAPBOX, OSM }
 
-    /** The order itself, most preferred first. */
+    /** Default order, most preferred first (user-rearrangeable). */
     val ORDER: List<Source> = listOf(Source.GOOGLE, Source.MAPBOX, Source.OSM)
+
+    /** Sanitizes a persisted/user order: known sources once, in
+     *  given order, missing appended in default order. Always all 3. */
+    fun sanitizeOrderNames(names: Collection<String>?): List<Source> {
+        val byName = ORDER.associateBy { it.name }
+        val out = ArrayList<Source>(ORDER.size)
+        names?.forEach { n ->
+            val src = byName[n.trim().uppercase(java.util.Locale.ROOT)]
+            if (src != null && src !in out) out.add(src)
+        }
+        ORDER.forEach { if (it !in out) out.add(it) }
+        return java.util.Collections.unmodifiableList(out)
+    }
+
+    fun sanitizeOrder(order: List<Source>?): List<Source> {
+        if (order != null && order.size == ORDER.size &&
+            order.toSet().size == ORDER.size)
+            return java.util.Collections.unmodifiableList(ArrayList(order))
+        val out = ArrayList<Source>(ORDER.size)
+        order?.forEach { if (it !in out) out.add(it) }
+        ORDER.forEach { if (it !in out) out.add(it) }
+        return java.util.Collections.unmodifiableList(out)
+    }
+
+    /** Drag-reorder move; out-of-range is a no-op (sanitized). */
+    fun move(order: List<Source>, from: Int, to: Int): List<Source> {
+        val clean = sanitizeOrder(order)
+        if (from !in clean.indices || to !in clean.indices || from == to) return clean
+        return java.util.Collections.unmodifiableList(
+            clean.toMutableList().apply { add(to, removeAt(from)) })
+    }
+
+    fun label(source: Source): String = when (source) {
+        Source.GOOGLE -> "Google"; Source.MAPBOX -> "Mapbox"; Source.OSM -> "OSM"
+    }
 
     /**
      * The ordered providers a phone-side fetch may try: each gated
@@ -40,19 +75,21 @@ object PhoneSourceOrder {
         googleUsable: Boolean,
         mapboxUsable: Boolean,
         phoneDataAllowed: Boolean,
-        enabled: Set<Source> = ORDER.toSet()
+        enabled: Set<Source> = ORDER.toSet(),
+        order: List<Source> = ORDER
     ): List<Source> {
         if (!phoneDataAllowed) return emptyList()
-        // Phone directions checkboxes (Param, 2026-12-25):
-        // unchecked providers are skipped entirely, priority
-        // Google -> Mapbox -> OSM among checked. Empty set is
-        // invalid UI state; treat as all (never no-route).
+        // Unchecked providers are skipped; checked ones try in the
+        // user's drag-rearranged priority. Empty set is invalid UI
+        // state; treat as all (never no-route). OSM is key-free.
         val allowed = enabled.ifEmpty { ORDER.toSet() }
-        val out = ArrayList<Source>(ORDER.size)
-        if (googleUsable && Source.GOOGLE in allowed) out.add(Source.GOOGLE)
-        if (mapboxUsable && Source.MAPBOX in allowed) out.add(Source.MAPBOX)
-        if (Source.OSM in allowed) out.add(Source.OSM)
-        return out
+        return sanitizeOrder(order).filter { src ->
+            src in allowed && when (src) {
+                Source.GOOGLE -> googleUsable
+                Source.MAPBOX -> mapboxUsable
+                Source.OSM -> true
+            }
+        }
     }
 
     /**
@@ -67,10 +104,11 @@ object PhoneSourceOrder {
         googleUsable: Boolean,
         mapboxUsable: Boolean,
         phoneDataAllowed: Boolean,
-        enabled: Set<Source> = ORDER.toSet()
+        enabled: Set<Source> = ORDER.toSet(),
+        order: List<Source> = ORDER
     ): List<Source> {
         if (commaGuiding) return emptyList()
-        return plan(googleUsable, mapboxUsable, phoneDataAllowed, enabled)
+        return plan(googleUsable, mapboxUsable, phoneDataAllowed, enabled, order)
     }
 
     /** The provenance string NavStateManager.routeLimitSource carries for a series from [source]. */

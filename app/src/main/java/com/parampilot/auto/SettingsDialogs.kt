@@ -1291,13 +1291,13 @@ class SettingsDialogs(private val activity: Activity) {
         frequentCard.addView(createDivider(pal))
         frequentCard.addView(
             createSettingsRow(
-                iconKind = SettingsIconView.Kind.KEY,
-                title = "Map keys & usage",
-                subtitle = "Mapbox & Google keys — usage or setup help",
+                iconKind = SettingsIconView.Kind.MAP,
+                title = "Map providers",
+                subtitle = "Google · Mapbox · OSM — priority & related settings",
                 pal = pal
             ) {
                 dialog.dismiss()
-                openSettingsEntry("map_keys", client, onStatusRefresh, onThemeChanged, onToggleSimulation)
+                openSettingsEntry("providers", client, onStatusRefresh, onThemeChanged, onToggleSimulation)
             }
         )
         if (PhoneOnlyNav.commaSettingsVisible(NavStateManager.isConnected, noComma)) {
@@ -1331,7 +1331,7 @@ class SettingsDialogs(private val activity: Activity) {
             createSettingsRow(
                 iconKind = SettingsIconView.Kind.MAP,
                 title = "Maps",
-                subtitle = "Keys \u00b7 providers \u00b7 phone data \u00b7 speed limit \u00b7 offline maps",
+                subtitle = "Map providers \u00b7 priority \u00b7 phone data \u00b7 speed limit",
                 pal = pal
             ) {
                 dialog.dismiss()
@@ -1346,7 +1346,7 @@ class SettingsDialogs(private val activity: Activity) {
                 iconKind = SettingsIconView.Kind.HUB,
                 title = "Comma",
                 subtitle = if (noComma)
-                    "Comma software type \u00b7 Setup flow"
+                    "Comma software type \u2014 No comma"
                 else
                     "Connection \u00b7 settings \u00b7 driving \u00b7 software \u00b7 health & more",
                 pal = pal
@@ -1401,7 +1401,7 @@ class SettingsDialogs(private val activity: Activity) {
             "wifi_networks" -> showNetworksDialog(client, onStatusRefresh)
             "bluetooth_devices" -> BluetoothDevicesDialog.show(activity, client)
             "map_keys" -> showMapKeysDialog(client, onStatusRefresh)
-            "providers" -> showProvidersDialog(client)
+            "providers" -> showProvidersDialog(client, onUpdated = onStatusRefresh, onThemeChanged = onThemeChanged)
             "phone_data" -> showPhoneDataDialog(client, onThemeChanged, onToggleSimulation)
             "speed_limit" -> showSlcOffsetDialog(client)
             "offline_maps" -> showMapboxTokenDialog(client, onStatusRefresh)
@@ -1460,7 +1460,7 @@ class SettingsDialogs(private val activity: Activity) {
             )
         )
         val connCard = createGroupCard(pal)
-        // No comma: only software type + Setup flow remain —
+        // No comma: only software type remains —
         // connection mode / Comma Connect rows hide.
         val noComma = isNoComma(client)
 
@@ -1579,6 +1579,9 @@ class SettingsDialogs(private val activity: Activity) {
             }
         )
         }
+        // No comma (Paramesh, 2026-12-31): only the software-type
+        // row above — no comma setup/connection UI at all.
+        if (!noComma) {
         connCard.addView(createDivider(pal))
         connCard.addView(
             createSettingsRow(
@@ -1595,6 +1598,7 @@ class SettingsDialogs(private val activity: Activity) {
                 showOnboardingDialog(client, onStatusRefresh)
             }
         )
+        }
         body.addView(connCard)
 
     }
@@ -1623,41 +1627,18 @@ class SettingsDialogs(private val activity: Activity) {
         val googleKeySet = !client?.googleApiKey.isNullOrEmpty()
         navCard.addView(
             createSettingsRow(
-                iconKind = SettingsIconView.Kind.KEY,
-                title = "Map keys & usage",
-                subtitle = "Mapbox & Google keys — usage or setup help",
-                badgeText = when {
-                    mapboxKeySet && googleKeySet -> "Both set"
-                    mapboxKeySet -> "Mapbox set"
-                    googleKeySet -> "Google set"
-                    else -> null
-                },
-                badgeActive = mapboxKeySet || googleKeySet,
+                iconKind = SettingsIconView.Kind.MAP,
+                title = "Map providers",
+                subtitle = "Google · Mapbox · OSM — priority & related settings",
+                badgeText = NavStateManager.phoneProviderOrder
+                    .joinToString(" › ") { PhoneSourceOrder.label(it) },
+                badgeActive = true, // OSM always usable
                 iconTint = pal.accentGreen,
                 iconTileBg = pal.accentGreenTonalBg,
                 pal = pal
             ) {
                 host.dismiss()
-                showMapKeysDialog(client, onStatusRefresh)
-            }
-        )
-        navCard.addView(createDivider(pal))
-
-        navCard.addView(
-            createSettingsRow(
-                iconKind = SettingsIconView.Kind.ROUTES,
-                title = "Providers",
-                subtitle = "Maps & directions sources — comma and phone",
-                badgeText = NavStateManager.commaNavProviders?.let {
-                    GoogleNav.providerLabel(it.mapProvider)
-                },
-                badgeActive = NavStateManager.commaNavProviders != null,
-                iconTint = pal.accentGreen,
-                iconTileBg = pal.accentGreenTonalBg,
-                pal = pal
-            ) {
-                host.dismiss()
-                showProvidersDialog(client)
+                showProvidersDialog(client, onUpdated = onStatusRefresh, onThemeChanged = onThemeChanged)
             }
         )
         navCard.addView(createDivider(pal))
@@ -1666,11 +1647,7 @@ class SettingsDialogs(private val activity: Activity) {
             NavStateManager.usePhoneSpeed,
             NavStateManager.usePhoneLocation,
             NavStateManager.usePhoneLocationToComma,
-            NavStateManager.usePhoneMapboxKey,
-            NavStateManager.usePhoneRoute,
-            NavStateManager.usePhoneSearch,
-            NavStateManager.usePhoneTraffic,
-            NavStateManager.usePhoneVectorMap
+            NavStateManager.usePhoneRoute
         ).count { it }
         val isSimRunning = SimulationEngine.isSimulating
         val badge = when {
@@ -1710,39 +1687,22 @@ class SettingsDialogs(private val activity: Activity) {
                 showSlcOffsetDialog(client)
             }
         )
+        navCard.addView(createDivider(pal))
+        // All map settings under Maps (Paramesh, 2026-12-31):
+        // Speed Limit Maps moved here from Comma; Comma keeps
+        // all other comma settings.
+        navCard.addView(createSettingsRow(
+            iconKind = SettingsIconView.Kind.MAP,
+            title = "Speed Limit Maps",
+            subtitle = "Offline speed-limit & curve maps · download regions",
+            iconTint = pal.accentGreen,
+            iconTileBg = pal.accentGreenTonalBg,
+            pal = pal
+        ) {
+            host.dismiss()
+            OfflineMapsDialog.show(activity, client)
+        })
         }
-        navCard.addView(createDivider(pal))
-
-        navCard.addView(
-            createSettingsRow(
-                iconKind = SettingsIconView.Kind.DOWNLOAD,
-                title = "Maps & offline data",
-                subtitle = "Offline map pack — keys are in Map keys & usage",
-                iconTint = pal.accentGreen,
-                iconTileBg = pal.accentGreenTonalBg,
-                pal = pal
-            ) {
-                host.dismiss()
-                showMapboxTokenDialog(client, onStatusRefresh)
-            }
-        )
-        navCard.addView(createDivider(pal))
-
-        val tileCount = CommaTileDiskCache.getCachedTileCount()
-        val tileMb = CommaTileDiskCache.getCacheSizeBytes() / (1024 * 1024)
-        navCard.addView(
-            createSettingsRow(
-                iconKind = SettingsIconView.Kind.CHART,
-                title = "Data & cache usage",
-                subtitle = "$tileCount cached tiles ($tileMb MB) · API counters",
-                iconTint = pal.accentGreen,
-                iconTileBg = pal.accentGreenTonalBg,
-                pal = pal
-            ) {
-                host.dismiss()
-                showUsageCountersDialog()
-            }
-        )
         navCard.addView(createDivider(pal))
 
         val mapNotifOn = MapNotificationListenerService.isEnabled(activity)
@@ -1834,6 +1794,23 @@ class SettingsDialogs(private val activity: Activity) {
             ) {
                 host.dismiss()
                 showCommaSettingsListDialog(client, onStatusRefresh)
+            }
+        )
+        driveCard.addView(createDivider(pal))
+        driveCard.addView(
+            createSettingsRow(
+                iconKind = SettingsIconView.Kind.MAP,
+                title = "Car color",
+                subtitle = "Color of the car on the non-map car screen",
+                badgeText = CarImagePolicy.colorName(
+                    NavStateManager.carColorArgb),
+                badgeActive = true,
+                iconTint = pal.accentAmber,
+                iconTileBg = pal.accentAmberTonalBg,
+                pal = pal
+            ) {
+                host.dismiss()
+                showCarColorDialog(client)
             }
         )
         driveCard.addView(createDivider(pal))
@@ -2049,25 +2026,6 @@ class SettingsDialogs(private val activity: Activity) {
         ) {
             host.dismiss()
             SettingsBackupDialog.show(activity, client)
-        })
-        driveCard.addView(createDivider(pal))
-
-        // Offline speed-limit maps (Galaxy-parity day 8, gap #29):
-        // the comma's downloadable map regions — setup state,
-        // live download operation with progress, catalog with
-        // search, Review → start download, cancel — GET
-        // /api/maps/setup|catalog|operation, POST
-        // /api/maps/start|cancel.
-        driveCard.addView(createSettingsRow(
-            iconKind = SettingsIconView.Kind.MAP,
-            title = "Speed Limit Maps",
-            subtitle = "Offline speed-limit & curve maps · download regions",
-            iconTint = pal.accentAmber,
-            iconTileBg = pal.accentAmberTonalBg,
-            pal = pal
-        ) {
-            host.dismiss()
-            OfflineMapsDialog.show(activity, client)
         })
         driveCard.addView(createDivider(pal))
 
@@ -3641,7 +3599,7 @@ visibility = View.GONE
     fun showMapboxTokenDialog(client: CommaClient?, onUpdated: () -> Unit) {
         val (dialog, body, pal) = createM3Dialog(
             "Maps & offline data",
-            "Offline map pack — keys live in Map keys & usage"
+            "Offline map pack — keys live in Map providers"
         )
 
         val offlineBtn = createTonalButton("Download Phoenix metro offline map", pal) {
@@ -3660,7 +3618,7 @@ visibility = View.GONE
         // no key is saved yet.
         val note = TextView(activity).apply {
             text = "Map keys moved: the Mapbox token and the Google " +
-                "keys now live in Map keys & usage, with usage and " +
+                "keys now live in Map providers, with usage and " +
                 "setup instructions."
             dpText(13.5f)
             setTextColor(pal.textSecondary)
@@ -8284,14 +8242,36 @@ visibility = View.GONE
             .create().also { DialogRegistry.show(it) }
     }
 
-    fun showProvidersDialog(client: CommaClient?) {
+    /**
+     * Map providers (Paramesh, 2026-12-31): ONE place for the 3
+     * providers. Drag ≡ to rearrange priority (directions + speed
+     * limit try in that order); tap a provider to view only its
+     * related settings below (key/usage, phone-key gate, traffic /
+     * vector / signals, offline). Comma Maps/Directions kept above.
+     * Nothing dropped: keys, offline, usage, phone toggles that
+     * used to live in Map keys / Phone data / Maps & offline /
+     * Data & cache are reachable from the viewed provider.
+     */
+    fun showProvidersDialog(
+        client: CommaClient?,
+        viewed: PhoneSourceOrder.Source =
+            NavStateManager.phoneProviderOrder.first(),
+        onUpdated: () -> Unit = {},
+        onThemeChanged: () -> Unit = {}
+    ) {
         val (dialog, body, pal) = createM3Dialog(
-            "Providers",
-            "Maps & directions sources — the comma's and this phone's"
+            "Map providers",
+            "Drag ≡ for priority · tap a provider for its settings"
         )
+        var reverting = false
+        if (client == null) Toast.makeText(activity,
+            "Comma client unavailable — reopen Settings.",
+            Toast.LENGTH_SHORT).show()
         val hasMapboxToken = !(client?.mapboxToken ?: NavStateManager.mapboxToken).isNullOrBlank()
         val navState = NavStateManager.commaNavProviders
-
+        fun reopen(v: PhoneSourceOrder.Source = viewed) {
+            dialog.dismiss(); showProvidersDialog(client, v, onUpdated, onThemeChanged)
+        }
         fun applyProviderPatch(patch: JSONObject) {
             val endpoint = client?.getEffectiveNavigationEndpoint()
             val baseUrl = SgGalaxyClient.baseUrlFor(endpoint ?: GalaxyLinks.HOTSPOT_GATEWAY)
@@ -8299,242 +8279,369 @@ visibility = View.GONE
                 val (code, error) = NavigationManager()
                     .configureNavSettingsSg(baseUrl, patch)
                 activity.runOnUiThread {
+                    if (activity.isFinishing || activity.isDestroyed ||
+                        !dialog.isShowing) return@runOnUiThread
                     if (code == 200) {
-                        Toast.makeText(
-                            activity, "Saved on the comma", Toast.LENGTH_SHORT
-                        ).show()
-                        dialog.dismiss()
-                        showProvidersDialog(client)
-                    } else {
-                        Toast.makeText(
-                            activity,
-                            error ?: "Comma answered HTTP $code",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
+                        Toast.makeText(activity, "Saved on the comma",
+                            Toast.LENGTH_SHORT).show(); reopen()
+                    } else Toast.makeText(activity,
+                        error ?: "Comma answered HTTP $code",
+                        Toast.LENGTH_LONG).show()
                 }
             }.start()
         }
-
-        fun showDropdown(
-            title: String,
-            options: List<String>,
-            current: String,
-            label: (String) -> String,
-            onPick: (String) -> Unit
-        ) {
-            showSheetListPicker(title, options, current, label, onPick)
+        val noComma = isNoComma(client)
+        // Comma providers (unchanged functionality); hidden in
+        // No comma — phone-only shows no comma controls.
+        if (!noComma) {
+        body.addView(createSectionHeader("COMMA", pal))
+        val commaCard = createGroupCard(pal)
+        for ((title, sub, current, isMap) in listOf(
+            arrayOf("Maps", "Map tiles drawn by the comma",
+                navState?.mapProvider ?: "", "map"),
+            arrayOf("Directions", "Routes & place search used by the comma",
+                navState?.routeProvider ?: "", "route"))) {
+            if (commaCard.childCount > 0) commaCard.addView(createDivider(pal))
+            commaCard.addView(createSettingsRow(
+                iconKind = SettingsIconView.Kind.MAP, title = title,
+                subtitle = if (navState != null) sub
+                    else "Comma hasn't reported map settings yet",
+                badgeText = navState?.let { GoogleNav.providerLabel(current) },
+                badgeActive = navState != null, pal = pal) {
+                if (navState == null) Toast.makeText(activity,
+                    "This comma hasn't reported provider settings yet",
+                    Toast.LENGTH_LONG).show()
+                else showSheetListPicker(title,
+                    listOf(GoogleNav.MAPBOX, GoogleNav.GOOGLE), current,
+                    { GoogleNav.providerLabel(it) }) { picked ->
+                    applyProviderPatch(GoogleNav.providerPatch(
+                        mapProvider = if (isMap == "map") picked else null,
+                        routeProvider = if (isMap == "route") picked else null))
+                }
+            })
+        }
+        body.addView(commaCard)
         }
 
-        fun showProviderDropdown(title: String, current: String, onPick: (String) -> Unit) {
-            showDropdown(
-                title,
-                listOf(GoogleNav.MAPBOX, GoogleNav.GOOGLE),
-                current,
-                { GoogleNav.providerLabel(it) },
-                onPick
-            )
-        }
-
-        val providerCard = createGroupCard(pal)
-        providerCard.addView(
-            createSettingsRow(
-                iconKind = SettingsIconView.Kind.MAP,
-                title = "Maps",
-                subtitle = if (navState != null) {
-                    "Map tiles drawn by the comma"
-                } else {
-                    "Comma hasn't reported map settings yet"
-                },
-                badgeText = navState?.let { GoogleNav.providerLabel(it.mapProvider) },
-                badgeActive = navState != null,
-                pal = pal
-            ) {
-                if (navState == null) {
-                    Toast.makeText(
-                        activity,
-                        "This comma hasn't reported provider settings yet",
-                        Toast.LENGTH_LONG
-                    ).show()
-                } else {
-                    showProviderDropdown("Maps", navState.mapProvider) { picked ->
-                        applyProviderPatch(
-                            GoogleNav.providerPatch(
-                                mapProvider = picked, routeProvider = null
-                            )
-                        )
-                    }
-                }
-            }
-        )
-        providerCard.addView(createDivider(pal))
-        providerCard.addView(
-            createSettingsRow(
-                iconKind = SettingsIconView.Kind.NAVIGATION,
-                title = "Directions",
-                subtitle = if (navState != null) {
-                    "Routes & place search used by the comma"
-                } else {
-                    "Comma hasn't reported map settings yet"
-                },
-                badgeText = navState?.let { GoogleNav.providerLabel(it.routeProvider) },
-                badgeActive = navState != null,
-                pal = pal
-            ) {
-                if (navState == null) {
-                    Toast.makeText(
-                        activity,
-                        "This comma hasn't reported provider settings yet",
-                        Toast.LENGTH_LONG
-                    ).show()
-                } else {
-                    showProviderDropdown("Directions", navState.routeProvider) { picked ->
-                        applyProviderPatch(
-                            GoogleNav.providerPatch(
-                                mapProvider = null, routeProvider = picked
-                            )
-                        )
-                    }
-                }
-            }
-        )
-        providerCard.addView(createDivider(pal))
-        // Phone maps (Param, 2026-11-18): directions come from the
-        // comma, but the map drawn on THIS phone is the phone's own
-        // choice — Google / Mapbox / OSM. The pick is a preference:
-        // MapSourceChoice falls back to the next usable source when
-        // the chosen one has no key or session yet, so the map never
-        // blanks.
+        // Phone providers, drag priority.
+        body.addView(createSectionHeader(
+            "PHONE PROVIDERS — PRIORITY ORDER", pal))
+        val order = NavStateManager.phoneProviderOrder
+        val enabled = NavStateManager.phoneDirectionProviders
         val phoneMapPref = PhoneGoogle.sanitizeMapSource(NavStateManager.phoneMapSource)
-        providerCard.addView(
-            createSettingsRow(
-                iconKind = SettingsIconView.Kind.MAP,
-                title = "Phone maps",
-                subtitle = "Base map shown on this phone",
-                badgeText = PhoneGoogle.sourceLabel(phoneMapPref),
-                badgeActive = true,
-                pal = pal
-            ) {
-                showDropdown(
-                    "Phone maps",
-                    PhoneGoogle.MAP_SOURCES,
-                    phoneMapPref,
-                    { PhoneGoogle.sourceLabel(it) }
-                ) { picked ->
-                    client?.setPhoneMapSource(picked)
-                    Toast.makeText(
-                        activity,
-                        "Phone map: ${PhoneGoogle.sourceLabel(picked)}",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    dialog.dismiss()
-                    showProvidersDialog(client)
-                }
+        val card = createGroupCard(pal)
+        order.forEachIndexed { index, src ->
+            if (index > 0) card.addView(createDivider(pal))
+            val label = PhoneSourceOrder.label(src)
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), dp(11), dp(12), dp(11))
+                isClickable = true; isFocusable = true
+                foreground = rippleForeground()
+                contentDescription = "$label, priority ${index + 1}" +
+                    if (src == viewed) ", settings shown below" else ""
+                setOnClickListener { if (src != viewed) reopen(src) }
             }
-        )
-        // Phone directions (Param, 2026-12-25): multi-select
-        // checkboxes beside Phone maps, priority Google ->
-        // Mapbox -> OSM, at least one, unchecked skipped in
-        // phone route fetch + background feed.
-        providerCard.addView(createDivider(pal))
-        val dirEnabled = NavStateManager.phoneDirectionProviders
-        providerCard.addView(
-            createSettingsRow(
-                iconKind = SettingsIconView.Kind.ROUTES,
-                title = "Phone directions",
-                subtitle = "Routes on this phone — tap to toggle, priority Google → Mapbox → OSM",
-                badgeText = PhoneSourceOrder.ORDER.filter { it in dirEnabled }
-                    .joinToString("+") { it.name.lowercase().replaceFirstChar { c -> c.uppercase() } },
-                badgeActive = true,
-                pal = pal
-            ) { }
-        )
-        for (src in PhoneSourceOrder.ORDER) {
-            val checked = src in dirEnabled
-            providerCard.addView(
-                createSettingsRow(
-                    iconKind = SettingsIconView.Kind.NAVIGATION,
-                    title = "  ${if (checked) "☑" else "☐"} ${when (src) { PhoneSourceOrder.Source.OSM -> "OSM"; PhoneSourceOrder.Source.GOOGLE -> "Google"; PhoneSourceOrder.Source.MAPBOX -> "Mapbox" }}",
-                    subtitle = if (checked) "Used for phone directions" else "Skipped for phone directions",
-                    badgeText = if (checked) "On" else "Off",
-                    badgeActive = checked,
-                    pal = pal
-                ) {
-                    val next = if (checked) dirEnabled - src else dirEnabled + src
-                    if (next.isEmpty()) {
-                        Toast.makeText(activity,
-                            "Keep at least one phone directions provider",
-                            Toast.LENGTH_SHORT).show()
-                    } else {
-                        client?.setPhoneDirectionProviders(next)
-                        dialog.dismiss()
-                        showProvidersDialog(client)
+            var downY = 0f
+            val handle = TextView(activity).apply {
+                text = "≡"; dpText(22f); setTextColor(pal.textSecondary)
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                contentDescription =
+                    "Drag to rearrange $label priority, or tap to move up"
+                setOnTouchListener { v, e ->
+                    when (e.actionMasked) {
+                        android.view.MotionEvent.ACTION_DOWN -> {
+                            downY = e.rawY
+                            v.parent?.requestDisallowInterceptTouchEvent(true); true
+                        }
+                        android.view.MotionEvent.ACTION_MOVE -> {
+                            row.translationY = e.rawY - downY; true
+                        }
+                        android.view.MotionEvent.ACTION_UP -> {
+                            v.parent?.requestDisallowInterceptTouchEvent(false)
+                            row.translationY = 0f
+                            val dy = e.rawY - downY
+                            val slop = android.view.ViewConfiguration
+                                .get(activity).scaledTouchSlop
+                            val steps = if (kotlin.math.abs(dy) <= slop) 0
+                                else kotlin.math.round(dy /
+                                    row.height.coerceAtLeast(1).toFloat()).toInt()
+                            val target = when {
+                                steps != 0 -> (index + steps)
+                                    .coerceIn(order.indices)
+                                kotlin.math.abs(dy) <= slop && index > 0 ->
+                                    index - 1 // tap = move up
+                                else -> index
+                            }
+                            if (target != index) {
+                                if (client == null) Toast.makeText(activity,
+                                    "Comma client unavailable — reopen Settings.",
+                                    Toast.LENGTH_SHORT).show()
+                                else {
+                                    client.setPhoneProviderOrder(
+                                        PhoneSourceOrder.move(order, index, target))
+                                    reopen(src)
+                                }
+                            }
+                            true
+                        }
+                        android.view.MotionEvent.ACTION_CANCEL -> {
+                            v.parent?.requestDisallowInterceptTouchEvent(false)
+                            row.translationY = 0f; true
+                        }
+                        else -> false
                     }
                 }
-            )
+            }
+            row.addView(handle)
+            val col = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            col.addView(TextView(activity).apply {
+                text = "${index + 1}. $label" +
+                    if (src == viewed) "  ▾" else ""
+                dpText(15f); setTextColor(pal.textPrimary)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            })
+            col.addView(TextView(activity).apply {
+                text = when (src) {
+                    PhoneSourceOrder.Source.GOOGLE ->
+                        if (PhoneGoogle.effectiveGoogleKey() != null)
+                            "Key active" else "Key off / not saved"
+                    PhoneSourceOrder.Source.MAPBOX ->
+                        if (hasMapboxToken) "Token saved" else "No token saved"
+                    PhoneSourceOrder.Source.OSM -> "Free, no key"
+                } + if (phoneMapPref == when (src) {
+                        PhoneSourceOrder.Source.GOOGLE -> PhoneGoogle.SOURCE_GOOGLE
+                        PhoneSourceOrder.Source.MAPBOX -> PhoneGoogle.SOURCE_MAPBOX
+                        PhoneSourceOrder.Source.OSM -> PhoneGoogle.SOURCE_OSM
+                    }) " · phone map" else ""
+                dpText(12.5f); setTextColor(pal.textSecondary)
+            })
+            row.addView(col)
+            row.addView(TextView(activity).apply {
+                val on = src in enabled
+                text = if (on) "Routes on" else "Routes off"; dpText(11.5f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(if (on) pal.accentGreen else pal.textSecondary)
+                background = HudOverlay.makeCardBg(activity,
+                    if (on) pal.accentGreenTonalBg else pal.inputBg, 11)
+                setPadding(dp(9), dp(3), dp(9), dp(3))
+            })
+            card.addView(row)
         }
-        body.addView(providerCard)
+        body.addView(card)
+        body.addView(TextView(activity).apply {
+            text = "Tap Google/Mapbox for key, usage & offline maps; " +
+                "tap OSM for vector/signals. Priority drives phone " +
+                "directions + speed limit."
+            dpText(12.5f); setTextColor(pal.textSecondary)
+            setPadding(dp(4), dp(6), dp(4), 0)
+        })
 
-        // Status (Param, 2026-11-18: "Show status"): which source is
-        // actually serving the speed limit and search right now, and
-        // where the comma's Google budgets stand against the 95%
-        // switch to Mapbox.
-        val statusLines = StringBuilder()
-        statusLines.append(
-            when {
-                !NavStateManager.usePhoneSpeedLimit ->
-                    "Speed limit: off — comma only"
-                NavStateManager.googleBudgetExhausted && hasMapboxToken ->
-                    "Speed limit: Mapbox (Google budget at 95%+)"
-                PhoneGoogle.effectiveGoogleKey() != null ->
-                    "Speed limit: Google (Roads)"
-                hasMapboxToken -> "Speed limit: Mapbox (Directions)"
-                else -> "Speed limit: OpenStreetMap (free fallback)"
-            }
-        )
-        statusLines.append("\n").append(
-            when {
-                !NavStateManager.usePhoneSearch -> "Search: comma"
-                PhoneGoogle.effectiveGoogleKey() != null -> "Search: Google Places"
-                NavStateManager.googleBudgetExhausted &&
-                    NavStateManager.usePhoneGoogleKey ->
-                    "Search: Mapbox (Google budget at 95%+)"
-                hasMapboxToken -> "Search: Mapbox"
-                else -> "Search: Photon (OSM)"
-            }
-        )
-        val maxFraction = navState?.maxBudgetFraction
-        if (navState != null && maxFraction != null) {
-            val pct = (maxFraction * 100 + 0.5).toInt()
-            statusLines.append("\n").append(
-                if (navState.budgetSwitchDue()) {
-                    "Comma Google usage: $pct% of a free limit — switched to Mapbox (95% rule)"
-                } else {
-                    "Comma Google usage: $pct% of a free limit — switches to Mapbox at 95%"
+        // Related settings for the viewed provider only.
+        body.addView(createSectionHeader(
+            "${PhoneSourceOrder.label(viewed).uppercase()} SETTINGS", pal))
+        val rel = createGroupCard(pal)
+        fun addRow(v: View) {
+            if (rel.childCount > 0) rel.addView(createDivider(pal)); rel.addView(v)
+        }
+        // Directions on/off (at least one, existing rule).
+        addRow(createSwitchRow(SettingsIconView.Kind.ROUTES,
+            "Use for phone directions",
+            "Off skips ${PhoneSourceOrder.label(viewed)} for phone routes; priority is the order above.",
+            viewed in enabled, pal, 4) { on ->
+            val next = if (on) enabled + viewed else enabled - viewed
+            if (next.isEmpty()) {
+                Toast.makeText(activity,
+                    "Keep at least one phone directions provider",
+                    Toast.LENGTH_SHORT).show(); reopen()
+            } else { client?.setPhoneDirectionProviders(next); reopen() }
+        })
+        // Phone base map choice (existing preference, preserved).
+        val srcName = when (viewed) {
+            PhoneSourceOrder.Source.GOOGLE -> PhoneGoogle.SOURCE_GOOGLE
+            PhoneSourceOrder.Source.MAPBOX -> PhoneGoogle.SOURCE_MAPBOX
+            PhoneSourceOrder.Source.OSM -> PhoneGoogle.SOURCE_OSM
+        }
+        addRow(createSettingsRow(SettingsIconView.Kind.MAP,
+            "Use for phone map",
+            "Base map shown on this phone (falls back if unusable)",
+            if (phoneMapPref == srcName) "Selected" else null,
+            phoneMapPref == srcName, pal = pal) {
+            client?.setPhoneMapSource(srcName)
+            Toast.makeText(activity,
+                "Phone map: ${PhoneGoogle.sourceLabel(srcName)}",
+                Toast.LENGTH_SHORT).show(); reopen()
+        })
+        when (viewed) {
+            PhoneSourceOrder.Source.GOOGLE -> {
+                addRow(createSettingsRow(SettingsIconView.Kind.KEY,
+                    "Google key & usage",
+                    "Comma + phone keys, usage, setup help", pal = pal) {
+                    dialog.dismiss()
+                    showMapKeysDialog(client, onUpdated, ProviderGuide.TAB_GOOGLE)
+                })
+                var r: LinearLayout? = null
+                r = createSwitchRow(SettingsIconView.Kind.MAP,
+                    "Use phone Google key",
+                    "Why: Google phone maps, search, routes and speed limits. Saving a valid key turns this on automatically.",
+                    NavStateManager.usePhoneGoogleKey, pal, 6) { on ->
+                    if (reverting) return@createSwitchRow
+                    val saved = (client?.googleApiKey
+                        ?: NavStateManager.googleApiKey)?.trim()
+                    when {
+                        on && saved.isNullOrBlank() -> {
+                            reverting = true; rowSwitch(r)?.isChecked = false; reverting = false
+                            Toast.makeText(activity,
+                                "No Google API key saved — add it in Google key & usage first.",
+                                Toast.LENGTH_LONG).show()
+                        }
+                        on && !GoogleNav.isValidGoogleKey(saved.orEmpty()) -> {
+                            reverting = true; rowSwitch(r)?.isChecked = false; reverting = false
+                            Toast.makeText(activity,
+                                "Saved Google API key is malformed — re-enter it in Google key & usage first.",
+                                Toast.LENGTH_LONG).show()
+                        }
+                        else -> { client?.setUsePhoneGoogleKey(on); onThemeChanged(); reopen() }
+                    }
                 }
-            )
-        }
-        val statusView = TextView(activity).apply {
-            text = statusLines.toString()
-            dpText(12.5f)
-            setTextColor(pal.textSecondary)
-            setPadding(dp(4), dp(8), dp(4), 0)
-        }
-        body.addView(statusView)
-
-        if (navState != null && navState.routeProvider == GoogleNav.GOOGLE &&
-            !navState.hasGoogleKey
-        ) {
-            val warn = TextView(activity).apply {
-                text = "Google directions start once a Google key is saved on the " +
-                    "comma (Settings → Map keys & usage) — until then the comma " +
-                    "keeps routing with Mapbox."
-                dpText(12.5f)
-                setTextColor(pal.textSecondary)
-                setPadding(dp(4), dp(8), dp(4), 0)
+                addRow(r)
             }
-            body.addView(warn)
+            PhoneSourceOrder.Source.MAPBOX -> {
+                addRow(createSettingsRow(SettingsIconView.Kind.KEY,
+                    "Mapbox key & usage",
+                    "Comma + phone token, usage, setup help", pal = pal) {
+                    dialog.dismiss()
+                    showMapKeysDialog(client, onUpdated, ProviderGuide.TAB_MAPBOX)
+                })
+                var r: LinearLayout? = null
+                r = createSwitchRow(SettingsIconView.Kind.MAP,
+                    "Use phone Mapbox key",
+                    "Why: uses the Mapbox key saved in this app for map tiles.",
+                    NavStateManager.usePhoneMapboxKey, pal, 4) { on ->
+                    if (reverting) return@createSwitchRow
+                    if (on && !hasMapboxToken) {
+                        reverting = true; rowSwitch(r)?.isChecked = false; reverting = false
+                        Toast.makeText(activity, MapboxKeyGate.ERROR_MESSAGE,
+                            Toast.LENGTH_LONG).show()
+                    } else { client?.setUsePhoneMapboxKey(on); onThemeChanged(); reopen() }
+                }
+                addRow(r)
+                var t: LinearLayout? = null
+                t = createSwitchRow(SettingsIconView.Kind.MAP, "Traffic",
+                    "Why: live traffic colors on Mapbox maps (phone + Auto). Needs your Mapbox key.",
+                    NavStateManager.usePhoneTraffic, pal, 4) { on ->
+                    if (reverting) return@createSwitchRow
+                    if (on && !hasMapboxToken) {
+                        reverting = true; rowSwitch(t)?.isChecked = false; reverting = false
+                        Toast.makeText(activity, MapboxKeyGate.ERROR_MESSAGE,
+                            Toast.LENGTH_LONG).show()
+                    } else { client?.setUsePhoneTraffic(on); onThemeChanged(); reopen() }
+                }
+                addRow(t)
+                addRow(createSettingsRow(SettingsIconView.Kind.DOWNLOAD,
+                    "Maps & offline data",
+                    "Offline map pack download", pal = pal) {
+                    dialog.dismiss(); showMapboxTokenDialog(client, onUpdated)
+                })
+            }
+            PhoneSourceOrder.Source.OSM -> {
+                addRow(createSwitchRow(SettingsIconView.Kind.MAP,
+                    "Use phone vector map (OpenFreeMap)",
+                    "Why: on streams OpenFreeMap vector tiles, off uses plain OpenStreetMap raster. Both free, no key.",
+                    NavStateManager.usePhoneVectorMap, pal, 6) { on ->
+                    client?.setUsePhoneVectorMap(on); onThemeChanged(); reopen()
+                })
+                addRow(createSwitchRow(SettingsIconView.Kind.MAP,
+                    "Traffic signals on map",
+                    "Why: traffic-light markers from OpenStreetMap (locations only, patchy coverage).",
+                    NavStateManager.usePhoneSignals, pal, 4) { on ->
+                    client?.setUsePhoneSignals(on)
+                })
+                addRow(createSwitchRow(SettingsIconView.Kind.MAP,
+                    "Stop signs on map",
+                    "Why: stop-sign markers from OpenStreetMap (patchy coverage).",
+                    NavStateManager.usePhoneStops, pal, 4) { on ->
+                    client?.setUsePhoneStops(on)
+                })
+            }
         }
+        body.addView(rel)
+
+        // Shared across providers (moved from Phone data).
+        body.addView(createSectionHeader("ALL PROVIDERS", pal))
+        val all = createGroupCard(pal)
+        all.addView(createSwitchRow(SettingsIconView.Kind.SPEED,
+            "Use phone speed limit",
+            "Why: limit from providers in priority order when the watcher has no fresh reading.",
+            NavStateManager.usePhoneSpeedLimit, pal, 4) { on ->
+            client?.setUsePhoneSpeedLimit(on)
+            if (!on && !NavStateManager.watcherSpeedLimitFresh())
+                NavStateManager.speedLimitMph = 0
+            reopen()
+        })
+        all.addView(createDivider(pal))
+        all.addView(createSwitchRow(SettingsIconView.Kind.MAP,
+            "Use phone search",
+            "Why: searches from the phone — off searches on the comma only.",
+            NavStateManager.usePhoneSearch, pal, 4) { on ->
+            client?.setUsePhoneSearch(on); reopen()
+        })
+        all.addView(createDivider(pal))
+        all.addView(createSettingsRow(SettingsIconView.Kind.CHART,
+            "Data & cache usage", "Cached tiles · API counters",
+            pal = pal) {
+            dialog.dismiss(); showUsageCountersDialog()
+        })
+        body.addView(all)
+
+        // Status: who serves speed limit/search now (kept).
+        val status = StringBuilder()
+        val speedPlan = PhoneSourceOrder.plan(
+            googleUsable = PhoneGoogle.effectiveGoogleKey() != null,
+            mapboxUsable = hasMapboxToken, phoneDataAllowed = true,
+            order = NavStateManager.phoneProviderOrder)
+        status.append(when {
+            !NavStateManager.usePhoneSpeedLimit ->
+                if (noComma) "Speed limit: off" else "Speed limit: off — comma only"
+            else -> "Speed limit: " + when (speedPlan.firstOrNull()) {
+                PhoneSourceOrder.Source.GOOGLE -> "Google (Roads)"
+                PhoneSourceOrder.Source.MAPBOX -> "Mapbox (Directions)"
+                else -> "OpenStreetMap (free fallback)"
+            } + if (NavStateManager.googleBudgetExhausted &&
+                NavStateManager.usePhoneGoogleKey &&
+                order.firstOrNull() == PhoneSourceOrder.Source.GOOGLE)
+                " (Google budget at 95%+)" else ""
+        }).append("\n").append(when {
+            !NavStateManager.usePhoneSearch ->
+                if (noComma) "Search: off" else "Search: comma"
+            PhoneGoogle.effectiveGoogleKey() != null -> "Search: Google Places"
+            NavStateManager.googleBudgetExhausted &&
+                NavStateManager.usePhoneGoogleKey && hasMapboxToken ->
+                "Search: Mapbox (Google budget at 95%+)"
+            hasMapboxToken -> "Search: Mapbox"
+            else -> "Search: Photon (OSM)"
+        })
+        if (!noComma) navState?.maxBudgetFraction?.let { f ->
+            val pct = (f * 100 + 0.5).toInt()
+            status.append("\n").append(if (navState.budgetSwitchDue())
+                "Comma Google usage: $pct% of a free limit — switched to Mapbox (95% rule)"
+            else "Comma Google usage: $pct% of a free limit — switches to Mapbox at 95%")
+        }
+        if (!noComma && navState != null && navState.routeProvider == GoogleNav.GOOGLE &&
+            !navState.hasGoogleKey) status.append(
+            "\nGoogle directions start once a Google key is saved on the " +
+            "comma (Mapbox/Google key & usage above) — until then the " +
+            "comma keeps routing with Mapbox.")
+        body.addView(TextView(activity).apply {
+            text = status.toString(); dpText(12.5f)
+            setTextColor(pal.textSecondary); setPadding(dp(4), dp(8), dp(4), 0)
+        })
         showDialogSafely(dialog)
     }
 
@@ -9569,7 +9676,7 @@ visibility = View.GONE
     ) {
         val (dialog, body, pal) = createM3Dialog(
             "Phone data",
-            "Speed limit fallback is on by default (Google/Mapbox/OSM); other fallbacks are off until you turn one on. Turning one on explains and asks for exactly the permission it needs."
+            "Phone fallbacks only — provider keys, priority, traffic, search and speed limit live in Map providers. Turning one on explains and asks for exactly the permission it needs."
         )
 
         // Mapbox key gate (Param, 2026-11-04): "If Mapbox function
@@ -9660,132 +9767,6 @@ visibility = View.GONE
         }
         card.addView(toCommaRow)
         card.addView(createDivider(pal))
-        var mapboxKeyRow: LinearLayout? = null
-        mapboxKeyRow = createSwitchRow(
-            iconKind = SettingsIconView.Kind.MAP,
-            title = "Use phone Mapbox key",
-            subtitle = "Why: uses the Mapbox key saved in this app for map tiles. No system permission needed.",
-            initialChecked = NavStateManager.usePhoneMapboxKey,
-            pal = pal,
-            subtitleMaxLines = 6
-        ) { enabled ->
-            val hasToken = !(client?.mapboxToken ?: NavStateManager.mapboxToken).isNullOrBlank()
-            if (enabled && !hasToken) {
-                // No key saved: error, and the switch goes back off —
-                // the revert re-fires this handler with false, saving
-                // the off state like any other switch-off.
-                rowSwitch(mapboxKeyRow)?.isChecked = false
-                Toast.makeText(activity, MapboxKeyGate.ERROR_MESSAGE, Toast.LENGTH_LONG).show()
-            } else {
-                client?.setUsePhoneMapboxKey(enabled)
-                onThemeChanged()
-            }
-        }
-        card.addView(mapboxKeyRow)
-        card.addView(createDivider(pal))
-        var googleKeyRow: LinearLayout? = null
-        googleKeyRow = createSwitchRow(
-            iconKind = SettingsIconView.Kind.MAP,
-            title = "Use phone Google key",
-            subtitle = "Why: uses the Google API key saved in this app for Google phone maps, Google search, routes and speed limits. Saving a valid key turns this on automatically. No system permission needed.",
-            initialChecked = NavStateManager.usePhoneGoogleKey,
-            pal = pal,
-            subtitleMaxLines = 6
-        ) { enabled ->
-            val savedKey = (client?.googleApiKey
-                ?: NavStateManager.googleApiKey)?.trim()
-            val hasKey = !savedKey.isNullOrBlank()
-            if (enabled && hasKey &&
-                !GoogleNav.isValidGoogleKey(savedKey.orEmpty())
-            ) {
-                rowSwitch(googleKeyRow)?.isChecked = false
-                Toast.makeText(
-                    activity,
-                    "Saved Google API key is malformed — re-enter it " +
-                        "in Settings → Map keys & usage first.",
-                    Toast.LENGTH_LONG
-                ).show()
-            } else if (enabled && !hasKey) {
-                // Same gate as the Mapbox key: no key saved is an
-                // error, and the switch goes back off.
-                rowSwitch(googleKeyRow)?.isChecked = false
-                Toast.makeText(
-                    activity,
-                    "No Google API key saved — add it in Settings → Map keys & usage first.",
-                    Toast.LENGTH_LONG
-                ).show()
-            } else {
-                client?.setUsePhoneGoogleKey(enabled)
-                onThemeChanged()
-            }
-        }
-        card.addView(googleKeyRow)
-        card.addView(createDivider(pal))
-        var trafficRow: LinearLayout? = null
-        trafficRow = createSwitchRow(
-            iconKind = SettingsIconView.Kind.MAP,
-            title = "Traffic",
-            subtitle = "Why: live traffic colors on Mapbox maps (phone + Auto). Needs your Mapbox key - no system permission needed.",
-            initialChecked = NavStateManager.usePhoneTraffic,
-            pal = pal,
-            subtitleMaxLines = 6
-        ) { enabled ->
-            val hasToken = !(client?.mapboxToken ?: NavStateManager.mapboxToken).isNullOrBlank()
-            if (enabled && !hasToken) {
-                // Traffic is Mapbox data: same gate as the key toggle.
-                rowSwitch(trafficRow)?.isChecked = false
-                Toast.makeText(activity, MapboxKeyGate.ERROR_MESSAGE, Toast.LENGTH_LONG).show()
-            } else {
-                client?.setUsePhoneTraffic(enabled)
-                onThemeChanged()
-            }
-        }
-        card.addView(trafficRow)
-        card.addView(createDivider(pal))
-        var speedLimitRow: LinearLayout? = null
-        speedLimitRow = createSwitchRow(
-            iconKind = SettingsIconView.Kind.SPEED,
-            title = "Use phone speed limit",
-            subtitle = "Why: shows the limit from Google, Mapbox, or OpenStreetMap route data when the comma watcher (Connection mode → Param Connect) has no fresh reading. No system permission needed.",
-            initialChecked = NavStateManager.usePhoneSpeedLimit,
-            pal = pal,
-            subtitleMaxLines = 6
-        ) { enabled ->
-            // No Mapbox gate: OSM fallback is key-free. A fresh
-            // watcher limit is the comma's own and stays.
-            client?.setUsePhoneSpeedLimit(enabled)
-            if (!enabled && !NavStateManager.watcherSpeedLimitFresh()) {
-                NavStateManager.speedLimitMph = 0
-            }
-        }
-        card.addView(speedLimitRow)
-        card.addView(createDivider(pal))
-        val signalsRow = createSwitchRow(
-            iconKind = SettingsIconView.Kind.MAP,
-            title = "Traffic signals on map",
-            subtitle = "Why: draws traffic-light markers at maneuvers from OpenStreetMap (free, locations only - no live red/green state). Coverage is community-mapped and patchy. No key or system permission needed.",
-            initialChecked = NavStateManager.usePhoneSignals,
-            pal = pal,
-            subtitleMaxLines = 6
-        ) { enabled ->
-            // Signals are OSM data now — free, no Mapbox key gate.
-            client?.setUsePhoneSignals(enabled)
-        }
-        card.addView(signalsRow)
-        card.addView(createDivider(pal))
-        card.addView(
-            createSwitchRow(
-                iconKind = SettingsIconView.Kind.MAP,
-                title = "Stop signs on map",
-                subtitle = "Why: draws stop-sign markers at maneuvers from OpenStreetMap. Coverage is community-mapped and patchy - a missing marker does not mean no stop sign. No system permission needed.",
-                initialChecked = NavStateManager.usePhoneStops,
-                pal = pal,
-                subtitleMaxLines = 4
-            ) { enabled ->
-                client?.setUsePhoneStops(enabled)
-            }
-        )
-        card.addView(createDivider(pal))
         card.addView(
             createSwitchRow(
                 iconKind = SettingsIconView.Kind.NAVIGATION,
@@ -9798,35 +9779,70 @@ visibility = View.GONE
                 client?.setUsePhoneRoute(enabled)
             }
         )
-        card.addView(createDivider(pal))
-        card.addView(
-            createSwitchRow(
-                iconKind = SettingsIconView.Kind.MAP,
-                title = "Use phone search",
-                subtitle = "Why: searches Mapbox/OSM from the phone - off searches on the comma only. No system permission needed.",
-                initialChecked = NavStateManager.usePhoneSearch,
-                pal = pal,
-                subtitleMaxLines = 6
-            ) { enabled ->
-                client?.setUsePhoneSearch(enabled)
-            }
-        )
-        card.addView(createDivider(pal))
-        card.addView(
-            createSwitchRow(
-                iconKind = SettingsIconView.Kind.MAP,
-                title = "Use phone vector map (OpenFreeMap)",
-                subtitle = "Why: when OSM is used (selected, or no Mapbox/Google key active), on streams OpenFreeMap vector tiles and off uses plain OpenStreetMap raster tiles. Both free, no API key.",
-                initialChecked = NavStateManager.usePhoneVectorMap,
-                pal = pal,
-                subtitleMaxLines = 6
-            ) { enabled ->
-                client?.setUsePhoneVectorMap(enabled)
-                onThemeChanged()
-            }
-        )
         body.addView(card)
 
+        showDialogSafely(dialog)
+    }
+
+
+    /** Car color picker (Paramesh, 2026-12-31), under Comma. */
+    private fun showCarColorDialog(client: CommaClient?) {
+        val (dialog, body, pal) = createM3Dialog(
+            "Car color", "Paints the car on the non-map car screen")
+        val card = createGroupCard(pal)
+        body.addView(card)
+        val colorStatus = TextView(activity).apply {
+            text = "Car color: " + CarImagePolicy.colorName(
+                NavStateManager.carColorArgb)
+            dpText(13.5f)
+            setTextColor(pal.textSecondary)
+            setPadding(dp(4), dp(6), dp(4), dp(6))
+        }
+        card.addView(colorStatus)
+        val colorRows = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), dp(4), dp(4), dp(8))
+        }
+        var colorRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        colorRows.addView(colorRow)
+        val colorButtons = mutableListOf<Pair<Int, TextView>>()
+        fun refreshColorSelection() {
+            for ((argb, btn) in colorButtons) {
+                val selected =
+                    NavStateManager.carColorArgb == argb
+                btn.isSelected = selected
+                val name = CarImagePolicy.colorName(argb)
+                btn.contentDescription = "Car color $name" +
+                    if (selected) ", selected" else ""
+            }
+        }
+        for ((index, pair) in CarImagePolicy.COLORS.withIndex()) {
+            val (name, argb) = pair
+            if (index == 3) {
+                colorRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                }
+                colorRows.addView(colorRow)
+            }
+            colorRow.addView(createTonalButton(name, pal) {
+                if (client == null) {
+                    colorStatus.text =
+                        "Comma client unavailable — reopen Settings."
+                } else {
+                    client.setCarColor(argb)
+                    colorStatus.text = "Car color: $name"
+                    refreshColorSelection()
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                ).apply { setMargins(dp(2), 0, dp(2), 0) }
+            }.also { colorButtons.add(argb to it) })
+        }
+        refreshColorSelection()
+        card.addView(colorRows)
         showDialogSafely(dialog)
     }
 

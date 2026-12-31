@@ -32,6 +32,7 @@ class TurnBannerView(
     private lateinit var root: LinearLayout
     private lateinit var card: LinearLayout
     private lateinit var icon: ManeuverIconView
+    private var bigAlertUiShown = false
     private lateinit var distTv: TextView
     private lateinit var streetTv: TextView
     private lateinit var laneRow: LinearLayout
@@ -532,6 +533,25 @@ class TurnBannerView(
                 streetTv.text = if (exitBanner != null)
                     "$exitBanner\n$targetRoad" else targetRoad
                 streetTv.maxLines = if (exitBanner != null) 3 else 1
+                // Bigger alert icon for 2-3 s (cool animation,
+                // transform only: no layout thrash while driving).
+                val big = VoiceGuidanceController.bigAlertActive()
+                if (big != bigAlertUiShown) {
+                    bigAlertUiShown = big
+                    card.clipChildren = false
+                    card.clipToPadding = false
+                    val targetScale = if (big) 1.5f else 1f
+                    icon.animate().scaleX(targetScale).scaleY(targetScale)
+                        .setDuration(250L).start()
+                    if (big) icon.postDelayed({
+                        if (!VoiceGuidanceController.bigAlertActive() &&
+                            bigAlertUiShown) {
+                            bigAlertUiShown = false
+                            icon.animate().scaleX(1f).scaleY(1f)
+                                .setDuration(250L).start()
+                        }
+                    }, 2_100L)
+                }
                 streetTv.visibility = View.VISIBLE
             } else {
                 distTv.textSize = 20f

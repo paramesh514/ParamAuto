@@ -300,7 +300,8 @@ object BackgroundRouteFeed {
             googleUsable = googleKey != null,
             mapboxUsable = mapboxToken != null,
             phoneDataAllowed = true,
-            enabled = NavStateManager.phoneDirectionProviders
+            enabled = NavStateManager.phoneDirectionProviders,
+            order = NavStateManager.phoneProviderOrder
         )
         if (plan.isEmpty()) {
             PhoneGoogle.journalGateReason("bg route", gateReason)
