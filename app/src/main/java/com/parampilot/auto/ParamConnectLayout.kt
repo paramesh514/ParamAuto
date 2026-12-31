@@ -49,7 +49,7 @@ object ParamConnectLayout {
         if (!paramConnectOn) return Screen.MAP // OFF: legacy
         if (destinationSet) return Screen.MAP
         if (!hasBodyState) return Screen.MAP
-        if (gearFresh && drivingGear(gear) != null) {
+        if (drivingGear(gear) != null) { // stale drive fails safe
             return Screen.MAP
         }
         if (gearFresh && isPark(gear)) return Screen.CAR
