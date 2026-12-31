@@ -848,7 +848,13 @@ class WatcherSpeedLimitPoller(
     private val onAllHostsFailed: () -> Unit = {},
     /** Successful 8080 contact at this host: caller persists
      *  the learned host (DHCP relearn). */
-    private val onHostSuccess: (String) -> Unit = {}
+    private val onHostSuccess: (String) -> Unit = {},
+    /** Phone key relay hooks (PhoneKeyRelay): proven watcher
+     *  contact / watcher unreachable-or-gated-away. Both must be
+     *  non-blocking; the relay claims/dedupes synchronously and
+     *  does its network work on its own task. */
+    private val onWatcherConnected: (String) -> Unit = {},
+    private val onWatcherDisconnected: (String) -> Unit = {}
 ) {
     data class Snapshot(
         val mode: String?,
@@ -1004,6 +1010,7 @@ class WatcherSpeedLimitPoller(
                 NavStateManager.clearWatcherBodyState(
                     decision.reason
                 )
+                onWatcherDisconnected(decision.reason)
             }
         }
         if (decision.endpoint ==
@@ -1048,8 +1055,18 @@ class WatcherSpeedLimitPoller(
             bodyState == null
         ) {
             // Not a watcher payload: no learned-host proof.
-            NavStateManager.clearWatcherBodyState(
-                "8080 payload has no body fields"
+            // A non-watcher 200 must not wipe relay-applied
+            // body state when the relay owns away status
+            // (Bogala on + comma mode); relay snapshot/empty
+            // handling clears it honestly instead.
+            if (!(after.bogalaConnectOn && !after.noComma)) {
+                NavStateManager.clearWatcherBodyState(
+                    "8080 payload has no body fields"
+                )
+            }
+            // Not a watcher: relay may still serve status.
+            onWatcherDisconnected(
+                "8080 payload not a watcher"
             )
             journalFailure(
                 "200 but no speed_limit/driving/body fields in 8080 " +
@@ -1059,12 +1076,15 @@ class WatcherSpeedLimitPoller(
         }
         // Proven watcher contact: relearn host, throttled to
         // host change or 60 s (events repeat per blinker).
-        if (usedHost != null &&
-            (usedHost != lastSseProvenHost ||
-                applyNow - lastSseProvenAtMs >= 60_000L)) {
-            lastSseProvenHost = usedHost
-            lastSseProvenAtMs = applyNow
-            onHostSuccess(usedHost)
+        // Relay pairing hook dedupes per host itself.
+        if (usedHost != null) {
+            onWatcherConnected(usedHost)
+            if (usedHost != lastSseProvenHost ||
+                applyNow - lastSseProvenAtMs >= 60_000L) {
+                lastSseProvenHost = usedHost
+                lastSseProvenAtMs = applyNow
+                onHostSuccess(usedHost)
+            }
         }
         // Speed limit: Local/Bluetooth ungated (applySpeedLimit
         // is true there; Param Connect (beta) toggle gates driving
@@ -1159,6 +1179,8 @@ class WatcherSpeedLimitPoller(
                         decision.endpoint ==
                         WatcherSpeedLimit.Endpoint.COMMA_8080) {
                         idleNotified = true
+                        onWatcherDisconnected(
+                            "no learned private comma IP")
                         onAllHostsFailed()
                     }
                     // Block until wake() (mode/host/token change);
@@ -1206,6 +1228,8 @@ class WatcherSpeedLimitPoller(
                     continue
                 }
                 NavStateManager.onWatcherDisconnected()
+                onWatcherDisconnected(
+                    lastError ?: "watcher sse disconnected")
                 val streak = failures.incrementAndGet()
                 if (!authError &&
                     notFoundCount < hostFailures) {
