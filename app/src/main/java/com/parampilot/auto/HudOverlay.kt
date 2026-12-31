@@ -166,8 +166,14 @@ class HudOverlay(
 
     private lateinit var compassView: CompassView
     private lateinit var muteBtn: MuteButtonView
-    private val muteListener: (VoiceGuidancePrefs.SoundMode) -> Unit = { mode ->
-        if (::muteBtn.isInitialized) muteBtn.post { muteBtn.setVoiceEnabled(mode.allowsAlert) }
+    private var soundToast: android.widget.Toast? = null
+    private val muteListener: (VoiceGuidancePrefs.SoundMode) -> Unit = {
+        // Read latest persisted mode in the post: captured mode
+        // can be stale after rapid taps (review r1).
+        if (::muteBtn.isInitialized) muteBtn.post {
+            muteBtn.setSoundMode(
+                VoiceGuidancePrefs.mode(muteBtn.context))
+        }
     }
 
     private lateinit var speedLimitSign: SpeedLimitSignView
@@ -1197,26 +1203,33 @@ class HudOverlay(
 
         // Mute above North (Paramesh 2026-12-14).
         muteBtn = MuteButtonView(context).apply {
-            setVoiceEnabled(VoiceGuidancePrefs.isEnabled(context))
+            setSoundMode(VoiceGuidancePrefs.mode(context))
             addOnAttachStateChangeListener(
                 object : View.OnAttachStateChangeListener {
                     override fun onViewAttachedToWindow(v: View) {
                         VoiceGuidancePrefs.addListener(muteListener)
-                        setVoiceEnabled(
-                            VoiceGuidancePrefs.isEnabled(context)
+                        setSoundMode(
+                            VoiceGuidancePrefs.mode(context)
                         )
                     }
                     override fun onViewDetachedFromWindow(v: View) {
                         VoiceGuidancePrefs.removeListener(muteListener)
+                        soundToast?.cancel()
+                        soundToast = null
                     }
                 }
             )
             setOnClickListener {
-                setVoiceEnabled(
-                    VoiceGuidancePrefs.toggle(
-                        context, VoiceGuidancePrefs.Source.PHONE
-                    )
+                val mode = VoiceGuidancePrefs.cycle(
+                    context, VoiceGuidancePrefs.Source.PHONE
                 )
+                setSoundMode(mode)
+                soundToast?.cancel()
+                soundToast = android.widget.Toast.makeText(
+                    context.applicationContext,
+                    "Sound: ${mode.label}",
+                    android.widget.Toast.LENGTH_SHORT
+                ).also { it.show() }
             }
         }
         speedContainer.addView(muteBtn)

@@ -178,11 +178,22 @@ object VoiceGuidancePrefs {
         CAR("car"), PHONE("phone"), SETTINGS("settings")
     }
 
-    enum class SoundMode(val label: String) {
-        MUTE("Mute"), ALERT("Alerts only"), UNMUTE("Unmute");
+    enum class SoundMode(
+        val label: String,
+        /** Short rail label: Mute / Alert / Unmute. */
+        val shortLabel: String,
+        /** Speaker waves drawn: 0 mute, 1 alert, 2 unmute.
+         *  Distinct per mode — a boolean icon made ALERT look
+         *  like Mute on phone and Unmute/Mute on car (132). */
+        val waveCount: Int
+    ) {
+        MUTE("Mute", "Mute", 0),
+        ALERT("Alerts only", "Alert", 1),
+        UNMUTE("Unmute", "Unmute", 2);
 
         val allowsGuidance: Boolean get() = this == UNMUTE
         val allowsAlert: Boolean get() = this != MUTE
+        val contentDescription: String = "Sound: $label"
         fun next(): SoundMode = when (this) {
             UNMUTE -> ALERT
             ALERT -> MUTE
@@ -270,10 +281,6 @@ object VoiceGuidancePrefs {
         return next
     }
 
-    /** Legacy toggle kept for callers: now cycles 3 modes,
-     *  returns guidance-enabled (Unmute). Prefer [cycle]. */
-    fun toggle(context: Context, source: Source): Boolean =
-        cycle(context, source).allowsGuidance
 }
 
 /**

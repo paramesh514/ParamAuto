@@ -122,4 +122,32 @@ class VoiceGuidanceTest {
             t.contains("7:39 PM") && t.contains("12.3 mi"))
         assertTrue(EtaShare.text("", 0, 0.0, "").contains("my destination"))
     }
+
+    @Test fun soundModeUiIsThreeDistinctStates() {
+        // 132 bug: cycle/journal were 3-state, icon was boolean,
+        // so Alerts only looked like Mute (phone) / Mute (car).
+        val modes = VoiceGuidancePrefs.SoundMode.values()
+        assertEquals(3, modes.size)
+        assertEquals(
+            listOf("Mute", "Alert", "Unmute"),
+            modes.map { it.shortLabel })
+        assertEquals(0, VoiceGuidancePrefs.SoundMode.MUTE.waveCount)
+        assertEquals(1, VoiceGuidancePrefs.SoundMode.ALERT.waveCount)
+        assertEquals(2, VoiceGuidancePrefs.SoundMode.UNMUTE.waveCount)
+        assertEquals("Sound: Mute",
+            VoiceGuidancePrefs.SoundMode.MUTE.contentDescription)
+        assertEquals("Sound: Alerts only",
+            VoiceGuidancePrefs.SoundMode.ALERT.contentDescription)
+        assertEquals("Sound: Unmute",
+            VoiceGuidancePrefs.SoundMode.UNMUTE.contentDescription)
+        assertEquals(
+            VoiceGuidancePrefs.SoundMode.ALERT,
+            VoiceGuidancePrefs.SoundMode.UNMUTE.next())
+        assertEquals(
+            VoiceGuidancePrefs.SoundMode.MUTE,
+            VoiceGuidancePrefs.SoundMode.ALERT.next())
+        assertEquals(
+            VoiceGuidancePrefs.SoundMode.UNMUTE,
+            VoiceGuidancePrefs.SoundMode.MUTE.next())
+    }
 }

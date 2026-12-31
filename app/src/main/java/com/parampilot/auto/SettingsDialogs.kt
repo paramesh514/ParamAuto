@@ -1786,7 +1786,12 @@ class SettingsDialogs(private val activity: Activity) {
                 iconTileBg = pal.accentGreenTonalBg,
                 pal = pal
             ) {
-                VoiceGuidancePrefs.toggle(activity, VoiceGuidancePrefs.Source.SETTINGS)
+                val newMode = VoiceGuidancePrefs.cycle(
+                    activity, VoiceGuidancePrefs.Source.SETTINGS)
+                Toast.makeText(
+                    activity.applicationContext,
+                    "Sound: ${newMode.label}",
+                    Toast.LENGTH_SHORT).show()
                 host.dismiss()
                 onStatusRefresh()
             }
