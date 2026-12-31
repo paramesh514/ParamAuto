@@ -1060,7 +1060,8 @@ class TopSearchBar(
     }
 
     fun isShowingSuggestions(): Boolean {
-        return ::resultsCard.isInitialized && resultsCard.visibility == View.VISIBLE
+        return ::resultsCard.isInitialized &&
+            resultsCard.isShown
     }
 
     fun isTouchInside(rawX: Float, rawY: Float): Boolean {
@@ -1115,6 +1116,8 @@ class TopSearchBar(
     fun collapse(activeDest: NavDestination? = null) {
         if (activeDest != null) currentDest = activeDest
         cancelPendingSearch()
+        cancelPendingFocus()
+        isUserTyping = false
         hideResults()
         hideKeyboard()
         if (::searchInput.isInitialized) {
@@ -1131,6 +1134,9 @@ class TopSearchBar(
             searchInput.clearFocus()
         }
         refreshSearchChrome()
+        // Single dismissal point: close icon, tap-outside and
+        // system Back all collapse through here.
+        onSearchClosed?.invoke()
     }
 
     fun hideResults() {
@@ -1162,11 +1168,62 @@ class TopSearchBar(
     }
 
     fun setVisible(vis: Boolean) {
+        if (!vis) cancelPendingFocus()
         if (vis) syncModernModeIfNeeded()
         val target = if (vis) View.VISIBLE else View.GONE
         if (rootContainer.visibility == target) return
         rootContainer.visibility = target
         onBoundsChanged?.invoke()
+    }
+
+    private var pendingFocusRunnable: Runnable? = null
+    private fun cancelPendingFocus() {
+        pendingFocusRunnable?.let {
+            if (::searchInput.isInitialized) {
+                searchInput.removeCallbacks(it)
+            }
+        }
+        pendingFocusRunnable = null
+    }
+    private fun postFocusAndIme(after: () -> Unit) {
+        cancelPendingFocus()
+        val r = Runnable {
+            pendingFocusRunnable = null
+            if (!::searchInput.isInitialized ||
+                !searchInput.isShown) return@Runnable
+            if (!searchInput.requestFocus()) return@Runnable
+            val imm = context.getSystemService(
+                android.content.Context.INPUT_METHOD_SERVICE
+            ) as? android.view.inputmethod.InputMethodManager
+            imm?.showSoftInput(
+                searchInput,
+                android.view.inputmethod.InputMethodManager
+                    .SHOW_IMPLICIT
+            )
+            after()
+        }
+        pendingFocusRunnable = r
+        searchInput.post(r)
+    }
+
+    /** Search dismissed (close/collapse/back paths). */
+    var onSearchClosed: (() -> Unit)? = null
+    /** External share/VIEW query submitted. */
+    var onExternalQuery: (() -> Unit)? = null
+
+    /** Reveal + focus search (car-screen "Where to?" tap). */
+    fun focusSearch() {
+        setVisible(true)
+        if (::searchInput.isInitialized) {
+            // Post: container may flip GONE->VISIBLE this frame;
+            // focusing synchronously can skip the IME. Guarded
+            // + cancellable: mode switch/teardown cancels it.
+            postFocusAndIme {
+                if (searchInput.text.isNullOrEmpty()) {
+                    showInitialSuggestions()
+                }
+            }
+        }
     }
 
     fun isBarVisible(): Boolean =
@@ -1188,14 +1245,19 @@ class TopSearchBar(
     fun submitExternalQuery(query: String) {
         val q = query.trim()
         if (q.isEmpty() || !::searchInput.isInitialized) return
+        onExternalQuery?.invoke()
         setVisible(true)
-        searchInput.requestFocus()
         isProgrammaticUpdate = false
         isUserTyping = true
         searchInput.setText(q)
         searchInput.setSelection(q.length)
         clearBtn.visibility = View.VISIBLE
-        if (q.length >= 2) scheduleSearch(q) else showInitialSuggestions()
+        // Same guarded post as focusSearch: container may
+        // have flipped GONE->VISIBLE this frame (CAR screen).
+        postFocusAndIme {
+            if (q.length >= 2) scheduleSearch(q)
+            else showInitialSuggestions()
+        }
     }
 
     fun clearSearch() {

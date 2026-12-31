@@ -1,6 +1,7 @@
 package com.parampilot.auto
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -96,6 +97,84 @@ class ParamConnectLayoutTest {
         // No body state: non-driving unproven, map stays.
         assertEquals(
             ParamConnectLayout.Screen.MAP, screen(body = false)
+        )
+    }
+
+    @Test fun mapOverlayRemovedOnCarScreenOnly() {
+        // v7 non-map UI: no search/bottom overlay over car.
+        assertFalse(
+            ParamConnectLayout.mapOverlayVisible(
+                ParamConnectLayout.Screen.CAR
+            )
+        )
+        assertTrue(
+            ParamConnectLayout.mapOverlayVisible(
+                ParamConnectLayout.Screen.MAP
+            )
+        )
+        // Parked/no-destination decision drives overlay off;
+        // driving/destination/OFF keep the full map overlay.
+        assertFalse(
+            ParamConnectLayout.mapOverlayVisible(screen())
+        )
+        assertTrue(
+            ParamConnectLayout.mapOverlayVisible(
+                screen(gear = "drive")
+            )
+        )
+        assertTrue(
+            ParamConnectLayout.mapOverlayVisible(
+                screen(dest = true)
+            )
+        )
+        assertTrue(
+            ParamConnectLayout.mapOverlayVisible(
+                screen(on = false)
+            )
+        )
+    }
+
+    @Test fun overlayModeTransitions() {
+        val car = ParamConnectLayout.Screen.CAR
+        val map = ParamConnectLayout.Screen.MAP
+        // CAR -> Where to? -> CAR_SEARCH: search only.
+        assertEquals(
+            ParamConnectLayout.OverlayMode.CAR,
+            ParamConnectLayout.overlayMode(car, false)
+        )
+        val searching =
+            ParamConnectLayout.overlayMode(car, true)
+        assertEquals(
+            ParamConnectLayout.OverlayMode.CAR_SEARCH, searching
+        )
+        assertTrue(ParamConnectLayout.searchVisible(searching))
+        assertFalse(
+            ParamConnectLayout.bottomOverlayVisible(searching)
+        )
+        // Search closed -> CAR: nothing overlaying v7.
+        val closed = ParamConnectLayout.overlayMode(car, false)
+        assertFalse(ParamConnectLayout.searchVisible(closed))
+        assertFalse(
+            ParamConnectLayout.bottomOverlayVisible(closed)
+        )
+        // Destination/driving/OFF -> MAP even if revealed.
+        assertEquals(
+            ParamConnectLayout.OverlayMode.MAP,
+            ParamConnectLayout.overlayMode(map, true)
+        )
+        assertTrue(
+            ParamConnectLayout.bottomOverlayVisible(
+                ParamConnectLayout.OverlayMode.MAP
+            )
+        )
+        assertEquals(
+            ParamConnectLayout.OverlayMode.MAP,
+            ParamConnectLayout.overlayMode(map, false)
+        )
+        assertTrue(
+            ParamConnectLayout.searchVisible(
+                ParamConnectLayout.OverlayMode.MAP
+            )
         )
     }
 

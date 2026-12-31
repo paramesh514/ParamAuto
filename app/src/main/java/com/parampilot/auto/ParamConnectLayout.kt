@@ -61,6 +61,39 @@ object ParamConnectLayout {
         return Screen.CAR
     }
 
+    /**
+     * Map overlay (search bar/chips, bottom HUD/dock, speed,
+     * routes, recenter, blinker/BSM corners) exists only on
+     * the MAP screen. On the phone CAR (non-map) screen it is
+     * removed entirely to match the approved v7 render
+     * (Paramesh, 2026-12-30: "Remove Map over relay in phone
+     * nonmap ui") — no search/bottom drawn over the car hero.
+     * Search returns only on demand via the car screen's
+     * "Where to?" tap, and automatically on MAP.
+     */
+    fun mapOverlayVisible(screen: Screen): Boolean =
+        bottomOverlayVisible(overlayMode(screen, false))
+
+    /** Three overlay states (review: no boolean pair). */
+    enum class OverlayMode { MAP, CAR, CAR_SEARCH }
+
+    fun overlayMode(
+        screen: Screen, searchRevealed: Boolean
+    ): OverlayMode = when {
+        screen == Screen.MAP -> OverlayMode.MAP
+        searchRevealed -> OverlayMode.CAR_SEARCH
+        else -> OverlayMode.CAR
+    }
+
+    /** Search container: map, or revealed over car screen. */
+    fun searchVisible(mode: OverlayMode): Boolean =
+        mode != OverlayMode.CAR
+
+    /** Bottom/banner/dock overlay: map screen only, never
+     *  revealed with search over the car screen. */
+    fun bottomOverlayVisible(mode: OverlayMode): Boolean =
+        mode == OverlayMode.MAP
+
     /** Gear letter while driving (not parked), else null. */
     fun drivingGear(gear: String?): String? = when (
         normalize(gear)) {
