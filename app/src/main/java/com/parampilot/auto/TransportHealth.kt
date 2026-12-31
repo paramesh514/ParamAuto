@@ -27,6 +27,8 @@ package com.parampilot.auto
  */
 object TransportHealth {
 
+    private val DEFAULT_PRIORITY: List<Path> = Path.values().toList()
+
     /** The three transports, in send priority order. */
     enum class Path { LOCAL, BLUETOOTH, CLOUD }
 
@@ -166,17 +168,33 @@ object TransportHealth {
     fun isHealthy(table: Table, path: Path, nowMs: Long): Boolean =
         isHealthy(table.health(path), nowMs)
 
-    /** The paths healthy at [nowMs], in priority order. */
-    fun healthyPaths(table: Table, nowMs: Long): List<Path> =
-        Path.values().filter { isHealthy(table, it, nowMs) }
+    /**
+     * The paths healthy at [nowMs], in priority order. [priority]
+     * is the user's connection priority (Paramesh, 2026-12-31:
+     * same data over multiple transports -> highest priority
+     * wins) AND the eligible set: a path toggled Off is absent
+     * from [priority] and never serves. Default is the
+     * historical Local > Bluetooth > Cloud, all eligible.
+     */
+    fun healthyPaths(
+        table: Table,
+        nowMs: Long,
+        priority: List<Path> = DEFAULT_PRIORITY
+    ): List<Path> = priority.distinct()
+        .filter { isHealthy(table, it, nowMs) }
 
     /**
      * The transport a send must use at [nowMs]: the highest-priority
      * healthy path, or null when none is healthy — the application
      * then queues instead of firing at a dead address.
      */
-    fun select(table: Table, nowMs: Long): Path? =
-        healthyPaths(table, nowMs).firstOrNull()
+    fun select(
+        table: Table,
+        nowMs: Long,
+        priority: List<Path> = DEFAULT_PRIORITY
+    ): Path? = priority.firstOrNull {
+        isHealthy(table, it, nowMs)
+    }
 
     /** The endpoint a send on [path] targets: the learned comma
      *  address for LOCAL; null for the channel-based paths
@@ -195,8 +213,14 @@ object TransportHealth {
      * outcomes are never rescued — this is only ever consulted for
      * a never-arrived result, so the double-execution guard holds.
      */
-    fun rescuePath(table: Table, failed: Path, nowMs: Long): Path? =
-        healthyPaths(table, nowMs).firstOrNull { it != failed }
+    fun rescuePath(
+        table: Table,
+        failed: Path,
+        nowMs: Long,
+        priority: List<Path> = DEFAULT_PRIORITY
+    ): Path? = priority.firstOrNull {
+        it != failed && isHealthy(table, it, nowMs)
+    }
 
     /**
      * Warm start (Param, 2026-11-29): the table persists across

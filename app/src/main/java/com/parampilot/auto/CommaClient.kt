@@ -410,8 +410,53 @@ class CommaClient(private val context: Context) {
         NavStateManager.notifyChanged()
     }
 
+    /**
+     * Primary Galaxy Route is gone (Paramesh, 2026-12-31):
+     * parallel transports + drag priority govern serving. A
+     * legacy pinned Galaxy mode (Local/Bluetooth/Cloud) would
+     * strand the user with no UI back to Auto and priority
+     * having no effect, so it migrates to Auto the first time
+     * the connection list is used. Comma Connect / phone-only /
+     * Sunny modes are software choices, untouched.
+     */
+    fun migratePinnedGalaxyModeToAuto(persistOnly: Boolean = false) {
+        val mode = getConnectionMode()
+        if (mode !in setOf(MODE_LOCAL, MODE_BLUETOOTH, MODE_CLOUD,
+                SunnyBle.MODE, MODE_COMMA_CONNECT)) return
+        val branch = Onboarding.savedBranch(context)
+        val galaxyKnown = NavStateManager.isConnected ||
+            BleBridgeClient.hasPairingKey(context) ||
+            hasDedicatedGalaxyUrl()
+        val athenaOnly = branch == null && !galaxyKnown &&
+            AthenaNavStore.create(context).isConfigured()
+        val starPilot = (branch == null && !athenaOnly) ||
+            branch == Onboarding.Branch.STAR_PILOT
+        val target = when {
+            starPilot && mode in setOf(MODE_LOCAL, MODE_BLUETOOTH,
+                MODE_CLOUD, SunnyBle.MODE, MODE_COMMA_CONNECT) ->
+                MODE_AUTO
+            !starPilot && mode in setOf(MODE_LOCAL, MODE_BLUETOOTH,
+                MODE_CLOUD, SunnyBle.MODE) -> MODE_COMMA_CONNECT
+            else -> null
+        } ?: return
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "connection priority: legacy pinned mode " +
+                mode + " migrated to " + target)
+        if (persistOnly) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putString(KEY_CONNECTION_MODE, target)
+                .apply()
+            NavStateManager.connectionMode = target
+            setCloudPinnedByUser(false)
+            setManualIp("")
+        } else {
+            setConnectionMode(target)
+        }
+    }
+
     /** Toggle one parallel transport; others keep running. */
     @Synchronized fun toggleParallelTransport(transport: ParallelTransport) {
+        migratePinnedGalaxyModeToAuto()
         val branch = Onboarding.savedBranch(context)
         val next = ParallelTransportPolicy.toggle(
             NavStateManager.parallelTransports, transport, branch)
@@ -422,9 +467,94 @@ class CommaClient(private val context: Context) {
                 ParallelTransportPolicy.encode(next)).apply()
         ConnectionJournal.record(ConnectionJournal.CAT_NAV,
             ParallelTransportPolicy.journalLine(next, branch))
+        refreshGalaxyPriorityCache()
+        if (transport == ParallelTransport.GALAXY_BLE) {
+            if (transport !in next) {
+                BleBridgeClient.stopMaintainer()
+            } else if (BleBridgeClient.hasPairingKey(context)) {
+                BleBridgeClient.startIfPaired(context)
+            }
+        }
         wakeWatcherSpeedLimitPoller()
+        applyTransportSelection()
         NavStateManager.notifyChanged()
     }
+
+    /**
+     * Save the user's connection priority order (drag reorder in
+     * Connection mode). All enabled transports keep running in
+     * parallel; this order decides which transport serves data
+     * that more than one transport can provide. [branch] is the
+     * branch the UI resolved, so hidden transports are not
+     * re-appended behind the user's back.
+     */
+    @Synchronized fun setParallelTransportOrder(
+        order: List<ParallelTransport>,
+        branch: Onboarding.Branch? = Onboarding.savedBranch(context)
+    ) {
+        migratePinnedGalaxyModeToAuto()
+        val next = ParallelTransportPolicy.normalizeOrder(
+            order, branch)
+        NavStateManager.parallelTransportOrder = next
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(
+                KEY_PARALLEL_TRANSPORT_ORDER,
+                ParallelTransportPolicy.encodeOrder(next)).apply()
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "connection priority order=" +
+                ParallelTransportPolicy.encodeOrder(next))
+        refreshGalaxyPriorityCache()
+        // Re-evaluate serving choice under the new priority now.
+        applyTransportSelection()
+        NavStateManager.notifyChanged()
+    }
+
+    // Cached Galaxy priority derivations (review r1/r2):
+    // recomputed only when order/enabled set changes, never per
+    // heartbeat. Single volatile holder: no torn pairs, and an
+    // all-Off state is a non-null empty cache (no lock thrash).
+    // Only ENABLED Galaxy transports are eligible to serve.
+    private data class GalaxyPriorityCache(
+        val paths: List<TransportHealth.Path>,
+        val modes: List<String>
+    )
+    @Volatile private var galaxyPriorityCache:
+        GalaxyPriorityCache? = null
+
+    @Synchronized private fun refreshGalaxyPriorityCache():
+        GalaxyPriorityCache {
+        val enabledGalaxy = ParallelTransportPolicy
+            .galaxyByPriority(NavStateManager.parallelTransportOrder)
+            .filter { it in NavStateManager.parallelTransports }
+        val cache = GalaxyPriorityCache(
+            paths = enabledGalaxy.map { transport ->
+                when (transport) {
+                    ParallelTransport.GALAXY_LOCAL ->
+                        TransportHealth.Path.LOCAL
+                    ParallelTransport.GALAXY_BLE ->
+                        TransportHealth.Path.BLUETOOTH
+                    else -> TransportHealth.Path.CLOUD
+                }
+            },
+            modes = enabledGalaxy.mapNotNull {
+                ConnectionModeSelection.modeForTransport(it)
+            }
+        )
+        galaxyPriorityCache = cache
+        NavStateManager.galaxyPriorityModes = cache.modes
+        return cache
+    }
+
+    private fun galaxyPriority(): GalaxyPriorityCache =
+        galaxyPriorityCache ?: refreshGalaxyPriorityCache()
+
+    /** Enabled Galaxy paths in user priority order. */
+    private fun galaxyPriorityPaths(): List<TransportHealth.Path> =
+        galaxyPriority().paths
+
+    /** Enabled Galaxy modes in user priority order. */
+    private fun galaxyPriorityModes(): List<String> =
+        galaxyPriority().modes
 
     /** Lead-lane threshold mph (Phone data, default 5, 0..20). */
     fun setLeadLaneThresholdMph(mph: Int): Boolean {
@@ -855,7 +985,8 @@ class CommaClient(private val context: Context) {
         val now = System.currentTimeMillis()
         // I-10: spaced beats, never the serving path (its poll fetch
         // is the heartbeat), never every poll cycle.
-        for (path in listOf(TransportHealth.Path.BLUETOOTH, TransportHealth.Path.CLOUD)) {
+        for (path in galaxyPriorityPaths()) {
+            if (path == TransportHealth.Path.LOCAL) continue
             if (TransportHealth.shouldBeat(
                     table, path, serving, lastBeatLaunchMs[path] ?: 0L, now
                 )
@@ -920,10 +1051,46 @@ class CommaClient(private val context: Context) {
         return true
     }
 
+    /** Serving Galaxy transport toggled Off: tear down to NONE
+     *  under the transport switch lock (review r3). */
+    private fun tearDownIfCurrentDisabled() {
+        val current = NavStateManager.activeTransport
+        val currentMode = when (current) {
+            NavStateManager.TransportType.IP -> MODE_LOCAL
+            NavStateManager.TransportType.BLUETOOTH -> MODE_BLUETOOTH
+            NavStateManager.TransportType.CLOUD -> MODE_CLOUD
+            else -> null
+        } ?: return
+        if (currentMode in galaxyPriorityModes()) return
+        synchronized(transportSwitchLock) {
+            if (NavStateManager.activeTransport != current) return
+            commaFound = false
+            NavStateManager.commaFound = false
+            isGalaxyCloud = false
+            commaIp = null
+            failures = 0
+            NavStateManager.setActiveTransport(
+                NavStateManager.TransportType.NONE,
+                TransportArbiter.Source.FAILOVER)
+        }
+        notifyDiagnostic(
+            "Transport layer: $current toggled off \u2014 " +
+                "stopped serving on it")
+    }
+
     private fun applyTransportSelection() {
+        tryApplyTransportSelection()
+        // Whatever the selection attempt did (no healthy path,
+        // early return, rejected switch), a disabled serving
+        // transport must not keep serving.
+        tearDownIfCurrentDisabled()
+    }
+
+    private fun tryApplyTransportSelection() {
         if (getConnectionMode() != MODE_AUTO) return
-        val selected = TransportHealth.select(transportSnapshot(), System.currentTimeMillis())
-            ?: return
+        val priority = galaxyPriority()
+        val selected = TransportHealth.select(transportSnapshot(), System.currentTimeMillis(), priority.paths)
+        if (selected == null) return
         val selectedType = when (selected) {
             TransportHealth.Path.LOCAL -> NavStateManager.TransportType.IP
             TransportHealth.Path.BLUETOOTH -> NavStateManager.TransportType.BLUETOOTH
@@ -931,7 +1098,7 @@ class CommaClient(private val context: Context) {
         }
         val current = NavStateManager.activeTransport
         if (selectedType == current) return
-        if (!TransportReadiness.outranks(selectedType, current)) return
+        if (!TransportReadiness.outranks(selectedType, current, priority.modes)) return
         when (selected) {
             TransportHealth.Path.LOCAL -> {
                 val ip = transportSnapshot().local.localIp ?: lastProbedLocalIp ?: return
@@ -981,8 +1148,9 @@ class CommaClient(private val context: Context) {
      */
     private fun beatAllPathsNow() {
         refreshTransportConfigured()
-        val latch = java.util.concurrent.CountDownLatch(3)
-        for (path in TransportHealth.Path.values()) {
+        val paths = galaxyPriorityPaths()
+        val latch = java.util.concurrent.CountDownLatch(paths.size)
+        for (path in paths) {
             val guard = beatGuard(path)
             if (!guard.compareAndSet(false, true)) {
                 latch.countDown()
@@ -1047,12 +1215,14 @@ class CommaClient(private val context: Context) {
             failedChannel, failedBase, NavStateManager.activeTransport
         )
         var candidates = TransportHealth.healthyPaths(
-            transportSnapshot(), System.currentTimeMillis()
+            transportSnapshot(), System.currentTimeMillis(),
+            galaxyPriorityPaths()
         ).filter { it != failedPath }
         if (candidates.isEmpty()) {
             beatAllPathsNow()
             candidates = TransportHealth.healthyPaths(
-                transportSnapshot(), System.currentTimeMillis()
+                transportSnapshot(), System.currentTimeMillis(),
+                galaxyPriorityPaths()
             ).filter { it != failedPath }
         }
         for (path in candidates) {
@@ -1217,6 +1387,12 @@ class CommaClient(private val context: Context) {
             ParallelTransportPolicy.decode(
                 prefs.getString(KEY_PARALLEL_TRANSPORTS, null),
                 Onboarding.savedBranch(context))
+        NavStateManager.parallelTransportOrder =
+            ParallelTransportPolicy.decodeOrder(
+                prefs.getString(KEY_PARALLEL_TRANSPORT_ORDER, null),
+                Onboarding.savedBranch(context))
+        refreshGalaxyPriorityCache()
+        migratePinnedGalaxyModeToAuto(persistOnly = true)
         NavStateManager.leadLaneThresholdMph =
             prefs.getInt(
                 KEY_LEAD_LANE_THRESHOLD_MPH,
@@ -2435,7 +2611,8 @@ class CommaClient(private val context: Context) {
         // given what is configured (Param, 2026-11-04).
         notifyDiagnostic(
             "Auto connection — trying: " +
-                TransportReadiness.autoOrderText(hasKey, hasDedicatedGalaxyUrl(), GalaxyCloudSession.hasPassword())
+                TransportReadiness.autoOrderText(hasKey, hasDedicatedGalaxyUrl(), GalaxyCloudSession.hasPassword(), galaxyPriorityModes())
+                    .ifEmpty { "none (off or not set up)" }
         )
 
         // Transport layer (Param, 2026-11-29): before ANY sequential
@@ -2605,7 +2782,7 @@ class CommaClient(private val context: Context) {
             Thread.currentThread().interrupt()
         }
 
-        val selected = TransportHealth.select(transportSnapshot(), System.currentTimeMillis())
+        val selected = TransportHealth.select(transportSnapshot(), System.currentTimeMillis(), galaxyPriorityPaths())
             ?: return false
         return when (selected) {
             TransportHealth.Path.LOCAL -> {
@@ -3657,6 +3834,8 @@ class CommaClient(private val context: Context) {
      * the heartbeat records the serving path (see fetchSgTelemetry).
      */
     private fun trackLocalAvailability(curLoopMode: String) {
+        if (curLoopMode == MODE_AUTO &&
+            MODE_LOCAL !in galaxyPriorityModes()) return
         if (!TransportReadiness.shouldProbeLocal(
                 curLoopMode,
                 NavStateManager.activeTransport,
@@ -3703,6 +3882,8 @@ class CommaClient(private val context: Context) {
             val loopBranch = Onboarding.savedBranch(context)
             if (loopMode == MODE_COMMA_CONNECT ||
                 loopMode == SunnyBle.MODE ||
+                (loopMode == MODE_AUTO &&
+                    galaxyPriorityModes().isEmpty()) ||
                 (loopBranch != null &&
                     !TransportActivation.galaxyActive(loopBranch))
             ) {
@@ -6151,6 +6332,8 @@ class CommaClient(private val context: Context) {
         private const val KEY_USE_PHONE_VECTOR_MAP = "use_phone_vector_map"
         private const val KEY_BOGALA_CONNECT = "bogala_connect"
         private const val KEY_PARALLEL_TRANSPORTS = "parallel_transports"
+        private const val KEY_PARALLEL_TRANSPORT_ORDER =
+            "parallel_transport_order"
         private const val KEY_LEAD_LANE_THRESHOLD_MPH =
             "lead_lane_threshold_mph"
         private const val KEY_GOOGLE_API_KEY = "google_api_key"

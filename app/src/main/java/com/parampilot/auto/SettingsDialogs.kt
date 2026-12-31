@@ -25,6 +25,8 @@ import android.text.method.PasswordTransformationMethod
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
@@ -134,6 +136,8 @@ class SettingsDialogs(private val activity: Activity) {
         }.start()
     }
     companion object {
+        private const val ACTION_MOVE_UP = 0x5041
+        private const val ACTION_MOVE_DOWN = 0x5042
         fun dismissActive() = DialogRegistry.dismissAll()
     }
     private fun TextView.dpText(sizeDp: Float) = setTextSize(TypedValue.COMPLEX_UNIT_DIP, sizeDp)
@@ -1224,8 +1228,8 @@ class SettingsDialogs(private val activity: Activity) {
                 searchResultsCard.addView(
                     createSettingsRow(
                         iconKind = when (entry.group) {
-                            "Connectivity" -> SettingsIconView.Kind.HUB
-                            "Maps & navigation" -> SettingsIconView.Kind.MAP
+                            "Comma" -> SettingsIconView.Kind.HUB
+                            "Maps" -> SettingsIconView.Kind.MAP
                             else -> SettingsIconView.Kind.TUNE
                         },
                         title = entry.title,
@@ -1264,7 +1268,7 @@ class SettingsDialogs(private val activity: Activity) {
                 createSettingsRow(
                     iconKind = SettingsIconView.Kind.HUB,
                     title = "Connection mode",
-                    subtitle = "Auto · Local · Bluetooth · Cloud",
+                    subtitle = "Connections in priority order — drag to rearrange",
                     pal = pal
                 ) {
                     dialog.dismiss()
@@ -1320,53 +1324,48 @@ class SettingsDialogs(private val activity: Activity) {
                 pal.accentBlue, pal.accentBlueTonalBg, pal
             )
         )
+        // Two main settings only (Paramesh, 2026-12-31): Maps
+        // and Comma. Connection lives under Comma.
         val groupsCard = createGroupCard(pal)
         groupsCard.addView(
             createSettingsRow(
-                iconKind = SettingsIconView.Kind.HUB,
-                title = "Connectivity",
-                subtitle = if (noComma)
-                    "Comma software type · Setup flow"
-                else
-                    "Connection mode · Wi-Fi networks · Bluetooth devices",
-                pal = pal
-            ) {
-                dialog.dismiss()
-                showSettingsGroupDialog("Connectivity") { gBody, gHost, gPal ->
-                    buildConnectivitySection(gBody, gHost, gPal, client, onStatusRefresh)
-                }
-            }
-        )
-        groupsCard.addView(createDivider(pal))
-        groupsCard.addView(
-            createSettingsRow(
                 iconKind = SettingsIconView.Kind.MAP,
-                title = "Maps & navigation",
-                subtitle = "Keys · providers · phone data · speed limit · offline maps",
+                title = "Maps",
+                subtitle = "Keys \u00b7 providers \u00b7 phone data \u00b7 speed limit \u00b7 offline maps",
                 pal = pal
             ) {
                 dialog.dismiss()
-                showSettingsGroupDialog("Maps & navigation") { gBody, gHost, gPal ->
+                showSettingsGroupDialog("Maps") { gBody, gHost, gPal ->
                     buildMapsSection(gBody, gHost, gPal, client, onStatusRefresh, onThemeChanged, onToggleSimulation)
                 }
             }
         )
-        if (PhoneOnlyNav.commaSettingsVisible(NavStateManager.isConnected, noComma)) {
         groupsCard.addView(createDivider(pal))
         groupsCard.addView(
             createSettingsRow(
-                iconKind = SettingsIconView.Kind.TUNE,
+                iconKind = SettingsIconView.Kind.HUB,
                 title = "Comma",
-                subtitle = "Settings · driving · software · health · recordings & more",
+                subtitle = if (noComma)
+                    "Comma software type \u00b7 Setup flow"
+                else
+                    "Connection \u00b7 settings \u00b7 driving \u00b7 software \u00b7 health & more",
                 pal = pal
             ) {
                 dialog.dismiss()
                 showSettingsGroupDialog("Comma") { gBody, gHost, gPal ->
-                    buildCommaSection(gBody, gHost, gPal, client, onStatusRefresh)
+                    // Connection first, under Comma; comma device
+                    // settings follow when a comma is connected.
+                    buildConnectivitySection(
+                        gBody, gHost, gPal, client, onStatusRefresh)
+                    if (PhoneOnlyNav.commaSettingsVisible(
+                            NavStateManager.isConnected, noComma)) {
+                        buildCommaSection(
+                            gBody, gHost, gPal, client,
+                            onStatusRefresh)
+                    }
                 }
             }
         )
-        }
         body.addView(groupsCard)
 
         showDialogSafely(dialog)
@@ -1456,24 +1455,27 @@ class SettingsDialogs(private val activity: Activity) {
         // 2. CONNECTION & VEHICLE LINK
         body.addView(
             createCategoryHeader(
-                "CONNECTIVITY", SettingsIconView.Kind.HUB,
+                "CONNECTION", SettingsIconView.Kind.HUB,
                 pal.accentBlue, pal.accentBlueTonalBg, pal
             )
         )
         val connCard = createGroupCard(pal)
         // No comma: only software type + Setup flow remain —
-        // connection mode / Comma Connect / standalone rows hide.
+        // connection mode / Comma Connect rows hide.
         val noComma = isNoComma(client)
 
-        val modeText = if (noComma) "" else when (client?.getConnectionMode()) {
-            CommaClient.MODE_BLUETOOTH -> "Bluetooth"
-            CommaClient.MODE_CLOUD -> "Galaxy Cloud"
-            SunnyBle.MODE -> "Bluetooth"
-            CommaClient.MODE_LOCAL -> client.commaIp ?: "Local IP"
-            CommaClient.MODE_COMMA_CONNECT -> "Comma Connect"
-            CommaClient.MODE_PHONE_ONLY -> "Phone only"
-            else -> "Auto"
-        }
+        // Priority order of enabled connections (drag order).
+        val modeText = if (noComma) "" else {
+            val enabled = ParallelTransportPolicy.byPriority(
+                NavStateManager.parallelTransportOrder,
+                NavStateManager.parallelTransports.filter {
+                    it in ParallelTransportPolicy.available(
+                        Onboarding.savedBranch(activity))
+                }
+            )
+            enabled.take(3).joinToString(" \u2192 ") { it.label } +
+                if (enabled.size > 3) " \u2026" else ""
+        }.ifEmpty { "All off" }
         val isConnected = NavStateManager.isConnected
         val voltStr = NavStateManager.latestPower?.voltageV
             ?.takeIf { it > 1.0 }?.let { "${"%.1f".format(it)}V" }
@@ -1576,19 +1578,6 @@ class SettingsDialogs(private val activity: Activity) {
                 BluetoothDevicesDialog.show(activity, client)
             }
         )
-        } else if (!noComma) {
-            connCard.addView(createDivider(pal))
-            connCard.addView(
-                createSettingsRow(
-                    iconKind = SettingsIconView.Kind.PHONE,
-                    title = "Standalone mode",
-                    subtitle = "No comma connected — search, navigation and phone settings work on the phone. Comma settings appear when a comma connects.",
-                    pal = pal
-                ) {
-                    host.dismiss()
-                    showConnectionModeDialog(client, onUpdated = onStatusRefresh)
-                }
-            )
         }
         connCard.addView(createDivider(pal))
         connCard.addView(
@@ -1621,7 +1610,7 @@ class SettingsDialogs(private val activity: Activity) {
         // Maps & Navigation / Comma Settings).
         body.addView(
             createCategoryHeader(
-                "MAPS & NAVIGATION", SettingsIconView.Kind.MAP,
+                "MAPS", SettingsIconView.Kind.MAP,
                 pal.accentGreen, pal.accentGreenTonalBg, pal
             )
         )
@@ -2652,35 +2641,22 @@ class SettingsDialogs(private val activity: Activity) {
                 android.widget.Toast.LENGTH_LONG).show()
             return
         }
+        client?.migratePinnedGalaxyModeToAuto()
         activity.runOnUiThread {
-            val (dialog, body, pal) = createM3Dialog("Connection mode", "Tap a connection for its settings · radio selects/unselects")
-            val currentMode = client?.getConnectionMode() ?: CommaClient.MODE_AUTO
-            // Transport readiness (Param, 2026-11-04): Bluetooth needs
-            // its pairing key fetched, Cloud needs the Galaxy link
-            // fetched + the password saved. Until then only Auto and
-            // Local can be selected; the unready rows show why.
+            val (dialog, body, pal) = createM3Dialog(
+                "Connection mode",
+                "All run in parallel · drag \u2261 to set priority · " +
+                    "tap a connection for its settings"
+            )
             var hasBleKey = BleBridgeClient.hasPairingKey(activity)
             var hasGalaxyUrl = client?.hasDedicatedGalaxyUrl() ?: false
             var hasGalaxyPassword = GalaxyCloudSession.hasPassword()
-            // Param, 2026-12-30: row tap only views that
-            // connection's settings below; the radio toggles
-            // selection. Null selection = Apply changes nothing.
-            var selectedMode: String? = currentMode
-            if (!TransportReadiness.modeSelectable(currentMode, hasBleKey, hasGalaxyUrl, hasGalaxyPassword, AthenaNavStore.create(activity).isConfigured())) {
-                selectedMode = null
-            }
-            var viewedMode = initialViewMode ?: currentMode
-            // Set after the rows exist; the Galaxy Scan button uses it
-            // to unlock rows in place once a scan configures the link.
-            lateinit var refreshModeRows: () -> Unit
-            var galaxySetupTouched = false
-            val currentIp = client?.getUserLocalIp()
-                ?: client?.getLastScannedIp()
-                ?: client?.getSavedIp()?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
-                ?: GalaxyLinks.HOTSPOT_GATEWAY
-
-            // Param, 2026-12-25: StarPilot shows all connectivity
-            // modes, other software Comma Connect only.
+            // Paramesh, 2026-12-31: Primary Galaxy Route removed
+            // entirely. The parallel transports list IS the
+            // connection list: drag (\u2261) sets priority — same
+            // data over multiple transports uses the highest
+            // priority — tap shows that connection's settings
+            // below, On/Off toggles it without touching others.
             val branch = ConnectivityModePolicy.inferBranch(
                 saved = Onboarding.savedBranch(activity),
                 galaxyKnown = NavStateManager.isConnected ||
@@ -2688,54 +2664,31 @@ class SettingsDialogs(private val activity: Activity) {
                 athenaConfigured = AthenaNavStore.create(activity)
                     .isConfigured()
             )
-            val visibleModes = ConnectivityModePolicy.visibleModes(
-                branch, SunnyBle.gateOpen(activity)
-            )
-            val commaConnectReady =
-                AthenaNavStore.create(activity).isConfigured()
-            val allModes = listOf(
-                Triple(CommaClient.MODE_AUTO, "Automatic", "Priority: " + TransportReadiness.autoOrderText(hasBleKey, hasGalaxyUrl, hasGalaxyPassword)),
-                Triple(CommaClient.MODE_BLUETOOTH, "Bluetooth (BLE)", "Direct low-energy bridge"),
-                Triple(CommaClient.MODE_LOCAL, "Local Wi-Fi / IP", "Auto-scan LAN (:8082) or use custom IP"),
-                Triple(
-                    CommaClient.MODE_CLOUD,
-                    "Galaxy Cloud",
-                    if (!GalaxyCloudSession.hasPassword()) "Remote access (Not paired - connect locally once)"
-                    else if (GalaxyCloudSession.authFailed) "Remote access (Pairing expired - reconnect locally to re-pair)"
-                    else "Remote access via galaxy.firestar.link"
-                ),
-                Triple(
-                    SunnyBle.MODE,
-                    "Sunny BLE",
-                    "Local Connect BLE — sunnypilot dev/staging"
-                ),
-                Triple(
-                    CommaClient.MODE_COMMA_CONNECT,
-                    "Comma Connect",
-                    if (commaConnectReady) {
-                        "Stock navigation + sync via comma connect; " +
-                            "Galaxy features unavailable"
-                    } else {
-                        "Not set up — JWT + dongle in Settings → Connectivity → Comma Connect"
-                    }
-                )
-            )
-            val modes = allModes.filter { (key, _, _) ->
-                visibleModes.any { it.stored == key }
-            }
-            if (modes.none { it.first == viewedMode }) {
-                viewedMode = modes.firstOrNull()?.first
-                    ?: CommaClient.MODE_AUTO
-            }
-            if (selectedMode != null &&
-                modes.none { it.first == selectedMode }) {
-                selectedMode = null
-            }
+            var priorityOrder: List<ParallelTransport> =
+                ParallelTransportPolicy.normalizeOrder(
+                    NavStateManager.parallelTransportOrder, branch)
+            var viewedTransport: ParallelTransport? =
+                when (initialViewMode) {
+                    CommaClient.MODE_COMMA_CONNECT ->
+                        ParallelTransport.COMMA_CONNECT
+                    CommaClient.MODE_BLUETOOTH ->
+                        ParallelTransport.GALAXY_BLE
+                    CommaClient.MODE_LOCAL ->
+                        ParallelTransport.GALAXY_LOCAL
+                    CommaClient.MODE_CLOUD ->
+                        ParallelTransport.GALAXY_CLOUD
+                    else -> null
+                }?.takeIf { it in priorityOrder }
+            lateinit var refreshRelated: () -> Unit
+            val currentIp = client?.getUserLocalIp()
+                ?: client?.getLastScannedIp()
+                ?: client?.getSavedIp()?.takeIf { !GalaxyCloudHost.isCloudEndpoint(it) }
+                ?: GalaxyLinks.HOTSPOT_GATEWAY
 
             val ipSection = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(4), dp(10), dp(4), dp(4))
-                visibility = if (viewedMode == CommaClient.MODE_LOCAL) View.VISIBLE else View.GONE
+                visibility = View.GONE
             }
             val ipLabel = TextView(activity).apply {
                 text = "Comma LAN IP address"
@@ -2752,7 +2705,7 @@ class SettingsDialogs(private val activity: Activity) {
                 setPadding(dp(4), dp(10), dp(4), dp(4))
                 // Shown for Cloud mode, and whenever Cloud is not
                 // configured yet — this section is where it gets set up.
-visibility = if (viewedMode == CommaClient.MODE_CLOUD) View.VISIBLE else View.GONE
+visibility = View.GONE
             }
             val cloudLabel = TextView(activity).apply {
                 text = "Galaxy Cloud endpoint URL"
@@ -2779,7 +2732,6 @@ visibility = if (viewedMode == CommaClient.MODE_CLOUD) View.VISIBLE else View.GO
                 setPadding(dp(4), dp(8), dp(4), 0)
             }
             val galaxyScanButton = createTonalButton("Scan local network to configure Galaxy", pal) {
-                galaxySetupTouched = true
                 val scanClient = client
                 if (scanClient == null) {
                     galaxyScanStatus.text = "App is still starting — try Scan again in a moment."
@@ -2790,7 +2742,7 @@ visibility = if (viewedMode == CommaClient.MODE_CLOUD) View.VISIBLE else View.GO
                         cloudInput.setText(scanClient.getGalaxyCloudBase())
                         hasGalaxyUrl = scanClient.hasDedicatedGalaxyUrl()
                         hasGalaxyPassword = GalaxyCloudSession.hasPassword()
-                        refreshModeRows()
+                        refreshRelated()
                         onUpdated()
                     }
                 }
@@ -2800,171 +2752,14 @@ visibility = if (viewedMode == CommaClient.MODE_CLOUD) View.VISIBLE else View.GO
             cloudSection.addView(galaxyScanButton)
             cloudSection.addView(galaxyScanStatus)
 
-            val listCard = createGroupCard(pal)
-            val badgeViews = mutableMapOf<String, TextView>()
-            val rowViews = mutableMapOf<String, LinearLayout>()
-            val subtitleViews = mutableMapOf<String, TextView>()
-            val radioViews = mutableMapOf<String, RadioButton>()
-
-            modes.forEachIndexed { idx, (modeKey, title, subtitle) ->
-                if (idx > 0) listCard.addView(createDivider(pal))
-                val isSel = modeKey == selectedMode
-                val row = LinearLayout(activity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(16), dp(14), dp(16), dp(14))
-                    isClickable = true
-                    isFocusable = true
-                }
-                rowViews[modeKey] = row
-                val radio = object : RadioButton(activity) {
-                    override fun toggle() { /* state owned by selectedMode */ }
-                }.apply {
-                    isChecked = modeKey == selectedMode
-                    minWidth = dp(48); minHeight = dp(48)
-                    contentDescription = title
-                    setOnClickListener {
-                        val selectable = TransportReadiness.modeSelectable(
-                            modeKey, hasBleKey, hasGalaxyUrl,
-                            hasGalaxyPassword, commaConnectReady
-                        )
-                        if (!selectable) {
-                            Toast.makeText(activity,
-                                TransportReadiness.modeBlockedReason(
-                                    modeKey, hasBleKey, hasGalaxyUrl,
-                                    hasGalaxyPassword, commaConnectReady
-                                ) ?: "Not set up yet — tap this row to set it up",
-                                Toast.LENGTH_LONG).show()
-                        }
-                        selectedMode = ConnectionModeSelection
-                            .toggledSelection(selectedMode, modeKey, selectable)
-                        refreshModeRows()
-                    }
-                }
-                radioViews[modeKey] = radio
-                row.addView(radio)
-                val textCol = LinearLayout(activity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                }
-                textCol.addView(TextView(activity).apply {
-                    text = title
-                    dpText(15f)
-                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    setTextColor(pal.textPrimary)
-                })
-                val subtitleView = TextView(activity).apply {
-                    text = subtitle
-                    dpText(12.5f)
-                    setTextColor(pal.textSecondary)
-                    setPadding(0, dp(2), 0, 0)
-                }
-                subtitleViews[modeKey] = subtitleView
-                textCol.addView(subtitleView)
-                row.addView(textCol)
-
-                val badge = TextView(activity).apply {
-                    text = if (isSel) "Selected" else ""
-                    dpText(11.5f)
-                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                    setTextColor(pal.accentBlue)
-                    background = HudOverlay.makeCardBg(activity, pal.accentBlueTonalBg, 12)
-                    setPadding(dp(10), dp(4), dp(10), dp(4))
-                    visibility = if (isSel) View.VISIBLE else View.GONE
-                }
-                badgeViews[modeKey] = badge
-                row.addView(badge)
-
-                row.setOnClickListener {
-                    // View only — never select (Param, 2026-12-30).
-                    // Unready rows still open their setup settings.
-                    viewedMode = ConnectionModeSelection
-                        .viewedOnRowTap(modeKey)
-                    refreshModeRows()
-                }
-                listCard.addView(row)
-            }
-
             val sectionViews = mutableMapOf<ConnectionModeSelection.ModeSection, LinearLayout>()
             var athenaBuilt = false
-            // Re-renders every mode row from the current readiness
-            // facts: unready transports are dimmed, unclickable, badged
-            // "Not set up", and subtitled with the reason; the Auto row
-            // shows the priority order Auto will actually try.
-            refreshModeRows = {
-                modes.forEach { (modeKey, _, _) ->
-                    val selectable = TransportReadiness.modeSelectable(
-                        modeKey, hasBleKey, hasGalaxyUrl, hasGalaxyPassword,
-                        commaConnectReady
-                    )
-                    rowViews[modeKey]?.let { rowView ->
-                        rowView.alpha = if (selectable) 1.0f else 0.75f
-                        rowView.isClickable = true
-                    }
-                    radioViews[modeKey]?.isChecked =
-                        modeKey == selectedMode
-                    rowViews[modeKey]?.let { rowView ->
-                        val viewed = modeKey == viewedMode
-                        rowView.background = if (viewed)
-                            HudOverlay.makeCardBg(
-                                activity, pal.accentBlueTonalBg, 12)
-                        else null
-                        if (android.os.Build.VERSION.SDK_INT >= 30) {
-                            rowView.stateDescription =
-                                if (viewed) "Showing settings" else null
-                        }
-                    }
-                    subtitleViews[modeKey]?.let { subtitleView ->
-                        subtitleView.text = when (modeKey) {
-                            CommaClient.MODE_AUTO ->
-                                "Priority: " + TransportReadiness.autoOrderText(
-                                    hasBleKey, hasGalaxyUrl, hasGalaxyPassword
-                                )
-                            CommaClient.MODE_BLUETOOTH ->
-                                TransportReadiness.modeBlockedReason(
-                                    modeKey, hasBleKey, hasGalaxyUrl, hasGalaxyPassword
-                                ) ?: "Direct low-energy bridge"
-                            CommaClient.MODE_COMMA_CONNECT ->
-                                TransportReadiness.modeBlockedReason(
-                                    modeKey, hasBleKey, hasGalaxyUrl,
-                                    hasGalaxyPassword, commaConnectReady
-                                ) ?: "Stock navigation + sync via comma " +
-                                    "connect; Galaxy unavailable"
-                            CommaClient.MODE_CLOUD ->
-                                TransportReadiness.modeBlockedReason(
-                                    modeKey, hasBleKey, hasGalaxyUrl, hasGalaxyPassword
-                                ) ?: if (GalaxyCloudSession.authFailed) {
-                                    "Remote access (Pairing expired - reconnect locally to re-pair)"
-                                } else {
-                                    "Remote access via galaxy.firestar.link"
-                                }
-                            SunnyBle.MODE ->
-                                TransportReadiness.modeBlockedReason(
-                                    modeKey, hasBleKey, hasGalaxyUrl,
-                                    hasGalaxyPassword, commaConnectReady
-                                ) ?: subtitleView.text
-                            else -> subtitleView.text
-                        }
-                    }
-                    badgeViews[modeKey]?.let { badge ->
-                        when {
-                            !selectable -> {
-                                badge.text = if (modeKey == SunnyBle.MODE)
-                                    "Coming soon" else "Not set up"
-                                badge.visibility = View.VISIBLE
-                            }
-                            modeKey == selectedMode -> {
-                                badge.text = "Selected"
-                                badge.visibility = View.VISIBLE
-                            }
-                            else -> {
-                                badge.text = ""
-                                badge.visibility = View.GONE
-                            }
-                        }
-                    }
+            // Related settings only: the tapped connection's
+            // section shows below the transports list.
+            refreshRelated = {
+                val section = viewedTransport?.let {
+                    ConnectionModeSelection.sectionForTransport(it)
                 }
-                val section = ConnectionModeSelection.sectionFor(viewedMode)
                 ipSection.visibility =
                     if (section == ConnectionModeSelection.ModeSection.LOCAL) View.VISIBLE else View.GONE
                 cloudSection.visibility =
@@ -2989,69 +2784,405 @@ visibility = if (viewedMode == CommaClient.MODE_CLOUD) View.VISIBLE else View.GO
                     }
                 }
             }
-            refreshModeRows()
 
-            // Parallel transports (Paramesh 2026-12-30): all run
-            // together, toggle one never deselects another.
+            // Parallel transports (Paramesh 2026-12-30/31): all
+            // run together; drag \u2261 reorders priority; tap a
+            // connection for its settings; On/Off toggles only it.
             body.addView(createSectionHeader(
-                "TRANSPORTS — ALL RUN IN PARALLEL", pal))
+                "CONNECTIONS \u2014 ALL RUN IN PARALLEL", pal))
             val transportCard = createGroupCard(pal)
-            ParallelTransportPolicy.available(branch)
-                .forEachIndexed { idx, transport ->
+            val transportRowViews =
+                mutableMapOf<ParallelTransport, LinearLayout>()
+            val transportHandleViews =
+                mutableMapOf<ParallelTransport, TextView>()
+            val transportBadgeViews =
+                mutableMapOf<ParallelTransport, TextView>()
+            lateinit var renderTransportRows:
+                (ParallelTransport?, String?) -> Unit
+            fun commitPriorityOrder(
+                next: List<ParallelTransport>,
+                focusTransport: ParallelTransport? = null
+            ) {
+                val c = client
+                if (c == null) {
+                    Toast.makeText(activity.applicationContext,
+                        "App is still starting \u2014 try again",
+                        Toast.LENGTH_SHORT).show()
+                    renderTransportRows(null, null)
+                    return
+                }
+                priorityOrder = next
+                c.setParallelTransportOrder(next, branch)
+                renderTransportRows(focusTransport, "handle")
+            }
+            renderTransportRows = { focusTransport, focusKind ->
+                transportCard.removeAllViews()
+                transportRowViews.clear()
+                transportHandleViews.clear()
+                transportBadgeViews.clear()
+                priorityOrder.forEachIndexed { idx, transport ->
                     if (idx > 0) transportCard.addView(
                         createDivider(pal))
+                    val on = transport in
+                        NavStateManager.parallelTransports
                     val badge = TextView(activity).apply {
+                        text = if (on) "On" else "Off"
                         dpText(11.5f)
                         typeface = Typeface.create(
                             "sans-serif-medium", Typeface.BOLD)
-                        setTextColor(pal.accentBlue)
+                        setTextColor(
+                            if (on) pal.accentBlue
+                            else pal.textSecondary)
                         background = HudOverlay.makeCardBg(
-                            activity, pal.accentBlueTonalBg, 12)
+                            activity,
+                            if (on) pal.accentBlueTonalBg
+                            else pal.inputBg, 12)
                         setPadding(dp(10), dp(4), dp(10), dp(4))
+                        isClickable = true; isFocusable = true
+                        minimumHeight = dp(48)
+                        minWidth = dp(48)
+                        gravity = Gravity.CENTER
+                        contentDescription = transport.label +
+                            " transport " +
+                            (if (on) "on" else "off") +
+                            ", tap to toggle"
+                        setOnClickListener {
+                            val c = client
+                            if (c == null) {
+                                Toast.makeText(
+                                    activity.applicationContext,
+                                    "App is still starting \u2014 " +
+                                        "try again",
+                                    Toast.LENGTH_SHORT).show()
+                            } else if (!on &&
+                                transport ==
+                                ParallelTransport.GALAXY_BLE) {
+                                // Enabling Bluetooth asks for its
+                                // permission with the why first.
+                                ensureBluetoothPermission(
+                                    "so ParamAuto can talk to your " +
+                                        "comma over Bluetooth when " +
+                                        "Wi-Fi is not available."
+                                ) {
+                                    c.toggleParallelTransport(
+                                        transport)
+                                    renderTransportRows(
+                                        transport, "badge")
+                                }
+                            } else {
+                                c.toggleParallelTransport(transport)
+                                renderTransportRows(
+                                    transport, "badge")
+                            }
+                        }
                     }
-                    lateinit var rowRef: LinearLayout
-                    fun renderBadge() {
-                        val on = transport in
-                            NavStateManager.parallelTransports
-                        badge.text = if (on) "On" else "Off"
-                        badge.alpha = 1f
-                        rowRef.contentDescription = transport.label +
-                            " transport " + if (on) "on" else "off"
+                    val handle = TextView(activity).apply {
+                        // Three horizontal bars: drag to rearrange.
+                        text = "\u2261"
+                        dpText(22f)
+                        setTextColor(pal.textSecondary)
+                        gravity = Gravity.CENTER
+                        isFocusable = true
+                        contentDescription = "Drag, or Alt plus " +
+                            "arrow keys, to reorder " +
+                            transport.label + ", priority " +
+                            (idx + 1) + " of " + priorityOrder.size
+                        layoutParams = LinearLayout.LayoutParams(
+                            dp(48), dp(56))
                     }
+                    transportHandleViews[transport] = handle
+                    transportBadgeViews[transport] = badge
+                    handle.accessibilityDelegate =
+                        object : View.AccessibilityDelegate() {
+                            override fun onInitializeAccessibilityNodeInfo(
+                                host: View,
+                                info: android.view.accessibility
+                                    .AccessibilityNodeInfo
+                            ) {
+                                super.onInitializeAccessibilityNodeInfo(
+                                    host, info)
+                                val at = priorityOrder
+                                    .indexOf(transport)
+                                if (at > 0) {
+                                    info.addAction(
+                                        android.view.accessibility
+                                            .AccessibilityNodeInfo
+                                            .AccessibilityAction(
+                                                ACTION_MOVE_UP,
+                                                "Move up in priority"))
+                                }
+                                if (at in 0 until
+                                    priorityOrder.lastIndex) {
+                                    info.addAction(
+                                        android.view.accessibility
+                                            .AccessibilityNodeInfo
+                                            .AccessibilityAction(
+                                                ACTION_MOVE_DOWN,
+                                                "Move down in priority"))
+                                }
+                            }
+                            override fun performAccessibilityAction(
+                                host: View, action: Int,
+                                args: android.os.Bundle?
+                            ): Boolean {
+                                val from = priorityOrder
+                                    .indexOf(transport)
+                                return when (action) {
+                                    ACTION_MOVE_UP -> {
+                                        if (from > 0) {
+                                            commitPriorityOrder(
+                                                ParallelTransportPolicy
+                                                    .move(priorityOrder,
+                                                        from, from - 1),
+                                                transport)
+                                        }
+                                        true
+                                    }
+                                    ACTION_MOVE_DOWN -> {
+                                        if (from <
+                                            priorityOrder.lastIndex) {
+                                            commitPriorityOrder(
+                                                ParallelTransportPolicy
+                                                    .move(priorityOrder,
+                                                        from, from + 1),
+                                                transport)
+                                        }
+                                        true
+                                    }
+                                    else -> super
+                                        .performAccessibilityAction(
+                                            host, action, args)
+                                }
+                            }
+                        }
                     val row = LinearLayout(activity).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
-                        setPadding(dp(16), dp(14), dp(16), dp(14))
+                        setPadding(dp(4), 0, dp(16), 0)
                         isClickable = true; isFocusable = true
-                        minimumHeight = dp(48)
+                        minimumHeight = dp(56)
+                        contentDescription = transport.label +
+                            ", priority " + (idx + 1) +
+                            ", tap for settings"
+                        background = if (transport == viewedTransport)
+                            HudOverlay.makeCardBg(
+                                activity, pal.accentBlueTonalBg, 12)
+                        else null
+                        if (android.os.Build.VERSION.SDK_INT >= 30) {
+                            stateDescription =
+                                if (transport == viewedTransport)
+                                    "Showing settings" else null
+                        }
                     }
-                    rowRef = row
-                    renderBadge()
-                    row.addView(TextView(activity).apply {
-                        text = transport.label
-                        dpText(15f)
-                        setTextColor(pal.textPrimary)
+                    transportRowViews[transport] = row
+                    // Drag by the \u2261 handle: the row follows the
+                    // finger (translation only, GPU), neighbours
+                    // slide aside, release commits the new priority.
+                    var dragStartY = 0f
+                    var dragFrom = idx
+                    var dragTarget = idx
+                    var dragPitch = dp(56).toFloat()
+                    handle.setOnTouchListener { view, event ->
+                        val rowHeight = dragPitch
+                        when (event.actionMasked) {
+                            MotionEvent.ACTION_DOWN -> {
+                                dragStartY = event.rawY
+                                dragFrom = priorityOrder
+                                    .indexOf(transport)
+                                if (dragFrom < 0) {
+                                    return@setOnTouchListener false
+                                }
+                                dragTarget = dragFrom
+                                // Measured slot pitch (row +
+                                // divider, font-scale proof),
+                                // never a hardcoded height.
+                                val tops = priorityOrder.mapNotNull {
+                                    transportRowViews[it]?.top
+                                }
+                                val measured = if (tops.size > 1) {
+                                    (tops.last() - tops.first())
+                                        .toFloat() / (tops.size - 1)
+                                } else {
+                                    row.height.toFloat()
+                                }
+                                dragPitch = if (measured > 1f) {
+                                    measured
+                                } else {
+                                    dp(56).toFloat()
+                                }
+                                var parent = view.parent
+                                while (parent != null) {
+                                    parent.requestDisallowInterceptTouchEvent(true)
+                                    parent = parent.parent
+                                }
+                                row.elevation = dp(6).toFloat()
+                                true
+                            }
+                            MotionEvent.ACTION_MOVE -> {
+                                if (rowHeight <= 0f) {
+                                    return@setOnTouchListener true
+                                }
+                                val dy = event.rawY - dragStartY
+                                val maxDy = (priorityOrder.size - 1 -
+                                    dragFrom) * rowHeight
+                                val minDy = -dragFrom * rowHeight
+                                row.translationY =
+                                    dy.coerceIn(minDy, maxDy)
+                                dragTarget = (dragFrom +
+                                    (row.translationY / rowHeight)
+                                        .roundToInt())
+                                    .coerceIn(priorityOrder.indices)
+                                priorityOrder.forEachIndexed {
+                                        otherIdx, other ->
+                                    if (other == transport) {
+                                        return@forEachIndexed
+                                    }
+                                    val otherRow =
+                                        transportRowViews[other]
+                                            ?: return@forEachIndexed
+                                    otherRow.translationY = when {
+                                        dragTarget > dragFrom &&
+                                            otherIdx in
+                                            (dragFrom + 1)..dragTarget ->
+                                            -rowHeight
+                                        dragTarget < dragFrom &&
+                                            otherIdx in
+                                            dragTarget until dragFrom ->
+                                            rowHeight
+                                        else -> 0f
+                                    }
+                                }
+                                true
+                            }
+                            MotionEvent.ACTION_UP,
+                            MotionEvent.ACTION_CANCEL -> {
+                                var parent = view.parent
+                                while (parent != null) {
+                                    parent.requestDisallowInterceptTouchEvent(false)
+                                    parent = parent.parent
+                                }
+                                row.elevation = 0f
+                                transportRowViews.values.forEach {
+                                    it.translationY = 0f
+                                }
+                                if (event.actionMasked ==
+                                    MotionEvent.ACTION_UP &&
+                                    dragTarget != dragFrom) {
+                                    commitPriorityOrder(
+                                        ParallelTransportPolicy.move(
+                                            priorityOrder,
+                                            dragFrom, dragTarget
+                                        ), transport
+                                    )
+                                }
+                                // No-op/cancel: translations already
+                                // reset above; no view rebuild.
+                                true
+                            }
+                            else -> false
+                        }
+                    }
+                    // Keyboard / switch-access reorder on the handle.
+                    handle.setOnKeyListener { _, keyCode, event ->
+                        // Bare DPAD navigates focus; Alt+DPAD
+                        // reorders (never traps focus).
+                        if (event.action != KeyEvent.ACTION_DOWN ||
+                            !event.isAltPressed) {
+                            return@setOnKeyListener false
+                        }
+                        val from = priorityOrder.indexOf(transport)
+                        when (keyCode) {
+                            KeyEvent.KEYCODE_DPAD_UP -> {
+                                if (from > 0) commitPriorityOrder(
+                                    ParallelTransportPolicy.move(
+                                        priorityOrder, from, from - 1
+                                    ), transport
+                                )
+                                true
+                            }
+                            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                                if (from < priorityOrder.lastIndex) {
+                                    commitPriorityOrder(
+                                        ParallelTransportPolicy.move(
+                                            priorityOrder,
+                                            from, from + 1
+                                        ), transport
+                                    )
+                                }
+                                true
+                            }
+                            else -> false
+                        }
+                    }
+                    row.addView(handle)
+                    val textCol = LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
                         layoutParams = LinearLayout.LayoutParams(
                             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    textCol.addView(TextView(activity).apply {
+                        text = (idx + 1).toString() + " \u00b7 " +
+                            transport.label
+                        dpText(15f)
+                        setTextColor(pal.textPrimary)
                     })
+                    textCol.addView(TextView(activity).apply {
+                        text = if (idx == 0) {
+                            "Highest priority \u00b7 tap for settings"
+                        } else {
+                            "Priority " + (idx + 1) +
+                                " \u00b7 tap for settings"
+                        }
+                        dpText(12f)
+                        setTextColor(pal.textSecondary)
+                    })
+                    row.addView(textCol)
                     row.addView(badge)
                     row.setOnClickListener {
-                        val c = client
-                        if (c == null) {
-                            Toast.makeText(activity.applicationContext,
-                                "App is still starting — try again",
-                                Toast.LENGTH_SHORT).show()
-                        } else {
-                            c.toggleParallelTransport(transport)
-                            renderBadge()
-                        }
+                        viewedTransport = transport
+                        renderTransportRows(transport, "row")
+                        refreshRelated()
                     }
                     transportCard.addView(row)
                 }
+                if (focusTransport != null) {
+                    val target = when (focusKind) {
+                        "badge" ->
+                            transportBadgeViews[focusTransport]
+                        "row" -> transportRowViews[focusTransport]
+                        else ->
+                            transportHandleViews[focusTransport]
+                    }
+                    target?.let {
+                        it.requestFocus()
+                        it.post {
+                            if (it.isAttachedToWindow) {
+                                it.performAccessibilityAction(
+                                    android.view.accessibility
+                                        .AccessibilityNodeInfo
+                                        .ACTION_ACCESSIBILITY_FOCUS,
+                                    null)
+                            }
+                        }
+                    }
+                }
+            }
+            renderTransportRows(null, null)
             body.addView(transportCard)
-            body.addView(createSectionHeader(
-                "PRIMARY GALAXY ROUTE", pal))
-            body.addView(listCard)
+            body.addView(TextView(activity).apply {
+                text = "Drag \u2261 to rearrange priority. When the " +
+                    "same data can come over multiple connections, " +
+                    "the highest-priority one that can serve it wins."
+                dpText(12.5f)
+                setTextColor(pal.textSecondary)
+                setPadding(dp(4), dp(8), dp(4), 0)
+            })
+            // Related settings of the tapped connection, directly
+            // below the list.
+            val relatedContainer = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            body.addView(relatedContainer)
 
             // The comma's IP, displayed (Param, 2026-11-27): the
             // address in use while Local serves, or the learned
@@ -3072,15 +3203,15 @@ visibility = if (viewedMode == CommaClient.MODE_CLOUD) View.VISIBLE else View.GO
                     ?: client?.getSavedIp()
             )
             if (ipStatusText != null) {
-                body.addView(TextView(activity).apply {
+                ipSection.addView(TextView(activity).apply {
                     text = ipStatusText
                     dpText(12.5f)
                     setTextColor(pal.textSecondary)
                     setPadding(dp(4), dp(10), dp(4), 0)
                 })
             }
-            body.addView(ipSection)
-            body.addView(cloudSection)
+            relatedContainer.addView(ipSection)
+            relatedContainer.addView(cloudSection)
 
             // Related settings only (Param, 2026-12-30): each
             // connection's section shows only while it is viewed.
@@ -3090,24 +3221,24 @@ visibility = if (viewedMode == CommaClient.MODE_CLOUD) View.VISIBLE else View.GO
                     visibility = View.GONE
                 }
                 sectionViews[key] = section
-                body.addView(section)
+                relatedContainer.addView(section)
                 return section
             }
-            val autoSection = modeSection(ConnectionModeSelection.ModeSection.AUTO)
-            autoSection.addView(TextView(activity).apply {
-                text = "Automatic tries transports in priority order. " +
-                    "Tap a connection to view its settings; tap its " +
-                    "radio to select or unselect it."
+            val paramSection = modeSection(
+                ConnectionModeSelection.ModeSection.PARAM_CONNECT)
+            buildParamConnectSection(paramSection, pal, client)
+            val paramBleSection = modeSection(
+                ConnectionModeSelection.ModeSection.PARAM_BLE)
+            paramBleSection.addView(createSectionHeader(
+                "PARAM BLE", pal))
+            paramBleSection.addView(TextView(activity).apply {
+                text = "Param BLE client is not built yet \u2014 the " +
+                    "toggle above records enablement only, no fake " +
+                    "connection. Watcher data today comes via Param " +
+                    "Local / Param Connect."
                 dpText(12.5f)
                 setTextColor(pal.textSecondary)
-                setPadding(dp(4), dp(10), dp(4), 0)
-            })
-            val sunnySection = modeSection(ConnectionModeSelection.ModeSection.SUNNY_BLE)
-            sunnySection.addView(TextView(activity).apply {
-                text = "Sunny BLE is coming soon — no settings yet."
-                dpText(12.5f)
-                setTextColor(pal.textSecondary)
-                setPadding(dp(4), dp(10), dp(4), 0)
+                setPadding(dp(4), dp(6), dp(4), 0)
             })
             modeSection(ConnectionModeSelection.ModeSection.COMMA_CONNECT)
             val btSection = modeSection(ConnectionModeSelection.ModeSection.BLUETOOTH)
@@ -3160,96 +3291,69 @@ visibility = if (viewedMode == CommaClient.MODE_CLOUD) View.VISIBLE else View.GO
                 dialog.dismiss()
                 openGalaxyLocal(client)
             })
-            refreshModeRows()
+            refreshRelated()
 
             val actionsRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.END
                 setPadding(0, dp(16), 0, 0)
             }
-            actionsRow.addView(createTonalButton("Cancel", pal) { dialog.dismiss() }.apply {
+            actionsRow.addView(createTonalButton("Close", pal) { dialog.dismiss() }.apply {
                 layoutParams = LinearLayout.LayoutParams(-2, -2).apply { setMargins(0, 0, dp(10), 0) }
             })
-            actionsRow.addView(createPrimaryButton("Apply", pal) {
-                val applySelection: () -> Unit = applySelection@{
-                    dialog.dismiss()
-                    val targetMode = selectedMode
-                    if (targetMode == null) {
-                        // Unselected: keep endpoint edits, change no mode.
-                        val ip = ipInput.text.toString().trim()
-                        val url = cloudInput.text.toString().trim()
-                        Thread({
-                            try {
-                                if (ip.isNotEmpty() && ip != currentIp) {
-                                    client?.saveUserLocalIp(ip)
-                                }
-                                if (url.isNotEmpty() &&
-                                    url != currentCloudUrl) {
-                                    client?.saveGalaxyCloudBase(url)
-                                }
-                            } catch (e: Exception) {
-                                Log.e("SettingsDialogs",
-                                    "endpoint save failed", e)
-                            }
-                            activity.runOnUiThread {
-                                if (!activity.isFinishing &&
-                                    !activity.isDestroyed) onUpdated()
-                            }
-                        }, "save-endpoints").start()
-                        Toast.makeText(activity,
-                            "No connection selected — mode unchanged",
-                            Toast.LENGTH_SHORT).show()
-                        return@applySelection
-                    }
-                    val enteredIp = ipInput.text.toString().trim().takeIf { it.isNotEmpty() }
-                    val enteredUrl = cloudInput.text.toString().trim()
-
-                    Thread({
-                        try {
-                            when (targetMode) {
-                                CommaClient.MODE_AUTO -> client?.setConnectionMode(CommaClient.MODE_AUTO)
-                                CommaClient.MODE_BLUETOOTH -> {
-                                    client?.setConnectionMode(CommaClient.MODE_BLUETOOTH)
-                                    if (!BleBridgeClient.hasPairingKey(activity)) {
-                                        activity.runOnUiThread { showBluetoothDialog(client) }
-                                        return@Thread
-                                    }
-                                }
-                                CommaClient.MODE_LOCAL -> {
-                                    client?.setConnectionMode(CommaClient.MODE_LOCAL, enteredIp)
-                                }
-                                CommaClient.MODE_COMMA_CONNECT ->
-                                    client?.setConnectionMode(
-                                        CommaClient.MODE_COMMA_CONNECT
-                                    )
-                                CommaClient.MODE_CLOUD -> {
-                                    if (enteredUrl.isNotEmpty()) {
-                                        client?.saveGalaxyCloudBase(enteredUrl)
-                                    }
-                                    client?.setConnectionMode(CommaClient.MODE_CLOUD)
-                                }
-                            }
-                            activity.runOnUiThread { onUpdated() }
-                        } catch (e: Exception) {
-                            Log.e("SettingsDialogs", "Error setting connection mode: ${e.message}", e)
-                            activity.runOnUiThread {
-                                Toast.makeText(activity, "Connection update failed: ${e.message ?: "Unknown error"}", Toast.LENGTH_SHORT).show()
-                                onUpdated()
-                            }
-                        }
-                    }, "apply-conn-mode").start()
+            actionsRow.addView(
+                createPrimaryButton("Save IP / URL", pal) {
+                val ip = ipInput.text.toString().trim()
+                val url = cloudInput.text.toString().trim()
+                val changed = ip != currentIp ||
+                    (url.isNotEmpty() && url != currentCloudUrl)
+                val ipValid = ip.isEmpty() ||
+                    (ip.contains('.') && ip.matches(Regex(
+                        "^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$")) &&
+                        !ip.contains(".."))
+                val urlValid = url.isEmpty() || (
+                    url.startsWith("https://", ignoreCase = true) &&
+                    !url.substringAfter("://")
+                        .substringBefore('/').contains('@') &&
+                    GalaxyCloudHost.isCloudEndpoint(url))
+                if (!ipValid || !urlValid) {
+                    Toast.makeText(activity.applicationContext,
+                        "Check the IP / URL \u2014 IP is a LAN " +
+                            "address, URL is your " +
+                            "galaxy.firestar.link link",
+                        Toast.LENGTH_LONG).show()
+                    return@createPrimaryButton
                 }
-                if (selectedMode == CommaClient.MODE_BLUETOOTH) {
-                    // Choosing Bluetooth is the explicit opt-in: explain why
-                    // the permission is needed, then ask (Param, 2026-11-02).
-                    ensureBluetoothPermission("so ParamAuto can talk to your comma over Bluetooth when Wi-Fi is not available - the direct low-energy bridge between this phone and the comma.") {
-                        applySelection()
-                    }
-                } else {
-                    applySelection()
+                val c = client
+                if (changed && c == null) {
+                    Toast.makeText(activity.applicationContext,
+                        "App is still starting \u2014 try again",
+                        Toast.LENGTH_SHORT).show()
+                    return@createPrimaryButton
                 }
+                try {
+                    if (ip != currentIp) {
+                        // Blank clears back to auto-scan.
+                        c?.saveUserLocalIp(ip.ifEmpty { null })
+                    }
+                    if (url.isNotEmpty() && url != currentCloudUrl) {
+                        c?.saveGalaxyCloudBase("https://" + url.substring(8))
+                    }
+                } catch (e: Exception) {
+                    Log.e("SettingsDialogs",
+                        "endpoint save failed", e)
+                    Toast.makeText(activity.applicationContext,
+                        "Save failed: " +
+                            (e.message ?: "unknown error"),
+                        Toast.LENGTH_LONG).show()
+                    return@createPrimaryButton
+                }
+                dialog.dismiss()
             })
             body.addView(actionsRow)
+            // Drag/toggle persist immediately; parent summary
+            // refreshes however the sheet is closed.
+            dialog.setOnDismissListener { onUpdated() }
             showDialogSafely(dialog)
         }
     }
@@ -9281,6 +9385,178 @@ visibility = if (viewedMode == CommaClient.MODE_CLOUD) View.VISIBLE else View.GO
         body.addView(apiStatus)
     }
 
+    /**
+     * Param Connect (beta) related settings (Paramesh,
+     * 2026-12-31): moved out of Phone data into Connection mode —
+     * shown when the Param Connect (or Param Local) connection is
+     * tapped. Toggle + optional watcher token + slow-lead
+     * threshold, unchanged behavior/persistence.
+     */
+    private fun buildParamConnectSection(
+        container: LinearLayout,
+        pal: M3Palette,
+        client: CommaClient?
+    ) {
+        // Comma watcher (Paramesh, 2026-12-26): comma:8080/api
+        // LAN-only no auth, Local/Bluetooth only — Cloud and
+        // Comma Connect keep existing behavior, no bogala.in
+        // fetch. Speed limit ungated; driving state + lead-lane
+        // suggestion gated by Param Connect (beta) (default OFF).
+        container.addView(createSectionHeader("COMMA WATCHER (8080)", pal))
+        val watcherCard = createGroupCard(pal)
+        watcherCard.addView(
+            createSwitchRow(
+                iconKind = SettingsIconView.Kind.NAVIGATION,
+                title = "Param Connect (beta)",
+                subtitle = "Why: the On/Off badge above is the " +
+                    "connection; this beta switch gates the " +
+                    "watcher overlay. Shows driving state " +
+                    "(indicators, blind spot, lead car) and the " +
+                    "slow-lead lane suggestion and the My RAV4 car " +
+                    "icon/top-down popup via Param Local / " +
+                    "Param Connect. " +
+                    "Off = none of those applied/displayed. " +
+                    "Speed limit reads either way.",
+                initialChecked = NavStateManager.bogalaConnectEnabled,
+                pal = pal,
+                subtitleMaxLines = 6
+            ) { enabled ->
+                if (client == null) {
+                    Toast.makeText(
+                        activity,
+                        "Comma client unavailable — reopen Settings.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    client.setBogalaConnect(enabled)
+                }
+            }
+        )
+        watcherCard.addView(createDivider(pal))
+        fun watcherNote(text: String): TextView =
+            TextView(activity).apply {
+                this.text = text
+                dpText(13.5f)
+                setTextColor(pal.textSecondary)
+                setPadding(dp(4), dp(6), dp(4), dp(6))
+            }
+        val watcherStatus = watcherNote(
+            if (client?.hasWatcherSpeedLimitToken() == true) {
+                "Optional token saved. Via Param Local the " +
+                    "app reads comma:8080 (event stream); a " +
+                    "fresh " +
+                    "watcher limit shows as “param” and wins " +
+                    "over the phone route limit."
+            } else {
+                "LAN no-auth: the app reads comma:8080 " +
+                    "(event stream); a fresh watcher limit " +
+                    "shows as “param”. Token below is optional, " +
+                    "only if the watcher re-enables auth."
+            }
+        )
+        watcherCard.addView(watcherStatus)
+        watcherStatus.accessibilityLiveRegion =
+            View.ACCESSIBILITY_LIVE_REGION_POLITE
+        val watcherInput = createInputBox(
+            "", "Watcher token", pal, isPassword = true
+        ).apply {
+            // A bearer token is not a password-manager credential.
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        watcherCard.addView(watcherInput)
+        val watcherActions = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(dp(4), dp(8), dp(4), dp(4))
+        }
+        watcherActions.addView(createTonalButton("Clear", pal) {
+            when {
+                client == null -> watcherStatus.text =
+                    "Comma client unavailable — reopen Settings."
+                client.setWatcherSpeedLimitToken(null) -> {
+                    watcherInput.setText("")
+                    watcherStatus.text =
+                        "Token cleared — 8080 polls unauthenticated (LAN)."
+                }
+                else -> watcherStatus.text =
+                    "Could not clear the token."
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, dp(8), 0) }
+        })
+        watcherActions.addView(createPrimaryButton("Save token", pal) {
+            val entered = watcherInput.text.toString().trim()
+            when {
+                entered.isEmpty() -> watcherStatus.text =
+                    "Paste the optional watcher token first — " +
+                        "or Clear to remove the saved one."
+                client == null -> watcherStatus.text =
+                    "Comma client unavailable — reopen Settings."
+                WatcherSpeedLimit.sanitizeToken(entered) == null ->
+                    watcherStatus.text =
+                        "That token has spaces/control characters " +
+                            "inside it — paste the token only."
+                client.setWatcherSpeedLimitToken(entered) -> {
+                    watcherInput.setText("")
+                    watcherStatus.text =
+                        "Token saved. Watcher limit reads via " +
+                            "Param Local (source “param”)."
+                }
+                else -> watcherStatus.text =
+                    "Could not encrypt/save the token."
+            }
+        })
+        watcherCard.addView(watcherActions)
+        watcherCard.addView(createDivider(pal))
+        watcherCard.addView(watcherNote(
+            "Slow-lead lane suggestion: suggest switching lanes " +
+                "when lead speed is below limit minus this many " +
+                "mph (Param Connect (beta) on, 60s cooldown)."
+        ))
+        val thresholdInput = createInputBox(
+            NavStateManager.leadLaneThresholdMph.toString(),
+            "Threshold mph (default 5)", pal
+        ).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        watcherCard.addView(thresholdInput)
+        val thresholdActions = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(dp(4), dp(8), dp(4), dp(4))
+        }
+        thresholdActions.addView(
+            createPrimaryButton("Save threshold", pal) {
+                val value = thresholdInput.text.toString()
+                    .trim().toIntOrNull()
+                when {
+                    client == null -> watcherStatus.text =
+                        "Comma client unavailable — reopen Settings."
+                    value == null || value !in 0..20 -> {
+                        thresholdInput.error =
+                            "Threshold must be 0–20 mph"
+                        watcherStatus.text =
+                            "Threshold must be 0–20 mph."
+                    }
+                    client.setLeadLaneThresholdMph(value) -> {
+                        thresholdInput.error = null
+                        watcherStatus.text =
+                            "Lane suggestion threshold saved: " +
+                                "${value} mph below limit."
+                    }
+                    else -> watcherStatus.text =
+                        "Could not save the threshold."
+                }
+            }
+        )
+        watcherCard.addView(thresholdActions)
+        container.addView(watcherCard)
+    }
+
     fun showPhoneDataDialog(
         client: CommaClient?,
         onThemeChanged: () -> Unit,
@@ -9465,7 +9741,7 @@ visibility = if (viewedMode == CommaClient.MODE_CLOUD) View.VISIBLE else View.GO
         speedLimitRow = createSwitchRow(
             iconKind = SettingsIconView.Kind.SPEED,
             title = "Use phone speed limit",
-            subtitle = "Why: shows the limit from Google, Mapbox, or OpenStreetMap route data when the comma watcher (8080 below) has no fresh reading. No system permission needed.",
+            subtitle = "Why: shows the limit from Google, Mapbox, or OpenStreetMap route data when the comma watcher (Connection mode → Param Connect) has no fresh reading. No system permission needed.",
             initialChecked = NavStateManager.usePhoneSpeedLimit,
             pal = pal,
             subtitleMaxLines = 6
@@ -9546,160 +9822,6 @@ visibility = if (viewedMode == CommaClient.MODE_CLOUD) View.VISIBLE else View.GO
         )
         body.addView(card)
 
-        // Comma watcher (Paramesh, 2026-12-26): comma:8080/api
-        // LAN-only no auth, Local/Bluetooth only — Cloud and
-        // Comma Connect keep existing behavior, no bogala.in
-        // fetch. Speed limit ungated; driving state + lead-lane
-        // suggestion gated by Param Connect (beta) (default OFF).
-        body.addView(createSectionHeader("COMMA WATCHER (8080)", pal))
-        val watcherCard = createGroupCard(pal)
-        watcherCard.addView(
-            createSwitchRow(
-                iconKind = SettingsIconView.Kind.NAVIGATION,
-                title = "Param Connect (beta)",
-                subtitle = "Why: shows watcher driving state " +
-                    "(indicators, blind spot, lead car) and the " +
-                    "slow-lead lane suggestion and the My RAV4 car " +
-                    "icon/top-down popup on Local/Bluetooth. " +
-                    "Off = none of those applied/displayed. " +
-                    "Speed limit reads either way.",
-                initialChecked = NavStateManager.bogalaConnectEnabled,
-                pal = pal,
-                subtitleMaxLines = 6
-            ) { enabled ->
-                if (client == null) {
-                    Toast.makeText(
-                        activity,
-                        "Comma client unavailable — reopen Settings.",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                } else {
-                    client.setBogalaConnect(enabled)
-                }
-            }
-        )
-        watcherCard.addView(createDivider(pal))
-        fun watcherNote(text: String): TextView =
-            TextView(activity).apply {
-                this.text = text
-                dpText(13.5f)
-                setTextColor(pal.textSecondary)
-                setPadding(dp(4), dp(6), dp(4), dp(6))
-            }
-        val watcherStatus = watcherNote(
-            if (client?.hasWatcherSpeedLimitToken() == true) {
-                "Optional token saved. On Local/Bluetooth the " +
-                    "app reads comma:8080 every 10s; a fresh " +
-                    "watcher limit shows as “param” and wins " +
-                    "over the phone route limit."
-            } else {
-                "LAN no-auth: on Local/Bluetooth the app reads " +
-                    "comma:8080 every 10s; a fresh watcher limit " +
-                    "shows as “param”. Token below is optional, " +
-                    "only if the watcher re-enables auth."
-            }
-        )
-        watcherCard.addView(watcherStatus)
-        watcherStatus.accessibilityLiveRegion =
-            View.ACCESSIBILITY_LIVE_REGION_POLITE
-        val watcherInput = createInputBox(
-            "", "Watcher token", pal, isPassword = true
-        ).apply {
-            // A bearer token is not a password-manager credential.
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-        }
-        watcherCard.addView(watcherInput)
-        val watcherActions = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-            setPadding(dp(4), dp(8), dp(4), dp(4))
-        }
-        watcherActions.addView(createTonalButton("Clear", pal) {
-            when {
-                client == null -> watcherStatus.text =
-                    "Comma client unavailable — reopen Settings."
-                client.setWatcherSpeedLimitToken(null) -> {
-                    watcherInput.setText("")
-                    watcherStatus.text =
-                        "Token cleared — 8080 polls unauthenticated (LAN)."
-                }
-                else -> watcherStatus.text =
-                    "Could not clear the token."
-            }
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, 0, dp(8), 0) }
-        })
-        watcherActions.addView(createPrimaryButton("Save token", pal) {
-            val entered = watcherInput.text.toString().trim()
-            when {
-                entered.isEmpty() -> watcherStatus.text =
-                    "Paste the optional watcher token first — " +
-                        "or Clear to remove the saved one."
-                client == null -> watcherStatus.text =
-                    "Comma client unavailable — reopen Settings."
-                WatcherSpeedLimit.sanitizeToken(entered) == null ->
-                    watcherStatus.text =
-                        "That token has spaces/control characters " +
-                            "inside it — paste the token only."
-                client.setWatcherSpeedLimitToken(entered) -> {
-                    watcherInput.setText("")
-                    watcherStatus.text =
-                        "Token saved. Watcher limit reads on " +
-                            "Local/Bluetooth (source “param”)."
-                }
-                else -> watcherStatus.text =
-                    "Could not encrypt/save the token."
-            }
-        })
-        watcherCard.addView(watcherActions)
-        watcherCard.addView(createDivider(pal))
-        watcherCard.addView(watcherNote(
-            "Slow-lead lane suggestion: suggest switching lanes " +
-                "when lead speed is below limit minus this many " +
-                "mph (Param Connect (beta) on, 60s cooldown)."
-        ))
-        val thresholdInput = createInputBox(
-            NavStateManager.leadLaneThresholdMph.toString(),
-            "Threshold mph (default 5)", pal
-        ).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-        }
-        watcherCard.addView(thresholdInput)
-        val thresholdActions = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-            setPadding(dp(4), dp(8), dp(4), dp(4))
-        }
-        thresholdActions.addView(
-            createPrimaryButton("Save threshold", pal) {
-                val value = thresholdInput.text.toString()
-                    .trim().toIntOrNull()
-                when {
-                    client == null -> watcherStatus.text =
-                        "Comma client unavailable — reopen Settings."
-                    value == null || value !in 0..20 -> {
-                        thresholdInput.error =
-                            "Threshold must be 0–20 mph"
-                        watcherStatus.text =
-                            "Threshold must be 0–20 mph."
-                    }
-                    client.setLeadLaneThresholdMph(value) -> {
-                        thresholdInput.error = null
-                        watcherStatus.text =
-                            "Lane suggestion threshold saved: " +
-                                "${value} mph below limit."
-                    }
-                    else -> watcherStatus.text =
-                        "Could not save the threshold."
-                }
-            }
-        )
-        watcherCard.addView(thresholdActions)
-        body.addView(watcherCard)
         showDialogSafely(dialog)
     }
 

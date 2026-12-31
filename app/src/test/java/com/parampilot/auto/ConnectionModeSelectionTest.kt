@@ -77,4 +77,35 @@ class ConnectionModeSelectionTest {
             )
         )
     }
+
+    @Test fun tappedConnectionShowsItsRelatedSection() {
+        assertEquals(
+            ConnectionModeSelection.ModeSection.PARAM_CONNECT,
+            ConnectionModeSelection.sectionForTransport(
+                ParallelTransport.PARAM_CONNECT))
+        assertEquals(
+            ConnectionModeSelection.ModeSection.PARAM_CONNECT,
+            ConnectionModeSelection.sectionForTransport(
+                ParallelTransport.PARAM_LOCAL))
+        assertEquals(
+            ConnectionModeSelection.ModeSection.PARAM_BLE,
+            ConnectionModeSelection.sectionForTransport(
+                ParallelTransport.PARAM_BLE))
+        assertEquals(
+            ConnectionModeSelection.ModeSection.COMMA_CONNECT,
+            ConnectionModeSelection.sectionForTransport(
+                ParallelTransport.COMMA_CONNECT))
+        assertEquals(
+            ConnectionModeSelection.ModeSection.BLUETOOTH,
+            ConnectionModeSelection.sectionForTransport(
+                ParallelTransport.GALAXY_BLE))
+        assertEquals(
+            ConnectionModeSelection.ModeSection.LOCAL,
+            ConnectionModeSelection.sectionForTransport(
+                ParallelTransport.GALAXY_LOCAL))
+        assertEquals(
+            ConnectionModeSelection.ModeSection.CLOUD,
+            ConnectionModeSelection.sectionForTransport(
+                ParallelTransport.GALAXY_CLOUD))
+    }
 }

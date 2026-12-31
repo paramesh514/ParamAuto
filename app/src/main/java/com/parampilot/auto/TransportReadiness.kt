@@ -89,21 +89,33 @@ object TransportReadiness {
         else -> null
     }
 
+    /** Default Galaxy priority: Local -> Bluetooth -> Galaxy. */
+    val DEFAULT_PRIORITY_MODES: List<String> = listOf(
+        CommaClient.MODE_LOCAL,
+        CommaClient.MODE_BLUETOOTH,
+        CommaClient.MODE_CLOUD
+    )
+
     /**
-     * The transports Auto will actually try, in priority order
-     * Local -> Bluetooth -> Galaxy, holding back any transport whose
-     * prerequisites are not configured yet. Local is always tried.
+     * The transports Auto will actually try, in the user's
+     * connection priority order (Paramesh, 2026-12-31; default
+     * Local -> Bluetooth -> Galaxy), holding back any transport
+     * whose prerequisites are not configured yet. Local is
+     * always tried.
      */
     fun autoOrder(
         hasPairingKey: Boolean,
         hasGalaxyUrl: Boolean,
-        hasPassword: Boolean
+        hasPassword: Boolean,
+        priorityModes: List<String> = DEFAULT_PRIORITY_MODES
     ): List<String> {
-        val order = ArrayList<String>(3)
-        order.add(CommaClient.MODE_LOCAL)
-        if (bluetoothReady(hasPairingKey)) order.add(CommaClient.MODE_BLUETOOTH)
-        if (cloudReady(hasGalaxyUrl, hasPassword)) order.add(CommaClient.MODE_CLOUD)
-        return order
+        val ready = HashSet<String>()
+        ready.add(CommaClient.MODE_LOCAL)
+        if (bluetoothReady(hasPairingKey)) ready.add(CommaClient.MODE_BLUETOOTH)
+        if (cloudReady(hasGalaxyUrl, hasPassword)) ready.add(CommaClient.MODE_CLOUD)
+        // priorityModes is the eligible set in priority order:
+        // a connection toggled Off is absent and never tried.
+        return priorityModes.distinct().filter { it in ready }
     }
 
     /** Display label for a transport in the Auto priority line. */
@@ -119,9 +131,11 @@ object TransportReadiness {
     fun autoOrderText(
         hasPairingKey: Boolean,
         hasGalaxyUrl: Boolean,
-        hasPassword: Boolean
-    ): String = autoOrder(hasPairingKey, hasGalaxyUrl, hasPassword)
-        .joinToString(" -> ") { label(it) }
+        hasPassword: Boolean,
+        priorityModes: List<String> = DEFAULT_PRIORITY_MODES
+    ): String = autoOrder(
+        hasPairingKey, hasGalaxyUrl, hasPassword, priorityModes
+    ).joinToString(" -> ") { label(it) }
 
     /**
      * Why Auto is skipping [transport] this run, or null when Auto
@@ -160,31 +174,60 @@ object TransportReadiness {
      * only transport that needs an active probe.
      */
 
-    /** Priority rank in AUTO: Local (3) > Bluetooth (2) > Cloud (1). */
-    fun rank(transport: NavStateManager.TransportType?): Int = when (transport) {
-        NavStateManager.TransportType.IP -> 3
-        NavStateManager.TransportType.BLUETOOTH -> 2
-        NavStateManager.TransportType.CLOUD -> 1
-        else -> 0
+    private fun modeOf(
+        transport: NavStateManager.TransportType?
+    ): String? = when (transport) {
+        NavStateManager.TransportType.IP -> CommaClient.MODE_LOCAL
+        NavStateManager.TransportType.BLUETOOTH ->
+            CommaClient.MODE_BLUETOOTH
+        NavStateManager.TransportType.CLOUD -> CommaClient.MODE_CLOUD
+        else -> null
+    }
+
+    /**
+     * Priority rank in AUTO under the user's connection priority
+     * (earlier = higher rank). Default Local (3) > Bluetooth (2)
+     * > Cloud (1); a transport missing from [priorityModes]
+     * (toggled Off) ranks 0 and never serves.
+     */
+    fun rank(
+        transport: NavStateManager.TransportType?,
+        priorityModes: List<String> = DEFAULT_PRIORITY_MODES
+    ): Int {
+        val mode = modeOf(transport) ?: return 0
+        val index = priorityModes.indexOf(mode)
+        return if (index < 0) 0 else priorityModes.size - index
     }
 
     /** The transport AUTO should serve on, from tracked availability. */
     fun autoChoice(
         localAvailable: Boolean,
         bleConnected: Boolean,
-        cloudConfigured: Boolean
-    ): NavStateManager.TransportType? = when {
-        localAvailable -> NavStateManager.TransportType.IP
-        bleConnected -> NavStateManager.TransportType.BLUETOOTH
-        cloudConfigured -> NavStateManager.TransportType.CLOUD
-        else -> null
+        cloudConfigured: Boolean,
+        priorityModes: List<String> = DEFAULT_PRIORITY_MODES
+    ): NavStateManager.TransportType? {
+        val available = HashSet<String>()
+        if (localAvailable) available.add(CommaClient.MODE_LOCAL)
+        if (bleConnected) available.add(CommaClient.MODE_BLUETOOTH)
+        if (cloudConfigured) available.add(CommaClient.MODE_CLOUD)
+        return when (priorityModes.firstOrNull {
+            it in available
+        }) {
+            CommaClient.MODE_LOCAL -> NavStateManager.TransportType.IP
+            CommaClient.MODE_BLUETOOTH ->
+                NavStateManager.TransportType.BLUETOOTH
+            CommaClient.MODE_CLOUD -> NavStateManager.TransportType.CLOUD
+            else -> null
+        }
     }
 
     /** True when [candidate] outranks the [current] serving transport. */
     fun outranks(
         candidate: NavStateManager.TransportType?,
-        current: NavStateManager.TransportType?
-    ): Boolean = candidate != null && rank(candidate) > rank(current)
+        current: NavStateManager.TransportType?,
+        priorityModes: List<String> = DEFAULT_PRIORITY_MODES
+    ): Boolean = candidate != null &&
+        rank(candidate, priorityModes) > rank(current, priorityModes)
 
     /**
      * Whether the Local availability probe should run this cycle:

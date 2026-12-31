@@ -71,22 +71,49 @@ object TransportArbiter {
         source: Source,
         previous: NavStateManager.TransportType?,
         lastChangeMs: Long,
-        nowMs: Long
+        nowMs: Long,
+        priorityModes: List<String> =
+            TransportReadiness.DEFAULT_PRIORITY_MODES
     ): Decision {
         if (proposed == current) return Decision(true, "no change")
+        // A Galaxy transport toggled Off never (re)activates via
+        // heartbeat/startup/promotion writers; only an explicit
+        // manual/mode-pin choice or teardown to NONE may pass.
+        val proposedGalaxy = when (proposed) {
+            NavStateManager.TransportType.IP,
+            NavStateManager.TransportType.BLUETOOTH,
+            NavStateManager.TransportType.CLOUD -> true
+            else -> false
+        }
+        if (proposedGalaxy &&
+            TransportReadiness.rank(proposed, priorityModes) == 0 &&
+            source != Source.MANUAL && source != Source.MODE_PIN) {
+            return Decision(false,
+                "$proposed is toggled off (not in priority list)")
+        }
         return when (source) {
             Source.MANUAL, Source.MODE_PIN, Source.STARTUP, Source.HEARTBEAT, Source.FAILOVER ->
                 Decision(true, "$source is authoritative")
             Source.PROMOTION, Source.SELECTION, Source.EVENT -> {
-                val up = TransportReadiness.outranks(proposed, current) ||
-                    current == NavStateManager.TransportType.NONE
+                // Up = toward the user's highest-priority
+                // connection (drag order), not a fixed ladder.
+                val eligible = TransportReadiness.rank(
+                    proposed, priorityModes) > 0
+                val up = eligible && (
+                    TransportReadiness.outranks(
+                        proposed, current, priorityModes
+                    ) || current ==
+                        NavStateManager.TransportType.NONE)
                 when {
                     !up -> Decision(
                         false,
                         "$source may not move down $current -> $proposed; " +
                             "downward moves need failover/heartbeat/manual"
                     )
-                    proposed == previous && nowMs - lastChangeMs < FLAP_DWELL_MS ->
+                    proposed == previous &&
+                        TransportReadiness.rank(
+                            current, priorityModes) > 0 &&
+                        nowMs - lastChangeMs < FLAP_DWELL_MS ->
                         Decision(
                             false,
                             "anti-flap dwell: $current was just left for $previous"
