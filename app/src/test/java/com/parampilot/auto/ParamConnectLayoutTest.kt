@@ -50,10 +50,11 @@ class ParamConnectLayoutTest {
     }
 
     private fun screen(
-        on: Boolean = true, body: Boolean = true,
+        comma: Boolean = true, body: Boolean = true,
         gear: String? = "park", fresh: Boolean = true,
         speed: Double = 0.0, dest: Boolean = false
-    ) = ParamConnectLayout.screen(on, body, gear, fresh, speed, dest)
+    ) = ParamConnectLayout.screen(
+        comma, body, gear, fresh, speed, dest)
 
     @Test fun autoCarScreenParkedNoDestinationNoClick() {
         assertEquals(ParamConnectLayout.Screen.CAR, screen())
@@ -113,7 +114,7 @@ class ParamConnectLayoutTest {
             )
         )
         // Parked/no-destination decision drives overlay off;
-        // driving/destination/OFF keep the full map overlay.
+        // driving/destination keep the full map overlay.
         assertFalse(
             ParamConnectLayout.mapOverlayVisible(screen())
         )
@@ -127,9 +128,15 @@ class ParamConnectLayoutTest {
                 screen(dest = true)
             )
         )
+        // Parked/no-destination: overlay off always (no
+        // Param Connect gate on the non-map screen).
+        assertFalse(
+            ParamConnectLayout.mapOverlayVisible(screen())
+        )
+        // No comma: full map overlay, no non-map UI.
         assertTrue(
             ParamConnectLayout.mapOverlayVisible(
-                screen(on = false)
+                screen(comma = false)
             )
         )
     }
@@ -157,7 +164,7 @@ class ParamConnectLayoutTest {
         assertFalse(
             ParamConnectLayout.bottomOverlayVisible(closed)
         )
-        // Destination/driving/OFF -> MAP even if revealed.
+        // Destination/driving -> MAP even if revealed.
         assertEquals(
             ParamConnectLayout.OverlayMode.MAP,
             ParamConnectLayout.overlayMode(map, true)
@@ -178,13 +185,35 @@ class ParamConnectLayoutTest {
         )
     }
 
-    @Test fun offLegacyAlwaysMap() {
+    @Test fun parkedNoDestinationCarCommaGateNoParamGate() {
+        // Param Connect removed, comma gate instead
+        // (2026-12-31): parked + no destination = CAR with
+        // a comma; No comma = no non-map UI, always MAP.
         assertEquals(
-            ParamConnectLayout.Screen.MAP, screen(on = false)
+            ParamConnectLayout.Screen.CAR, screen()
+        )
+        assertEquals(
+            ParamConnectLayout.Screen.CAR,
+            screen(gear = "park", dest = false)
         )
         assertEquals(
             ParamConnectLayout.Screen.MAP,
-            screen(on = false, gear = "park", dest = false)
+            screen(comma = false)
+        )
+        assertEquals(
+            ParamConnectLayout.Screen.MAP,
+            screen(comma = false, gear = "park", dest = false)
+        )
+        // Guards still apply: destination/driving/no body.
+        assertEquals(
+            ParamConnectLayout.Screen.MAP, screen(dest = true)
+        )
+        assertEquals(
+            ParamConnectLayout.Screen.MAP,
+            screen(gear = "drive")
+        )
+        assertEquals(
+            ParamConnectLayout.Screen.MAP, screen(body = false)
         )
     }
 }

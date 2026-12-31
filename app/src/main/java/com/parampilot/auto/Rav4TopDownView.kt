@@ -12,9 +12,11 @@ import kotlin.math.roundToInt
  * My RAV4 top-down card (Paramesh screenshot, 2026-12-26),
  * native canvas, phone only — Android Auto host/right-half
  * rules keep this off the car surface; shared state lives in
- * NavStateManager. Visible only when Param Connect (beta) is ON
+ * NavStateManager. Shown on the always-on car screen and,
+ * on the map, only when Param Connect (beta) is ON
  * (HudOverlay gates visibility; this view draws what it is
- * given and honest "?" for unknowns: TPMS not on CAN, only
+ * given; no-data labels are hidden, never "unknown"/"?":
+ * TPMS not on CAN, only
  * FL belt proven, AC rear/fan undecoded).
  * Tap collapses to a one-line chip so it never traps the map.
  */
@@ -31,17 +33,50 @@ class Rav4TopDownView(
         set(value) {
             if (field != value) {
                 field = value
-                contentDescription = value?.let {
-                    "My RAV4: doors " +
-                        when (it.allClosed) {
-                            true -> "all closed"
-                            false -> "open"
-                            null -> "unknown"
-                        } +
-                        ", lock ${it.lockState}, gear " +
-                        "${it.gear ?: "unknown"}, odometer " +
-                        "${it.odometerMiles ?: "unknown"} miles"
-                } ?: "My RAV4 top-down view"
+                updateContentDescription()
+                invalidate()
+            }
+        }
+
+    private fun updateContentDescription() {
+        contentDescription = state?.let { s ->
+            val parts = mutableListOf<String>()
+            when (s.allClosed) {
+                true -> parts += "doors all closed"
+                false -> parts += "door open"
+                null -> Unit
+            }
+            CarImagePolicy.cleanLockState(s.lockState)
+                ?.let { parts += "lock $it" }
+            CarImagePolicy.clean(s.gear)?.let {
+                parts += "gear $it"
+            }
+            s.odometerMiles?.takeIf { it >= 0 }?.let {
+                parts += "odometer $it miles"
+            }
+            if (parts.isEmpty()) carTitle
+            else "$carTitle: " + parts.joinToString(", ")
+        } ?: "My Car top-down view"
+    }
+
+    /** Body shape from comma car type; GENERIC if none. */
+    var carKind: CarImagePolicy.Kind =
+        CarImagePolicy.Kind.GENERIC
+        set(value) {
+            if (field != value) { field = value; invalidate() }
+        }
+
+    /** User-chosen car color (Settings). */
+    var bodyColorArgb: Int = CarImagePolicy.DEFAULT_COLOR
+        set(value) {
+            if (field != value) { field = value; invalidate() }
+        }
+
+    var carTitle: String = "My Car"
+        set(value) {
+            if (field != value) {
+                field = value
+                updateContentDescription()
                 invalidate()
             }
         }
@@ -50,7 +85,7 @@ class Rav4TopDownView(
         private set
 
     init {
-        contentDescription = "My RAV4 top-down view"
+        contentDescription = "My Car top-down view"
         if (collapsible) {
             setOnClickListener {
                 collapsed = !collapsed
@@ -167,59 +202,56 @@ class Rav4TopDownView(
         val amber = 0xFFB45309.toInt()
         val red = 0xFFDC2626.toInt()
 
-        // Doors pill + steering
-        val doorsText = when (s.allClosed) {
-            true -> "● All doors + hatch closed"
-            false -> "● Door/hatch OPEN"
-            null -> "● Doors unknown"
-        }
-        pill(
-            canvas, RectF(dp(4f), dp(6f), dp(116f), dp(26f)),
-            if (s.allClosed == false) 0xFFFEE2E2.toInt()
-            else 0xFFD1FAE5.toInt()
-        )
-        label(
-            canvas, doorsText, dp(60f), dp(19f), 8f,
-            if (s.allClosed == false) red else green, bold = true
-        )
-        pill(
-            canvas, RectF(dp(119f), dp(6f), dp(172f), dp(26f)),
-            Color.WHITE, 0xFFE2E8F0.toInt()
-        )
-        val steer = s.steeringDeg?.let {
-            "${it.roundToInt()}°"
-        } ?: "?°"
-        label(canvas, "◎ $steer", dp(145f), dp(19f), 10f, ink, bold = true)
-
-        // Odometer + solar
-        val odo = s.odometerMiles?.let {
-            "%,d mi".format(java.util.Locale.US, it)
-        } ?: "odo ?"
-        label(canvas, odo, dp(54f), dp(42f), 14f, ink, bold = true)
-        label(
-            canvas, "☀ ${s.solarLabel ?: "?"}", dp(138f), dp(42f),
-            8.5f, amber, bold = true
-        )
-        label(
-            canvas,
-            if (stale) "last known · ${s.ageLabel(now)}"
-            else s.ageLabel(now),
-            w / 2, dp(54f), 8f, if (stale) amber else muted
-        )
-
-        // TPMS corners: not on CAN, honest unknown.
-        fun tpms(x: Float, y: Float, name: String) {
+        // Doors pill + steering: hidden when no data.
+        if (s.allClosed != null) {
             pill(
-                canvas, RectF(x, y, x + dp(38f), y + dp(24f)),
-                Color.WHITE, 0xFFFDE68A.toInt()
+                canvas, RectF(dp(4f), dp(6f), dp(116f), dp(26f)),
+                if (s.allClosed == false) 0xFFFEE2E2.toInt()
+                else 0xFFD1FAE5.toInt()
             )
-            label(canvas, "? $name", x + dp(19f), y + dp(11f), 9f, amber, bold = true)
-            label(canvas, "psi", x + dp(19f), y + dp(20f), 7f, muted)
+            label(
+                canvas,
+                if (s.allClosed == false) "● Door/hatch OPEN"
+                else "● All doors + hatch closed",
+                dp(60f), dp(19f), 8f,
+                if (s.allClosed == false) red else green,
+                bold = true
+            )
         }
-        tpms(dp(4f), dp(60f), "FL")
-        tpms(dp(134f), dp(60f), "FR")
-        tpms(dp(4f), dp(202f), "RL")
-        tpms(dp(134f), dp(202f), "RR")
+        s.steeringDeg?.takeIf { it.isFinite() }?.let { deg ->
+            pill(
+                canvas, RectF(dp(119f), dp(6f), dp(172f), dp(26f)),
+                Color.WHITE, 0xFFE2E8F0.toInt()
+            )
+            label(
+                canvas, "◎ ${deg.roundToInt()}°",
+                dp(145f), dp(19f), 10f, ink, bold = true
+            )
+        }
+
+        // Odometer + solar + age: available only.
+        s.odometerMiles?.takeIf { it >= 0 }?.let {
+            label(
+                canvas,
+                "%,d mi".format(java.util.Locale.US, it),
+                dp(54f), dp(42f), 14f, ink, bold = true
+            )
+        }
+        CarImagePolicy.clean(s.solarLabel)?.let {
+            label(
+                canvas, "☀ $it", dp(138f), dp(42f),
+                8.5f, amber, bold = true
+            )
+        }
+        if (s.capturedAtMs != null) {
+            label(
+                canvas,
+                if (stale) "last known · ${s.ageLabel(now)}"
+                else s.ageLabel(now),
+                w / 2, dp(54f), 8f, if (stale) amber else muted
+            )
+        }
+        // TPMS: not on CAN, no data -> corners hidden entirely.
 
         // PRND left
         val gears = listOf("P" to "park", "R" to "reverse",
@@ -238,38 +270,60 @@ class Rav4TopDownView(
             )
         }
 
-        // Power / lock / parking right
-        val power = when (s.ignition) {
-            true -> "ON"; false -> "OFF"; null -> "?"
+        // Power / lock / parking right: available only.
+        s.ignition?.let { on ->
+            label(canvas, "⏻", dp(153f), dp(106f), 13f, muted, bold = true)
+            label(
+                canvas, if (on) "ON" else "OFF",
+                dp(153f), dp(118f), 8f, muted, bold = true
+            )
         }
-        label(canvas, "⏻", dp(153f), dp(106f), 13f, muted, bold = true)
-        label(canvas, power, dp(153f), dp(118f), 8f, muted, bold = true)
-        val lockIcon = when (s.lockState) {
-            "locked" -> "🔒"; "unlocked" -> "🔓"
-            "partial" -> "⚠"; else -> "?"
+        CarImagePolicy.cleanLockState(s.lockState)?.let { lock ->
+            val lockIcon = when (lock) {
+                "locked" -> "🔒"; "unlocked" -> "🔓"
+                else -> "⚠"
+            }
+            label(
+                canvas, lockIcon, dp(153f), dp(142f), 13f,
+                if (lock == "locked") green else amber
+            )
+            label(
+                canvas, lock, dp(153f), dp(154f), 7.5f,
+                if (lock == "locked") green else amber
+            )
         }
-        label(
-            canvas, lockIcon, dp(153f), dp(142f), 13f,
-            if (s.lockState == "locked") green else amber
-        )
-        label(
-            canvas, s.lockState, dp(153f), dp(154f), 7.5f,
-            if (s.lockState == "locked") green else amber
-        )
-        val park = s.parkingBrake
-        label(
-            canvas, "(P)", dp(153f), dp(178f), 11f,
-            if (park == true) green else muted, bold = park == true
-        )
-        label(
-            canvas,
-            when (park) { true -> "brake on"; false -> "brake off"; null -> "brake ?" },
-            dp(153f), dp(190f), 7.5f, muted
-        )
+        s.parkingBrake?.let { park ->
+            label(
+                canvas, "(P)", dp(153f), dp(178f), 11f,
+                if (park) green else muted, bold = park
+            )
+            label(
+                canvas, if (park) "brake on" else "brake off",
+                dp(153f), dp(190f), 7.5f, muted
+            )
+        }
 
-        // Car body top-down
-        val car = RectF(dp(52f), dp(62f), dp(124f), dp(224f))
-        fill.color = Color.WHITE
+        // Car body top-down: shape by type, user color.
+        var carL = 52f; var carR = 124f
+        var carT = 62f; var carB = 224f
+        when (carKind) {
+            CarImagePolicy.Kind.SUV -> {
+                carL = 50f; carR = 126f; carT = 60f; carB = 226f
+            }
+            CarImagePolicy.Kind.TRUCK,
+            CarImagePolicy.Kind.VAN -> {
+                carL = 50f; carR = 126f; carT = 58f; carB = 228f
+            }
+            CarImagePolicy.Kind.HATCH -> {
+                carL = 54f; carR = 122f; carT = 72f; carB = 216f
+            }
+            CarImagePolicy.Kind.SEDAN -> {
+                carL = 54f; carR = 122f; carT = 66f; carB = 222f
+            }
+            CarImagePolicy.Kind.GENERIC -> Unit
+        }
+        val car = RectF(dp(carL), dp(carT), dp(carR), dp(carB))
+        fill.color = bodyColorArgb
         canvas.drawRoundRect(car, dp(20f), dp(20f), fill)
         stroke.color = 0xFF94A3B8.toInt()
         canvas.drawRoundRect(car, dp(20f), dp(20f), stroke)
@@ -286,32 +340,53 @@ class Rav4TopDownView(
         // Tail lights
         fill.color = red
         canvas.drawRoundRect(
-            RectF(dp(56f), dp(214f), dp(72f), dp(221f)),
+            RectF(dp(carL + 4f), dp(carB - 10f),
+                dp(carL + 20f), dp(carB - 3f)),
             dp(3f), dp(3f), fill
         )
         canvas.drawRoundRect(
-            RectF(dp(104f), dp(214f), dp(120f), dp(221f)),
+            RectF(dp(carR - 20f), dp(carB - 10f),
+                dp(carR - 4f), dp(carB - 3f)),
             dp(3f), dp(3f), fill
+        )
+        if (carKind == CarImagePolicy.Kind.TRUCK) {
+            // Open bed behind the cab.
+            fill.color = 0xFF334155.toInt()
+            canvas.drawRoundRect(
+                RectF(dp(58f), dp(150f), dp(118f), dp(210f)),
+                dp(4f), dp(4f), fill
+            )
+        }
+        // Tail-light outline stays visible on a red body.
+        stroke.color = 0xFF7F1D1D.toInt()
+        canvas.drawRoundRect(
+            RectF(dp(carL + 4f), dp(carB - 10f),
+                dp(carL + 20f), dp(carB - 3f)),
+            dp(3f), dp(3f), stroke
+        )
+        canvas.drawRoundRect(
+            RectF(dp(carR - 20f), dp(carB - 10f),
+                dp(carR - 4f), dp(carB - 3f)),
+            dp(3f), dp(3f), stroke
         )
         // Open-door markers (red edge)
         fill.color = red
-        if (s.doorFl == true) canvas.drawRect(dp(50f), dp(118f), dp(54f), dp(146f), fill)
-        if (s.doorFr == true) canvas.drawRect(dp(122f), dp(118f), dp(126f), dp(146f), fill)
-        if (s.doorRl == true) canvas.drawRect(dp(50f), dp(152f), dp(54f), dp(180f), fill)
-        if (s.doorRr == true) canvas.drawRect(dp(122f), dp(152f), dp(126f), dp(180f), fill)
-        if (s.doorHatch == true) canvas.drawRect(dp(64f), dp(222f), dp(112f), dp(226f), fill)
+        if (s.doorFl == true) canvas.drawRect(dp(carL - 2f), dp(118f), dp(carL + 2f), dp(146f), fill)
+        if (s.doorFr == true) canvas.drawRect(dp(carR - 2f), dp(118f), dp(carR + 2f), dp(146f), fill)
+        if (s.doorRl == true) canvas.drawRect(dp(carL - 2f), dp(152f), dp(carL + 2f), dp(180f), fill)
+        if (s.doorRr == true) canvas.drawRect(dp(carR - 2f), dp(152f), dp(carR + 2f), dp(180f), fill)
+        if (s.doorHatch == true) canvas.drawRect(dp(carL + 12f), dp(carB - 2f), dp(carR - 12f), dp(carB + 2f), fill)
         // Blind-spot mirror dots
         fun mirror(x: Float, occupied: Boolean?) {
-            fill.color = when (occupied) {
-                true -> amber; false -> 0xFF34D399.toInt()
-                null -> 0xFFCBD5E1.toInt()
-            }
+            if (occupied == null) return // no data, hidden
+            fill.color =
+                if (occupied) amber else 0xFF34D399.toInt()
             canvas.drawCircle(x, dp(112f), dp(4f), fill)
         }
-        mirror(dp(48f), s.blindspotLeft)
-        mirror(dp(128f), s.blindspotRight)
+        mirror(dp(carL - 4f), s.blindspotLeft)
+        mirror(dp(carR + 4f), s.blindspotRight)
 
-        // Seats: FL belt proven, others unknown.
+        // Seats: FL belt proven; others no label (no data).
         fun seat(
             x: Float, y: Float, name: String, belted: Boolean?,
             seatW: Float = 24f
@@ -324,29 +399,40 @@ class Rav4TopDownView(
             }
             canvas.drawRoundRect(r, dp(5f), dp(5f), fill)
             label(canvas, name, x + dp(seatW / 2), y + dp(11f), 8f, Color.WHITE, bold = true)
-            label(
-                canvas,
-                when (belted) { true -> "belt"; false -> "NO belt"; null -> "?" },
-                x + dp(seatW / 2), y + dp(22f), 7f, Color.WHITE
-            )
+            if (belted != null) {
+                label(
+                    canvas,
+                    if (belted) "belt" else "NO belt",
+                    x + dp(seatW / 2), y + dp(22f), 7f,
+                    Color.WHITE
+                )
+            }
         }
         seat(dp(60f), dp(120f), "FL",
             s.seatbeltFlUnlatched?.let { !it })
         seat(dp(92f), dp(120f), "FR", null)
-        seat(dp(56f), dp(158f), "RL", null, seatW = 20f)
-        seat(dp(78f), dp(158f), "RM", null, seatW = 20f)
-        seat(dp(100f), dp(158f), "RR", null, seatW = 20f)
+        if (carKind != CarImagePolicy.Kind.TRUCK) {
+            // Rear seats; a truck bed occupies this area.
+            seat(dp(56f), dp(158f), "RL", null, seatW = 20f)
+            seat(dp(78f), dp(158f), "RM", null, seatW = 20f)
+            seat(dp(100f), dp(158f), "RR", null, seatW = 20f)
+        }
 
-        // AC bottom
-        pill(
-            canvas, RectF(dp(6f), dp(228f), dp(170f), dp(246f)),
-            0xFFE0F2FE.toInt(), 0xFF7DD3FC.toInt()
-        )
-        label(
-            canvas,
-            "❄ Front ${s.acDriverLabel ?: "?"} · " +
-                "${s.acPassengerLabel ?: "?"} · Rear — fan ?",
-            dp(88f), dp(240f), 8f, 0xFF0369A1.toInt(), bold = true
-        )
+        // AC bottom: available temps only, hidden if none.
+        val ac = listOfNotNull(
+            CarImagePolicy.clean(s.acDriverLabel),
+            CarImagePolicy.clean(s.acPassengerLabel)
+        ).joinToString(" · ")
+        if (ac.isNotBlank()) {
+            pill(
+                canvas, RectF(dp(6f), dp(228f), dp(170f), dp(246f)),
+                0xFFE0F2FE.toInt(), 0xFF7DD3FC.toInt()
+            )
+            label(
+                canvas, "❄ Front $ac",
+                dp(88f), dp(240f), 8f, 0xFF0369A1.toInt(),
+                bold = true
+            )
+        }
     }
 }

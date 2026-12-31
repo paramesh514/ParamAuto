@@ -314,9 +314,11 @@ class CommaClient(private val context: Context) {
                         getLastScannedIp()
                     )
                 ),
-                bogalaConnectOn = NavStateManager.bogalaConnectEnabled &&
-                    ParallelTransportPolicy.paramLocalEnabled(
-                        NavStateManager.parallelTransports)
+                watcher8080On = ParallelTransportPolicy
+                    .paramLocalEnabled(
+                        NavStateManager.parallelTransports),
+                bogalaConnectOn =
+                    NavStateManager.bogalaConnectEnabled
             )
         },
         token = { watcherTokenStore.token() },
@@ -402,9 +404,7 @@ class CommaClient(private val context: Context) {
             NavStateManager.clearWatcherDrivingState(
                 "Param Connect (beta) toggle off"
             )
-            NavStateManager.clearWatcherBodyState(
-                "Param Connect (beta) toggle off"
-            )
+            // Body/car screen ungated: kept on toggle off.
         }
         wakeWatcherSpeedLimitPoller()
         NavStateManager.notifyChanged()
@@ -555,6 +555,21 @@ class CommaClient(private val context: Context) {
     /** Enabled Galaxy modes in user priority order. */
     private fun galaxyPriorityModes(): List<String> =
         galaxyPriority().modes
+
+    /** Car color (Settings): user picks, car screen paints it. */
+    fun setCarColor(argb: Int) {
+        if (CarImagePolicy.COLORS.none { it.second == argb }) {
+            return
+        }
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putInt(KEY_CAR_COLOR, argb).apply()
+        NavStateManager.carColorArgb = argb
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "car color=${CarImagePolicy.colorName(argb)}"
+        )
+        NavStateManager.notifyChanged()
+    }
 
     /** Lead-lane threshold mph (Phone data, default 5, 0..20). */
     fun setLeadLaneThresholdMph(mph: Int): Boolean {
@@ -1356,6 +1371,8 @@ class CommaClient(private val context: Context) {
                 ?.mapNotNull { runCatching { PhoneSourceOrder.Source.valueOf(it) }.getOrNull() }
                 ?.toSet()?.takeIf { it.isNotEmpty() }
                 ?: PhoneSourceOrder.ORDER.toSet())
+        NavStateManager.phoneProviderOrder = PhoneSourceOrder.sanitizeOrderNames(
+            prefs.getString(KEY_PHONE_PROVIDER_ORDER, null)?.split(","))
         NavStateManager.usePhoneSpeed = prefs.getBoolean(KEY_USE_PHONE_SPEED, false)
         NavStateManager.usePhoneLocation = prefs.getBoolean(KEY_USE_PHONE_LOCATION, false)
         NavStateManager.usePhoneLocationToComma = prefs.getBoolean(KEY_USE_PHONE_LOCATION_TO_COMMA, false)
@@ -1383,6 +1400,11 @@ class CommaClient(private val context: Context) {
         NavStateManager.usePhoneVectorMap = prefs.getBoolean(KEY_USE_PHONE_VECTOR_MAP, false)
         NavStateManager.bogalaConnectEnabled =
             prefs.getBoolean(KEY_BOGALA_CONNECT, false)
+        NavStateManager.carColorArgb = prefs.getInt(
+            KEY_CAR_COLOR, CarImagePolicy.DEFAULT_COLOR)
+            .takeIf { stored ->
+                CarImagePolicy.COLORS.any { it.second == stored }
+            } ?: CarImagePolicy.DEFAULT_COLOR
         NavStateManager.parallelTransports =
             ParallelTransportPolicy.decode(
                 prefs.getString(KEY_PARALLEL_TRANSPORTS, null),
@@ -1951,7 +1973,20 @@ class CommaClient(private val context: Context) {
             .putStringSet(KEY_PHONE_DIRECTION_PROVIDERS, clean.map { it.name }.toSet()).apply()
         NavStateManager.phoneDirectionProviders = clean
         ConnectionJournal.record(ConnectionJournal.CAT_NAV,
-            "phone directions providers=${PhoneSourceOrder.ORDER.filter { it in clean }}")
+            "phone directions providers=${NavStateManager.phoneProviderOrder.filter { it in clean }}")
+        NavStateManager.notifyChanged()
+    }
+
+    /** Persists drag-rearranged provider priority (all 3). */
+    fun setPhoneProviderOrder(order: List<PhoneSourceOrder.Source>) {
+        val clean = PhoneSourceOrder.sanitizeOrder(order)
+        if (clean == NavStateManager.phoneProviderOrder) return
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_PHONE_PROVIDER_ORDER, clean.joinToString(",") { it.name })
+            .apply()
+        NavStateManager.phoneProviderOrder = clean
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            "map provider priority=$clean")
         NavStateManager.notifyChanged()
     }
 
@@ -5446,7 +5481,8 @@ class CommaClient(private val context: Context) {
         val plan = PhoneSourceOrder.plan(
             googleUsable = googleKey != null,
             mapboxUsable = token != null,
-            phoneDataAllowed = true
+            phoneDataAllowed = true,
+            order = NavStateManager.phoneProviderOrder
         )
         // Same staleness rule as the feature markers (2026-11-12): a
         // series fetched for another route's geometry must not drive
@@ -5475,14 +5511,15 @@ class CommaClient(private val context: Context) {
         // billed re-query (review r3 F3).
         if (existing == null && key == lastRouteLimitKey &&
             lastRouteLimitSourceSeries.isNotEmpty()) {
+            val orderSnap = NavStateManager.phoneProviderOrder
+            val bySourceSnap = lastRouteLimitSourceSeries
             val cached = MaxspeedAnnotations.mergeOntoRoute(
                 route.points,
-                PhoneSourceOrder.ORDER.mapNotNull {
-                    lastRouteLimitSourceSeries[it] })
+                orderSnap.mapNotNull { bySourceSnap[it] })
             if (cached != null) {
                 NavStateManager.routeLimitSeries = cached
-                NavStateManager.routeLimitSource = PhoneSourceOrder.ORDER
-                    .filter { it in lastRouteLimitSourceSeries }
+                NavStateManager.routeLimitSource = orderSnap
+                    .filter { it in bySourceSnap }
                     .joinToString("+") {
                         PhoneSourceOrder.limitSourceLabel(it) }
                 lastRouteLimitPublishedRef = route
@@ -5602,11 +5639,12 @@ class CommaClient(private val context: Context) {
                     // source (review r3 F2): fresh OSM never
                     // overwrites known Google/Mapbox segments.
                     val bySource = lastRouteLimitSourceSeries
+                    val orderSnap = NavStateManager.phoneProviderOrder
                     val withCurrent = MaxspeedAnnotations.mergeOntoRoute(
                         route.points,
-                        PhoneSourceOrder.ORDER.mapNotNull { bySource[it] })
+                        orderSnap.mapNotNull { bySource[it] })
                     if (withCurrent != null) {
-                        PhoneSourceOrder.ORDER
+                        orderSnap
                             .filter { it in bySource }
                             .forEach {
                                 contributing.add(
@@ -5617,7 +5655,8 @@ class CommaClient(private val context: Context) {
                 }
                 // Provenance in source-priority order, computed
                 // AFTER preservation (review r2).
-                val seriesSource = PhoneSourceOrder.ORDER
+                val provOrder = NavStateManager.phoneProviderOrder
+                val seriesSource = provOrder
                     .map { PhoneSourceOrder.limitSourceLabel(it) }
                     .filter { it in contributing }
                     .joinToString("+")
@@ -6331,6 +6370,7 @@ class CommaClient(private val context: Context) {
         private const val KEY_USE_PHONE_STOPS = "use_phone_stops"
         private const val KEY_USE_PHONE_VECTOR_MAP = "use_phone_vector_map"
         private const val KEY_BOGALA_CONNECT = "bogala_connect"
+        private const val KEY_CAR_COLOR = "car_color_argb"
         private const val KEY_PARALLEL_TRANSPORTS = "parallel_transports"
         private const val KEY_PARALLEL_TRANSPORT_ORDER =
             "parallel_transport_order"
@@ -6345,6 +6385,7 @@ class CommaClient(private val context: Context) {
             "use_phone_google_key_explicit"
         private const val KEY_PHONE_MAP_SOURCE = "phone_map_source"
         private const val KEY_PHONE_DIRECTION_PROVIDERS = "phone_direction_providers"
+        private const val KEY_PHONE_PROVIDER_ORDER = "phone_provider_order"
         /** Warm start: the persisted TransportHealth table (Param, 2026-11-29). */
         private const val KEY_TRANSPORT_TABLE = "transport_table"
         /** Per-path transport beat timeout: a dying path must fail

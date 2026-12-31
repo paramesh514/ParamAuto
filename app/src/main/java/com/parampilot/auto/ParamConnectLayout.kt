@@ -1,17 +1,21 @@
 package com.parampilot.auto
 
 /**
- * Param Connect (beta) layout (Paramesh, 2026-12-30).
+ * Car/map layout (Paramesh, 2026-12-30; 2026-12-31:
+ * Param Connect gate removed, comma gate instead — No
+ * comma = no non-map UI).
  *
- * Phone, Param Connect ON only, NO click/tap needed:
+ * Phone with a comma, NO click/tap needed:
  *  - Non-driving + no destination set -> full car screen
  *    (Tesla/sunny inspired: top-down RAV4, doors/lock/fuel/
  *    odometer/telemetry, everything else).
  *  - Driving (gear in a driving gear, or moving) OR a
  *    destination is set -> map screen (gear pill /
  *    destination-set only).
- * Param Connect OFF: legacy layout/labels unchanged, always
- * the map. Pure shared policy (phone applies the screen,
+ * Param Connect no longer gates this screen; it still gates
+ * driving/blinker/lane/JWT features elsewhere. No comma
+ * (phone-only) never shows the car screen. Pure shared
+ * policy (phone applies the screen,
  * Android Auto keeps its host surface and only shares the
  * map/car label split); no control is dropped, items only
  * move surface. Callers re-evaluate on state-change events
@@ -39,14 +43,14 @@ object ParamConnectLayout {
      * [gearFresh]: snapshot fresh enough to trust its gear.
      */
     fun screen(
-        paramConnectOn: Boolean,
+        hasComma: Boolean,
         hasBodyState: Boolean,
         gear: String?,
         gearFresh: Boolean,
         speedMs: Double,
         destinationSet: Boolean
     ): Screen {
-        if (!paramConnectOn) return Screen.MAP // OFF: legacy
+        if (!hasComma) return Screen.MAP // No comma: no non-map UI
         if (destinationSet) return Screen.MAP
         if (!hasBodyState) return Screen.MAP
         if (drivingGear(gear) != null) { // stale drive fails safe
