@@ -166,8 +166,8 @@ class HudOverlay(
 
     private lateinit var compassView: CompassView
     private lateinit var muteBtn: MuteButtonView
-    private val muteListener: (Boolean) -> Unit = { enabled ->
-        if (::muteBtn.isInitialized) muteBtn.post { muteBtn.setVoiceEnabled(enabled) }
+    private val muteListener: (VoiceGuidancePrefs.SoundMode) -> Unit = { mode ->
+        if (::muteBtn.isInitialized) muteBtn.post { muteBtn.setVoiceEnabled(mode.allowsAlert) }
     }
 
     private lateinit var speedLimitSign: SpeedLimitSignView

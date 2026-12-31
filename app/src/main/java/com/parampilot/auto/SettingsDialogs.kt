@@ -1386,11 +1386,11 @@ class SettingsDialogs(private val activity: Activity) {
             "offline_maps" -> showMapboxTokenDialog(client, onStatusRefresh)
             "map_notifications" -> showMapNotificationsDialog()
             "voice_guidance" -> {
-                val nowOn = VoiceGuidancePrefs.toggle(
+                val soundMode = VoiceGuidancePrefs.cycle(
                     activity, VoiceGuidancePrefs.Source.SETTINGS)
                 Toast.makeText(
                     activity,
-                    if (nowOn) "Voice guidance on" else "Voice guidance off",
+                    "Sound: ${soundMode.label}",
                     Toast.LENGTH_SHORT
                 ).show()
                 onStatusRefresh()
@@ -1771,14 +1771,15 @@ class SettingsDialogs(private val activity: Activity) {
         )
         navCard.addView(createDivider(pal))
 
-        val voiceOn = VoiceGuidancePrefs.isEnabled(activity)
+        val voiceMode = VoiceGuidancePrefs.mode(activity)
+        val voiceOn = voiceMode.allowsGuidance
         navCard.addView(
             createSettingsRow(
                 iconKind = SettingsIconView.Kind.MAP,
-                title = "Voice guidance",
-                subtitle = "Speak turn-by-turn directions",
-                badgeText = if (voiceOn) "On" else "Off",
-                badgeActive = voiceOn,
+                title = "Sound",
+                subtitle = "Mute / Alerts only / Unmute — exit lane alert is an alert",
+                badgeText = voiceMode.label,
+                badgeActive = voiceMode.allowsAlert,
                 iconTint = pal.accentGreen,
                 iconTileBg = pal.accentGreenTonalBg,
                 pal = pal

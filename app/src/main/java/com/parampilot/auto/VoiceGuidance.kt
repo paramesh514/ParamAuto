@@ -167,71 +167,113 @@ class VoiceGuidanceAnnouncer {
     }
 }
 
-/** On/off preference, Google-Maps default on. Shared by phone,
- * car and settings: one persisted state + observer, so muting on
- * any surface updates the others immediately (2026-12-14). */
+/** Sound preference (Paramesh 2026-12-30: "Sound will have 3
+ * settings mute, alert, unmute. Keep these alerts under alert").
+ * MUTE = nothing speaks. ALERT = alerts only (exit lane alert),
+ * no turn-by-turn. UNMUTE = guidance + alerts. Shared by phone,
+ * car and settings: one persisted state + observer; tapping the
+ * mute button cycles Unmute -> Alert -> Mute -> Unmute. */
 object VoiceGuidancePrefs {
     enum class Source(val label: String) {
         CAR("car"), PHONE("phone"), SETTINGS("settings")
     }
 
+    enum class SoundMode(val label: String) {
+        MUTE("Mute"), ALERT("Alerts only"), UNMUTE("Unmute");
+
+        val allowsGuidance: Boolean get() = this == UNMUTE
+        val allowsAlert: Boolean get() = this != MUTE
+        fun next(): SoundMode = when (this) {
+            UNMUTE -> ALERT
+            ALERT -> MUTE
+            MUTE -> UNMUTE
+        }
+
+        companion object {
+            /** Legacy boolean migration: on -> UNMUTE, off -> MUTE. */
+            fun fromLegacy(enabled: Boolean): SoundMode =
+                if (enabled) UNMUTE else MUTE
+
+            fun parse(name: String?): SoundMode =
+                values().firstOrNull { it.name == name } ?: UNMUTE
+        }
+    }
+
     private const val PREFS = "voice_guidance"
     private const val KEY = "enabled"
+    private const val KEY_MODE = "sound_mode"
     private val lock = Any()
     private val listeners =
-        java.util.concurrent.CopyOnWriteArrayList<(Boolean) -> Unit>()
+        java.util.concurrent.CopyOnWriteArrayList<(SoundMode) -> Unit>()
 
-    // Cached: read at 1 Hz by the controller ticker; the first
-    // SharedPreferences load is the only disk touch.
-    @Volatile private var cached: Boolean? = null
+    @Volatile private var cached: SoundMode? = null
 
-    fun addListener(listener: (Boolean) -> Unit) {
+    fun addListener(listener: (SoundMode) -> Unit) {
         listeners.addIfAbsent(listener)
     }
 
-    fun removeListener(listener: (Boolean) -> Unit) {
+    fun removeListener(listener: (SoundMode) -> Unit) {
         listeners.remove(listener)
     }
 
-    fun isEnabled(context: Context): Boolean = synchronized(lock) {
-        cached ?: context.applicationContext
+    private fun loadLocked(context: Context): SoundMode {
+        cached?.let { return it }
+        val prefs = context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY, true).also { cached = it }
+        val mode = if (prefs.contains(KEY_MODE)) {
+            SoundMode.parse(prefs.getString(KEY_MODE, null))
+        } else {
+            SoundMode.fromLegacy(prefs.getBoolean(KEY, true))
+        }
+        cached = mode
+        return mode
     }
 
-    fun setEnabled(context: Context, enabled: Boolean) {
+    fun mode(context: Context): SoundMode =
+        synchronized(lock) { loadLocked(context) }
+
+    /** Guidance may speak (Unmute only). */
+    fun isEnabled(context: Context): Boolean =
+        mode(context).allowsGuidance
+
+    /** Alerts may speak (Alert + Unmute). */
+    fun alertsEnabled(context: Context): Boolean =
+        mode(context).allowsAlert
+
+    fun setMode(context: Context, mode: SoundMode) {
         val changed = synchronized(lock) {
-            val was = cached
-            cached = enabled
+            val was = loadLocked(context)
+            cached = mode
             context.applicationContext
                 .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putBoolean(KEY, enabled).apply()
-            was != enabled
+                .edit().putString(KEY_MODE, mode.name)
+                .putBoolean(KEY, mode.allowsGuidance).apply()
+            was != mode
         }
-        if (changed) listeners.forEach { runCatching { it(enabled) } }
+        if (changed) listeners.forEach {
+            runCatching { it(mode) }
+        }
     }
 
-    fun journalDetail(source: Source, enabled: Boolean): String =
-        "mute tapped (${source.label}): voice guidance " +
-            if (enabled) "on" else "muted"
+    fun setEnabled(context: Context, enabled: Boolean) =
+        setMode(context, SoundMode.fromLegacy(enabled))
 
-    /** Shared mute toggle; returns new enabled state. */
-    fun toggle(context: Context, source: Source): Boolean {
-        val enable = synchronized(lock) {
-            val next = !(cached ?: context.applicationContext
-                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getBoolean(KEY, true).also { cached = it })
-            cached = next
-            context.applicationContext
-                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putBoolean(KEY, next).apply()
-            next
-        }
+    fun journalDetail(source: Source, mode: SoundMode): String =
+        "sound tapped (${source.label}): ${mode.label}"
+
+    /** Cycle Unmute -> Alert -> Mute; returns new mode. */
+    fun cycle(context: Context, source: Source): SoundMode {
+        val next = synchronized(lock) { loadLocked(context).next() }
+        setMode(context, next)
         ConnectionJournal.record(
-            ConnectionJournal.CAT_NAV, journalDetail(source, enable))
-        listeners.forEach { runCatching { it(enable) } }
-        return enable
+            ConnectionJournal.CAT_NAV, journalDetail(source, next))
+        return next
     }
+
+    /** Legacy toggle kept for callers: now cycles 3 modes,
+     *  returns guidance-enabled (Unmute). Prefer [cycle]. */
+    fun toggle(context: Context, source: Source): Boolean =
+        cycle(context, source).allowsGuidance
 }
 
 /**
@@ -439,6 +481,11 @@ class VoiceGuidanceSpeaker(context: Context) {
  */
 object VoiceGuidanceController {
     private val announcer = VoiceGuidanceAnnouncer()
+    val exitAnnouncer = ExitLaneAnnouncer()
+    private var blinkKey: String? = null
+    /** Car/phone highlight line: exit > turn > lead-slow. */
+    @Volatile var highlightBanner: String? = null
+        private set
     private var speaker: VoiceGuidanceSpeaker? = null
     private var appContext: Context? = null
     private var started = false
@@ -451,10 +498,10 @@ object VoiceGuidanceController {
         }
     }
 
-    private val muteListener: (Boolean) -> Unit = { enabled ->
-        if (!enabled) handler.post {
-            announcer.reset()
-            speaker?.stopSpeaking()
+    private val muteListener: (VoiceGuidancePrefs.SoundMode) -> Unit = { mode ->
+        handler.post {
+            if (!mode.allowsGuidance) announcer.reset()
+            if (!mode.allowsAlert) speaker?.stopSpeaking()
         }
     }
 
@@ -482,6 +529,9 @@ object VoiceGuidanceController {
         val ctx = appContext ?: return
         if (NavStateManager.activeDestination == null) {
             announcer.reset()
+            exitAnnouncer.reset()
+            highlightBanner = null
+            blinkKey = null
             val sp = speaker ?: return
             val now = System.currentTimeMillis()
             if (noDestinationSinceMs == 0L) {
@@ -498,14 +548,15 @@ object VoiceGuidanceController {
             // Another nav app owns turn-by-turn in Android Auto;
             // never speak over it (review HIGH).
             announcer.reset()
+            exitAnnouncer.reset()
+            highlightBanner = null
+            blinkKey = null
             speaker?.stopSpeaking()
             return
         }
-        if (!VoiceGuidancePrefs.isEnabled(ctx)) {
-            announcer.reset()
-            speaker?.stopSpeaking()
-            return
-        }
+        val soundMode = VoiceGuidancePrefs.mode(ctx)
+        if (!soundMode.allowsGuidance) announcer.reset()
+        if (!soundMode.allowsAlert) speaker?.stopSpeaking()
         // Speak the maneuver the banner shows: comma live guidance
         // while it is fresh, else phone-only GPS guidance.
         val commaGuiding = PhoneGuidance.commaIsGuiding(
@@ -522,9 +573,138 @@ object VoiceGuidanceController {
         val speedMs = NavStateManager.speedMs.takeIf {
             it.isFinite() && it > 0.0
         } ?: gps?.speed?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+        // Exit lane alert is ALERT category: speaks in Alert and
+        // Unmute, ahead of routine guidance (Paramesh 2026-12-30).
+        val driving = NavStateManager.watcherDrivingState
+        val bsmState = BlinkerBsm.from(
+            driving, NavStateManager.bogalaConnectEnabled,
+            System.currentTimeMillis())
+        val left = ExitLaneAlert.sideLeft(maneuver)
+        val exitPhrase = if (left != null &&
+            ExitLaneAlert.isExitManeuver(maneuver)) {
+            exitAnnouncer.onTick(
+                maneuver,
+                bsmState?.bsm(left) ?: BlinkerBsm.Side.UNKNOWN,
+                bsmState?.blinker(left) ?: BlinkerBsm.Side.UNKNOWN,
+                canSpeak = soundMode.allowsAlert)
+        } else {
+            exitAnnouncer.reset()
+            null
+        }
+        highlightBanner = exitAnnouncer.banner
+        if (exitAnnouncer.banner != null) {
+            // Exit outranks turn/lead-slow while in window.
+            if (exitPhrase != null && soundMode.allowsAlert) {
+                announcer.onManeuver(maneuver, speedMs)
+                val sp = speaker ?: VoiceGuidanceSpeaker(ctx)
+                    .also { speaker = it }
+                sp.speak(exitPhrase)
+                return
+            }
+            if (!soundMode.allowsGuidance) return
+        } else {
+            val blink = blinkAlertFor(maneuver, bsmState, speedMs,
+                canSpeak = soundMode.allowsAlert)
+            if (blink != null && soundMode.allowsAlert) {
+                if (blink.startsWith("Turn ")) {
+                    announcer.onManeuver(maneuver, speedMs)
+                }
+                val sp = speaker ?: VoiceGuidanceSpeaker(ctx)
+                    .also { speaker = it }
+                sp.speak(blink)
+                return
+            }
+            if (!soundMode.allowsGuidance) return
+        }
+        if (!soundMode.allowsGuidance) return
         val phrase = announcer.onManeuver(maneuver, speedMs) ?: return
         val sp = speaker ?: VoiceGuidanceSpeaker(ctx).also { speaker = it }
         sp.speak(phrase)
+    }
+
+    /**
+     * Turn approach (blinker off, blind spot not occupied) and
+     * lead-slow directional suggestion, once per event. Sets
+     * [highlightBanner] for car/phone even when voice already
+     * fired. Generic lead-slow (both sides clear) highlights
+     * only — no direction, so no Blink left/right fits.
+     */
+    private fun blinkAlertFor(
+        maneuver: NavManeuver,
+        bsmState: BlinkerBsm.State?,
+        speedMs: Double,
+        canSpeak: Boolean = true,
+    ): String? {
+        val mod = maneuver.modifier.lowercase()
+        val turnLeft = when {
+            mod.contains("left") -> true
+            mod.contains("right") -> false
+            else -> null
+        }
+        val isTurn = maneuver.valid && turnLeft != null &&
+            !ExitLaneAlert.isExitManeuver(maneuver) &&
+            maneuver.distanceM > 0.0 &&
+            maneuver.distanceM <=
+                VoiceGuidanceAnnouncer.approachDistanceM(speedMs)
+        if (isTurn && turnLeft != null) {
+            val side = if (turnLeft) "LEFT" else "RIGHT"
+            val blinkerOn = bsmState?.blinker(turnLeft) ==
+                BlinkerBsm.Side.ON
+            val occupied = bsmState?.bsm(turnLeft) ==
+                BlinkerBsm.Side.ON
+            highlightBanner = when {
+                occupied -> "⚠ TURN $side — vehicle in blind spot, wait"
+                blinkerOn -> "⚠ TURN $side"
+                else -> "⚠ TURN $side · " + BlinkAlert.banner(turnLeft)
+            }
+            if (occupied) return null
+            val key = "turn|${maneuver.type}|${maneuver.modifier}|" +
+                maneuver.street
+            if (canSpeak && !blinkerOn && key != blinkKey) {
+                blinkKey = key
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "blink alert turn side=$side distM=" +
+                        maneuver.distanceM.toInt())
+                return "Turn ${side.lowercase()} ahead. " +
+                    BlinkAlert.voice(turnLeft)
+            }
+            return null
+        }
+        val suggestion = NavStateManager.activeLaneSuggestion
+        if (suggestion != null) {
+            val left = BlinkAlert.sideFromMessage(suggestion)
+            val blinkOk = left != null &&
+                bsmState?.bsm(left) != BlinkerBsm.Side.ON &&
+                bsmState?.blinker(left) != BlinkerBsm.Side.ON
+            highlightBanner = if (left != null &&
+                bsmState?.bsm(left) == BlinkerBsm.Side.ON) {
+                "⚠ LEAD SLOW — vehicle in " +
+                    (if (left) "left" else "right") +
+                    " blind spot, wait"
+            } else {
+                "⚠ LEAD SLOW — $suggestion" +
+                    if (blinkOk && left != null)
+                        " · " + BlinkAlert.banner(left) else ""
+            }
+            val key = "lead|$suggestion"
+            if (canSpeak && left != null && key != blinkKey &&
+                bsmState?.bsm(left) != BlinkerBsm.Side.ON &&
+                bsmState?.blinker(left) != BlinkerBsm.Side.ON
+            ) {
+                blinkKey = key
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "blink alert lead-slow side=" +
+                        if (left) "left" else "right")
+                return "Lead car slow. " + BlinkAlert.voice(left)
+            }
+        }
+        if (!isTurn && suggestion == null) {
+            highlightBanner = null
+            blinkKey = null
+        }
+        return null
     }
 
     private const val IDLE_SHUTDOWN_MS = 60_000L
