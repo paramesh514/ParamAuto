@@ -1,6 +1,7 @@
 package com.parampilot.auto
 
 import org.json.JSONObject
+import kotlin.math.roundToInt
 
 /**
  * Layer 2: THE parse of a speed limit out of an SG status/plots
@@ -55,7 +56,13 @@ object SpeedLimitParse {
      *  mirror), or null when the payload carries none. */
     fun payloadLimitMph(navStatus: JSONObject): Int? {
         val ms = fromStatus(navStatus)
-        return if (ms > 0.0) (ms * Units.MS_TO_MPH).toInt().takeIf { it > 0 } else null
+        // Round, never truncate: 52 mph -> m/s -> mph is
+        // 51.999... in floating point and truncation showed 51.
+        return if (ms > 0.0 && ms.isFinite()) {
+            (ms * Units.MS_TO_MPH).roundToInt().takeIf { it in 1..200 }
+        } else {
+            null
+        }
     }
 
     /** The one unit rule for a bare limit value. */
