@@ -206,6 +206,82 @@ class AthenaNavSyncTest {
         )
     }
 
+    @Test fun setupSaysMapboxKeyNeededForNavigationAlpha() {
+        // Every alpha branch leads with the requirement.
+        for (branch in listOf(
+            Onboarding.Branch.SUNNYPILOT,
+            Onboarding.Branch.OPENPILOT,
+            Onboarding.Branch.OTHER,
+            Onboarding.Branch.NON_STAR_PILOT
+        )) {
+            assertTrue(Onboarding.usesNavigationAlpha(
+                branch, NavTargetPreference.AUTO))
+            val note = Onboarding.commaConnectNote(
+                branch, NavTargetPreference.AUTO)
+            assertTrue(note.startsWith(
+                "Mapbox key needed for Navigation (alpha) to work"))
+            assertTrue(note.contains("does not replace"))
+            assertTrue(note.contains("comma prime"))
+        }
+        // StarPilot choosing Stock (alpha) gets the same warning;
+        // Star/Galaxy is fallback copy that still warns on switch.
+        assertTrue(Onboarding.usesNavigationAlpha(
+            Onboarding.Branch.STAR_PILOT,
+            NavTargetPreference.ATHENA))
+        assertTrue(Onboarding.commaConnectNote(
+            Onboarding.Branch.STAR_PILOT,
+            NavTargetPreference.ATHENA).startsWith(
+            "Mapbox key needed for Navigation (alpha) to work"))
+        assertFalse(Onboarding.usesNavigationAlpha(
+            Onboarding.Branch.STAR_PILOT,
+            NavTargetPreference.GALAXY))
+        assertTrue(Onboarding.commaConnectNote(
+            Onboarding.Branch.STAR_PILOT,
+            NavTargetPreference.GALAXY).contains(
+            "Mapbox key needed for Navigation (alpha) to work"))
+        // Stale preference / AUTO / unknown branch corner cases.
+        assertTrue(Onboarding.usesNavigationAlpha(
+            Onboarding.Branch.SUNNYPILOT,
+            NavTargetPreference.GALAXY))
+        assertFalse(Onboarding.usesNavigationAlpha(
+            Onboarding.Branch.STAR_PILOT, NavTargetPreference.AUTO))
+        assertFalse(Onboarding.usesNavigationAlpha(
+            null, NavTargetPreference.ATHENA))
+        // No comma never claims alpha/Mapbox-on-comma.
+        assertFalse(Onboarding.usesNavigationAlpha(
+            Onboarding.Branch.NO_COMMA, NavTargetPreference.ATHENA))
+        assertFalse(Onboarding.commaConnectNote(
+            Onboarding.Branch.NO_COMMA,
+            NavTargetPreference.ATHENA).contains("Mapbox"))
+        assertFalse(Onboarding.commaConnectNote(
+            null, NavTargetPreference.ATHENA).contains("Mapbox"))
+        assertTrue(Onboarding.NAVIGATION_ALPHA_MAPBOX_NOTE
+            .contains("stock software cannot receive"))
+        val whichNote = Onboarding.whichCommaNote()
+        assertTrue(whichNote.contains("Navigation (alpha)"))
+        assertTrue(whichNote.contains(
+            "Mapbox key needed on the comma"))
+        assertTrue(whichNote.contains("comma prime"))
+        assertTrue(Onboarding.mapboxKeyLabel(
+            Onboarding.Branch.SUNNYPILOT,
+            NavTargetPreference.AUTO).contains("phone maps/routes only"))
+        assertEquals("COMMA CONNECT",
+            Onboarding.commaConnectTitle(
+                Onboarding.Branch.STAR_PILOT,
+                NavTargetPreference.ATHENA))
+        assertEquals("COMMA CONNECT (FALLBACK)",
+            Onboarding.commaConnectTitle(
+                Onboarding.Branch.STAR_PILOT,
+                NavTargetPreference.GALAXY))
+        assertTrue(Onboarding.mapboxProviderLabel(
+            Onboarding.Branch.OPENPILOT,
+            NavTargetPreference.AUTO).contains("phone only"))
+        assertEquals("Mapbox public token (pk.…)",
+            Onboarding.mapboxKeyLabel(
+                Onboarding.Branch.NO_COMMA,
+                NavTargetPreference.ATHENA))
+    }
+
     @Test fun nonStarPilotAndNoCommaGetNoEngineChoice() {
         assertTrue(
             Onboarding.engineChoices(

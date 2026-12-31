@@ -4924,6 +4924,15 @@ class SettingsDialogs(private val activity: Activity) {
             "Welcome to ParamAuto", "Quick setup — change any time in Settings"
         )
         var advancing = false
+        // Only StarPilot has an engine choice; resolve once.
+        val navPref: NavTargetPreference by
+            lazy(LazyThreadSafetyMode.NONE) {
+                if (branch == Onboarding.Branch.STAR_PILOT) {
+                    AthenaNavStore.create(activity).preference()
+                } else {
+                    NavTargetPreference.AUTO
+                }
+            }
         dialog.setOnDismissListener {
             if (!advancing) Onboarding.markDone(activity)
         }
@@ -5038,6 +5047,7 @@ class SettingsDialogs(private val activity: Activity) {
                     )
                 })
                 body.addView(card)
+                body.addView(noteView(Onboarding.whichCommaNote()))
                 body.addView(createTonalButton("Back", pal) {
                     go(Onboarding.Step.HAVE_COMMA, null)
                 }.apply { fullWidth(this, 10) })
@@ -5052,8 +5062,10 @@ class SettingsDialogs(private val activity: Activity) {
                         "route, multi-stop, offline. Stock " +
                         "navigation uses openpilot Navigation " +
                         "(alpha) via comma connect, with live " +
-                        "sync back to ParamAuto. Change any time " +
-                        "in Settings → Connectivity."
+                        "sync back to ParamAuto.\n\n" +
+                        "If you choose Stock navigation: " +
+                        Onboarding.NAVIGATION_ALPHA_MAPBOX_NOTE +
+                        "\n\nChange any time in Settings → Connectivity."
                 ))
                 body.addView(createPrimaryButton(
                     "Star navigation (Galaxy) — recommended", pal
@@ -5106,28 +5118,10 @@ class SettingsDialogs(private val activity: Activity) {
             Onboarding.Step.COMMA_CONNECT -> {
                 val store = AthenaNavStore.create(activity)
                 body.addView(createSectionHeader(
-                    if (branch == Onboarding.Branch.STAR_PILOT) {
-                        "COMMA CONNECT (FALLBACK)"
-                    } else {
-                        "COMMA CONNECT"
-                    }, pal
+                    Onboarding.commaConnectTitle(branch, navPref), pal
                 ))
                 body.addView(noteView(
-                    if (branch == Onboarding.Branch.STAR_PILOT) {
-                        "Fallback only: dongle ID and a JWT from " +
-                            "jwt.comma.ai. Stored encrypted, never logged."
-                    } else {
-                        "First enable it on the comma: Settings → " +
-                            "Developer → turn on \"navigation (alpha)\". " +
-                            "Destinations arrive via comma connect; " +
-                            "guidance shows only when the car is " +
-                            "started/onroad and clears when parked/" +
-                            "offroad. Routing needs comma prime or a " +
-                            "Mapbox token on the comma (stock software " +
-                            "cannot receive a token from ParamAuto). " +
-                            "Then enter only dongle ID + JWT from " +
-                            "jwt.comma.ai — stored encrypted, never logged."
-                    }
+                    Onboarding.commaConnectNote(branch, navPref)
                 ))
                 val dongleInput = createInputBox(
                     store.dongleId() ?: "", "Dongle ID", pal
@@ -5236,7 +5230,7 @@ class SettingsDialogs(private val activity: Activity) {
                             PhoneGoogle.SOURCE_GOOGLE ->
                                 "Google (needs Google API key)"
                             PhoneGoogle.SOURCE_MAPBOX ->
-                                "Mapbox (needs Mapbox token)"
+                                Onboarding.mapboxProviderLabel(branch, navPref)
                             else -> "OSM (free, no key)"
                         }
                         isChecked = source in selected
@@ -5279,20 +5273,29 @@ class SettingsDialogs(private val activity: Activity) {
                 var mapboxInput: EditText? = null
                 var googleInput: EditText? = null
                 if (PhoneGoogle.SOURCE_MAPBOX in providers) {
-                    body.addView(noteView("Mapbox public token (pk.…)"))
-                    mapboxInput = createInputBox(
+                    val mapboxLabelView = noteView(
+                        Onboarding.mapboxKeyLabel(branch, navPref)
+                    )
+                    val input = createInputBox(
                         client?.mapboxToken ?: "", "pk.…", pal,
                         isPassword = true
-                    )
-                    body.addView(mapboxInput)
+                    ).apply { id = View.generateViewId() }
+                    mapboxLabelView.labelFor = input.id
+                    mapboxInput = input
+                    body.addView(mapboxLabelView)
+                    body.addView(input)
                 }
                 if (PhoneGoogle.SOURCE_GOOGLE in providers) {
-                    body.addView(noteView("Google API key (AIza…)"))
-                    googleInput = createInputBox(
+                    val googleLabelView =
+                        noteView("Google API key (AIza…)")
+                    val input = createInputBox(
                         client?.googleApiKey ?: "", "AIza…", pal,
                         isPassword = true
-                    )
-                    body.addView(googleInput)
+                    ).apply { id = View.generateViewId() }
+                    googleLabelView.labelFor = input.id
+                    googleInput = input
+                    body.addView(googleLabelView)
+                    body.addView(input)
                 }
                 val status = noteView("")
                 body.addView(status)
