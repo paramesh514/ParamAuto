@@ -60,6 +60,94 @@ object Onboarding {
         if (branch == Branch.STAR_PILOT) NavTargetPreference.GALAXY
         else null
 
+    /**
+     * Navigation (alpha) requirement, stated up front in setup
+     * (Param, 2026-12-30): routing on the comma needs a Mapbox
+     * key/token on the comma itself, or comma prime. A Mapbox
+     * key saved in ParamAuto for the phone does not replace it,
+     * and stock software cannot receive a token from ParamAuto.
+     */
+    const val NAVIGATION_ALPHA_MAPBOX_NOTE: String =
+        "Mapbox key needed for Navigation (alpha) to work: " +
+            "the comma needs its own Mapbox token (or comma " +
+            "prime) for routing. A Mapbox key saved in " +
+            "ParamAuto is for the phone and does not replace " +
+            "the comma's token (stock software cannot receive " +
+            "a token from ParamAuto)."
+
+    /** True when this setup branch/engine uses Navigation (alpha). */
+    fun usesNavigationAlpha(
+        branch: Branch?,
+        preference: NavTargetPreference
+    ): Boolean = when (branch) {
+        Branch.SUNNYPILOT, Branch.OPENPILOT, Branch.OTHER,
+        Branch.NON_STAR_PILOT -> true
+        Branch.STAR_PILOT ->
+            preference == NavTargetPreference.ATHENA
+        Branch.NO_COMMA, null -> false
+    }
+
+    /** Comma Connect step copy; alpha branches lead with the
+     *  Mapbox-key requirement instead of burying it. */
+    fun commaConnectNote(
+        branch: Branch?,
+        preference: NavTargetPreference
+    ): String = when {
+        usesNavigationAlpha(branch, preference) ->
+            NAVIGATION_ALPHA_MAPBOX_NOTE + "\n\nFirst enable it " +
+                "on the comma: Settings → Developer → turn on " +
+                "\"navigation (alpha)\". Destinations arrive via " +
+                "comma connect; guidance shows only when the car " +
+                "is started/onroad and clears when parked/offroad." +
+                "\n\nThen enter only dongle ID + JWT from " +
+                "jwt.comma.ai — stored encrypted, never logged."
+        branch == Branch.STAR_PILOT ->
+            "Fallback only: dongle ID and a JWT from " +
+                "jwt.comma.ai. Stored encrypted, never logged." +
+                "\n\nIf you use this fallback or later switch to " +
+                "Stock navigation (with \"navigation (alpha)\" " +
+                "enabled on the comma):\n\n" +
+                NAVIGATION_ALPHA_MAPBOX_NOTE
+        else ->
+            "Dongle ID and a JWT from jwt.comma.ai. " +
+                "Stored encrypted, never logged."
+    }
+
+    fun commaConnectTitle(
+        branch: Branch?,
+        preference: NavTargetPreference
+    ): String =
+        if (branch == Branch.STAR_PILOT &&
+            !usesNavigationAlpha(branch, preference)
+        ) "COMMA CONNECT (FALLBACK)" else "COMMA CONNECT"
+
+    fun mapboxProviderLabel(
+        branch: Branch?,
+        preference: NavTargetPreference
+    ): String =
+        if (usesNavigationAlpha(branch, preference)) {
+            "Mapbox (needs Mapbox token — phone only)"
+        } else {
+            "Mapbox (needs Mapbox token)"
+        }
+
+    /** Short branch-picker warning; full note on later steps. */
+    fun whichCommaNote(): String =
+        "sunnypilot / openpilot / other use Navigation " +
+            "(alpha): Mapbox key needed on the comma " +
+            "(or comma prime) for it to work."
+
+    fun mapboxKeyLabel(
+        branch: Branch?,
+        preference: NavTargetPreference
+    ): String =
+        if (usesNavigationAlpha(branch, preference)) {
+            "Mapbox public token (pk.…) — phone maps/routes " +
+                "only, not sent to the comma"
+        } else {
+            "Mapbox public token (pk.…)"
+        }
+
     /** Provider fallback priority among selected: Google -> Mapbox
      *  -> OSM (existing route-provider order). */
     val PROVIDER_PRIORITY = listOf(
