@@ -2279,8 +2279,10 @@ object NavStateManager {
     @Volatile private var laneSuggestionUntilMs: Long = 0L
     @Volatile private var lastLaneSuggestionMs: Long = 0L
     @Volatile private var laneSuggestionArmed: Boolean = true
-    /** Consecutive slow-lead evaluations (sustained gate). */
-    @Volatile private var slowLeadStreak: Int = 0
+    /** Slow-lead condition start (sustained time gate; SSE
+     *  events can arrive ms apart, count no longer means time). */
+    @Volatile private var slowLeadSinceMs: Long = 0L
+    @Volatile private var lastSuppressedReason: String? = null
 
     fun applyWatcherDrivingState(
         state: WatcherSpeedLimit.DrivingState,
@@ -2338,6 +2340,13 @@ object NavStateManager {
         notifyChanged()
     }
 
+    /** SSE dropped: sustained-lead timer must not carry over
+     *  a disconnect gap (review r3). */
+    fun onWatcherDisconnected() = synchronized(drivingLock) {
+        slowLeadSinceMs = 0L
+        lastSuppressedReason = null
+    }
+
     fun clearWatcherDrivingState(reason: String) =
         synchronized(drivingLock) { clearWatcherDrivingStateLocked(reason) }
 
@@ -2350,7 +2359,8 @@ object NavStateManager {
         activeLaneSuggestion = null
         laneSuggestionUntilMs = 0L
         laneSuggestionArmed = true
-        slowLeadStreak = 0
+        slowLeadSinceMs = 0L
+        lastSuppressedReason = null
         if (had) {
             ConnectionJournal.record(
                 ConnectionJournal.CAT_NAV,
@@ -2487,17 +2497,23 @@ object NavStateManager {
                     state?.laneAtMs, nowMs,
                     WatcherSpeedLimit.DRIVING_FRESH_MS
                 ),
-                sustained = slowLeadStreak >= 1
+                sustained = slowLeadSinceMs > 0L &&
+                    nowMs - slowLeadSinceMs >=
+                    LeadLaneSuggestion.SUSTAINED_MS
             ),
             nowMs, lastLaneSuggestionMs, laneSuggestionArmed
         )
         // Sustained tracking: SUGGEST/SUPPRESSED both mean the
-        // slow-lead condition held this poll; NONE clears it.
-        slowLeadStreak = if (
-            decision.kind == LeadLaneSuggestion.Kind.NONE
-        ) 0 else slowLeadStreak + 1
+        // slow-lead condition holds; NONE clears the timer.
+        if (decision.kind == LeadLaneSuggestion.Kind.NONE) {
+            slowLeadSinceMs = 0L
+            lastSuppressedReason = null
+        } else if (slowLeadSinceMs == 0L) {
+            slowLeadSinceMs = nowMs
+        }
         when (decision.kind) {
             LeadLaneSuggestion.Kind.SUGGEST -> {
+                lastSuppressedReason = null
                 activeLaneSuggestion = decision.message
                 laneSuggestionUntilMs =
                     nowMs + LeadLaneSuggestion.DISPLAY_MS
@@ -2515,13 +2531,16 @@ object NavStateManager {
                     activeLaneSuggestion = null
                     laneSuggestionUntilMs = 0L
                 }
-                // Journal EACH decision while slow-lead holds
-                // (Paramesh), including cooldown waits.
-                ConnectionJournal.record(
-                    ConnectionJournal.CAT_NAV,
-                    "lane suggestion: suppressed/wait " +
-                        "(${decision.reason})"
-                )
+                // Journal suppressed transitions (SSE events
+                // can repeat ms apart; identical reason deduped).
+                if (decision.reason != lastSuppressedReason) {
+                    lastSuppressedReason = decision.reason
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "lane suggestion: suppressed/wait " +
+                            "(${decision.reason})"
+                    )
+                }
             }
             LeadLaneSuggestion.Kind.NONE -> {
                 if (decision.rearm) laneSuggestionArmed = true
