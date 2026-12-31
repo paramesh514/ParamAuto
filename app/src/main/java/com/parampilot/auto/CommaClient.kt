@@ -1201,6 +1201,8 @@ class CommaClient(private val context: Context) {
             ).coerceIn(0, 20)
         NavStateManager.connectionMode = getConnectionMode()
         Onboarding.migrateBranchIfUnknown(context)
+        NavStateManager.noteSavedBranch(
+            Onboarding.savedBranch(context))
         // Warm start (Param, 2026-11-29): reload the last transport
         // health table — configured flags, last outcomes and the
         // learned Local address — so this run starts from the last
@@ -1501,7 +1503,11 @@ class CommaClient(private val context: Context) {
     fun setConnectionMode(mode: String, customLocalIp: String? = null) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs.edit().putString(KEY_CONNECTION_MODE, mode).apply()
+        val modeChanged = NavStateManager.connectionMode != mode
         NavStateManager.connectionMode = mode
+        // Event-based redraw (car status pill shows/hides with
+        // No comma) even when transport/presence don't flip.
+        if (modeChanged) NavStateManager.notifyChanged()
         watcherSpeedLimitPoller.wake()
         ConnectionJournal.record(
             ConnectionJournal.CAT_APP,
@@ -6092,6 +6098,20 @@ class CommaClient(private val context: Context) {
         private const val KEY_MAPBOX_TOKEN = "mapbox_token"
         const val KEY_GALAXY_COOKIE = "galaxy_cookie"
         const val KEY_CONNECTION_MODE = "connection_mode"
+
+        /** Persist mode + publish state when no client exists
+         *  (switch-back must survive restart). */
+        fun savedConnectionMode(context: Context): String =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_CONNECTION_MODE, null) ?: MODE_AUTO
+
+        fun saveConnectionMode(context: Context, mode: String) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putString(KEY_CONNECTION_MODE, mode).apply()
+            val changed = NavStateManager.connectionMode != mode
+            NavStateManager.connectionMode = mode
+            if (changed) NavStateManager.notifyChanged()
+        }
         private const val KEY_USE_PHONE_SPEED = "use_phone_speed"
         private const val KEY_USE_PHONE_LOCATION = "use_phone_location"
         private const val KEY_USE_PHONE_LOCATION_TO_COMMA = "use_phone_location_to_comma"

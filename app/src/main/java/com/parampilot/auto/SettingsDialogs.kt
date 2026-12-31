@@ -59,6 +59,15 @@ class SettingsDialogs(private val activity: Activity) {
     private val density = activity.resources.displayMetrics.density
     private fun dp(v: Int) = (v * density).roundToInt()
 
+    /** No comma: connection-mode UI/labels hide (Param,
+     *  2026-12-30); software-type row stays as the way back. */
+    private fun isNoComma(client: CommaClient?): Boolean =
+        PhoneOnlyNav.isNoComma(
+            Onboarding.savedBranch(activity),
+            client?.getConnectionMode()
+                ?: CommaClient.savedConnectionMode(activity)
+        )
+
     /**
      * Async workers reopen sheets via runOnUiThread; if the user
      * backed out meanwhile, showDialogSafely(dialog) on a finishing/destroyed
@@ -1045,6 +1054,7 @@ class SettingsDialogs(private val activity: Activity) {
         onToggleSimulation: () -> Unit
     ) {
         val (dialog, body, pal) = createM3Dialog("Settings")
+        val noComma = isNoComma(client)
 
         // 1. Sleek single-row inline Material 3 Segmented Theme Bar (Appearance: Light | Dark | Auto)
         val themeCard = LinearLayout(activity).apply {
@@ -1192,7 +1202,8 @@ class SettingsDialogs(private val activity: Activity) {
             // Standalone: comma-specific settings are hidden
             // (search included) until a comma is connected.
             val hits = SettingsSearchIndex.search(query).filter {
-                PhoneOnlyNav.settingVisible(it.id, NavStateManager.isConnected)
+                PhoneOnlyNav.settingVisible(
+                    it.id, NavStateManager.isConnected, noComma)
             }
             if (query.isBlank()) {
                 searchResultsCard.visibility = View.GONE
@@ -1248,18 +1259,20 @@ class SettingsDialogs(private val activity: Activity) {
             )
         )
         val frequentCard = createGroupCard(pal)
-        frequentCard.addView(
-            createSettingsRow(
-                iconKind = SettingsIconView.Kind.HUB,
-                title = "Connection mode",
-                subtitle = "Auto · Local · Bluetooth · Cloud",
-                pal = pal
-            ) {
-                dialog.dismiss()
-                openSettingsEntry("connection_mode", client, onStatusRefresh, onThemeChanged, onToggleSimulation)
-            }
-        )
-        frequentCard.addView(createDivider(pal))
+        if (!noComma) {
+            frequentCard.addView(
+                createSettingsRow(
+                    iconKind = SettingsIconView.Kind.HUB,
+                    title = "Connection mode",
+                    subtitle = "Auto · Local · Bluetooth · Cloud",
+                    pal = pal
+                ) {
+                    dialog.dismiss()
+                    openSettingsEntry("connection_mode", client, onStatusRefresh, onThemeChanged, onToggleSimulation)
+                }
+            )
+            frequentCard.addView(createDivider(pal))
+        }
         frequentCard.addView(
             createSettingsRow(
                 iconKind = SettingsIconView.Kind.PHONE,
@@ -1283,7 +1296,7 @@ class SettingsDialogs(private val activity: Activity) {
                 openSettingsEntry("map_keys", client, onStatusRefresh, onThemeChanged, onToggleSimulation)
             }
         )
-        if (PhoneOnlyNav.commaSettingsVisible(NavStateManager.isConnected)) {
+        if (PhoneOnlyNav.commaSettingsVisible(NavStateManager.isConnected, noComma)) {
         frequentCard.addView(createDivider(pal))
         frequentCard.addView(
             createSettingsRow(
@@ -1312,7 +1325,10 @@ class SettingsDialogs(private val activity: Activity) {
             createSettingsRow(
                 iconKind = SettingsIconView.Kind.HUB,
                 title = "Connectivity",
-                subtitle = "Connection mode · Wi-Fi networks · Bluetooth devices",
+                subtitle = if (noComma)
+                    "Comma software type · Setup flow"
+                else
+                    "Connection mode · Wi-Fi networks · Bluetooth devices",
                 pal = pal
             ) {
                 dialog.dismiss()
@@ -1335,7 +1351,7 @@ class SettingsDialogs(private val activity: Activity) {
                 }
             }
         )
-        if (PhoneOnlyNav.commaSettingsVisible(NavStateManager.isConnected)) {
+        if (PhoneOnlyNav.commaSettingsVisible(NavStateManager.isConnected, noComma)) {
         groupsCard.addView(createDivider(pal))
         groupsCard.addView(
             createSettingsRow(
@@ -1368,15 +1384,20 @@ class SettingsDialogs(private val activity: Activity) {
         onThemeChanged: () -> Unit,
         onToggleSimulation: () -> Unit
     ) {
-        if (!PhoneOnlyNav.settingVisible(id, NavStateManager.isConnected)) {
+        val noComma = isNoComma(client)
+        if (!PhoneOnlyNav.settingVisible(
+                id, NavStateManager.isConnected, noComma)) {
             Toast.makeText(
                 activity,
-                "Connect a comma to open its settings",
+                if (noComma)
+                    "No comma — change comma software type first"
+                else "Connect a comma to open its settings",
                 Toast.LENGTH_SHORT
             ).show()
             return
         }
         when (id) {
+            "software_type" -> showSoftwareTypeDialog(client, onStatusRefresh)
             "connection_mode" -> showConnectionModeDialog(client, onUpdated = onStatusRefresh)
             "wifi_networks" -> showNetworksDialog(client, onStatusRefresh)
             "bluetooth_devices" -> BluetoothDevicesDialog.show(activity, client)
@@ -1440,8 +1461,11 @@ class SettingsDialogs(private val activity: Activity) {
             )
         )
         val connCard = createGroupCard(pal)
+        // No comma: only software type + Setup flow remain —
+        // connection mode / Comma Connect / standalone rows hide.
+        val noComma = isNoComma(client)
 
-        val modeText = when (client?.getConnectionMode()) {
+        val modeText = if (noComma) "" else when (client?.getConnectionMode()) {
             CommaClient.MODE_BLUETOOTH -> "Bluetooth"
             CommaClient.MODE_CLOUD -> "Galaxy Cloud"
             SunnyBle.MODE -> "Bluetooth"
@@ -1456,7 +1480,7 @@ class SettingsDialogs(private val activity: Activity) {
         // The comma's IP rides the row subtitle too (Param,
         // 2026-11-27): the address in use, or the learned local
         // address while Bluetooth or Cloud serves (Addendum 157).
-        val rowIp = ConnectionIpDisplay.rowIp(
+        val rowIp = if (noComma) null else ConnectionIpDisplay.rowIp(
             transport = NavStateManager.activeTransport,
             activeIp = client?.commaIp,
             learnedIp = client?.getLearnedLocalIp()
@@ -1467,7 +1491,7 @@ class SettingsDialogs(private val activity: Activity) {
 
         val connMode = client?.getConnectionMode() ?: CommaClient.MODE_AUTO
         val hasAuthError = !GalaxyCloudSession.hasPassword() || GalaxyCloudSession.authFailed
-        val badgeLabel = when {
+        val badgeLabel = if (noComma) "" else when {
             connMode == CommaClient.MODE_CLOUD && hasAuthError -> "Config Error"
             connMode == CommaClient.MODE_COMMA_CONNECT ->
                 if (AthenaNavStore.create(activity).isConfigured()) "Stock" else "Not set up"
@@ -1483,8 +1507,7 @@ class SettingsDialogs(private val activity: Activity) {
                 iconKind = SettingsIconView.Kind.HUB,
                 title = "Comma software type",
                 subtitle = Onboarding.softwareLabel(activity) +
-                    if (Onboarding.savedBranch(activity) ==
-                        Onboarding.Branch.NO_COMMA)
+                    if (noComma)
                         " — phone-only, no comma connection"
                     else " — connectivity options for this software",
                 badgeText = Onboarding.softwareLabel(activity),
@@ -1495,25 +1518,28 @@ class SettingsDialogs(private val activity: Activity) {
                 showSoftwareTypeDialog(client, onStatusRefresh)
             }
         )
-        connCard.addView(createDivider(pal))
-        connCard.addView(
-            createSettingsRow(
-                iconKind = SettingsIconView.Kind.HUB,
-                title = "Connection mode",
-                subtitle = listOfNotNull(
-                    modeText,
-                    rowIp?.takeIf { it != modeText },
-                    voltStr
-                ).joinToString(" · "),
-                badgeText = badgeLabel,
-                badgeActive = isConnected,
-                pal = pal
-            ) {
-                host.dismiss()
-                showConnectionModeDialog(client, onUpdated = onStatusRefresh)
-            }
-        )
-        if (PhoneOnlyNav.commaSettingsVisible(NavStateManager.isConnected)) {
+        if (!noComma) {
+            connCard.addView(createDivider(pal))
+            connCard.addView(
+                createSettingsRow(
+                    iconKind = SettingsIconView.Kind.HUB,
+                    title = "Connection mode",
+                    subtitle = listOfNotNull(
+                        modeText,
+                        rowIp?.takeIf { it != modeText },
+                        voltStr
+                    ).joinToString(" · "),
+                    badgeText = badgeLabel,
+                    badgeActive = isConnected,
+                    pal = pal
+                ) {
+                    host.dismiss()
+                    showConnectionModeDialog(client, onUpdated = onStatusRefresh)
+                }
+            )
+        }
+        if (PhoneOnlyNav.commaSettingsVisible(
+                NavStateManager.isConnected, noComma)) {
         connCard.addView(createDivider(pal))
 
         // Wi-Fi manager (Param, 2026-11-19): the comma's saved Wi-Fi
@@ -1550,7 +1576,7 @@ class SettingsDialogs(private val activity: Activity) {
                 BluetoothDevicesDialog.show(activity, client)
             }
         )
-        } else {
+        } else if (!noComma) {
             connCard.addView(createDivider(pal))
             connCard.addView(
                 createSettingsRow(
@@ -1678,7 +1704,8 @@ class SettingsDialogs(private val activity: Activity) {
                 showPhoneDataDialog(client, onThemeChanged, onToggleSimulation)
             }
         )
-        if (PhoneOnlyNav.commaSettingsVisible(NavStateManager.isConnected)) {
+        if (PhoneOnlyNav.commaSettingsVisible(
+                NavStateManager.isConnected, isNoComma(client))) {
         navCard.addView(createDivider(pal))
 
         navCard.addView(
@@ -2547,15 +2574,16 @@ class SettingsDialogs(private val activity: Activity) {
                     when (branch) {
                         Onboarding.Branch.NO_COMMA -> {
                             // Phone-only: all comma transports
-                            // off, mode itself phone_only so pill
-                            // + car show Phone only, Galaxy loop
-                            // gated by branch/mode.
+                            // off, mode itself phone_only;
+                            // connection-mode UI/labels hide,
+                            // Galaxy loop gated by branch/mode.
                             if (client != null) {
                                 client.setConnectionMode(
                                     CommaClient.MODE_PHONE_ONLY)
                             } else {
-                                NavStateManager.connectionMode =
-                                    CommaClient.MODE_PHONE_ONLY
+                                CommaClient.saveConnectionMode(
+                                    activity,
+                                    CommaClient.MODE_PHONE_ONLY)
                                 BleBridgeClient.stopMaintainer()
                                 AthenaNavSync.stop("no comma selected")
                                 CommaConnectStatus.stop()
@@ -2564,10 +2592,19 @@ class SettingsDialogs(private val activity: Activity) {
                         }
                         Onboarding.Branch.STAR_PILOT -> {
                             val curMode = client?.getConnectionMode()
+                                ?: CommaClient.savedConnectionMode(
+                                    activity)
                             if (curMode == CommaClient.MODE_PHONE_ONLY ||
+                                curMode == "none" ||
                                 curMode == SunnyBle.MODE) {
-                                client?.setConnectionMode(
-                                    CommaClient.MODE_AUTO)
+                                if (client != null) {
+                                    client.setConnectionMode(
+                                        CommaClient.MODE_AUTO)
+                                } else {
+                                    CommaClient.saveConnectionMode(
+                                        activity,
+                                        CommaClient.MODE_AUTO)
+                                }
                             }
                             CommaConnectStatus.start(activity)
                             AthenaNavSync.startIfCommaConnect(activity)
@@ -2588,13 +2625,17 @@ class SettingsDialogs(private val activity: Activity) {
                                 client.setConnectionMode(
                                     CommaClient.MODE_COMMA_CONNECT)
                             } else {
-                                NavStateManager.connectionMode =
-                                    CommaClient.MODE_COMMA_CONNECT
+                                CommaClient.saveConnectionMode(
+                                    activity,
+                                    CommaClient.MODE_COMMA_CONNECT)
                             }
                             CommaConnectStatus.start(activity)
                             AthenaNavSync.startIfCommaConnect(activity)
                         }
                     }
+                    // Car redraw even if branch/mode signals
+                    // individually didn't flip (client == null).
+                    NavStateManager.notifyChanged()
                     activity.runOnUiThread { onUpdated() }
                 }, "apply-software-type").start()
             })
@@ -2604,8 +2645,7 @@ class SettingsDialogs(private val activity: Activity) {
     }
 
     fun showConnectionModeDialog(client: CommaClient?, initialViewMode: String? = null, onUpdated: () -> Unit) {
-        if (Onboarding.savedBranch(activity) ==
-            Onboarding.Branch.NO_COMMA) {
+        if (isNoComma(client)) {
             android.widget.Toast.makeText(activity,
                 "No comma — phone only. Change comma software type " +
                     "first to connect a comma.",
@@ -5117,12 +5157,33 @@ visibility = if (viewedMode == CommaClient.MODE_CLOUD) View.VISIBLE else View.GO
             // software is Comma Connect only; StarPilot keeps Auto
             // (all modes available in Settings).
             when (chosenBranch) {
-                Onboarding.Branch.NO_COMMA ->
-                    client?.setConnectionMode(
+                Onboarding.Branch.NO_COMMA -> {
+                    if (client != null) client.setConnectionMode(
                         CommaClient.MODE_PHONE_ONLY)
-                Onboarding.Branch.STAR_PILOT -> Unit
-                else -> client?.setConnectionMode(
-                    CommaClient.MODE_COMMA_CONNECT)
+                    else CommaClient.saveConnectionMode(
+                        activity, CommaClient.MODE_PHONE_ONLY)
+                    BleBridgeClient.stopMaintainer()
+                    AthenaNavSync.stop("no comma selected")
+                    CommaConnectStatus.stop()
+                    NavStateManager.commaFound = false
+                }
+                Onboarding.Branch.STAR_PILOT -> {
+                    // Way back from No comma: clear phone-only.
+                    val cur = client?.getConnectionMode()
+                        ?: CommaClient.savedConnectionMode(activity)
+                    if (cur == CommaClient.MODE_PHONE_ONLY ||
+                        cur == "none" || cur == SunnyBle.MODE) {
+                        if (client != null) client.setConnectionMode(
+                            CommaClient.MODE_AUTO)
+                        else CommaClient.saveConnectionMode(
+                            activity, CommaClient.MODE_AUTO)
+                    }
+                }
+                else ->
+                    if (client != null) client.setConnectionMode(
+                        CommaClient.MODE_COMMA_CONNECT)
+                    else CommaClient.saveConnectionMode(
+                        activity, CommaClient.MODE_COMMA_CONNECT)
             }
             advancing = true
             dialog.dismiss()

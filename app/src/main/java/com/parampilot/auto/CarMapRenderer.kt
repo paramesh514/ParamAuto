@@ -219,6 +219,7 @@ class CarMapRenderer {
     private var cachedHitMinTop: Float = Float.NaN
     private var cachedHitNav: Boolean = false
     private var cachedHitExpanded: Boolean = false
+    private var cachedHitStatusVisible: Boolean = true
     private val railScratchRect = RectF()
     // Car-thread painter (phone view owns its own instance).
     private val blinkerBsmPainter = BlinkerBsmPainter()
@@ -1785,8 +1786,10 @@ class CarMapRenderer {
         // Warning ribbons in the left gap (slot 0 below the
         // cluster, slot 1 beside the status pill). Ribbons
         // draw in compact too: safety/state alerts.
+        val statusVis = statusVisible()
         var ribbonSlot0Taken = false
-        if (NavStateManager.isConnected && (compact || !expanded)) {
+        if (statusVis && NavStateManager.isConnected &&
+            (compact || !expanded)) {
             if (staleAgeMs != null) ribbonSlot0Taken =
                 drawStaleDataRibbon(canvas, hudArea, staleAgeMs,
                     compact, fallbackEtaTop, minTop = area.top)
@@ -1813,7 +1816,8 @@ class CarMapRenderer {
         drawClearOffroadPill(canvas, w, h)
         drawNoticePill(canvas, hudArea, compact, expanded,
             if (dest == null) noticeText else null,
-            slot0Taken = ribbonSlot0Taken,
+            slot0Taken = ribbonSlot0Taken ||
+                (!statusVis && transientDrawn),
             minTop = area.top)
         var idleBottomCardTop: Float? = null
         if (!compact && dest == null) {
@@ -1890,10 +1894,12 @@ class CarMapRenderer {
         // card, skipped if that would land on gap content.
         val bottomAvoidTop = fallbackEtaTop ?: idleBottomCardTop
         val gapBottomOccupied = expanded ||
-            ribbonSlot0Taken || noticeTarget != null
+            ribbonSlot0Taken || noticeTarget != null ||
+            (!statusVis && transientDrawn)
         val watermarkMinY = WatermarkPlacement.minY(
             hudArea, minTop = area.top, compact = compact,
-            gapBottomOccupied = gapBottomOccupied)
+            gapBottomOccupied = gapBottomOccupied,
+            statusVisible = statusVis)
         drawMapWatermark(canvas, hudArea, bmpSource, hasBitmap,
             compact, avoidTop = bottomAvoidTop,
             minY = watermarkMinY)
@@ -2003,6 +2009,11 @@ class CarMapRenderer {
             ageMs else null
     }
 
+    private fun statusVisible(): Boolean =
+        PhoneOnlyNav.connectionModeUiVisible(
+            NavStateManager.savedBranchOrSync(),
+            NavStateManager.connectionMode)
+
     /** One transient pill in the status-pill side slot.
      *  Returns true when drawn (slot taken). Skips when the
      *  side slot is too narrow to read, never clips. */
@@ -2010,14 +2021,22 @@ class CarMapRenderer {
         canvas: Canvas, area: CarVisibleArea, text: String,
         fallbackEtaTop: Float?, minTop: Float = area.top
     ): Boolean {
-        val pill = hitState.statusPillRect
-            ?: CarControlRail.statusPillRect(area, minTop)
-        val top = pill.top
-        val pillH = minOf(StatusPillPlacement.PILL_H, pill.height)
+        val visible = statusVisible()
+        val pill = if (visible) hitState.statusPillRect
+            ?: CarControlRail.statusPillRect(area, minTop) else null
+        val top = pill?.top ?: CarControlRail.statusSideSlotTop(
+            area, minTop, visible)
+        val pillH = minOf(StatusPillPlacement.PILL_H,
+            pill?.height ?: StatusPillPlacement.PILL_H)
         if (top + pillH > area.bottom) return false
+        if (!visible && top + pillH >
+            CarControlRail.gapRect(area, minTop).bottom + 0.01f)
+            return false
         if (fallbackEtaTop != null &&
             top + pillH > fallbackEtaTop - 4f) return false
-        val left = pill.right + CarControlRail.GAP
+        val left = if (pill != null) pill.right + CarControlRail.GAP
+            else CarControlRail.statusSideSlotLeft(
+                area, minTop, visible)
         val maxW = (CarControlRail.gapRect(area, minTop).right -
             left).coerceAtLeast(0f)
         if (maxW < CarControlRail.SIDE_SLOT_MIN_W) return false
@@ -2245,7 +2264,8 @@ class CarMapRenderer {
                 area, compact = true, minTop = minTop, index = slot)
         } else {
             val gap = CarControlRail.gapRect(area, minTop)
-            val ribbon = CarControlRail.ribbonRect(area, slot, minTop)
+            val ribbon = CarControlRail.ribbonRect(
+                area, slot, minTop, statusVisible())
             if (ribbon.top + StatusPillPlacement.RIBBON_H >
                 gap.bottom + 0.01f) return false
             top = ribbon.top
@@ -2371,14 +2391,15 @@ class CarMapRenderer {
             hudArea: CarVisibleArea,
             minTop: Float,
             compact: Boolean,
-            gapBottomOccupied: Boolean
+            gapBottomOccupied: Boolean,
+            statusVisible: Boolean = true
         ): Float {
             val topFloor = hudArea.top + 14f
             if (compact) return topFloor
             val gapClearY = if (gapBottomOccupied)
                 CarControlRail.gapRect(hudArea, minTop).bottom + 12f
             else CarControlRail.collapsedBottom(
-                hudArea, minTop) + 12f
+                hudArea, minTop, statusVisible) + 12f
             return maxOf(topFloor, gapClearY)
         }
 
@@ -2508,7 +2529,8 @@ class CarMapRenderer {
             slot0Taken) {
             noticeTarget = null; return
         }
-        val slot = CarControlRail.noticeRect(area, minTop)
+        val slot = CarControlRail.noticeRect(
+            area, minTop, statusVisible())
         if (slot == null) {
             noticeTarget = null; return
         }
@@ -2554,19 +2576,26 @@ class CarMapRenderer {
             CommaInternetState.State.UNKNOWN,
         destName: String? = null
     ) {
+        // No comma: no connection-mode status pill/label or
+        // its Net/GPS hit areas on car (Param, 2026-12-30).
+        val statusVisible = statusVisible()
         // Cached hit geometry: rebuild only when geometry /
         // mode inputs change, not every render frame.
         val hitChanged = cachedHitArea != area ||
             cachedHitMinTop != minTop ||
             cachedHitNav != navigating ||
-            cachedHitExpanded != expanded
+            cachedHitExpanded != expanded ||
+            cachedHitStatusVisible != statusVisible
         val curHit = if (hitChanged) {
             val built = ControlHitState(
                 railRects = CarControlRail.rects(
-                    area, navigating, minTop, expanded),
-                statusRects = if (expanded) emptyList()
+                    area, navigating, minTop, expanded,
+                    statusVisible),
+                statusRects = if (expanded || !statusVisible)
+                    emptyList()
                     else CarControlRail.statusRects(area, minTop),
-                statusPillRect = if (expanded) null
+                statusPillRect = if (expanded || !statusVisible)
+                    null
                     else CarControlRail.statusPillRect(
                         area, minTop),
                 morePanelRect = if (expanded)
@@ -2577,17 +2606,19 @@ class CarMapRenderer {
             cachedHitMinTop = minTop
             cachedHitNav = navigating
             cachedHitExpanded = expanded
+            cachedHitStatusVisible = statusVisible
             hitState = built
             built
         } else hitState
 
         val ccOfflineChip = NavStateManager.commaConnectOfflineChip()
-        val transportLabel = if (ccOfflineChip.show) {
+        val transportLabel = if (!statusVisible) {
+            ""
+        } else if (ccOfflineChip.show) {
             ccOfflineChip.carText
         } else when (NavStateManager.connectionMode) {
             CommaClient.MODE_COMMA_CONNECT -> "Comma Connect"
             SunnyBle.MODE -> "Bluetooth"
-            "phone_only", "none" -> "Phone only"
             else -> when (NavStateManager.activeTransport) {
                 NavStateManager.TransportType.BLUETOOTH -> "Bluetooth"
                 NavStateManager.TransportType.CLOUD -> "Galaxy Cloud"
@@ -2612,22 +2643,30 @@ class CarMapRenderer {
         layoutHash = layoutHash * 31 + transportOk.hashCode()
         layoutHash = layoutHash * 31 + internet.ordinal
         layoutHash = layoutHash * 31 + gpsOk.hashCode()
+        layoutHash = layoutHash * 31 + statusVisible.hashCode()
         layoutHash = layoutHash * 31 + area.bottom.toInt()
         if (layoutHash != lastJournaledRailHash) {
             lastJournaledRailHash = layoutHash
-            val pillForLog = curHit.statusPillRect
-                ?: CarControlRail.statusPillRect(area, minTop)
-            statusSummaryState = "transport=$transportLabel" +
+            val pillForLog = if (statusVisible)
+                curHit.statusPillRect
+                    ?: CarControlRail.statusPillRect(area, minTop)
+            else null
+            statusSummaryState = if (statusVisible)
+                "transport=$transportLabel" +
                 " connected=$transportOk" +
                 " net=${internet.name.lowercase()}" +
                 " gpsSharing=$gpsOk moreExpanded=$expanded"
+            else "statusPill=hidden-no-comma moreExpanded=$expanded"
             ConnectionJournal.record(
                 ConnectionJournal.CAT_NAV,
                 "car layout=left-gap primary=Recenter,Mute,More " +
                     "gap=${CarControlRail.gapRect(area, minTop).let { "${it.left.toInt()},${it.top.toInt()}-${it.right.toInt()},${it.bottom.toInt()}" }} " +
-                    "middleRight=route+speeds only hostXOnly=true gpsNet=statusPillOnce " +
-                    "statusPill=${pillForLog.left.toInt()},${pillForLog.top.toInt()}-" +
-                    "${pillForLog.right.toInt()},${pillForLog.bottom.toInt()} " +
+                    "middleRight=route+speeds only hostXOnly=true " +
+                    (if (statusVisible)
+                        "gpsNet=statusPillOnce " +
+                        "statusPill=${pillForLog!!.left.toInt()},${pillForLog.top.toInt()}-" +
+                        "${pillForLog.right.toInt()},${pillForLog.bottom.toInt()} "
+                    else "statusPill=hidden-no-comma ") +
                     statusSummaryState +
                     (curHit.morePanelRect?.let {
                         " morePanel=${it.left.toInt()},${it.top.toInt()}-" +

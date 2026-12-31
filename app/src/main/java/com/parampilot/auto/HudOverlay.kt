@@ -2476,9 +2476,19 @@ class HudOverlay(
      *  visible with honest offline/waiting text. */
     fun setCommaPresent(present: Boolean, offlineChipText: String? = null) {
         if (!::bottomLeftContainer.isInitialized) return
-        val statusOnly = !present && !offlineChipText.isNullOrBlank()
-        val nextChipText = if (statusOnly) offlineChipText else null
-        val containerTarget = if (present || statusOnly) View.VISIBLE else View.GONE
+        // No comma (incl. simulation): no comma pills at all,
+        // including the offline/waiting chip.
+        val uiVisible = PhoneOnlyNav.connectionModeUiVisible(
+            NavStateManager.savedBranchOrSync(),
+            NavStateManager.connectionMode)
+        val effectivePresent = present && uiVisible
+        val effectiveChip = if (uiVisible) offlineChipText else null
+        val statusOnly = !effectivePresent &&
+            !effectiveChip.isNullOrBlank()
+        val nextChipText = if (statusOnly) effectiveChip else null
+        val containerTarget =
+            if (effectivePresent || statusOnly) View.VISIBLE
+            else View.GONE
         val containerChanged = bottomLeftContainer.visibility != containerTarget
         val modeChanged = commaStatusOnly != statusOnly
         val textChanged = this.offlineChipText != nextChipText
@@ -2761,6 +2771,37 @@ class HudOverlay(
     private fun refreshUnifiedStatusPill() {
 
         if (!::statusLabelView.isInitialized) return
+
+        // No comma: no connection-mode status pill/label on
+        // phone (Param, 2026-12-30). Container hiding already
+        // covers comma-absent; this also covers any present/
+        // simulating path that would paint "Phone only".
+        if (!PhoneOnlyNav.connectionModeUiVisible(
+                NavStateManager.savedBranchOrSync(),
+                NavStateManager.connectionMode)) {
+            if (::statusPill.isInitialized &&
+                statusPill.visibility != View.GONE) {
+                statusPill.visibility = View.GONE
+            }
+            if (::statusDivider.isInitialized &&
+                statusDivider.visibility != View.GONE) {
+                statusDivider.visibility = View.GONE
+            }
+            if (statusLabelView.text.isNotEmpty()) {
+                statusLabelView.text = ""
+            }
+            updateGpsSharing(false)
+            return
+        }
+        if (::statusPill.isInitialized &&
+            statusPill.visibility != View.VISIBLE) {
+            statusPill.visibility = View.VISIBLE
+        }
+        if (::statusDivider.isInitialized && !dockWrapped &&
+            HudTokens.modernEnabled() &&
+            statusDivider.visibility != View.VISIBLE) {
+            statusDivider.visibility = View.VISIBLE
+        }
 
         // The connection pill shows connection state only. Update-ready
         // lives on the CAR STATE badge (deviceStateBadge) — Param's
