@@ -60,7 +60,7 @@ class HudTokensTest {
     }
 
     @Test fun badgeSizesPerFormFactorAndState() {
-        // Bogala OFF -> 0 on every surface
+        // Param Connect (beta) OFF -> 0 on every surface
         for (ff in HudTokens.FormFactor.values()) {
             assertEquals(0, HudTokens.badgeSizeDp(ff, HudTokens.BadgeVisualState.OFF))
         }
@@ -284,7 +284,7 @@ class HudTokensTest {
     }
 
     @Test fun offModeUsesLegacyOpaqueSurfacesBordersAndTypography() {
-        // Bogala Connect OFF -> 100% opaque legacy surfaces (129); ON -> translucent glass.
+        // Param Connect (beta) OFF -> 100% opaque legacy surfaces (129); ON -> translucent glass.
         assertEquals(0xFFFFFFFF.toInt(), HudTokens.surfacePrimary(isNight = false, modern = false))
         assertEquals(0xFF1E1F20.toInt(), HudTokens.surfacePrimary(isNight = true, modern = false))
         assertEquals(0xFF, HudTokens.alphaOf(HudTokens.surfacePrimary(isNight = false, modern = false)))
@@ -336,7 +336,7 @@ class HudTokensTest {
     }
 
     @Test fun offModeDisablesCornerBadgesAndRestoresLegacyPhoneDimensions() {
-        // Corner badges always 0dp when Bogala Connect is OFF across all form factors.
+        // Corner badges always 0dp when Param Connect (beta) is OFF across all form factors.
         for (ff in HudTokens.FormFactor.values()) {
             assertEquals(0, HudTokens.specFor(ff, modern = false).badgeSlotDp)
             for (st in HudTokens.BadgeVisualState.values()) {
@@ -436,7 +436,7 @@ class HudTokensTest {
         )
         assertTrue(allowedOn)
 
-        // Corner badge state is also gated null when Bogala Connect is OFF.
+        // Corner badge state is also gated null when Param Connect (beta) is OFF.
         assertNull(BlinkerBsm.from(driving(indL = true, bsmR = true), bogalaConnectOn = false, now))
     }
 

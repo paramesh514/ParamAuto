@@ -4,7 +4,7 @@ package com.parampilot.auto
  * Speed-limit provenance label (Feature 5).
  *
  * TelemetryPacket tags the limit's source as "sg" when the comma's
- * own payload carried the limit, "bogala" when the comma watcher
+ * own payload carried the limit, "param" (legacy "bogala") when the comma watcher
  * (comma:8080, WatcherSpeedLimit) reported it, and "route" (or the
  * specific phone provider: "google" / "mapbox" / "osm") when the
  * phone derived it from route data. The HUD shows that provenance
@@ -20,7 +20,7 @@ object SpeedLimitSource {
         if (limitMph <= 0) return null
         return when (source?.trim()?.lowercase()) {
             "sg" -> "comma"
-            "bogala" -> "bogala"
+            "param", "bogala" -> "param"
             // I-16: every phone-derived provenance labels as
             // "route" — Google/OSM limits were previously either
             // mislabeled "mapbox" upstream or unlabeled here.

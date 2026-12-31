@@ -19,7 +19,7 @@ object HudTokens {
 
     /**
      * Single source of truth for modern UI gating: modern HUD layout and
-     * visual tokens apply ONLY when Bogala Connect is enabled; when OFF,
+     * visual tokens apply ONLY when Param Connect (beta) is enabled; when OFF,
      * phone and car surfaces preserve the legacy (129) layout/behavior.
      */
     fun modernEnabled(): Boolean = NavStateManager.bogalaConnectEnabled
@@ -40,7 +40,7 @@ object HudTokens {
     const val BORDER_SECONDARY: Int = 0x1FFFFFFF               // #FFFFFF @ 12%
     const val SHADOW_SECONDARY: Int = 0x38000000               // #000000 @ 22%
 
-    /** SurfaceArmedIdle: Corner BSM/Signal badges when Bogala ON & idle. */
+    /** SurfaceArmedIdle: Corner BSM/Signal badges when Param Connect (beta) ON & idle. */
     const val SURFACE_ARMED_IDLE: Int = 0x750F141A.toInt()     // #0F141A @ 46%
     const val BORDER_ARMED_IDLE: Int = 0x2EFFFFFF              // #FFFFFF @ 18%
     const val SHADOW_ARMED_IDLE: Int = 0x2E000000              // #000000 @ 18%
@@ -82,7 +82,7 @@ object HudTokens {
 
     const val FONT_FEATURE_TABULAR = "tnum"
 
-    /** Legacy (Bogala Connect OFF) opaque surfaces, borders & typography (129). */
+    /** Legacy (Param Connect (beta) OFF) opaque surfaces, borders & typography (129). */
     const val LEGACY_SURFACE_DARK: Int = 0xFF1E1F20.toInt()
     const val LEGACY_SURFACE_LIGHT: Int = 0xFFFFFFFF.toInt()
     const val LEGACY_SURFACE_CHIP_DARK: Int = 0xFF28292A.toInt()
@@ -367,7 +367,7 @@ object HudTokens {
         if (!modern) LEGACY_PHONE.safeMarginDp
         else if (screenWidthDp >= 412) 16 else PHONE.safeMarginDp
 
-    /** Badge diameter in dp for a form factor and visual state; always 0 when Bogala OFF. */
+    /** Badge diameter in dp for a form factor and visual state; always 0 when Param Connect (beta) OFF. */
     fun badgeSizeDp(
         formFactor: FormFactor,
         state: BadgeVisualState,
@@ -420,7 +420,7 @@ object HudTokens {
     const val SPEED_PILL_MIN_WIDTH_DP = 64
     const val SPEED_PILL_RADIUS_DP = 24
 
-    /** Legacy (Bogala Connect OFF) phone geometry constants (129). */
+    /** Legacy (Param Connect (beta) OFF) phone geometry constants (129). */
     const val LEGACY_SEARCH_BAR_HEIGHT_DP = 50
     const val LEGACY_SEARCH_BAR_RADIUS_DP = 25
     const val LEGACY_QUICK_CHIP_HEIGHT_DP = 34

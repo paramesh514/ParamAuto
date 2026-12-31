@@ -253,7 +253,7 @@ class CarSurfaceHudDrawer {
             modern = modern
         )
 
-        // Watcher driving state + lane suggestion (Bogala connect):
+        // Watcher driving state + lane suggestion (Param Connect (beta)):
         // translucent glass capsule right-aligned above the speed HUD.
         if (!drivingLabel.isNullOrBlank()) {
             val padX = 10f
@@ -407,7 +407,7 @@ class CarSurfaceHudDrawer {
             canvas.drawText(lastOffsetStr, cx, offsetY + 18f, offsetTextPaint)
         }
 
-        // Provenance badge under the sign ("comma" / "route" / "bogala")
+        // Provenance badge under the sign ("comma" / "route" / "param")
         if (sourceLabel != null) {
             val sy = offsetY + offsetH + 13f
             if (modern) {
