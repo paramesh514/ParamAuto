@@ -19,7 +19,7 @@ import kotlin.math.roundToLong
  *    rows: [{label, value (always a string), choices: [str],
  *            step, minimum, maximum, unit, available,
  *            reason (the row's description text), page (subpage id
- *            or ""), action, confirm, repairValue, defaultValue,
+ *            or ""), action, confirm, confirmOn, repairValue, defaultValue,
  *            resetAvailable, displayScale, revision, level,
  *            id, heading, collapsed, previewSound?}]}
  * A heading row starts a section card: the rows after it belong
@@ -88,7 +88,16 @@ object GalaxySettings {
          * Sounds page's Test alert posts it to
          * POST /api/sounds/preview {key} — see [SoundPacks].
          */
-        val previewSound: String? = null
+        val previewSound: String? = null,
+        /**
+         * True when the server wants its question shown before
+         * this switch turns On (StarPilot testing 610d03a,
+         * 2026-12-30: StarPortUploads qlog uploads, whose
+         * warning is that StarPort may stutter). Galaxy web
+         * emits review instead of committing On; turning Off
+         * commits directly. Absent on older servers.
+         */
+        val confirmOn: Boolean = false
     )
 
     data class Page(
@@ -257,6 +266,7 @@ object GalaxySettings {
                     id = if (r.isNull("id")) "" else r.optString("id", ""),
                     heading = r.optBoolean("heading", false),
                     collapsed = r.optBoolean("collapsed", false),
+                    confirmOn = r.optBoolean("confirmOn", false),
                     previewSound = if (r.isNull("previewSound")) {
                         null
                     } else {
@@ -556,6 +566,25 @@ object GalaxySettings {
         }
         return Control.READOUT
     }
+
+    /**
+     * True when committing [value] must first show the server's
+     * preview question instead of auto-confirming: a confirmOn
+     * row turning On. Every other value (including Off) keeps
+     * the immediate preview+confirm flow.
+     */
+    fun needsConfirmOn(row: Row?, value: Any): Boolean =
+        row?.confirmOn == true && (value == "On" || value == true)
+
+    /**
+     * The question to show for a confirmOn row: the server's
+     * own warning, or a plain fallback when it sent none
+     * (blank or the JSON-null string) — never a blank dialog,
+     * and never silently auto-confirming instead.
+     */
+    fun confirmOnQuestion(raw: String?): String =
+        raw?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
+            ?: "The comma asks you to confirm turning this On."
 
     /** (min, max, step) when the row is a bounded numeric, else null. */
     fun numericBounds(row: Row): Triple<Double, Double, Double>? {

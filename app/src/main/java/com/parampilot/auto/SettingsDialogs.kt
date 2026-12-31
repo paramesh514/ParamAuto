@@ -6271,12 +6271,18 @@ class SettingsDialogs(private val activity: Activity) {
                 message = question?.ifEmpty { null } ?: "Apply this change?",
                 positiveLabel = "Confirm",
                 onNegative = { currentPage?.let { render(it) } },
+                // Back/tap-outside must also restore the
+                // switch to server state, not leave it On.
+                onDismissWithoutChoice = {
+                    currentPage?.let { render(it) }
+                },
                 onPositive = { confirmIntent(intent) }
             )
         }
 
         fun commitValue(index: Int, value: Any) {
             val page = currentPage ?: return
+            val row = page.rows.getOrNull(index)
             statusLine.text = "Saving…"
             Thread {
                 val (code, resp) = sgClient.postSettingsPreview(
@@ -6285,7 +6291,34 @@ class SettingsDialogs(private val activity: Activity) {
                 val intent = resp?.optString("intent", "")?.ifEmpty { null }
                 activity.runOnUiThread {
                     if (!dialog.isShowing) return@runOnUiThread
-                    if (code == 200 && intent != null) {
+                    if (code == 200 && intent != null &&
+                        GalaxySettings.needsConfirmOn(row, value) &&
+                        currentPage?.view != page.view
+                    ) {
+                        // Page refreshed under us; the preview
+                        // intent is bound to the old view.
+                        statusLine.text = "Settings changed, try again"
+                        currentPage?.let { render(it) }
+                    } else if (code == 200 && intent != null &&
+                        GalaxySettings.needsConfirmOn(row, value)
+                    ) {
+                        val question = GalaxySettings.confirmOnQuestion(
+                            if (resp?.isNull("question") == true) null
+                            else resp?.optString("question", "")
+                        )
+                        // confirmOn row (e.g. StarPortUploads):
+                        // show the comma's warning question
+                        // before confirming On, like Galaxy web.
+                        ConnectionJournal.record(
+                            ConnectionJournal.CAT_APP,
+                            "confirmOn question shown for " +
+                                (row?.label?.ifBlank { "settings row" } ?: "settings row")
+                        )
+                        statusLine.text = ""
+                        askQuestion(
+                            row?.label?.ifBlank { "Settings" } ?: "Settings", question, intent
+                        )
+                    } else if (code == 200 && intent != null) {
                         confirmIntent(intent)
                     } else {
                         previewFailed(resp, code)
@@ -7105,12 +7138,14 @@ class SettingsDialogs(private val activity: Activity) {
                 message = question?.ifEmpty { null } ?: "Apply this change?",
                 positiveLabel = "Confirm",
                 onNegative = { render() },
+                onDismissWithoutChoice = { render() },
                 onPositive = { confirmIntent(pageId, intent) }
             )
         }
 
         fun commitValue(pageId: String, index: Int, value: Any) {
             val page = pages[pageId] ?: return
+            val row = page.rows.getOrNull(index)
             statusLine.text = "Saving…"
             Thread {
                 val (code, resp) = sgClient.postSettingsPreview(
@@ -7119,7 +7154,30 @@ class SettingsDialogs(private val activity: Activity) {
                 val intent = resp?.optString("intent", "")?.ifEmpty { null }
                 activity.runOnUiThread {
                     if (!dialog.isShowing) return@runOnUiThread
-                    if (code == 200 && intent != null) {
+                    if (code == 200 && intent != null &&
+                        GalaxySettings.needsConfirmOn(row, value) &&
+                        pages[pageId]?.view != page.view
+                    ) {
+                        statusLine.text = "Settings changed, try again"
+                        render()
+                    } else if (code == 200 && intent != null &&
+                        GalaxySettings.needsConfirmOn(row, value)
+                    ) {
+                        val question = GalaxySettings.confirmOnQuestion(
+                            if (resp?.isNull("question") == true) null
+                            else resp?.optString("question", "")
+                        )
+                        ConnectionJournal.record(
+                            ConnectionJournal.CAT_APP,
+                            "confirmOn question shown for " +
+                                (row?.label?.ifBlank { "settings row" } ?: "settings row")
+                        )
+                        statusLine.text = ""
+                        askQuestion(
+                            pageId, row?.label?.ifBlank { "Settings" } ?: "Settings",
+                            question, intent
+                        )
+                    } else if (code == 200 && intent != null) {
                         confirmIntent(pageId, intent)
                     } else {
                         previewFailed(pageId, resp, code)
