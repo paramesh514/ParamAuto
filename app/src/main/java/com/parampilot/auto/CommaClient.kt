@@ -314,9 +314,11 @@ class CommaClient(private val context: Context) {
                         getLastScannedIp()
                     )
                 ),
-                bogalaConnectOn = NavStateManager.bogalaConnectEnabled &&
-                    ParallelTransportPolicy.paramLocalEnabled(
-                        NavStateManager.parallelTransports)
+                watcher8080On = ParallelTransportPolicy
+                    .paramLocalEnabled(
+                        NavStateManager.parallelTransports),
+                bogalaConnectOn =
+                    NavStateManager.bogalaConnectEnabled
             )
         },
         token = { watcherTokenStore.token() },
@@ -402,9 +404,7 @@ class CommaClient(private val context: Context) {
             NavStateManager.clearWatcherDrivingState(
                 "Param Connect (beta) toggle off"
             )
-            NavStateManager.clearWatcherBodyState(
-                "Param Connect (beta) toggle off"
-            )
+            // Body/car screen ungated: kept on toggle off.
         }
         wakeWatcherSpeedLimitPoller()
         NavStateManager.notifyChanged()
@@ -423,6 +423,21 @@ class CommaClient(private val context: Context) {
         ConnectionJournal.record(ConnectionJournal.CAT_NAV,
             ParallelTransportPolicy.journalLine(next, branch))
         wakeWatcherSpeedLimitPoller()
+        NavStateManager.notifyChanged()
+    }
+
+    /** Car color (Settings): user picks, car screen paints it. */
+    fun setCarColor(argb: Int) {
+        if (CarImagePolicy.COLORS.none { it.second == argb }) {
+            return
+        }
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putInt(KEY_CAR_COLOR, argb).apply()
+        NavStateManager.carColorArgb = argb
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "car color=${CarImagePolicy.colorName(argb)}"
+        )
         NavStateManager.notifyChanged()
     }
 
@@ -1213,6 +1228,11 @@ class CommaClient(private val context: Context) {
         NavStateManager.usePhoneVectorMap = prefs.getBoolean(KEY_USE_PHONE_VECTOR_MAP, false)
         NavStateManager.bogalaConnectEnabled =
             prefs.getBoolean(KEY_BOGALA_CONNECT, false)
+        NavStateManager.carColorArgb = prefs.getInt(
+            KEY_CAR_COLOR, CarImagePolicy.DEFAULT_COLOR)
+            .takeIf { stored ->
+                CarImagePolicy.COLORS.any { it.second == stored }
+            } ?: CarImagePolicy.DEFAULT_COLOR
         NavStateManager.parallelTransports =
             ParallelTransportPolicy.decode(
                 prefs.getString(KEY_PARALLEL_TRANSPORTS, null),
@@ -6150,6 +6170,7 @@ class CommaClient(private val context: Context) {
         private const val KEY_USE_PHONE_STOPS = "use_phone_stops"
         private const val KEY_USE_PHONE_VECTOR_MAP = "use_phone_vector_map"
         private const val KEY_BOGALA_CONNECT = "bogala_connect"
+        private const val KEY_CAR_COLOR = "car_color_argb"
         private const val KEY_PARALLEL_TRANSPORTS = "parallel_transports"
         private const val KEY_LEAD_LANE_THRESHOLD_MPH =
             "lead_lane_threshold_mph"

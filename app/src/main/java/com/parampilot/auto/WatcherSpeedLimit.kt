@@ -79,7 +79,7 @@ object WatcherSpeedLimit {
     data class Decision(
         val endpoint: Endpoint,
         val reason: String,
-        /** False = poll 8080 for Param Connect (beta) driving/body only
+        /** False = fetch 8080 for car-screen body/driving only
          *  (CC/Cloud), speed-limit source unchanged (bug 128). */
         val applySpeedLimit: Boolean = endpoint == Endpoint.COMMA_8080
     )
@@ -88,7 +88,7 @@ object WatcherSpeedLimit {
         mode: String?,
         transport: NavStateManager.TransportType,
         noComma: Boolean,
-        bogalaConnectOn: Boolean = false
+        watcher8080On: Boolean = false
     ): Decision = when {
         noComma || mode == CommaClient.MODE_PHONE_ONLY ->
             Decision(Endpoint.NONE, "phone-only/no comma", false)
@@ -98,13 +98,13 @@ object WatcherSpeedLimit {
             Decision(Endpoint.COMMA_8080,
                 "bluetooth mode (learned local IP)", true)
         mode == CommaClient.MODE_COMMA_CONNECT ->
-            if (bogalaConnectOn) Decision(Endpoint.COMMA_8080,
-                "comma connect + Param Connect (beta) (learned local IP, driving only)", false)
+            if (watcher8080On) Decision(Endpoint.COMMA_8080,
+                "comma connect + watcher 8080 (learned local IP, body/driving only)", false)
             else Decision(Endpoint.NONE,
-                "comma connect: Param Connect (beta) off, 8080 is local only", false)
+                "comma connect: watcher 8080 transport off", false)
         mode == CommaClient.MODE_CLOUD ->
-            if (bogalaConnectOn) Decision(Endpoint.COMMA_8080,
-                "galaxy cloud + Param Connect (beta) (learned local IP, driving only)", false)
+            if (watcher8080On) Decision(Endpoint.COMMA_8080,
+                "galaxy cloud + watcher 8080 (learned local IP, body/driving only)", false)
             else Decision(Endpoint.NONE,
                 "galaxy cloud: existing behavior, 8080 is local only", false)
         transport == NavStateManager.TransportType.IP ->
@@ -113,13 +113,13 @@ object WatcherSpeedLimit {
             Decision(Endpoint.COMMA_8080,
                 "auto + bluetooth transport (learned local IP)", true)
         transport == NavStateManager.TransportType.CLOUD ->
-            if (bogalaConnectOn) Decision(Endpoint.COMMA_8080,
-                "auto + cloud + Param Connect (beta) (learned local IP, driving only)", false)
+            if (watcher8080On) Decision(Endpoint.COMMA_8080,
+                "auto + cloud + watcher 8080 (learned local IP, body/driving only)", false)
             else Decision(Endpoint.NONE,
                 "auto + cloud transport: existing behavior", false)
         else ->
-            if (bogalaConnectOn) Decision(Endpoint.COMMA_8080,
-                "auto + no active transport + Param Connect (beta) (learned/hotspot IP, driving only)", false)
+            if (watcher8080On) Decision(Endpoint.COMMA_8080,
+                "auto + no active transport + watcher 8080 (learned/hotspot IP, body/driving only)", false)
             else Decision(Endpoint.NONE,
                 "no active local/bluetooth transport", false)
     }
@@ -408,75 +408,71 @@ object WatcherSpeedLimit {
     }
 
     /**
-     * Iconified 4-cluster telemetry label, shared phone + car:
+     * Iconified telemetry label, shared phone + car:
      *   [signals] │ [BSM L/R] │ [lead] │ [a +0.0  d 0.0]
-     * Filled vs outlined chevrons (◀/◁, ▶/▷) encode active vs idle;
-     * null booleans stay honest "?", never a fabricated off/clear.
-     * Null when stale: absence is the unknown display.
+     * Available data only (Paramesh, 2026-12-31): a cluster
+     * or side with no data is hidden, never "unknown"/"?".
+     * Null when stale or nothing is available.
      */
     fun drivingLabel(state: DrivingState?, nowMs: Long): String? {
         if (state == null || !isDrivingFresh(state, nowMs)) {
             return null
         }
-        val sb = StringBuilder(64)
-        // 1. Signals cluster: filled when active, outline when idle, ? when unknown.
-        sb.append(
+        val clusters = mutableListOf<String>()
+        // 1. Signals: filled active, outline idle, hidden if null.
+        val signals = listOfNotNull(
             when (state.indicatorLeft) {
-                true -> "◀"
-                false -> "◁"
-                null -> "◀?"
-            }
-        ).append(' ').append(
+                true -> "◀"; false -> "◁"; null -> null
+            },
             when (state.indicatorRight) {
-                true -> "▶"
-                false -> "▷"
-                null -> "▶?"
+                true -> "▶"; false -> "▷"; null -> null
             }
-        )
-        // 2. BSM cluster: car icon + L/R status dots.
-        sb.append(" │ 🚘 L").append(
-            when (state.blindspotLeft) {
-                true -> "●"
-                false -> "○"
-                null -> "?"
+        ).joinToString(" ")
+        if (signals.isNotBlank()) clusters += signals
+        // 2. BSM sides with data only.
+        val bsm = listOfNotNull(
+            state.blindspotLeft?.let {
+                "L" + if (it) "●" else "○"
+            },
+            state.blindspotRight?.let {
+                "R" + if (it) "●" else "○"
             }
-        ).append(" R").append(
-            when (state.blindspotRight) {
-                true -> "●"
-                false -> "○"
-                null -> "?"
-            }
-        )
-        // 3. Lead cluster: front-car icon + live speed or No lead / ?.
-        sb.append(" │ 🚗 ")
+        ).joinToString(" ")
+        if (bsm.isNotBlank()) clusters += "🚘 $bsm"
+        // 3. Lead: speed, or proven no-lead; hidden if unknown.
         val leadSpeed = state.leadSpeedMps
-        val leadMph = if (state.leadPresent == true && leadSpeed != null && leadSpeed.isFinite()) {
-            val mph = (leadSpeed * Units.MS_TO_MPH).coerceAtLeast(0.0)
+        val leadMph = if (state.leadPresent == true &&
+            leadSpeed != null && leadSpeed.isFinite()) {
+            val mph = (leadSpeed * Units.MS_TO_MPH)
+                .coerceAtLeast(0.0)
             if (mph.isFinite() && mph < 1e6) mph else null
         } else null
         when {
-            leadMph != null -> {
-                sb.append(kotlin.math.floor(leadMph + 0.5 + 1e-9).toInt()).append(" mph")
-            }
-            state.leadPresent == false -> sb.append("No lead")
-            else -> sb.append('?')
+            leadMph != null -> clusters += "🚗 " +
+                kotlin.math.floor(leadMph + 0.5 + 1e-9)
+                    .toInt() + " mph"
+            state.leadPresent == false -> clusters += "🚗 No lead"
+            else -> Unit
         }
-        // 4. Kinematics cluster (integer-tenths formatting: zero Locale/Formatter GC).
-        val hasA = state.accelerationMps2 != null
-        val hasD = state.decelerationMps2 != null
+        // 4. Kinematics (integer-tenths: zero Locale/Formatter GC).
+        val hasA = state.accelerationMps2?.isFinite() == true
+        val hasD = state.decelerationMps2?.isFinite() == true
         if (hasA || hasD) {
-            sb.append(" │ ")
+            val sb = StringBuilder(16)
             if (hasA) {
                 sb.append("a ")
-                HudTokens.appendTenths(state.accelerationMps2!!, signed = true, sb)
+                HudTokens.appendTenths(
+                    state.accelerationMps2!!, signed = true, sb)
             }
             if (hasA && hasD) sb.append("  ")
             if (hasD) {
                 sb.append("d ")
-                HudTokens.appendTenths(state.decelerationMps2!!, signed = false, sb)
+                HudTokens.appendTenths(
+                    state.decelerationMps2!!, signed = false, sb)
             }
+            clusters += sb.toString()
         }
-        return sb.toString()
+        return clusters.joinToString(" │ ").ifBlank { null }
     }
 
     /**
@@ -864,6 +860,9 @@ class WatcherSpeedLimitPoller(
          *  private host is tried in order (a stale first entry
          *  must not strand polling, review r1). */
         val learnedIps: List<String?>,
+        /** Watcher 8080 transport enabled (Param Local): feeds
+         *  the always-on car-screen body in every mode. */
+        val watcher8080On: Boolean,
         /** Param Connect (beta) toggle: gates driving state only. */
         val bogalaConnectOn: Boolean
     )
@@ -980,7 +979,7 @@ class WatcherSpeedLimitPoller(
 
         val snap = snapshot()
         val decision = WatcherSpeedLimit.decide(
-            snap.mode, snap.transport, snap.noComma, snap.bogalaConnectOn
+            snap.mode, snap.transport, snap.noComma, snap.watcher8080On
         )
         val decisionKey =
             "${decision.endpoint}:${decision.applySpeedLimit}:${decision.reason}"
@@ -1015,6 +1014,11 @@ class WatcherSpeedLimitPoller(
         }
         if (decision.endpoint ==
             WatcherSpeedLimit.Endpoint.NONE) {
+            // No comma / no watcher: no stale non-map UI.
+            NavStateManager.clearWatcherBodyState(decision.reason)
+            if (!NavStateManager.hasComma()) {
+                NavStateManager.updateCarType(null)
+            }
             // Re-entry must re-journal gate state (review r1).
             lastFailureKey = null
             lastDrivingGateKey = null
@@ -1035,7 +1039,7 @@ class WatcherSpeedLimitPoller(
         val after = snapshot()
         val afterDecision = WatcherSpeedLimit.decide(
             after.mode, after.transport, after.noComma,
-            after.bogalaConnectOn
+            after.watcher8080On
         )
         if (afterDecision.endpoint !=
             WatcherSpeedLimit.Endpoint.COMMA_8080
@@ -1113,10 +1117,8 @@ class WatcherSpeedLimitPoller(
                     }
             )
             if (!drivingAllowed) {
+                // Driving gated off; body (car screen) is not.
                 NavStateManager.clearWatcherDrivingState(
-                    drivingReason
-                )
-                NavStateManager.clearWatcherBodyState(
                     drivingReason
                 )
             }
@@ -1126,16 +1128,15 @@ class WatcherSpeedLimitPoller(
                 driving, applyNow
             )
         }
-        // My RAV4 top-down: same Param Connect (beta) gate; body
-        // fields are neither applied nor displayed toggle-off.
-        if (drivingAllowed) {
-            if (bodyState != null) {
-                NavStateManager.applyWatcherBodyState(bodyState)
-            } else {
-                NavStateManager.clearWatcherBodyState(
-                    "8080 payload has no body fields"
-                )
-            }
+        // Car-screen body: always applied (no Param Connect
+        // gate, Paramesh 2026-12-31); endpoint decision above
+        // already proved watcher 8080 is the active source.
+        if (bodyState != null) {
+            NavStateManager.applyWatcherBodyState(bodyState)
+        } else {
+            NavStateManager.clearWatcherBodyState(
+                "8080 payload has no body fields"
+            )
         }
         }
     }
@@ -1164,7 +1165,7 @@ class WatcherSpeedLimitPoller(
                 val snap = snapshot()
                 val decision = WatcherSpeedLimit.decide(
                     snap.mode, snap.transport, snap.noComma,
-                    snap.bogalaConnectOn)
+                    snap.watcher8080On)
                 val hosts = snap.learnedIps
                     .mapNotNull {
                         WatcherSpeedLimit.privateHostOf(it)

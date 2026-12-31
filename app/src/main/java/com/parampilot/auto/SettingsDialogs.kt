@@ -9699,6 +9699,59 @@ visibility = if (viewedMode == CommaClient.MODE_CLOUD) View.VISIBLE else View.GO
             }
         )
         watcherCard.addView(thresholdActions)
+        watcherCard.addView(createDivider(pal))
+        // Car color (Paramesh, 2026-12-31): user picks, the
+        // non-map car screen paints the car this color.
+        val colorStatus = watcherNote(
+            "Car color: " + CarImagePolicy.colorName(
+                NavStateManager.carColorArgb)
+        )
+        watcherCard.addView(colorStatus)
+        // 2 rows x 3: 48dp+ targets, selected state spoken.
+        val colorRows = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), dp(4), dp(4), dp(8))
+        }
+        var colorRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        colorRows.addView(colorRow)
+        val colorButtons = mutableListOf<Pair<Int, TextView>>()
+        fun refreshColorSelection() {
+            for ((argb, btn) in colorButtons) {
+                val selected =
+                    NavStateManager.carColorArgb == argb
+                btn.isSelected = selected
+                val name = CarImagePolicy.colorName(argb)
+                btn.contentDescription = "Car color $name" +
+                    if (selected) ", selected" else ""
+            }
+        }
+        for ((index, pair) in CarImagePolicy.COLORS.withIndex()) {
+            val (name, argb) = pair
+            if (index == 3) {
+                colorRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                }
+                colorRows.addView(colorRow)
+            }
+            colorRow.addView(createTonalButton(name, pal) {
+                if (client == null) {
+                    colorStatus.text =
+                        "Comma client unavailable — reopen Settings."
+                } else {
+                    client.setCarColor(argb)
+                    colorStatus.text = "Car color: $name"
+                    refreshColorSelection()
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                ).apply { setMargins(dp(2), 0, dp(2), 0) }
+            }.also { colorButtons.add(argb to it) })
+        }
+        refreshColorSelection()
+        watcherCard.addView(colorRows)
         body.addView(watcherCard)
         showDialogSafely(dialog)
     }

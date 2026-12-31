@@ -1487,7 +1487,7 @@ class HudOverlay(
         // v7 (Paramesh approved for now, wow later): title,
         // hero, actions under car, Where to?, then rows.
         carScreenTitle = TextView(context).apply {
-            text = "RAV4 Hybrid  ·  Param Connect β"
+            text = "My Car"
             textSize = 20f; typeface = typefaceBold
             gravity = Gravity.CENTER
             setTextColor(HudTokens.TEXT_PRIMARY)
@@ -1622,27 +1622,74 @@ class HudOverlay(
         val showCar = screen == ParamConnectLayout.Screen.CAR &&
             body != null
         if (showCar) {
+            // Car type from comma when available, else
+            // generic image; user color from Settings.
+            val carType = CarImagePolicy.clean(body?.carType)
+                ?: NavStateManager.carType
+            carScreenTopDown.carKind =
+                CarImagePolicy.kind(carType)
+            carScreenTopDown.bodyColorArgb =
+                NavStateManager.carColorArgb
+            carScreenTopDown.carTitle = CarImagePolicy.title(carType)
+            val title = CarImagePolicy.title(carType)
+            if (carScreenTitle.text?.toString() != title) {
+                carScreenTitle.text = title
+            }
             carScreenTopDown.state = body
+            // Available data only: no-data label hidden,
+            // never "unknown"/"unavailable"/"?" (2026-12-31).
             val summary = NavStateManager.watcherBodySummary()
-                ?: "Car state unknown"
-            if (carScreenSummary.text?.toString() != summary) {
+            carScreenSummary.visibility =
+                if (summary == null) View.GONE else View.VISIBLE
+            if (summary != null &&
+                carScreenSummary.text?.toString() != summary) {
                 carScreenSummary.text = summary
             }
             val telemetry = NavStateManager
                 .watcherCarScreenLabel()
-                ?: "Driving telemetry unavailable"
-            if (carScreenTelemetry.text?.toString() != telemetry) {
+            carScreenTelemetry.visibility =
+                if (telemetry == null) View.GONE else View.VISIBLE
+            if (telemetry != null &&
+                carScreenTelemetry.text?.toString() != telemetry) {
                 carScreenTelemetry.text = telemetry
             }
             val b = body!!
-            val actions = "Climate —    Lock: ${b.lockState}    🚪 " +
-                (if (b.allClosed == true) "Closed" else if (b.allClosed == false) "OPEN" else "Unknown") +
-                "    Updated ${b.ageLabel(System.currentTimeMillis())}"
-            if (carScreenActions.text?.toString() != actions) carScreenActions.text = actions
-            val rows = "◎ LOCATION\nUnavailable while parked\n\n⚒ SERVICE\n" +
-                (b.odometerMiles?.let { "%,d mi".format(java.util.Locale.US, it) } ?: "Odometer unknown") +
-                "\n\n◆ TELEMETRY\nFuel not reported · Tires not reported"
-            if (carScreenRows.text?.toString() != rows) carScreenRows.text = rows
+            val actionParts = mutableListOf<String>()
+            val climate = listOfNotNull(
+                CarImagePolicy.clean(b.acDriverLabel),
+                CarImagePolicy.clean(b.acPassengerLabel)
+            ).joinToString(" · ")
+            if (climate.isNotBlank()) {
+                actionParts += "Climate $climate"
+            }
+            CarImagePolicy.cleanLockState(b.lockState)?.let {
+                actionParts += "Lock: $it"
+            }
+            when (b.allClosed) {
+                true -> actionParts += "🚪 Closed"
+                false -> actionParts += "🚪 OPEN"
+                null -> Unit
+            }
+            if (b.capturedAtMs != null) {
+                actionParts +=
+                    "Updated ${b.ageLabel(System.currentTimeMillis())}"
+            }
+            val actions = actionParts.joinToString("    ")
+            carScreenActions.visibility =
+                if (actions.isBlank()) View.GONE else View.VISIBLE
+            if (actions.isNotBlank() &&
+                carScreenActions.text?.toString() != actions) {
+                carScreenActions.text = actions
+            }
+            val rows = b.odometerMiles?.takeIf { it >= 0 }?.let {
+                "⚒ SERVICE\n%,d mi".format(java.util.Locale.US, it)
+            } ?: ""
+            carScreenRows.visibility =
+                if (rows.isBlank()) View.GONE else View.VISIBLE
+            if (rows.isNotBlank() &&
+                carScreenRows.text?.toString() != rows) {
+                carScreenRows.text = rows
+            }
             if (rav4Popup?.isShowing == true) dismissPopups()
         }
         val target = if (showCar) View.VISIBLE else View.GONE
@@ -1673,13 +1720,13 @@ class HudOverlay(
             carScreenShowing = showCar
             onCarScreenChanged?.invoke(showCar)
         }
-        if (lastParamScreen != applied && NavStateManager.bogalaConnectEnabled) {
+        if (lastParamScreen != applied) {
             val prev = lastParamScreen
             lastParamScreen = applied
             ConnectionJournal.record(
                 ConnectionJournal.CAT_NAV,
-                "param connect screen: $prev -> $applied " +
-                    "(on=${NavStateManager.bogalaConnectEnabled} " +
+                "car screen: $prev -> $applied " +
+                    "(comma=${NavStateManager.hasComma()} " +
                     "gear=${body?.gear} " +
                     "dest=${NavStateManager.activeDestination != null} " +
                     "speedMs=${NavStateManager.speedMs})"
@@ -1697,7 +1744,11 @@ class HudOverlay(
         // is up; the icon returns on the map screen.
         val carScreenUp = NavStateManager.paramConnectScreen() ==
             ParamConnectLayout.Screen.CAR && body != null
-        val vis = if (body == null || carScreenUp) View.GONE
+        // Map-screen icon/popup stays Param Connect gated;
+        // only the non-map car screen is ungated.
+        val vis = if (body == null || carScreenUp ||
+            !NavStateManager.hasComma() ||
+            !NavStateManager.bogalaConnectEnabled) View.GONE
             else View.VISIBLE
         val visChanged = ::rav4TouchWrapper.isInitialized &&
             rav4TouchWrapper.visibility != vis
@@ -1710,10 +1761,20 @@ class HudOverlay(
             rav4PopupView = null
             rav4PopupTelemetry = null
         } else {
+            rav4PopupView?.carKind = CarImagePolicy.kind(
+                CarImagePolicy.clean(body.carType)
+                    ?: NavStateManager.carType)
+            rav4PopupView?.bodyColorArgb =
+                NavStateManager.carColorArgb
+            rav4PopupView?.carTitle = CarImagePolicy.title(
+                CarImagePolicy.clean(body.carType)
+                    ?: NavStateManager.carType)
             rav4PopupView?.state = body
             val t = NavStateManager.watcherCarScreenLabel()
-                ?: "Driving telemetry unavailable"
-            if (rav4PopupTelemetry?.text?.toString() != t) {
+            rav4PopupTelemetry?.visibility =
+                if (t == null) View.GONE else View.VISIBLE
+            if (t != null &&
+                rav4PopupTelemetry?.text?.toString() != t) {
                 rav4PopupTelemetry?.text = t
             }
         }
@@ -1730,6 +1791,8 @@ class HudOverlay(
     /** Car-icon tap: top-down popup (Param Connect (beta) only).
      *  DialogRegistry: no popup during driving lockout. */
     private fun showRav4Popup() {
+        if (!NavStateManager.hasComma() ||
+            !NavStateManager.bogalaConnectEnabled) return
         val body = NavStateManager.watcherBodyStateForDisplay()
             ?: return
         if (rav4Popup?.isShowing == true) return
@@ -1738,7 +1801,16 @@ class HudOverlay(
         }
         val view = Rav4TopDownView(
             context, widthDp = 300f, collapsible = false
-        ).apply { state = body }
+        ).apply {
+            carKind = CarImagePolicy.kind(
+                CarImagePolicy.clean(body.carType)
+                    ?: NavStateManager.carType)
+            bodyColorArgb = NavStateManager.carColorArgb
+            carTitle = CarImagePolicy.title(
+                CarImagePolicy.clean(body.carType)
+                    ?: NavStateManager.carType)
+            state = body
+        }
         view.layoutParams = android.widget.FrameLayout.LayoutParams(
             android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
             android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -1746,8 +1818,9 @@ class HudOverlay(
         )
         val telemetry = android.widget.TextView(context).apply {
             rav4PopupTelemetry = this
-            text = NavStateManager.watcherCarScreenLabel()
-                ?: "Driving telemetry unavailable"
+            text = NavStateManager.watcherCarScreenLabel() ?: ""
+            visibility = if (text.isBlank()) View.GONE
+                else View.VISIBLE
             textSize = 13f
             fontFeatureSettings = HudTokens.FONT_FEATURE_TABULAR
             gravity = Gravity.CENTER

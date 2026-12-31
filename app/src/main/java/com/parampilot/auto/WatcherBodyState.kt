@@ -9,8 +9,8 @@ import org.json.JSONObject
  * so ParamAuto decodes them locally with the same live-proven
  * bits — no watcher or bogala.in change needed.
  *
- * Shown ONLY when the Param Connect (beta) toggle is ON (same gate as
- * driving state); toggle off = not parsed/applied/displayed.
+ * Body state feeds the non-map car screen, gated by comma
+ * presence only — not Param Connect (Paramesh, 2026-12-31).
  *
  * Honest unknowns, never faked:
  * - TPMS psi is NOT on broadcast CAN (bogala.in shows static
@@ -39,7 +39,9 @@ object WatcherBodyState {
         val blindspotRight: Boolean?,
         val acDriverLabel: String?,
         val acPassengerLabel: String?,
-        val solarLabel: String?
+        val solarLabel: String?,
+        /** Car type/fingerprint when the payload carries one. */
+        val carType: String? = null
     ) {
         /** All doors+hatch proven closed, any proven open, else null. */
         val allClosed: Boolean?
@@ -110,7 +112,13 @@ object WatcherBodyState {
             blindspotRight = root.optNullableBoolean("blindspot_right"),
             acDriverLabel = acLabel(root.optStringOrNull("ac_frame"), 0),
             acPassengerLabel = acLabel(root.optStringOrNull("ac_frame"), 1),
-            solarLabel = solarLabel(root.optStringOrNull("solar_frame"))
+            solarLabel = solarLabel(root.optStringOrNull("solar_frame")),
+            carType = listOf(
+                "car_type", "carType", "car_name", "vehicle",
+                "fingerprint", "car_fingerprint"
+            ).firstNotNullOfOrNull {
+                CarImagePolicy.clean(root.optStringOrNull(it))
+            }
         )
     }
 

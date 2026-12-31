@@ -123,7 +123,7 @@ class HudTokensTest {
         assertEquals("◀ ▷ │ 🚘 L○ R● │ 🚗 45 mph │ a +0.6  d 1.3", label)
     }
 
-    @Test fun drivingLabelHonestUnknownPreserved() {
+    @Test fun drivingLabelAvailableDataOnlyNoUnknown() {
         val label = WatcherSpeedLimit.drivingLabel(
             driving(
                 indL = null,
@@ -137,7 +137,8 @@ class HudTokensTest {
             ),
             now
         )
-        assertEquals("◀? ▶ │ 🚘 L? R? │ 🚗 ?", label)
+        // No-data sides/clusters hidden, never "?".
+        assertEquals("▶", label)
     }
 
     @Test fun drivingLabelSuppressesNegativeZeroAndStaleReturnsNull() {
@@ -179,9 +180,9 @@ class HudTokensTest {
         assertTrue(idle, idle.contains("acceleration +0.0"))
         assertTrue(idle, idle.contains("deceleration 0.0"))
 
-        val active = HudTokens.describeDrivingLabel("◀ ▷ │ 🚘 L● R? │ 🚗 45 mph")
+        val active = HudTokens.describeDrivingLabel("◀ ▷ │ 🚘 L● │ 🚗 45 mph")
         assertTrue(active, active.contains("Left signal on"))
-        assertTrue(active, active.contains("blind spot left occupied, right unknown"))
+        assertTrue(active, active.contains("blind spot left occupied"))
         assertTrue(active, active.contains("lead vehicle 45 mph"))
     }
 
@@ -218,7 +219,7 @@ class HudTokensTest {
         assertEquals("?", fmtTenths(Double.NEGATIVE_INFINITY, signed = false))
     }
 
-    @Test fun drivingLabelNonFiniteKinematicsAndLeadRenderHonestUnknown() {
+    @Test fun drivingLabelNonFiniteKinematicsAndLeadHidden() {
         val label = WatcherSpeedLimit.drivingLabel(
             driving(
                 leadPresent = true,
@@ -228,18 +229,18 @@ class HudTokensTest {
             ),
             now
         )!!
-        assertEquals("◁ ▷ │ 🚘 L○ R○ │ 🚗 ? │ a ?  d ?", label)
+        assertEquals("◁ ▷ │ 🚘 L○ R○", label)
 
-        // Extreme / corrupt finite lead speeds must fall back to '?' instead of Int.MAX_VALUE.
+        // Extreme / corrupt lead speeds hidden, not Int.MAX_VALUE.
         val hugeLead = WatcherSpeedLimit.drivingLabel(
             driving(leadPresent = true, leadSpeedMps = 1e9), now
         )!!
-        assertEquals("◁ ▷ │ 🚘 L○ R○ │ 🚗 ? │ a +0.0  d 0.0", hugeLead)
+        assertEquals("◁ ▷ │ 🚘 L○ R○ │ a +0.0  d 0.0", hugeLead)
 
         val overflowLead = WatcherSpeedLimit.drivingLabel(
             driving(leadPresent = true, leadSpeedMps = Double.MAX_VALUE), now
         )!!
-        assertEquals("◁ ▷ │ 🚘 L○ R○ │ 🚗 ? │ a +0.0  d 0.0", overflowLead)
+        assertEquals("◁ ▷ │ 🚘 L○ R○ │ a +0.0  d 0.0", overflowLead)
     }
 
     @Test fun gpuThermalAccentParsesPercentAndSingleDigitTemps() {
