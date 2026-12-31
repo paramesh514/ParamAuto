@@ -2,6 +2,8 @@ package com.parampilot.auto
 
 import android.content.Context
 import android.content.SharedPreferences
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -35,7 +37,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * watcher re-enables auth. The token is never required.
  *
  * Driving state (indicators/blindspot/accel/lead, same payload)
- * is gated by the "Bogala connect" Phone-data toggle (default
+ * is gated by the "Param Connect (beta)" Phone-data toggle (default
  * OFF, Paramesh 2026-12-26): toggle off = no driving-state
  * display and no driving-state application. The speed limit
  * itself stays Local/Bluetooth ungated — his wording gated
@@ -59,17 +61,25 @@ object WatcherSpeedLimit {
     /** Tolerated watcher clock lead; beyond this the stamp is bogus. */
     const val MAX_CLOCK_SKEW_MS = 30_000L
 
-    /** Poll cadence: the limit changes per road segment, not per second. */
-    const val POLL_MS = 10_000L
+    /** Server-push snapshot refresh cadence on /api/events
+     *  (watcher-side); ParamAuto itself never polls (Paramesh
+     *  2026-12-30: event based only, reconnect/health excepted). */
+    const val EVENT_REFRESH_MS = 10_000L
 
-    const val SOURCE_LABEL = "bogala"
+    const val SOURCE_LABEL = "param"
+
+    /** Legacy pre-rename tag, still accepted on read. */
+    const val LEGACY_SOURCE_LABEL = "bogala"
+
+    fun isWatcherSource(source: String?): Boolean =
+        source == SOURCE_LABEL || source == LEGACY_SOURCE_LABEL
 
     enum class Endpoint { COMMA_8080, NONE }
 
     data class Decision(
         val endpoint: Endpoint,
         val reason: String,
-        /** False = poll 8080 for Bogala driving/body only
+        /** False = poll 8080 for Param Connect (beta) driving/body only
          *  (CC/Cloud), speed-limit source unchanged (bug 128). */
         val applySpeedLimit: Boolean = endpoint == Endpoint.COMMA_8080
     )
@@ -89,12 +99,12 @@ object WatcherSpeedLimit {
                 "bluetooth mode (learned local IP)", true)
         mode == CommaClient.MODE_COMMA_CONNECT ->
             if (bogalaConnectOn) Decision(Endpoint.COMMA_8080,
-                "comma connect + bogala connect (learned local IP, driving only)", false)
+                "comma connect + Param Connect (beta) (learned local IP, driving only)", false)
             else Decision(Endpoint.NONE,
-                "comma connect: bogala off, 8080 is local only", false)
+                "comma connect: Param Connect (beta) off, 8080 is local only", false)
         mode == CommaClient.MODE_CLOUD ->
             if (bogalaConnectOn) Decision(Endpoint.COMMA_8080,
-                "galaxy cloud + bogala connect (learned local IP, driving only)", false)
+                "galaxy cloud + Param Connect (beta) (learned local IP, driving only)", false)
             else Decision(Endpoint.NONE,
                 "galaxy cloud: existing behavior, 8080 is local only", false)
         transport == NavStateManager.TransportType.IP ->
@@ -104,12 +114,12 @@ object WatcherSpeedLimit {
                 "auto + bluetooth transport (learned local IP)", true)
         transport == NavStateManager.TransportType.CLOUD ->
             if (bogalaConnectOn) Decision(Endpoint.COMMA_8080,
-                "auto + cloud + bogala connect (learned local IP, driving only)", false)
+                "auto + cloud + Param Connect (beta) (learned local IP, driving only)", false)
             else Decision(Endpoint.NONE,
                 "auto + cloud transport: existing behavior", false)
         else ->
             if (bogalaConnectOn) Decision(Endpoint.COMMA_8080,
-                "auto + no active transport + bogala connect (learned/hotspot IP, driving only)", false)
+                "auto + no active transport + Param Connect (beta) (learned/hotspot IP, driving only)", false)
             else Decision(Endpoint.NONE,
                 "no active local/bluetooth transport", false)
     }
@@ -276,8 +286,8 @@ object WatcherSpeedLimit {
         else -> DisplayChoice.UNKNOWN
     }
 
-    /** Driving-state freshness: state changes fast and the poll
-     *  is 10 s, so 30 s (3 missed polls) is stale/unknown. */
+    /** Driving-state freshness: events push on change plus a
+     *  10 s server refresh, so 30 s silence is stale/unknown. */
     const val DRIVING_FRESH_MS = 30_000L
 
     /**
@@ -381,7 +391,7 @@ object WatcherSpeedLimit {
         isStampFresh(state?.atMs, nowMs, DRIVING_FRESH_MS)
 
     /**
-     * Driving-state gate (Paramesh): Bogala-connect toggle ON
+     * Driving-state gate (Paramesh): Param Connect (beta) toggle ON
      * and a Local/Bluetooth 8080 decision. Toggle off means the
      * driving fields are neither applied nor displayed (the
      * speed-limit fetch on the same endpoint continues ungated).
@@ -391,10 +401,10 @@ object WatcherSpeedLimit {
         decision: Decision
     ): Pair<Boolean, String> = when {
         !bogalaConnectOn ->
-            false to "bogala connect toggle off"
+            false to "Param Connect (beta) toggle off"
         decision.endpoint != Endpoint.COMMA_8080 ->
             false to decision.reason
-        else -> true to "bogala connect on (${decision.reason})"
+        else -> true to "Param Connect (beta) on (${decision.reason})"
     }
 
     /**
@@ -540,13 +550,15 @@ object WatcherSpeedLimit {
  * the lead car is slower than limit - threshold (configurable,
  * default 5 mph), suggest switching lanes on phone + car. Same
  * decision both surfaces (shared business layer in
- * NavStateManager). Bogala-connect toggle ON only, fresh lead +
+ * NavStateManager). Param Connect (beta) toggle ON only, fresh lead +
  * fresh known limit only, blindspot/indicator context suppresses,
  * 60 s cooldown with re-arm when the condition clears.
  */
 object LeadLaneSuggestion {
 
     const val COOLDOWN_MS = 60_000L
+    /** Slow lead must hold this long (was ~2 polls x 10 s). */
+    const val SUSTAINED_MS = 8_000L
     const val DEFAULT_THRESHOLD_MPH = 5
     const val DISPLAY_MS = 15_000L
 
@@ -573,7 +585,7 @@ object LeadLaneSuggestion {
         val laneRightWidthM: Double? = null,
         /** lane_at fresh (<30 s): existence evidence is current. */
         val laneFresh: Boolean = false,
-        /** Slow-lead condition also held on the previous poll. */
+        /** Slow-lead condition also held on the previous event. */
         val sustained: Boolean = false
     )
 
@@ -598,7 +610,7 @@ object LeadLaneSuggestion {
         armed: Boolean
     ): Decision {
         if (!inputs.bogalaConnectOn) {
-            return Decision(Kind.NONE, "bogala connect toggle off",
+            return Decision(Kind.NONE, "Param Connect (beta) toggle off",
                 rearm = true)
         }
         if (!inputs.drivingFresh) {
@@ -633,7 +645,7 @@ object LeadLaneSuggestion {
         }
         if (!inputs.sustained) {
             return Decision(Kind.SUPPRESSED,
-                "lead slow not yet sustained (needs 2 polls); " +
+                "lead slow not yet sustained (needs ${SUSTAINED_MS / 1000}s); " +
                     laneEvidence(inputs))
         }
         // Directional ONLY on proven evidence: adjacent lane
@@ -817,17 +829,18 @@ class WatcherTokenStore(
 }
 
 /**
- * Throttled background poller for comma:8080/api. One daemon
- * thread, [WatcherSpeedLimit.POLL_MS] cadence, single-flight by
- * construction. Every state the user might need to diagnose —
- * source chosen, gate (no token / no learned IP / transport),
- * value+age, failures — journals on transition, never per poll.
+ * Event-only watcher client (Paramesh, 2026-12-30: "No more
+ * polling, watcher event based only"). One SSE thread consumes
+ * comma:8080/api/events (initial snapshot, immediate push on
+ * indicator/BSM/lead/body/speed-limit change, server snapshot
+ * refresh every 10 s, heartbeat); one health thread only
+ * expires stale state and journals gate transitions — it makes
+ * no network calls. Reconnect with backoff + host rediscovery
+ * is the only retry path; there is NO poll fallback, so an old
+ * watcher without /api/events leaves state honestly unknown
+ * (expired), never stale-faked.
  *
- * Failure handling: a failed fetch never fakes a value; the last
- * fresh reading ages out through the same freshness gate and the
- * display falls back to route/-- (NavStateManager expiry). A 200
- * carrying stale/null/no-fix is the watcher positively reporting
- * unknown, so it clears to the fallback immediately.
+ * Class name kept for callers; it no longer polls.
  */
 class WatcherSpeedLimitPoller(
     private val snapshot: () -> Snapshot,
@@ -851,7 +864,7 @@ class WatcherSpeedLimitPoller(
          *  private host is tried in order (a stale first entry
          *  must not strand polling, review r1). */
         val learnedIps: List<String?>,
-        /** Bogala-connect toggle: gates driving state only. */
+        /** Param Connect (beta) toggle: gates driving state only. */
         val bogalaConnectOn: Boolean
     )
 
@@ -860,81 +873,110 @@ class WatcherSpeedLimitPoller(
     /** Final isCurrent check + apply vs stop() clear (r3). */
     private val applyLock = Any()
     @Volatile private var thread: Thread? = null
+    @Volatile private var sseThread: Thread? = null
+    @Volatile private var sseConn: HttpURLConnection? = null
+    @Volatile private var lastSseJournalKey: String? = null
+    @Volatile private var lastSseProvenHost: String? = null
+    @Volatile private var lastSseProvenAtMs: Long = 0L
+    /** wake() bumps this; sseLoop treats a disconnect it caused
+     *  as re-evaluate, never as failure/host eviction (r1). */
+    private val wakeSeq = AtomicInteger(0)
+    private val sseConnLock = Any()
+    /** Idle SSE loop blocks here until wake() (no 2 s polling). */
+    private val idleLock = Object()
+    private val lifecycleLock = Any()
 
     // Transition journaling: last emitted key per concern.
     @Volatile private var lastDecisionKey: String? = null
-    @Volatile private var lastGateKey: String? = null
     @Volatile private var lastFailureKey: String? = null
     @Volatile private var lastDrivingGateKey: String? = null
 
-    // Failure backoff (review r1): an unreachable learned IP
-    // (Bluetooth with no LAN route) must not wake the radio
-    // every 10 s forever. 10s -> 20s -> 40s -> 60s cap; reset
-    // on success, wake(), or decision change.
-    @Volatile private var failureStreak = 0
-    @Volatile private var nextAttemptMs = 0L
 
-    fun start() {
-        if (!running.compareAndSet(false, true)) return
+    fun start() = synchronized(lifecycleLock) {
+        if (!running.compareAndSet(false, true)) return@synchronized
         val gen = generation.incrementAndGet()
-        thread = Thread({ loop(gen) }, "watcher-speed-limit").apply {
+        thread = Thread({ healthLoop(gen) }, "watcher-health").apply {
+            isDaemon = true
+            start()
+        }
+        // SSE push only: immediate BSM/indicator, no polling.
+        sseThread = Thread({ sseLoop(gen) }, "watcher-sse").apply {
             isDaemon = true
             start()
         }
     }
 
-    fun stop() {
+    fun stop() = synchronized(lifecycleLock) {
         running.set(false)
         generation.incrementAndGet()
         thread?.interrupt()
         thread = null
+        disconnectSseAsync()
+        synchronized(idleLock) { idleLock.notifyAll() }
+        sseThread?.interrupt()
+        sseThread = null
+        lastSseJournalKey = null
+        lastSseProvenHost = null
         synchronized(applyLock) {
             NavStateManager.clearWatcherSpeedLimit("client stopped")
             NavStateManager.clearWatcherDrivingState("client stopped")
             NavStateManager.clearWatcherBodyState("client stopped")
         }
         lastDecisionKey = null
-        lastGateKey = null
         lastFailureKey = null
         lastDrivingGateKey = null
-        failureStreak = 0
-        nextAttemptMs = 0L
         // A stopped client must not leave a watcher limit on
-        // screen ageing invisibly (review r1); restart re-polls
-        // immediately. Clearing above is inside applyLock.
+        // screen ageing invisibly (review r1). Clearing above
+        // is inside applyLock.
     }
 
-    /** Wake the sleep so a just-saved token / mode change polls now. */
+    /** Wake health + reconnect SSE now (token/mode/host change). */
     fun wake() {
-        failureStreak = 0
-        nextAttemptMs = 0L
         thread?.interrupt()
+        // Mode/token/host may have changed: drop the stream so
+        // the SSE loop re-evaluates gate + hosts immediately.
+        wakeSeq.incrementAndGet()
+        disconnectSseAsync()
+        synchronized(idleLock) { idleLock.notifyAll() }
+        sseThread?.interrupt()
+    }
+
+    private fun disconnectSseAsync() {
+        val conn = synchronized(sseConnLock) {
+            val c = sseConn; sseConn = null; c
+        } ?: return
+        Thread({ try { conn.disconnect() } catch (_: Throwable) {} }, "watcher-sse-close")
+            .apply { isDaemon = true; start() }
     }
 
     private fun isCurrent(gen: Int): Boolean =
         running.get() && generation.get() == gen
 
-    private fun loop(gen: Int) {
+    /** Health only: expiry + gate journal. No network here. */
+    private fun healthLoop(gen: Int) {
         while (running.get() && generation.get() == gen) {
             try {
-                tick(gen)
+                healthTick(gen)
             } catch (e: Exception) {
-                journalFailure("tick ${e.javaClass.simpleName}")
+                journalFailure("health ${e.javaClass.simpleName}")
             }
             try {
-                Thread.sleep(WatcherSpeedLimit.POLL_MS)
+                Thread.sleep(HEALTH_MS)
             } catch (_: InterruptedException) {
                 // wake() or stop(): the loop condition decides.
             }
         }
     }
 
-    private fun tick(gen: Int) {
+    private fun healthTick(gen: Int) {
+        if (!isCurrent(gen)) return
         val now = System.currentTimeMillis()
         // Expiry runs even when gated off, so a reading applied
         // under Local never lingers after switching to Cloud.
-        NavStateManager.expireWatcherSpeedLimit(now)
-        NavStateManager.expireWatcherDrivingState(now)
+        synchronized(applyLock) {
+            NavStateManager.expireWatcherSpeedLimit(now)
+            NavStateManager.expireWatcherDrivingState(now)
+        }
 
         val snap = snapshot()
         val decision = WatcherSpeedLimit.decide(
@@ -944,8 +986,6 @@ class WatcherSpeedLimitPoller(
             "${decision.endpoint}:${decision.applySpeedLimit}:${decision.reason}"
         if (decisionKey != lastDecisionKey) {
             lastDecisionKey = decisionKey
-            failureStreak = 0
-            nextAttemptMs = 0L
             ConnectionJournal.record(
                 ConnectionJournal.CAT_NAV,
                 "watcher speed limit: source=" +
@@ -973,86 +1013,23 @@ class WatcherSpeedLimitPoller(
                 onWatcherDisconnected(decision.reason)
             }
         }
-        if (decision.endpoint != WatcherSpeedLimit.Endpoint.COMMA_8080) {
-            // Re-entry into Local/Bluetooth must re-journal its
-            // gate/failure state (review r1).
-            lastGateKey = null
+        if (decision.endpoint ==
+            WatcherSpeedLimit.Endpoint.NONE) {
+            // Re-entry must re-journal gate state (review r1).
             lastFailureKey = null
             lastDrivingGateKey = null
-            return
         }
-        if (now < nextAttemptMs) return // failure backoff
+    }
 
-        // LAN-only, no auth now: token optional, sent only when
-        // the user saved one (watcher may re-enable auth).
-        val bearer = token()?.trim()?.ifEmpty { null }
-        val hosts = snap.learnedIps
-            .mapNotNull { WatcherSpeedLimit.privateHostOf(it) }
-            .distinct()
-        if (hosts.isEmpty()) {
-            journalGate(
-                "no learned private comma IP for 8080 " +
-                    "(transport=${snap.transport})"
-            )
-            onWatcherDisconnected("no learned private comma IP")
-            if (!decision.applySpeedLimit) onAllHostsFailed()
-            return
-        }
-        lastGateKey = null
-
-        var body: String? = null
-        var usedHost: String? = null
-        var lastError: String? = null
-        for (host in hosts) {
-            if (!isCurrent(gen)) return
-            try {
-                body = fetch(host, bearer)
-                usedHost = host
-                break
-            } catch (e: FetchException) {
-                lastError = e.message ?: "fetch failed"
-                // Auth rejection is host-independent: trying the
-                // next candidate only repeats the 401.
-                if (lastError.contains("auth rejected")) break
-            }
-        }
-        if (body == null) {
-            failureStreak++
-            val capMs = if (decision.applySpeedLimit) MAX_BACKOFF_MS
-                else DRIVING_ONLY_MAX_BACKOFF_MS
-            val backoffMs = minOf(
-                WatcherSpeedLimit.POLL_MS shl
-                    minOf(failureStreak - 1, 5),
-                capMs
-            )
-            nextAttemptMs = System.currentTimeMillis() + backoffMs
-            journalFailure(
-                "$lastError (tried ${hosts.joinToString(",")}; " +
-                    "retry in ${backoffMs / 1000}s)"
-            )
-            onWatcherDisconnected(
-                lastError ?: "8080 fetch failed"
-            )
-            if (!decision.applySpeedLimit &&
-                lastError?.contains("auth rejected") != true) {
-                onAllHostsFailed()
-            }
-            return
-        }
-        failureStreak = 0
-        nextAttemptMs = 0L
-        if (lastFailureKey != null) {
-            lastFailureKey = null
-            ConnectionJournal.record(
-                ConnectionJournal.CAT_NAV,
-                "watcher speed limit: 8080 fetch recovered " +
-                    "(host=$usedHost)"
-            )
-        }
-        // Re-check after the network round-trip: stop() or a
-        // mode switch mid-fetch must not apply this reading
-        // (interrupt does not unblock HttpURLConnection). The
-        // check+apply runs under applyLock vs stop()'s clear.
+    /**
+     * Apply one SSE event payload (identical
+     * payload contract). Re-checks gate after the network hop:
+     * stop()/mode switch mid-fetch must not apply stale state.
+     * Check+apply runs under applyLock vs stop()'s clear.
+     */
+    private fun applyPayload(
+        gen: Int, body: String, usedHost: String?
+    ) {
         synchronized(applyLock) {
         if (!isCurrent(gen)) return
         val after = snapshot()
@@ -1097,13 +1074,20 @@ class WatcherSpeedLimitPoller(
             )
             return
         }
-        // Proven watcher contact: relearn this host.
-        usedHost?.let {
-            onHostSuccess(it)
-            onWatcherConnected(it)
+        // Proven watcher contact: relearn host, throttled to
+        // host change or 60 s (events repeat per blinker).
+        // Relay pairing hook dedupes per host itself.
+        if (usedHost != null) {
+            onWatcherConnected(usedHost)
+            if (usedHost != lastSseProvenHost ||
+                applyNow - lastSseProvenAtMs >= 60_000L) {
+                lastSseProvenHost = usedHost
+                lastSseProvenAtMs = applyNow
+                onHostSuccess(usedHost)
+            }
         }
         // Speed limit: Local/Bluetooth ungated (applySpeedLimit
-        // is true there; Bogala-connect toggle gates driving
+        // is true there; Param Connect (beta) toggle gates driving
         // state only, per Paramesh). In Comma Connect/Cloud
         // applySpeedLimit is false by design: 8080 is fetched
         // for driving/body only and the speed-limit source is
@@ -1142,7 +1126,7 @@ class WatcherSpeedLimitPoller(
                 driving, applyNow
             )
         }
-        // My RAV4 top-down: same Bogala Connect gate; body
+        // My RAV4 top-down: same Param Connect (beta) gate; body
         // fields are neither applied nor displayed toggle-off.
         if (drivingAllowed) {
             if (bodyState != null) {
@@ -1156,50 +1140,153 @@ class WatcherSpeedLimitPoller(
         }
     }
 
-    private fun journalGate(reason: String) {
-        if (reason == lastGateKey) return
-        lastGateKey = reason
-        ConnectionJournal.record(
-            ConnectionJournal.CAT_NAV,
-            "watcher speed limit: gated off ($reason), no 8080 traffic"
-        )
+    private fun journalSse(key: String, message: String) {
+        if (key == lastSseJournalKey) return
+        lastSseJournalKey = key
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV, message)
     }
 
-    private fun journalFailure(reason: String) {
-        if (reason == lastFailureKey) return
-        lastFailureKey = reason
-        ConnectionJournal.record(
-            ConnectionJournal.CAT_NAV,
-            "watcher speed limit: 8080 fetch failed ($reason); " +
-                "keeping route/-- fallback, never stale"
-        )
+    /**
+     * SSE consume loop: connect to the first candidate host that
+     * serves /api/events, apply each driving event immediately,
+     * reconnect with backoff. Ineligible (no 8080 decision /
+     * no host) idles without traffic; no poll fallback in any
+     * failure mode, including an
+     * old watcher 404ing /api/events (state expires honestly).
+     */
+    private fun sseLoop(gen: Int) {
+        val failures = AtomicInteger(0)
+        var idleNotified = false
+        while (isCurrent(gen)) {
+            Thread.interrupted() // clear stale wake interrupt
+            try {
+                val wakeAtStart = wakeSeq.get()
+                val snap = snapshot()
+                val decision = WatcherSpeedLimit.decide(
+                    snap.mode, snap.transport, snap.noComma,
+                    snap.bogalaConnectOn)
+                val hosts = snap.learnedIps
+                    .mapNotNull {
+                        WatcherSpeedLimit.privateHostOf(it)
+                    }.distinct()
+                if (!WatcherSse.eligible(decision) ||
+                    hosts.isEmpty()) {
+                    journalSse("idle:${decision.reason}:${hosts.size}",
+                        "watcher sse: idle (" +
+                            "${decision.reason}, hosts=" +
+                            "${hosts.size}); event-only, no polling")
+                    if (hosts.isEmpty() && !idleNotified &&
+                        decision.endpoint ==
+                        WatcherSpeedLimit.Endpoint.COMMA_8080) {
+                        idleNotified = true
+                        onWatcherDisconnected(
+                            "no learned private comma IP")
+                        onAllHostsFailed()
+                    }
+                    // Block until wake() (mode/host/token change);
+                    // 30 s cap is health re-check, not polling.
+                    synchronized(idleLock) {
+                        if (wakeSeq.get() == wakeAtStart &&
+                            isCurrent(gen)) {
+                            idleLock.wait(30_000L)
+                        }
+                    }
+                    continue
+                }
+                idleNotified = false
+                val bearer = token()?.trim()?.ifEmpty { null }
+                var lastError: String? = null
+                var authError = false
+                var notFoundCount = 0
+                var hostFailures = 0
+                for (host in hosts) {
+                    if (!isCurrent(gen)) return
+                    try {
+                        val sawLine = streamEvents(
+                            gen, host, bearer, wakeAtStart) {
+                            failures.set(0)
+                        }
+                        lastError = "stream ended"
+                        if (sawLine) break
+                        hostFailures++
+                        continue
+                    } catch (e: Exception) {
+                        hostFailures++
+                        if (!isCurrent(gen)) return
+                        if (wakeSeq.get() != wakeAtStart) break
+                        lastError = "${e.message ?: e.javaClass.simpleName} ($host)"
+                        if (e is FetchException && e.isAuthError) {
+                            authError = true; break
+                        }
+                        if (e is FetchException && e.isNotFound) {
+                            notFoundCount++
+                        }
+                    }
+                }
+                if (wakeSeq.get() != wakeAtStart) {
+                    failures.set(0)
+                    continue
+                }
+                NavStateManager.onWatcherDisconnected()
+                onWatcherDisconnected(
+                    lastError ?: "watcher sse disconnected")
+                val streak = failures.incrementAndGet()
+                if (!authError &&
+                    notFoundCount < hostFailures) {
+                    onAllHostsFailed()
+                }
+                val backoff = WatcherSse.backoffMs(streak)
+                journalSse("down:$lastError",
+                    "watcher sse: disconnected ($lastError), " +
+                        "reconnect in ${backoff / 1000}s")
+                Thread.sleep(backoff)
+            } catch (_: InterruptedException) {
+                failures.set(0)
+            } catch (e: Exception) {
+                if (!isCurrent(gen)) return
+                journalSse("err:${e.javaClass.simpleName}",
+                    "watcher sse: ${e.javaClass.simpleName}, " +
+                        "reconnecting")
+                try {
+                    Thread.sleep(5_000L)
+                } catch (_: InterruptedException) {
+                }
+            }
+        }
     }
 
-    private class FetchException(message: String) : Exception(message)
-
-    private fun fetch(
-        host: String,
-        bearer: String?
-    ): String {
-        val conn = URL(WatcherSpeedLimit.urlFor(host))
+    private fun streamEvents(
+        gen: Int, host: String, bearer: String?,
+        wakeAtStart: Int,
+        onFirstLine: () -> Unit
+    ): Boolean {
+        val conn = URL(WatcherSse.urlFor(host))
             .openConnection() as HttpURLConnection
+        synchronized(sseConnLock) {
+            if (!isCurrent(gen) ||
+                wakeSeq.get() != wakeAtStart) {
+                try { conn.disconnect() } catch (_: Throwable) {}
+                return false
+            }
+            sseConn = conn
+        }
+        var sawLine = false
         try {
             conn.requestMethod = "GET"
-            conn.connectTimeout = TIMEOUT_MS
-            conn.readTimeout = TIMEOUT_MS
+            conn.connectTimeout = WatcherSse.CONNECT_TIMEOUT_MS
+            conn.readTimeout = WatcherSse.READ_TIMEOUT_MS
             conn.instanceFollowRedirects = false
+            conn.useCaches = false
             if (bearer != null) {
                 conn.setRequestProperty(
-                    "Authorization", "Bearer $bearer"
-                )
+                    "Authorization", "Bearer $bearer")
             }
-            conn.setRequestProperty("Accept", "application/json")
+            conn.setRequestProperty("Accept", "text/event-stream")
+            conn.setRequestProperty("Accept-Encoding", "identity")
+            conn.setRequestProperty("Cache-Control", "no-cache")
             conn.setRequestProperty("User-Agent", "ParamAuto")
             val code = conn.responseCode
             if (code != HttpURLConnection.HTTP_OK) {
-                // Drain a bounded prefix so the socket can close
-                // cleanly; the body is never journaled (it could
-                // echo request data) — status code only.
                 try {
                     conn.errorStream?.let {
                         BoundedIo.readTextPrefix(it)
@@ -1207,34 +1294,64 @@ class WatcherSpeedLimitPoller(
                 } catch (_: Exception) {
                 }
                 throw FetchException(
-                    if (code == 401 || code == 403) {
-                        "HTTP $code auth rejected — watcher now " +
-                            "requires auth; save its token in " +
-                            "Settings -> Phone data"
-                    } else {
-                        "HTTP $code from $host:${WatcherSpeedLimit.PORT}"
-                    }
-                )
+                    when (code) {
+                        401, 403 -> "HTTP $code auth rejected — " +
+                            "save watcher token in Settings"
+                        404 -> "HTTP 404 no /api/events " +
+                            "(old watcher, update it)"
+                        else -> "HTTP $code from $host"
+                    },
+                    isAuthError = code == 401 || code == 403,
+                    isNotFound = code == 404)
             }
-            return BoundedIo.readText(
-                conn.inputStream, MAX_BODY_BYTES
-            )
-        } catch (e: FetchException) {
-            throw e
-        } catch (e: Exception) {
-            throw FetchException(
-                "${e.javaClass.simpleName} reaching " +
-                    "$host:${WatcherSpeedLimit.PORT}"
-            )
+            journalSse("up:$host",
+                "watcher sse: connected $host:" +
+                    "${WatcherSpeedLimit.PORT}${WatcherSse.PATH} " +
+                    "(event-only BSM/indicator push)")
+            val reader = BufferedReader(
+                InputStreamReader(conn.inputStream, Charsets.UTF_8))
+            val parser = WatcherSse.Parser()
+            while (isCurrent(gen)) {
+                // Bounded line reader: abort before buffering an
+                // unbounded line from a runaway peer (r1).
+                val line = WatcherSse.readBoundedLine(
+                    reader, WatcherSse.MAX_EVENT_BYTES)
+                    ?: break
+                if (!sawLine) {
+                    // Reset backoff only on real stream data,
+                    // not bare 200+EOF (r2 tight-loop guard).
+                    sawLine = true
+                    onFirstLine()
+                }
+                val payload = parser.feed(line) ?: continue
+                applyPayload(gen, payload, host)
+            }
+            return sawLine
         } finally {
+            synchronized(sseConnLock) {
+                if (sseConn === conn) sseConn = null
+            }
             conn.disconnect()
         }
     }
 
+    private fun journalFailure(reason: String) {
+        if (reason == lastFailureKey) return
+        lastFailureKey = reason
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "watcher: 8080 event failed ($reason); " +
+                "state expires to route/--, never stale"
+        )
+    }
+
+    private class FetchException(
+        message: String,
+        val isAuthError: Boolean = false,
+        val isNotFound: Boolean = false
+    ) : Exception(message)
+
     private companion object {
-        const val MAX_BACKOFF_MS = 60_000L
-        const val DRIVING_ONLY_MAX_BACKOFF_MS = 60_000L
-        const val TIMEOUT_MS = 1_500
-        const val MAX_BODY_BYTES = 256 * 1024
+        const val HEALTH_MS = 5_000L
     }
 }

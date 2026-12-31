@@ -258,13 +258,14 @@ class WatcherSpeedLimitTest {
     }
 
     @Test fun bogalaSourceLabel() {
-        assertEquals("bogala", SpeedLimitSource.label("bogala", 45))
+        assertEquals("param", SpeedLimitSource.label("bogala", 45))
+        assertEquals("param", SpeedLimitSource.label("param", 45))
         assertEquals("comma", SpeedLimitSource.label("sg", 45))
         assertEquals("route", SpeedLimitSource.label("osm", 45))
         assertNull(SpeedLimitSource.label("bogala", 0))
     }
 
-    // ---- Driving state + Bogala connect gate ----
+    // ---- Driving state + Param Connect (beta) gate ----
 
     private fun drivingJson(at: String = "2026-12-26T09:24:00Z") =
         """
@@ -341,7 +342,7 @@ class WatcherSpeedLimitTest {
         assertFalse(WatcherSpeedLimit.drivingGate(false, local).first)
         assertTrue(WatcherSpeedLimit.drivingGate(true, local).first)
         assertFalse(WatcherSpeedLimit.drivingGate(true, cloud).first)
-        // Bug 128: Bogala ON polls 8080 driving-only in CC/Cloud.
+        // Bug 128: Param Connect (beta) ON polls 8080 driving-only in CC/Cloud.
         val ccOn = WatcherSpeedLimit.decide(
             CommaClient.MODE_COMMA_CONNECT, none,
             noComma = false, bogalaConnectOn = true)
@@ -366,7 +367,7 @@ class WatcherSpeedLimitTest {
 
     @Test fun autoNoneWithBogalaOnPollsDrivingOnly() {
         // Bug 129: AA-only / auto mode with no active local/BT transport
-        // yet must still poll 8080 driving-only when Bogala Connect is ON.
+        // yet must still poll 8080 driving-only when Param Connect (beta) is ON.
         val autoNoneOn = WatcherSpeedLimit.decide(
             CommaClient.MODE_AUTO, none,
             noComma = false, bogalaConnectOn = true
@@ -388,7 +389,7 @@ class WatcherSpeedLimitTest {
         assertEquals(fetch, autoCloudOn.endpoint)
         assertFalse(autoCloudOn.applySpeedLimit)
 
-        // Bogala OFF unchanged: no 8080 fetch without active local/BT.
+        // Param Connect (beta) OFF unchanged: no 8080 fetch without active local/BT.
         val autoNoneOff = WatcherSpeedLimit.decide(
             CommaClient.MODE_AUTO, none,
             noComma = false, bogalaConnectOn = false
@@ -396,7 +397,7 @@ class WatcherSpeedLimitTest {
         assertEquals(noFetch, autoNoneOff.endpoint)
         assertFalse(autoNoneOff.applySpeedLimit)
 
-        // Phone-only / noComma still never fetch even with Bogala ON.
+        // Phone-only / noComma still never fetch even with Param Connect (beta) ON.
         assertEquals(
             noFetch,
             WatcherSpeedLimit.decide(
@@ -679,9 +680,9 @@ class WatcherSpeedLimitTest {
             assertEquals(45, NavStateManager.speedLimitMph)
             assertEquals(45, NavStateManager.freshWatcherMph(now))
             assertEquals(
-                "bogala",
+                WatcherSpeedLimit.SOURCE_LABEL,
                 NavStateManager.latestPacket?.speedLimit?.source
-                    ?: "bogala" // packet may not exist in JVM test
+                    ?: WatcherSpeedLimit.SOURCE_LABEL // packet may not exist in JVM test
             )
             // Expired: clears display + last-known, never stale.
             NavStateManager.expireWatcherSpeedLimit(now + 121_000L)

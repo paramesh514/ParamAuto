@@ -712,7 +712,7 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         }
     }
 
-    private val muteListener: (Boolean) -> Unit = {
+    private val muteListener: (VoiceGuidancePrefs.SoundMode) -> Unit = {
         mainHandler.post { drawMapOnSurface() }
     }
 
@@ -1251,11 +1251,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
                     drawMapOnSurface()
                 }
                 CarRailButton.MUTE -> {
-                    val enable = VoiceGuidancePrefs.toggle(
+                    val soundMode = VoiceGuidancePrefs.cycle(
                         carContext.applicationContext, VoiceGuidancePrefs.Source.CAR)
                     CarToast.makeText(
                         carContext,
-                        if (enable) "Voice guidance on" else "Voice guidance muted",
+                        "Sound: ${soundMode.label}",
                         CarToast.LENGTH_SHORT
                     ).show()
                     drawMapOnSurface()
@@ -3043,7 +3043,8 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             // Simplified layout (2026-12-19): one cue line
             // (the road), no extra road/place line — smaller
             // host turn card. Lanes still speed-gated below.
-            .setCue(HostCardContent.cue(targetRoad))
+            .setCue(HostCardContent.cue(
+                VoiceGuidanceController.highlightBanner?.let { "$it · $targetRoad" } ?: targetRoad))
             .apply {
                 HostCardContent.roadLine()?.let { setRoad(it) }
                 // NF-2: template Step carries real lane guidance

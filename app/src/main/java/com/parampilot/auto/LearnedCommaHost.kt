@@ -45,7 +45,7 @@ object LearnedCommaHost {
         WATCHER("watcher"),
         // Athena deviceState carries no LAN IP today, so athena
         // contact alone cannot learn a host; in Comma Connect
-        // the watcher fetch (Bogala Connect) is the learning
+        // the watcher fetch (Param Connect (beta)) is the learning
         // contact. Reserved for an athena-reported host.
         ATHENA("athena");
 

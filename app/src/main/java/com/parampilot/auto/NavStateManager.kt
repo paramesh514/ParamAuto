@@ -2002,7 +2002,7 @@ object NavStateManager {
      * (speed_limit_at age < 120 s, gps_fix true). While fresh it
      * outranks the phone route-derived limit — every other writer
      * of [speedLimitMph] checks [watcherSpeedLimitFresh] first —
-     * and the packet source reads "bogala" (SpeedLimitSource).
+     * and the packet source reads "param" (legacy "bogala") (SpeedLimitSource).
      * Stale/null clears back to route/--, never a stale value.
      *
      * One immutable holder (review r1): mph/atMs/road are read
@@ -2077,7 +2077,7 @@ object NavStateManager {
         val changed = mph != prev?.mph ||
             reading.road != prev?.road ||
             speedLimitMph != mph ||
-            packetInfo?.source != WatcherSpeedLimit.SOURCE_LABEL ||
+            !WatcherSpeedLimit.isWatcherSource(packetInfo?.source) ||
             packetInfo?.offsetMs !=
                 getSlcOffsetMph(mph) / Units.MS_TO_MPH
         watcherState = WatcherState(
@@ -2096,7 +2096,7 @@ object NavStateManager {
                 ?: 0L) / 1000
             ConnectionJournal.record(
                 ConnectionJournal.CAT_NAV,
-                "speed limit: $mph mph source=bogala (watcher 8080" +
+                "speed limit: $mph mph source=${WatcherSpeedLimit.SOURCE_LABEL} (watcher 8080" +
                     (reading.source?.let { "/$it" } ?: "") +
                     ") road=${reading.road ?: "unknown"} " +
                     "age=${ageSec}s"
@@ -2118,8 +2118,8 @@ object NavStateManager {
         fallbackToRoute: Boolean = true
     ) {
         val oldWatcherMph = watcherState?.mph ?: 0
-        val packetWasBogala = latestPacket?.speedLimit?.source ==
-            WatcherSpeedLimit.SOURCE_LABEL
+        val packetWasBogala = WatcherSpeedLimit.isWatcherSource(
+            latestPacket?.speedLimit?.source)
         val wasApplied = oldWatcherMph > 0 || packetWasBogala
         watcherState = null
         if (!wasApplied) return
@@ -2187,7 +2187,7 @@ object NavStateManager {
     }
 
     /**
-     * Bogala connect (Phone data toggle, default OFF, persisted
+     * Param Connect (beta) (Phone data toggle, default OFF, persisted
      * by CommaClient): gates watcher driving state + lead-lane
      * suggestion only. Speed limit stays Local/Bluetooth ungated.
      */
@@ -2201,7 +2201,7 @@ object NavStateManager {
     var watcherDrivingState: WatcherSpeedLimit.DrivingState? = null
         private set
 
-    /** My RAV4 top-down body state (Bogala Connect only). */
+    /** My RAV4 top-down body state (Param Connect (beta) only). */
     @Volatile
     var watcherBodyState: WatcherBodyState.State? = null
         private set
@@ -2215,7 +2215,7 @@ object NavStateManager {
         state: WatcherBodyState.State
     ) {
         if (!bogalaConnectEnabled) {
-            clearWatcherBodyStateLocked("bogala connect toggle off")
+            clearWatcherBodyStateLocked("Param Connect (beta) toggle off")
             return
         }
         val prev = watcherBodyState
@@ -2260,7 +2260,7 @@ object NavStateManager {
         }
     }
 
-    /** Top-down view data: null unless Bogala Connect ON. */
+    /** Top-down view data: null unless Param Connect (beta) ON. */
     fun watcherBodyStateForDisplay(): WatcherBodyState.State? =
         if (bogalaConnectEnabled) watcherBodyState else null
 
@@ -2279,8 +2279,10 @@ object NavStateManager {
     @Volatile private var laneSuggestionUntilMs: Long = 0L
     @Volatile private var lastLaneSuggestionMs: Long = 0L
     @Volatile private var laneSuggestionArmed: Boolean = true
-    /** Consecutive slow-lead evaluations (sustained gate). */
-    @Volatile private var slowLeadStreak: Int = 0
+    /** Slow-lead condition start (sustained time gate; SSE
+     *  events can arrive ms apart, count no longer means time). */
+    @Volatile private var slowLeadSinceMs: Long = 0L
+    @Volatile private var lastSuppressedReason: String? = null
 
     fun applyWatcherDrivingState(
         state: WatcherSpeedLimit.DrivingState,
@@ -2292,7 +2294,7 @@ object NavStateManager {
         nowMs: Long
     ) {
         if (!bogalaConnectEnabled) {
-            clearWatcherDrivingStateLocked("bogala connect toggle off")
+            clearWatcherDrivingStateLocked("Param Connect (beta) toggle off")
             return
         }
         if (!WatcherSpeedLimit.isDrivingFresh(state, nowMs)) {
@@ -2338,6 +2340,13 @@ object NavStateManager {
         notifyChanged()
     }
 
+    /** SSE dropped: sustained-lead timer must not carry over
+     *  a disconnect gap (review r3). */
+    fun onWatcherDisconnected() = synchronized(drivingLock) {
+        slowLeadSinceMs = 0L
+        lastSuppressedReason = null
+    }
+
     fun clearWatcherDrivingState(reason: String) =
         synchronized(drivingLock) { clearWatcherDrivingStateLocked(reason) }
 
@@ -2350,7 +2359,8 @@ object NavStateManager {
         activeLaneSuggestion = null
         laneSuggestionUntilMs = 0L
         laneSuggestionArmed = true
-        slowLeadStreak = 0
+        slowLeadSinceMs = 0L
+        lastSuppressedReason = null
         if (had) {
             ConnectionJournal.record(
                 ConnectionJournal.CAT_NAV,
@@ -2383,7 +2393,7 @@ object NavStateManager {
     @Volatile private var cachedBlinkerBsm: BlinkerCache? = null
 
     /**
-     * Shared phone+car blinker/BSM display state: Bogala
+     * Shared phone+car blinker/BSM display state: Param Connect (beta)
      * Connect ON + fresh watcher driving state only, else
      * null (hidden, honest unknown). Indicator/blindspot
      * transitions are journaled in applyWatcherDrivingState.
@@ -2419,6 +2429,80 @@ object NavStateManager {
             ?.takeIf { nowMs < laneSuggestionUntilMs }
         if (suggestion == null) base
             else "$base\n⚠ $suggestion"
+    }
+
+    /**
+     * Param Connect (beta) map-screen pill (phone + car map):
+     * gear while driving + destination-set only. Everything
+     * else lives on the car screen ([watcherCarScreenLabel]).
+     * OFF: legacy driving label, layout unchanged.
+     */
+    fun watcherMapLabel(
+        nowMs: Long = System.currentTimeMillis()
+    ): String? = ParamConnectLayout.mapLabel(
+        paramConnectOn = bogalaConnectEnabled,
+        gear = watcherBodyState?.takeUnless { it.isStale(nowMs) }?.gear,
+        destinationSet = activeDestination != null,
+        legacyLabel = if (bogalaConnectEnabled) null
+            else watcherDrivingLabel(nowMs)
+    )
+
+    /** Car-screen label: full telemetry, preserved. */
+    fun watcherCarScreenLabel(
+        nowMs: Long = System.currentTimeMillis()
+    ): String? = ParamConnectLayout.carScreenLabel(
+        bogalaConnectEnabled,
+        watcherBodyState?.takeUnless { it.isStale(nowMs) }?.gear,
+        activeDestination != null, watcherDrivingLabel(nowMs)
+    )
+
+    /**
+     * Automatic phone screen (Param Connect beta ON only):
+     * car screen when non-driving + no destination, map when
+     * driving/moving or a destination is set. OFF = map
+     * (legacy). Shared decision; HudOverlay only renders it
+     * and journals transitions. Re-evaluated on the existing
+     * state-change events, never polled.
+     */
+    fun paramConnectScreen(
+        nowMs: Long = System.currentTimeMillis()
+    ): ParamConnectLayout.Screen {
+        val body = watcherBodyState
+        return ParamConnectLayout.screen(
+            paramConnectOn = bogalaConnectEnabled,
+            hasBodyState = body != null,
+            gear = body?.gear,
+            gearFresh = body != null && !body.isStale(nowMs),
+            speedMs = speedMs,
+            destinationSet = activeDestination != null
+        )
+    }
+
+    fun watcherAaDrivingLabel(nowMs: Long = System.currentTimeMillis()): String? =
+        if (paramConnectScreen(nowMs) == ParamConnectLayout.Screen.CAR)
+            listOfNotNull(watcherBodySummary(nowMs), watcherCarScreenLabel(nowMs))
+                .filter { it.isNotBlank() }.joinToString("\n").ifBlank { null }
+        else watcherMapLabel(nowMs)
+
+    /** One-line body summary for the auto car screen.
+     *  Fuel is not in the watcher payload the app reads, so
+     *  it stays an honest unknown, never estimated here. */
+    fun watcherBodySummary(
+        nowMs: Long = System.currentTimeMillis()
+    ): String? {
+        val s = watcherBodyStateForDisplay() ?: return null
+        val doors = when (s.allClosed) {
+            true -> "doors closed"
+            false -> "door/hatch OPEN"
+            null -> "doors unknown"
+        }
+        val odo = s.odometerMiles?.let {
+            "%,d mi".format(java.util.Locale.US, it)
+        } ?: "odometer unknown"
+        val stale = if (s.isStale(nowMs)) " · last known" else ""
+        return "$doors · ${s.lockState} · gear " +
+            "${s.gear ?: "unknown"} · $odo · " +
+            "fuel unknown · ${s.ageLabel(nowMs)}$stale"
     }
 
     /**
@@ -2487,17 +2571,23 @@ object NavStateManager {
                     state?.laneAtMs, nowMs,
                     WatcherSpeedLimit.DRIVING_FRESH_MS
                 ),
-                sustained = slowLeadStreak >= 1
+                sustained = slowLeadSinceMs > 0L &&
+                    nowMs - slowLeadSinceMs >=
+                    LeadLaneSuggestion.SUSTAINED_MS
             ),
             nowMs, lastLaneSuggestionMs, laneSuggestionArmed
         )
         // Sustained tracking: SUGGEST/SUPPRESSED both mean the
-        // slow-lead condition held this poll; NONE clears it.
-        slowLeadStreak = if (
-            decision.kind == LeadLaneSuggestion.Kind.NONE
-        ) 0 else slowLeadStreak + 1
+        // slow-lead condition holds; NONE clears the timer.
+        if (decision.kind == LeadLaneSuggestion.Kind.NONE) {
+            slowLeadSinceMs = 0L
+            lastSuppressedReason = null
+        } else if (slowLeadSinceMs == 0L) {
+            slowLeadSinceMs = nowMs
+        }
         when (decision.kind) {
             LeadLaneSuggestion.Kind.SUGGEST -> {
+                lastSuppressedReason = null
                 activeLaneSuggestion = decision.message
                 laneSuggestionUntilMs =
                     nowMs + LeadLaneSuggestion.DISPLAY_MS
@@ -2515,13 +2605,16 @@ object NavStateManager {
                     activeLaneSuggestion = null
                     laneSuggestionUntilMs = 0L
                 }
-                // Journal EACH decision while slow-lead holds
-                // (Paramesh), including cooldown waits.
-                ConnectionJournal.record(
-                    ConnectionJournal.CAT_NAV,
-                    "lane suggestion: suppressed/wait " +
-                        "(${decision.reason})"
-                )
+                // Journal suppressed transitions (SSE events
+                // can repeat ms apart; identical reason deduped).
+                if (decision.reason != lastSuppressedReason) {
+                    lastSuppressedReason = decision.reason
+                    ConnectionJournal.record(
+                        ConnectionJournal.CAT_NAV,
+                        "lane suggestion: suppressed/wait " +
+                            "(${decision.reason})"
+                    )
+                }
             }
             LeadLaneSuggestion.Kind.NONE -> {
                 if (decision.rearm) laneSuggestionArmed = true
@@ -3568,7 +3661,7 @@ object NavStateManager {
         if (watcherNow != null) {
             // Watcher precedence (comma:8080): this packet replaced
             // latestPacket wholesale above, so re-stamp the watcher
-            // limit + "bogala" provenance onto it; the packet's own
+            // limit + "param" provenance onto it; the packet's own
             // PreviousSpeedLimit/route value must not overwrite the
             // comma watcher's fresher reading every poll.
             speedLimitMph = watcherNow.mph
@@ -3578,9 +3671,9 @@ object NavStateManager {
                 )
             }
         } else if (pkt.speedLimit.limitMs > 0.0 &&
-            pkt.speedLimit.source != WatcherSpeedLimit.SOURCE_LABEL &&
+            !WatcherSpeedLimit.isWatcherSource(pkt.speedLimit.source) &&
             !(usePhoneSpeedLimit && routeLimitSeries != null)) {
-            // A bogala-tagged packet here is an expired watcher
+            // A param-tagged (legacy bogala) packet here is an expired watcher
             // reading stamped before expiry (review r1): never
             // re-apply it as a payload limit.
             // PreviousSpeedLimit is the comma SLC's LAST accepted

@@ -46,6 +46,9 @@ class ParamAuto : Application() {
         // Restore a running trip before any surface opens, so
         // phone/car reopen on navigation, not search.
         NavStateManager.appContext = applicationContext
+        // New-model catalog check on comma-connected events, wired
+        // app-scoped so Android Auto cold starts are covered too.
+        ModelCatalogChecker.init(this)
         // Authoritative AA connection for driving lockout:
         // no head unit => phone always usable.
         NavStateManager.startCarConnectionMonitor(this)

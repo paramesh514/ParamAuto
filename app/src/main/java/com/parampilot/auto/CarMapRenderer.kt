@@ -1697,7 +1697,7 @@ class CarMapRenderer {
                 NavStateManager.latestPacket?.speedLimit?.source, speedLimitMph
             ),
             speedLimitStale = speedLimitMph <= 0 && NavStateManager.lastKnownSpeedLimitMph > 0,
-            drivingLabel = NavStateManager.watcherDrivingLabel(),
+            drivingLabel = NavStateManager.watcherAaDrivingLabel(),
             compact = compact
         )
 
@@ -1797,7 +1797,7 @@ class CarMapRenderer {
             if (!ribbonSlot0Taken && syncDrawn)
                 ribbonSlot0Taken = true
         }
-        // Blinker + BSM corner badges (Bogala Connect only,
+        // Blinker + BSM corner badges (Param Connect (beta) only,
         // shared state with phone; Paramesh white circles):
         // left badge just right of the host TBT banner, right
         // badge top-right corner — glyph-only override of
@@ -2407,7 +2407,7 @@ class CarMapRenderer {
             if (bogalaOn) {
                 "car blinker/BSM hidden: state=null (stale/no data/all unknown)"
             } else {
-                "car blinker/BSM hidden: state=null (bogala toggle off)"
+                "car blinker/BSM hidden: state=null (Param Connect (beta) toggle off)"
             }
         )
     }
