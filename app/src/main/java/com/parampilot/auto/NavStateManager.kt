@@ -2740,6 +2740,12 @@ object NavStateManager {
     var phoneDirectionProviders: Set<PhoneSourceOrder.Source> =
         PhoneSourceOrder.ORDER.toSet()
 
+    /** User drag-rearranged provider priority (all 3, most
+     *  preferred first); drives phone directions + speed limit. */
+    @Volatile
+    var phoneProviderOrder: List<PhoneSourceOrder.Source> =
+        PhoneSourceOrder.ORDER
+
     /** True while any of the comma's Google free limits is at/over
      *  the 95% switch threshold (Param, 2026-11-18): the phone then
      *  stops using its own Google key too and everything runs on
