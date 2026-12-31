@@ -2949,6 +2949,68 @@ visibility = if (viewedMode == CommaClient.MODE_CLOUD) View.VISIBLE else View.GO
                     }
                 }
             }
+            refreshModeRows()
+
+            // Parallel transports (Paramesh 2026-12-30): all run
+            // together, toggle one never deselects another.
+            body.addView(createSectionHeader(
+                "TRANSPORTS — ALL RUN IN PARALLEL", pal))
+            val transportCard = createGroupCard(pal)
+            ParallelTransportPolicy.available(branch)
+                .forEachIndexed { idx, transport ->
+                    if (idx > 0) transportCard.addView(
+                        createDivider(pal))
+                    val badge = TextView(activity).apply {
+                        dpText(11.5f)
+                        typeface = Typeface.create(
+                            "sans-serif-medium", Typeface.BOLD)
+                        setTextColor(pal.accentBlue)
+                        background = HudOverlay.makeCardBg(
+                            activity, pal.accentBlueTonalBg, 12)
+                        setPadding(dp(10), dp(4), dp(10), dp(4))
+                    }
+                    lateinit var rowRef: LinearLayout
+                    fun renderBadge() {
+                        val on = transport in
+                            NavStateManager.parallelTransports
+                        badge.text = if (on) "On" else "Off"
+                        badge.alpha = 1f
+                        rowRef.contentDescription = transport.label +
+                            " transport " + if (on) "on" else "off"
+                    }
+                    val row = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(16), dp(14), dp(16), dp(14))
+                        isClickable = true; isFocusable = true
+                        minimumHeight = dp(48)
+                    }
+                    rowRef = row
+                    renderBadge()
+                    row.addView(TextView(activity).apply {
+                        text = transport.label
+                        dpText(15f)
+                        setTextColor(pal.textPrimary)
+                        layoutParams = LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    row.addView(badge)
+                    row.setOnClickListener {
+                        val c = client
+                        if (c == null) {
+                            Toast.makeText(activity.applicationContext,
+                                "App is still starting — try again",
+                                Toast.LENGTH_SHORT).show()
+                        } else {
+                            c.toggleParallelTransport(transport)
+                            renderBadge()
+                        }
+                    }
+                    transportCard.addView(row)
+                }
+            body.addView(transportCard)
+            body.addView(createSectionHeader(
+                "PRIMARY GALAXY ROUTE", pal))
             body.addView(listCard)
 
             // The comma's IP, displayed (Param, 2026-11-27): the
