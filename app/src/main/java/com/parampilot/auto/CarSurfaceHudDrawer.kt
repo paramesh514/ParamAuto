@@ -300,7 +300,7 @@ class CarSurfaceHudDrawer {
             val pillW = cachedDrivingPillW
             val pillH = lines.size * lineH + padY * 2
             val left = maxOf(0f, right - pillW)
-            val top = maxOf(2f, signTop - pillH - 8f)
+            val top = if (signTop - pillH - 8f >= 2f) signTop - pillH - 8f else bottomY + 16f
             val radius = if (!modern) (if (lines.size > 1) 14f else 16f) else if (lines.size > 1) 20f else 18f // modern pill
             shadowRect.set(left, top + 2f, right, top + pillH + 2f)
             canvas.drawRoundRect(shadowRect, radius, radius, cardDropShadow)

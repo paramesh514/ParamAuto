@@ -2447,6 +2447,55 @@ object NavStateManager {
     )
 
     /**
+     * Automatic phone screen (Param Connect beta ON only):
+     * car screen when non-driving + no destination, map when
+     * driving/moving or a destination is set. OFF = map
+     * (legacy). Shared decision; HudOverlay only renders it
+     * and journals transitions. Re-evaluated on the existing
+     * state-change events, never polled.
+     */
+    fun paramConnectScreen(
+        nowMs: Long = System.currentTimeMillis()
+    ): ParamConnectLayout.Screen {
+        val body = watcherBodyState
+        return ParamConnectLayout.screen(
+            paramConnectOn = bogalaConnectEnabled,
+            hasBodyState = body != null,
+            gear = body?.gear,
+            gearFresh = body != null && !body.isStale(nowMs),
+            speedMs = speedMs,
+            destinationSet = activeDestination != null
+        )
+    }
+
+    fun watcherAaDrivingLabel(nowMs: Long = System.currentTimeMillis()): String? =
+        if (paramConnectScreen(nowMs) == ParamConnectLayout.Screen.CAR)
+            listOfNotNull(watcherBodySummary(nowMs), watcherCarScreenLabel(nowMs))
+                .filter { it.isNotBlank() }.joinToString("\n").ifBlank { null }
+        else watcherMapLabel(nowMs)
+
+    /** One-line body summary for the auto car screen.
+     *  Fuel is not in the watcher payload the app reads, so
+     *  it stays an honest unknown, never estimated here. */
+    fun watcherBodySummary(
+        nowMs: Long = System.currentTimeMillis()
+    ): String? {
+        val s = watcherBodyStateForDisplay() ?: return null
+        val doors = when (s.allClosed) {
+            true -> "doors closed"
+            false -> "door/hatch OPEN"
+            null -> "doors unknown"
+        }
+        val odo = s.odometerMiles?.let {
+            "%,d mi".format(java.util.Locale.US, it)
+        } ?: "odometer unknown"
+        val stale = if (s.isStale(nowMs)) " · last known" else ""
+        return "$doors · ${s.lockState} · gear " +
+            "${s.gear ?: "unknown"} · $odo · " +
+            "fuel unknown · ${s.ageLabel(nowMs)}$stale"
+    }
+
+    /**
      * Lane evidence for the suggestion journal: maneuver lane
      * guidance only (count/active/source), explicitly NOT the
      * car's current lane — no proven current-lane source exists

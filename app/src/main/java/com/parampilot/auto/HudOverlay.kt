@@ -184,6 +184,19 @@ class HudOverlay(
     private var rav4PopupView: Rav4TopDownView? = null
     private var rav4PopupTelemetry: TextView? = null
 
+    // Param Connect (beta) auto car screen (phone, ON only):
+    // full-screen panel added FIRST so every existing HUD /
+    // search / banner control stays visible and tappable
+    // above it; shown automatically, never by a click.
+    private lateinit var carScreenPanel: LinearLayout
+    private lateinit var carScreenTopDown: Rav4TopDownView
+    private lateinit var carScreenSummary: TextView
+    private lateinit var carScreenTelemetry: TextView
+    private lateinit var carScreenTitle: TextView
+    private lateinit var carScreenActions: TextView
+    private lateinit var carScreenRows: TextView
+    private var lastParamScreen: ParamConnectLayout.Screen? = null
+
     private lateinit var speedCard: LinearLayout
 
     private lateinit var speedValView: TextView
@@ -227,6 +240,8 @@ class HudOverlay(
         // navigation (no inset); attachTo lifts them by the real
 
         // navigation-bar inset whenever one is reported (Param, 2026-11-02).
+
+        buildCarScreen(root)
 
         buildBlinkerBsmCorners(root)
 
@@ -275,6 +290,8 @@ class HudOverlay(
         renderDeviceStateBadge()
         updateSpeedCardAppearance()
         refreshBottomMargins()
+        // Toggle ON/OFF flips the auto screen immediately.
+        refreshCarScreen()
     }
 
     private fun applyCornerBadgeMargins(sideM: Int) {
@@ -1397,13 +1414,200 @@ class HudOverlay(
 
 
 
+    /**
+     * Param Connect (beta) auto car screen: Tesla/sunny
+     * inspired full-screen top-down RAV4 + everything else.
+     * Added before all other HUD views so search, status,
+     * settings, speed and every other control render and
+     * tap above it (nothing dropped, user can act anytime:
+     * setting a destination flips back to the map).
+     * OFF: never visible (legacy unchanged).
+     */
+    private fun buildCarScreen(root: FrameLayout) {
+        val widthDp = screenWidthDp()
+        carScreenTopDown = Rav4TopDownView(
+            context,
+            widthDp = minOf(widthDp - 32, 360).coerceAtLeast(176).toFloat(),
+            collapsible = false
+        )
+        carScreenSummary = TextView(context).apply {
+            textSize = 14f
+            typeface = typefaceMediumBold
+            gravity = Gravity.CENTER
+            setTextColor(HudTokens.TEXT_PRIMARY)
+            setPadding(dp(16), dp(10), dp(16), dp(2))
+        }
+        carScreenTelemetry = TextView(context).apply {
+            textSize = 13f
+            fontFeatureSettings = HudTokens.FONT_FEATURE_TABULAR
+            gravity = Gravity.CENTER
+            setTextColor(HudTokens.TEXT_SECONDARY)
+            setPadding(dp(16), dp(2), dp(16), dp(16))
+        }
+        // v7 (Paramesh approved for now, wow later): title,
+        // hero, actions under car, Where to?, then rows.
+        carScreenTitle = TextView(context).apply {
+            text = "RAV4 Hybrid  ·  Param Connect β"
+            textSize = 20f; typeface = typefaceBold
+            gravity = Gravity.CENTER
+            setTextColor(HudTokens.TEXT_PRIMARY)
+            setPadding(dp(16), dp(8), dp(16), dp(4))
+        }
+        carScreenActions = TextView(context).apply {
+            textSize = 14f; gravity = Gravity.CENTER
+            setTextColor(HudTokens.TEXT_PRIMARY)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+        }
+        val whereTo = TextView(context).apply {
+            text = "⌕  Where to?\nUse search above to set destination"
+            textSize = 18f; typeface = typefaceMediumBold
+            setTextColor(HudTokens.TEXT_PRIMARY)
+            setPadding(dp(20), dp(16), dp(20), dp(16))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(24).toFloat()
+                setColor(0xFF16202B.toInt()); setStroke(dp(1), 0xFF2DD4BF.toInt())
+            }
+        }
+        carScreenRows = TextView(context).apply {
+            textSize = 14f; setTextColor(HudTokens.TEXT_SECONDARY)
+            setPadding(dp(20), dp(14), dp(20), dp(16))
+        }
+        val column = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(16), 0, dp(16), 0)
+            addView(carScreenTitle)
+            addView(carScreenSummary)
+            addView(carScreenTopDown)
+            addView(carScreenActions)
+            addView(whereTo, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(carScreenRows)
+            addView(carScreenTelemetry)
+        }
+        val scroll = android.widget.ScrollView(context).apply {
+            isFillViewport = true
+            addView(column, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            ))
+        }
+        carScreenPanel = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            isClickable = true; isFocusable = true
+            // Opaque modern surface: the map is replaced, not
+            // dimmed; controls above stay fully usable.
+            setBackgroundColor(
+                HudTokens.surfacePrimary(isNight, modern = true)
+                    or 0xFF000000.toInt()
+            )
+            contentDescription =
+                "My RAV4 car screen, shown automatically " +
+                    "while not driving with no destination set"
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            // Clear the search bar above and HUD dock below.
+            setPadding(0, dp(120), 0, dp(110))
+            addView(scroll, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+        }
+        root.addView(carScreenPanel)
+    }
+
+    /**
+     * Apply the shared screen decision. Event-driven: called
+     * from the existing body/driving/destination/toggle/
+     * speed update paths only, no polling. Journals each
+     * transition once with its deciding inputs.
+     */
+    private fun refreshCarScreen() {
+        if (!::carScreenPanel.isInitialized) return
+        val screen = NavStateManager.paramConnectScreen()
+        val body = NavStateManager.watcherBodyStateForDisplay()
+        val showCar = screen == ParamConnectLayout.Screen.CAR &&
+            body != null
+        if (showCar) {
+            carScreenTopDown.state = body
+            val summary = NavStateManager.watcherBodySummary()
+                ?: "Car state unknown"
+            if (carScreenSummary.text?.toString() != summary) {
+                carScreenSummary.text = summary
+            }
+            val telemetry = NavStateManager
+                .watcherCarScreenLabel()
+                ?: "Driving telemetry unavailable"
+            if (carScreenTelemetry.text?.toString() != telemetry) {
+                carScreenTelemetry.text = telemetry
+            }
+            val b = body!!
+            val actions = "Climate —    Lock: ${b.lockState}    🚪 " +
+                (if (b.allClosed == true) "Closed" else if (b.allClosed == false) "OPEN" else "Unknown") +
+                "    Updated ${b.ageLabel(System.currentTimeMillis())}"
+            if (carScreenActions.text?.toString() != actions) carScreenActions.text = actions
+            val rows = "◎ LOCATION\nUnavailable while parked\n\n⚒ SERVICE\n" +
+                (b.odometerMiles?.let { "%,d mi".format(java.util.Locale.US, it) } ?: "Odometer unknown") +
+                "\n\n◆ TELEMETRY\nFuel not reported · Tires not reported"
+            if (carScreenRows.text?.toString() != rows) carScreenRows.text = rows
+            if (rav4Popup?.isShowing == true) dismissPopups()
+        }
+        val target = if (showCar) View.VISIBLE else View.GONE
+        if (carScreenPanel.visibility != target) {
+            carScreenPanel.visibility = target
+            if (showCar) { // one-shot GPU fade/slide, then still
+                carScreenPanel.alpha = 0f
+                carScreenPanel.translationY = dp(16).toFloat()
+                carScreenPanel.animate().alpha(1f).translationY(0f)
+                    .setDuration(350).start()
+            } else carScreenPanel.animate().cancel()
+        }
+        // Map-only pill/icon hide on the car screen (their
+        // content lives here now); restored on the map.
+        if (::drivingStateView.isInitialized && showCar &&
+            drivingStateView.visibility == View.VISIBLE
+        ) {
+            drivingStateView.visibility = View.GONE
+            refreshBottomMargins()
+        } else if (!showCar && ::drivingStateView.isInitialized &&
+            drivingStateView.visibility == View.GONE &&
+            NavStateManager.watcherMapLabel() != null) {
+            drivingStateView.visibility = View.VISIBLE
+            refreshBottomMargins()
+        }
+        val applied = if (showCar) ParamConnectLayout.Screen.CAR
+            else ParamConnectLayout.Screen.MAP
+        if (lastParamScreen != applied && NavStateManager.bogalaConnectEnabled) {
+            val prev = lastParamScreen
+            lastParamScreen = applied
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "param connect screen: $prev -> $applied " +
+                    "(on=${NavStateManager.bogalaConnectEnabled} " +
+                    "gear=${body?.gear} " +
+                    "dest=${NavStateManager.activeDestination != null} " +
+                    "speedMs=${NavStateManager.speedMs})"
+            )
+        }
+    }
+
     /** Icon/popup refresh: called from updateSpeed AND
      *  MainActivity.updateStatus (parked/toggle-off paths). */
     fun updateRav4BodyState() {
         syncModernModeIfNeeded()
         if (!::rav4CarIconView.isInitialized) return
         val body = NavStateManager.watcherBodyStateForDisplay()
-        val vis = if (body == null) View.GONE else View.VISIBLE
+        // Auto car screen replaces the tap target while it
+        // is up; the icon returns on the map screen.
+        val carScreenUp = NavStateManager.paramConnectScreen() ==
+            ParamConnectLayout.Screen.CAR && body != null
+        val vis = if (body == null || carScreenUp) View.GONE
+            else View.VISIBLE
         val visChanged = ::rav4TouchWrapper.isInitialized &&
             rav4TouchWrapper.visibility != vis
         rav4CarIconView.visibility = vis
@@ -1413,7 +1617,7 @@ class HudOverlay(
             rav4Popup?.dismiss()
             rav4Popup = null
             rav4PopupView = null
-                    rav4PopupTelemetry = null
+            rav4PopupTelemetry = null
         } else {
             rav4PopupView?.state = body
             val t = NavStateManager.watcherCarScreenLabel()
@@ -1422,13 +1626,14 @@ class HudOverlay(
                 rav4PopupTelemetry?.text = t
             }
         }
+        refreshCarScreen()
     }
 
     fun dismissPopups() {
         rav4Popup?.dismiss()
         rav4Popup = null
         rav4PopupView = null
-                    rav4PopupTelemetry = null
+        rav4PopupTelemetry = null
     }
 
     /** Car-icon tap: top-down popup (Bogala Connect only).
@@ -1942,6 +2147,12 @@ class HudOverlay(
 
 
     fun applyTheme(night: Boolean) {
+        if (::carScreenPanel.isInitialized) {
+            carScreenPanel.setBackgroundColor(
+                HudTokens.surfacePrimary(night, modern = true)
+                    or 0xFF000000.toInt()
+            )
+        }
 
         isNight = night
         val modern = HudTokens.modernEnabled()
@@ -2359,9 +2570,15 @@ class HudOverlay(
             }
         }
         refreshUnifiedStatusPill()
-        if (rav4Popup?.isShowing == true) {
+        if (rav4Popup?.isShowing == true ||
+            (::carScreenPanel.isInitialized &&
+                carScreenPanel.visibility == View.VISIBLE)
+        ) {
             updateRav4BodyState()
             rav4PopupView?.invalidate()
+            if (::carScreenTopDown.isInitialized) {
+                carScreenTopDown.invalidate()
+            }
         }
     }
 
