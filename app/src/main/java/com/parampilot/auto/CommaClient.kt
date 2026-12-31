@@ -202,9 +202,11 @@ class CommaClient(private val context: Context) {
     private val watcherTokenStore: WatcherTokenStore by lazy {
         WatcherTokenStore.create(context)
     }
-    // Phone key relay (PhoneKeyRelay): pairing learned from the
-    // proven watcher 8080 host, relay status from bogala.in when
-    // the watcher is unreachable. Bogala Connect opt-in only;
+    // Phone key relay (PhoneKeyRelay business layer +
+    // ParamConnectHttpTransport fetch/auth): pairing learned
+    // from the proven watcher 8080 host, registered with
+    // bogala.in, relay status read with a Bearer JWT when the
+    // watcher is unreachable. Param Connect opt-in only;
     // event-based, no polling of its own.
     private val phoneKeyRelayStore: PhoneKeyRelayStore by lazy {
         PhoneKeyRelayStore.create(context)
@@ -213,24 +215,45 @@ class CommaClient(private val context: Context) {
         PhoneKeyRelayClient(
             snapshot = {
                 PhoneKeyRelayClient.Snapshot(
-                    bogalaOn = NavStateManager.bogalaConnectEnabled,
+                    paramConnectOn =
+                        NavStateManager.bogalaConnectEnabled,
                     noComma = Onboarding.savedBranch(context) ==
                         Onboarding.Branch.NO_COMMA ||
                         getConnectionMode() == MODE_PHONE_ONLY
                 )
             },
+            // Lazy delegate: constructing CommaClient must not
+            // touch prefs/Keystore until the relay first runs.
             store = object : PhoneKeyRelayPairingStore {
                 override fun pairing() = phoneKeyRelayStore.pairing()
                 override fun save(
                     pairing: PhoneKeyRelay.Pairing
                 ) = phoneKeyRelayStore.save(pairing)
+                override fun isRegistered(
+                    pairing: PhoneKeyRelay.Pairing
+                ) = phoneKeyRelayStore.isRegistered(pairing)
+                override fun markRegistered(
+                    pairing: PhoneKeyRelay.Pairing
+                ) = phoneKeyRelayStore.markRegistered(pairing)
+                override fun cachedToken(
+                    pairing: PhoneKeyRelay.Pairing
+                ) = phoneKeyRelayStore.cachedToken(pairing)
+                override fun saveToken(
+                    pairing: PhoneKeyRelay.Pairing,
+                    token: PhoneKeyRelay.AccessToken,
+                    refreshAtWallMs: Long
+                ) = phoneKeyRelayStore.saveToken(
+                    pairing, token, refreshAtWallMs
+                )
+                override fun clearToken() =
+                    phoneKeyRelayStore.clearToken()
             },
             bearer = { watcherTokenStore.token() },
             applyStatus = { statusJson ->
                 // Existing watcher state, same split as the 8080
                 // poller in Cloud/Comma Connect: driving + body
                 // only, speed-limit source unchanged. Both apply
-                // paths re-check the Bogala toggle + freshness.
+                // paths re-check the Param Connect toggle + freshness.
                 // Snapshot semantics: a relay payload is the
                 // whole reading, so missing driving/body fields
                 // are unknown and clear, never keep stale. The
@@ -346,7 +369,7 @@ class CommaClient(private val context: Context) {
         watcherSpeedLimitPoller.wake()
         // Same transport/mode/network event refreshes the relay
         // (rate-limited inside; no-op while watcher-connected
-        // with pairing verified, or Bogala Connect off).
+        // with pairing verified, or Param Connect off).
         phoneKeyRelay.onWake("transport/mode change")
     }
 
@@ -364,14 +387,14 @@ class CommaClient(private val context: Context) {
             "Param Connect (beta) toggle " +
                 if (enabled) {
                     "ON: watcher driving state + lane suggestion + " +
-                        "My RAV4 top-down active on learned LAN 8080 + bogala.in phone-status relay when comma unreachable"
+                        "My RAV4 top-down active on learned LAN 8080 + bogala.in JWT phone-status relay when comma unreachable"
                 } else {
                     "OFF: driving state gated off (speed limit " +
                         "still Local/Bluetooth)"
                 }
         )
         if (!enabled) {
-            phoneKeyRelay.onBogalaOff()
+            phoneKeyRelay.onParamConnectOff()
             NavStateManager.clearWatcherDrivingState(
                 "Param Connect (beta) toggle off"
             )
