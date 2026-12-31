@@ -823,6 +823,7 @@ class MainActivity : Activity() {
         ensureInitialPhoneRoute()
         handleSharedIntent(intent)
         handleViewIntent(intent)
+        handleOpenDrivingModelsIntent(intent)
         // First-run onboarding (Param, 2026-11-20): two steps —
         // connect to the comma, then map keys. Shown once, after the
         // map is up; the same pages live in Settings afterwards.
@@ -1661,6 +1662,8 @@ class MainActivity : Activity() {
             }
         }; mapView?.onResume()
         activityResumed = true
+        // Event-based Play update check (throttled, no polling).
+        AppUpdateChecker.checkOnForeground(this)
         NavStateManager.startCarConnectionMonitor(applicationContext)
         NavStateManager.reprobeCarConnection("phone-resume")
         updateDrivingLockout()
@@ -6040,6 +6043,25 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         handleSharedIntent(intent)
         handleViewIntent(intent)
+        handleOpenDrivingModelsIntent(intent)
+    }
+
+    /** New-model notification tap: open Driving Models directly. */
+    private fun handleOpenDrivingModelsIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(
+                ModelCatalogChecker.EXTRA_OPEN_DRIVING_MODELS, false
+            ) != true
+        ) return
+        intent.removeExtra(ModelCatalogChecker.EXTRA_OPEN_DRIVING_MODELS)
+        setIntent(intent)
+        // I-84: mutation surfaces require an unlocked phone, and
+        // never while driving lockout is active.
+        if (NavStateManager.phoneLockoutActive() || !unlockedOrToast()) return
+        window.decorView.post {
+            if (!isDestroyed && !isFinishing) {
+                dialogs.showModelLaboratoryDialog(client)
+            }
+        }
     }
 
     /**
