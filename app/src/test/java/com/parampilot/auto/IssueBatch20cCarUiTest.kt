@@ -44,6 +44,35 @@ class IssueBatch20cCarUiTest {
         }
     }
 
+    @Test fun noCommaRailHasNoGhostStatusBand() {
+        // No comma: primary row anchors at gap top, transient
+        // slot starts at gap left with full width.
+        for (area in areas) {
+            val gap = CarControlRail.gapRect(area)
+            val hidden = CarControlRail.rects(
+                area, navigating = true, statusVisible = false)
+            val shown = CarControlRail.rects(area, navigating = true)
+            assertTrue(hidden.first().top < shown.first().top)
+            assertEquals(gap.top, hidden.first().top, 0.01f)
+            assertEquals(gap.left,
+                CarControlRail.statusSideSlotLeft(
+                    area, statusVisible = false), 0.01f)
+            assertEquals(gap.width,
+                CarControlRail.statusSideSlotMaxWidth(
+                    area, statusVisible = false), 0.01f)
+            assertTrue(CarControlRail.collapsedBottom(
+                area, statusVisible = false) <=
+                CarControlRail.collapsedBottom(area) + 0.01f)
+            // Transient/ribbon slot below primary row, no overlap.
+            val slotTop = CarControlRail.statusSideSlotTop(
+                area, statusVisible = false)
+            assertTrue(hidden.all { slotTop >= it.bottom })
+            val ribbon1 = CarControlRail.ribbonRect(
+                area, 1, statusVisible = false)
+            assertTrue(hidden.all { ribbon1.top >= it.bottom })
+        }
+    }
+
     @Test fun morePanelHiddenUntilExpandedAndPreservesAll() {
         val hud = CarCompactMode.hudArea(
             reported(520f, 200f, 1280f, 620f), 1280f, 720f, compact = false)

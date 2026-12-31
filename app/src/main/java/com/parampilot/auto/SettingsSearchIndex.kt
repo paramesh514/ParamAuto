@@ -27,6 +27,10 @@ object SettingsSearchIndex {
 
     val entries: List<Entry> = listOf(
         Entry(
+            "software_type", "Comma software type", "Connectivity",
+            listOf("no comma", "starpilot", "openpilot", "sunnypilot", "software", "branch", "phone only")
+        ),
+        Entry(
             "connection_mode", "Connection mode", "Connectivity",
             listOf("auto", "local", "bluetooth", "cloud", "galaxy", "transport", "connect", "link")
         ),
