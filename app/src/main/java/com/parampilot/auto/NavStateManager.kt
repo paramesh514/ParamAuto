@@ -4070,6 +4070,76 @@ object NavStateManager {
         return null
     }
 
+    /**
+     * Route lookahead for early exit prediction (Paramesh
+     * 2026-12-31: blink alerts late): the first exit/fork step
+     * ahead, even when continue/merge steps come first, so the
+     * exit-lane warning can start by predicted time-to-exit
+     * instead of waiting until the exit is the next maneuver.
+     * Stops at a real turn/roundabout/arrival before the exit:
+     * lane positioning for an exit beyond a turn is not yet
+     * relevant. Null when no route/exit within 4 miles.
+     */
+    fun upcomingExitManeuver(car: GpsPosition): NavManeuver? {
+        if (commaConnectMode) return null
+        if (navClearedByUser && activeDestination == null) return null
+        val dest = activeDestination ?: return null
+        val chosenRoute = commaSelectedRouteForActiveTrip()
+            ?: phoneGuidanceRoute() ?: return null
+        val points = chosenRoute.points
+        if (points.isEmpty()) return null
+        val geom = routeGeometryFor(chosenRoute, dest.name)
+        val steps = geom.steps
+        if (steps.isEmpty()) return null
+        val carIdx = locateCarIndex(geom, points, car)
+        val carOffsetM = GuidanceMath.haversineM(
+            car.latitude, car.longitude,
+            points[carIdx].latitude, points[carIdx].longitude)
+        for (stepIndex in steps.indices) {
+            val step = steps[stepIndex]
+            val loc = step.location ?: continue
+            val stepPtIdx = geom.stepPointIndex[stepIndex]
+            if (stepPtIdx < carIdx) continue
+            val directDist = GuidanceMath.haversineM(
+                car.latitude, car.longitude, loc.latitude, loc.longitude)
+            if (stepPtIdx == carIdx && directDist < 10.0) continue
+            val t = step.maneuverType.lowercase().trim()
+            val mod = step.maneuverModifier.lowercase().trim()
+            val isExit = !t.contains("roundabout") &&
+                !t.contains("rotary") &&
+                (t.contains("exit") || t.contains("off ramp") ||
+                    t.contains("off-ramp") || t.contains("off_ramp") ||
+                    t.contains("fork"))
+            if (!isExit) {
+                val isRealTurn = t == "turn" ||
+                    t.contains("roundabout") || t.contains("rotary") ||
+                    t == "arrive" || t == "end of road" ||
+                    mod.contains("uturn") || mod.contains("u-turn")
+                if (isRealTurn) return null
+                continue
+            }
+            if (mod.contains("left") == mod.contains("right")) continue
+            val aheadM = geom.stepAlongDist[stepIndex] - geom.cumDist[carIdx]
+            if (aheadM < 0.0) continue
+            val distM = kotlin.math.max(carOffsetM + aheadM, directDist)
+            if (distM <= 0.0 || distM > 4.0 * Units.METERS_PER_MILE) {
+                return null
+            }
+            return NavManeuver(
+                valid = true,
+                type = step.maneuverType.ifEmpty { "off ramp" },
+                modifier = step.maneuverModifier,
+                distanceM = distM,
+                street = step.street,
+                laneCount = step.lanes.size,
+                activeLaneIndex = step.lanes.indexOfFirst { it.active },
+                lanes = step.lanes,
+                laneSource = if (step.lanes.isNotEmpty()) "mapbox" else "none",
+            )
+        }
+        return null
+    }
+
     fun getEffectiveManeuver(pkt: TelemetryPacket? = null): NavManeuver {
         val ccSnap = AthenaNavSync.snapshot
         if (!(navClearedByUser && activeDestination == null) &&
@@ -4178,6 +4248,23 @@ object NavStateManager {
         val chosenRoute = commaSelectedRouteForActiveTrip() ?: phoneGuidanceRoute()
         val (m, src) = deriveFromRoute(dest, chosenRoute, car)
         return stabilized(m, src, dest, latestPacket?.nav, surfaceKey = "phone")
+    }
+
+    /**
+     * Blink guidance maneuver: mandatory phone location
+     * (Paramesh 2026-12-31: comma location is delayed, so blink
+     * timing must not use comma live distance). Route steps +
+     * phone GPS position only; never the comma instruction.
+     */
+    fun blinkManeuver(car: GpsPosition): NavManeuver {
+        if (navClearedByUser && activeDestination == null) {
+            return NavManeuver(valid = false)
+        }
+        val dest = activeDestination ?: return NavManeuver(valid = false)
+        val chosenRoute = commaSelectedRouteForActiveTrip()
+            ?: phoneGuidanceRoute()
+        val (m, _) = deriveFromRoute(dest, chosenRoute, car)
+        return m
     }
 
     /** Branches 2–3 of [getEffectiveManeuver], shared with

@@ -3136,7 +3136,9 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
     /** Monochrome turn-arrow icon for Maneuver (NF-2 host card). */
     private fun maneuverIcon(type: Int): CarIcon? {
         if (type == Maneuver.TYPE_UNKNOWN) return null
-        maneuverIconCache[type]?.let { return it }
+        val big = VoiceGuidanceController.bigAlertActive()
+        val cacheKey = if (big) type + 100_000 else type
+        maneuverIconCache[cacheKey]?.let { return it }
         val angle = when (type) {
             Maneuver.TYPE_TURN_SHARP_LEFT, Maneuver.TYPE_KEEP_LEFT,
             Maneuver.TYPE_FORK_LEFT -> -120f
@@ -3149,14 +3151,15 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
             Maneuver.TYPE_U_TURN_LEFT, Maneuver.TYPE_U_TURN_RIGHT -> 180f
             else -> 0f
         }
-        val size = 96
+        val size = if (big) 128 else 96
         val bmp = android.graphics.Bitmap.createBitmap(
             size, size, android.graphics.Bitmap.Config.ARGB_8888
         )
         val canvas = android.graphics.Canvas(bmp)
         val paint = android.graphics.Paint().apply {
-            color = android.graphics.Color.WHITE
-            strokeWidth = 12f
+            color = if (big) 0xFFFFC400.toInt()
+                else android.graphics.Color.WHITE
+            strokeWidth = if (big) 22f else 12f
             style = android.graphics.Paint.Style.STROKE
             strokeCap = android.graphics.Paint.Cap.ROUND
             isAntiAlias = true
@@ -3164,11 +3167,11 @@ class NavScreen(carContext: CarContext, private val client: CommaClient) :
         canvas.save()
         canvas.rotate(angle, size / 2f, size / 2f)
         canvas.drawLine(size / 2f, size * 0.85f, size / 2f, size * 0.2f, paint)
-        canvas.drawLine(size / 2f, size * 0.15f, size * 0.28f, size * 0.42f, paint)
-        canvas.drawLine(size / 2f, size * 0.15f, size * 0.72f, size * 0.42f, paint)
+        canvas.drawLine(size / 2f, size * 0.22f, size * 0.28f, size * 0.42f, paint)
+        canvas.drawLine(size / 2f, size * 0.22f, size * 0.72f, size * 0.42f, paint)
         canvas.restore()
         val icon = CarIcon.Builder(IconCompat.createWithBitmap(bmp)).build()
-        maneuverIconCache[type] = icon
+        maneuverIconCache[cacheKey] = icon
         return icon
     }
 
