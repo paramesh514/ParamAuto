@@ -59,6 +59,12 @@ object HudTokens {
     const val BORDER_ALERT_AMBER: Int = 0xD9FEF08A.toInt()     // #FEF08A @ 85%
     const val GLOW_ALERT_AMBER: Int = 0x66FACC15               // #FACC15 @ 40%
 
+    /** Sound-mode glyph: Alert amber (day darker), Mute slash. */
+    const val SOUND_ALERT_AMBER_NIGHT: Int = 0xFFF9AB00.toInt()
+    const val SOUND_ALERT_AMBER_DAY: Int = 0xFFB06000.toInt()
+    const val SOUND_MUTE_RED: Int = 0xFFEA4335.toInt()
+    const val SOUND_MUTED_GREY: Int = 0xFF9AA0A6.toInt()
+
     /** MUTCD Speed Limit sign & attached blue offset metric badge. */
     const val SPEED_LIMIT_BG: Int = 0xF5FFFFFF.toInt()         // #FFFFFF @ 96%
     const val SPEED_LIMIT_BORDER: Int = 0xFF111827.toInt()

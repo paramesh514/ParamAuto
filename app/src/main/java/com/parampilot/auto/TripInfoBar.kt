@@ -253,9 +253,12 @@ class TripInfoBar(
 }
 
 
-/** Speaker icon button: waves when voice on, red slash when muted. */
+/** Speaker icon button, 3 states (Paramesh 2026-12-30):
+ *  Unmute = 2 waves, Alerts only = 1 amber wave + amber dot,
+ *  Mute = red slash. Boolean icon hid Alert in 132. */
 class MuteButtonView(context: Context) : View(context) {
-    private var muted = false
+    private var mode = VoiceGuidancePrefs.SoundMode.UNMUTE
+    private var fgColor = HudTokens.TEXT_PRIMARY
     private var isNight: Boolean = true
     private var lastModern: Boolean? = null
     private val density = resources.displayMetrics.density
@@ -273,7 +276,10 @@ class MuteButtonView(context: Context) : View(context) {
     private val slashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 2.4f * density
-        strokeCap = Paint.Cap.ROUND; color = 0xFFEA4335.toInt()
+        strokeCap = Paint.Cap.ROUND; color = HudTokens.SOUND_MUTE_RED
+    }
+    private val alertPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL; color = HudTokens.SOUND_ALERT_AMBER_NIGHT
     }
     private val speakerPath = Path()
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -290,32 +296,39 @@ class MuteButtonView(context: Context) : View(context) {
 
     private fun syncStyle(modern: Boolean) {
         lastModern = modern
+        // Darker amber in day for contrast (review r1).
+        alertPaint.color = if (isNight) {
+            HudTokens.SOUND_ALERT_AMBER_NIGHT
+        } else {
+            HudTokens.SOUND_ALERT_AMBER_DAY
+        }
         if (modern) {
             bgPaint.color = HudTokens.surfaceSecondary(isNight, modern = true)
             borderPaint.color = HudTokens.BORDER_SECONDARY
             borderPaint.strokeWidth = 1f * density
-            fgPaint.color = HudTokens.TEXT_PRIMARY
-            strokePaint.color = HudTokens.TEXT_PRIMARY
+            fgColor = HudTokens.TEXT_PRIMARY
+            fgPaint.color = fgColor
+            strokePaint.color = fgColor
             strokePaint.strokeWidth = 1.8f * density
             slashPaint.strokeWidth = 2.4f * density
         } else {
             bgPaint.color = HudTokens.legacyChipSurface(isNight)
             borderPaint.color = HudTokens.borderSecondary(isNight, modern = false)
             borderPaint.strokeWidth = 1.5f
-            val fg = HudTokens.legacyIconColor(isNight)
-            fgPaint.color = fg
-            strokePaint.color = fg
+            fgColor = HudTokens.legacyIconColor(isNight)
+            fgPaint.color = fgColor
+            strokePaint.color = fgColor
             strokePaint.strokeWidth = 2f * density
             slashPaint.strokeWidth = 2.6f * density
         }
     }
 
-    fun setVoiceEnabled(enabled: Boolean) {
-        val desc = if (enabled) "Mute voice guidance"
-            else "Unmute voice guidance"
-        if (contentDescription != desc) contentDescription = desc
-        if (muted != !enabled) {
-            muted = !enabled
+    fun setSoundMode(newMode: VoiceGuidancePrefs.SoundMode) {
+        if (contentDescription != newMode.contentDescription) {
+            contentDescription = newMode.contentDescription
+        }
+        if (mode != newMode) {
+            mode = newMode
             invalidate()
         }
     }
@@ -331,6 +344,45 @@ class MuteButtonView(context: Context) : View(context) {
         syncStyle(HudTokens.modernEnabled())
         invalidate()
     }
+    private class GlyphMetrics(
+        val slashHalf: Float, val waveBase: Float,
+        val waveStep: Float, val speakerRight: Float,
+        val dotOffset: Float, val dotRadius: Float
+    )
+
+    /** 3-state glyph after speaker body: slash / waves / dot. */
+    private fun drawModeGlyph(
+        canvas: Canvas, cx: Float, cy: Float, unit: Float,
+        m: GlyphMetrics
+    ) {
+        if (mode == VoiceGuidancePrefs.SoundMode.MUTE) {
+            canvas.drawLine(cx - m.slashHalf * unit,
+                cy + m.slashHalf * unit, cx + m.slashHalf * unit,
+                cy - m.slashHalf * unit, slashPaint)
+            return
+        }
+        strokePaint.color =
+            if (mode == VoiceGuidancePrefs.SoundMode.ALERT) {
+                alertPaint.color
+            } else fgColor
+        for (i in 1..mode.waveCount) {
+            val rr = (m.waveBase + i * m.waveStep) * unit
+            canvas.drawArc(cx + m.speakerRight * unit - rr, cy - rr,
+                cx + m.speakerRight * unit + rr, cy + rr,
+                -55f, 110f, false, strokePaint)
+        }
+        if (mode == VoiceGuidancePrefs.SoundMode.ALERT) {
+            canvas.drawCircle(cx + m.dotOffset * unit,
+                cy - m.dotOffset * unit, m.dotRadius * unit,
+                alertPaint)
+        }
+    }
+
+    private companion object {
+        val MODERN_GLYPH = GlyphMetrics(8.5f, 3.6f, 3.1f, 1.8f, 11f, 3.2f)
+        val LEGACY_GLYPH = GlyphMetrics(10f, 4f, 3.5f, 2f, 12f, 3.5f)
+    }
+
     override fun onDraw(canvas: Canvas) {
         val modern = HudTokens.modernEnabled()
         if (lastModern != modern) syncStyle(modern)
@@ -355,16 +407,7 @@ class MuteButtonView(context: Context) : View(context) {
                 close()
             }
             canvas.drawPath(speaker, fgPaint)
-            if (muted) {
-                canvas.drawLine(cx - 8.5f * s, cy + 8.5f * s,
-                    cx + 8.5f * s, cy - 8.5f * s, slashPaint)
-            } else {
-                for (i in 1..2) {
-                    val rr = (3.6f + i * 3.1f) * s
-                    canvas.drawArc(cx + 1.8f * s - rr, cy - rr,
-                        cx + 1.8f * s + rr, cy + rr, -55f, 110f, false, strokePaint)
-                }
-            }
+            drawModeGlyph(canvas, cx, cy, s, MODERN_GLYPH)
         } else {
             val d = density
             val speaker = speakerPath.apply { reset()
@@ -377,16 +420,7 @@ class MuteButtonView(context: Context) : View(context) {
                 close()
             }
             canvas.drawPath(speaker, fgPaint)
-            if (muted) {
-                canvas.drawLine(cx - 10f * d, cy + 10f * d,
-                    cx + 10f * d, cy - 10f * d, slashPaint)
-            } else {
-                for (i in 1..2) {
-                    val rr = (4f + i * 3.5f) * d
-                    canvas.drawArc(cx + 2f * d - rr, cy - rr,
-                        cx + 2f * d + rr, cy + rr, -55f, 110f, false, strokePaint)
-                }
-            }
+            drawModeGlyph(canvas, cx, cy, d, LEGACY_GLYPH)
         }
     }
 }
@@ -610,7 +644,7 @@ class DestinationPin(context: Context) {
         pinPath.close()
 
         val pinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFFEA4335.toInt()
+            color = HudTokens.SOUND_MUTE_RED
             style = Paint.Style.FILL
         }
         canvas.drawPath(pinPath, pinPaint)

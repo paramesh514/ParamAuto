@@ -2129,7 +2129,7 @@ class CarMapRenderer {
             typeface = Typeface.create("sans-serif", Typeface.NORMAL)
         }
         val detailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFF9AA0A6.toInt()
+            color = HudTokens.SOUND_MUTED_GREY
             textSize = 14f
             typeface = Typeface.create("sans-serif", Typeface.NORMAL)
         }
@@ -2177,7 +2177,7 @@ class CarMapRenderer {
             typeface = Typeface.create("sans-serif", Typeface.NORMAL)
         }
         val detailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFF9AA0A6.toInt()
+            color = HudTokens.SOUND_MUTED_GREY
             textSize = 14f
             typeface = Typeface.create("sans-serif", Typeface.NORMAL)
         }
@@ -2225,7 +2225,7 @@ class CarMapRenderer {
             typeface = Typeface.create("sans-serif", Typeface.NORMAL)
         }
         val detailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFF9AA0A6.toInt()
+            color = HudTokens.SOUND_MUTED_GREY
             textSize = 14f
             typeface = Typeface.create("sans-serif", Typeface.NORMAL)
         }
@@ -2681,12 +2681,12 @@ class CarMapRenderer {
         val panelScale = curHit.morePanelRect?.let { panel ->
             drawMorePanel(canvas, panel, navigating, destName)
         } ?: 1f
-        val voiceOn = NavStateManager.appContext?.let {
-            VoiceGuidancePrefs.isEnabled(it)
-        } ?: true
+        val soundMode = NavStateManager.appContext?.let {
+            VoiceGuidancePrefs.mode(it)
+        } ?: VoiceGuidancePrefs.SoundMode.UNMUTE
         for (rect in curHit.railRects) {
             drawRailButton(canvas, rect, expanded, panelScale,
-                isNorthUp, recenterActive, voiceOn)
+                isNorthUp, recenterActive, soundMode)
         }
     }
 
@@ -2738,13 +2738,13 @@ class CarMapRenderer {
                         CommaInternetState.State.OFFLINE ->
                             0xFFEA4335.toInt()
                         CommaInternetState.State.UNKNOWN ->
-                            0xFF9AA0A6.toInt()
+                            HudTokens.SOUND_MUTED_GREY
                     }
                 }
                 else -> {
                     segLabel = "GPS"
                     segColor = if (gpsOk) 0xFF34A853.toInt()
-                        else 0xFF9AA0A6.toInt()
+                        else HudTokens.SOUND_MUTED_GREY
                 }
             }
             val segLeft = railScratchRect.left + i * segW
@@ -2848,7 +2848,8 @@ class CarMapRenderer {
     private fun drawRailButton(
         canvas: Canvas, rect: CarRailRect, expanded: Boolean,
         panelScale: Float, isNorthUp: Boolean,
-        recenterActive: Boolean, voiceOn: Boolean
+        recenterActive: Boolean,
+        soundMode: VoiceGuidancePrefs.SoundMode
     ) {
         val glyphPaint = paintRailGlyph.apply {
             color = Color.WHITE; textAlign = Paint.Align.CENTER
@@ -2889,11 +2890,17 @@ class CarMapRenderer {
         canvas.drawCircle(cx, cy + 2f, r, paintDropShadowSoft)
         canvas.drawCircle(cx, cy, r, btnBg)
         canvas.drawCircle(cx, cy, r, paintRailBorder)
+        val buttonLabel =
+            if (rect.button == CarRailButton.MUTE) {
+                soundMode.shortLabel
+            } else {
+                CarControlRail.label(rect.button)
+            }
         if (!(expanded && rect.button == CarRailButton.MORE)) {
             if (expanded) {
                 canvas.drawText(
                     ellipsizeTo(
-                        CarControlRail.label(rect.button),
+                        buttonLabel,
                         labelPaint, (boxW - 4f).coerceAtLeast(0f)),
                     cx, rect.bottom - 3f, labelPaint)
             } else {
@@ -2906,7 +2913,7 @@ class CarMapRenderer {
                     CarControlRail.PRIMARY_CELL_W * scale - 4f
                 canvas.drawText(
                     ellipsizeTo(
-                        CarControlRail.label(rect.button),
+                        buttonLabel,
                         labelPaint, cellMaxW.coerceAtLeast(0f)),
                     cx, rect.bottom + labelPaint.textSize,
                     labelPaint)
@@ -2930,14 +2937,36 @@ class CarMapRenderer {
                     lineTo(cx - r * 0.45f, cy + r * 0.18f)
                     close()
                 }
-                paintRailDot.color = if (voiceOn) Color.WHITE
-                    else 0xFF9AA0A6.toInt()
+                paintRailDot.color =
+                    if (soundMode ==
+                        VoiceGuidancePrefs.SoundMode.MUTE) {
+                        HudTokens.SOUND_MUTED_GREY
+                    } else Color.WHITE
                 canvas.drawPath(railScratchPath, paintRailDot)
-                if (voiceOn) {
-                    railScratchRect.set(cx, cy - r * 0.35f,
-                        cx + r * 0.7f, cy + r * 0.35f)
-                    canvas.drawArc(railScratchRect, -50f, 100f,
-                        false, strokePaint)
+                if (soundMode !=
+                    VoiceGuidancePrefs.SoundMode.MUTE) {
+                    // Unmute 2 waves, Alerts only 1 amber wave
+                    // + dot: Alert must not look like Mute.
+                    strokePaint.color =
+                        if (soundMode ==
+                            VoiceGuidancePrefs.SoundMode.ALERT) {
+                            HudTokens.SOUND_ALERT_AMBER_NIGHT
+                        } else Color.WHITE
+                    for (i in 1..soundMode.waveCount) {
+                        val rr = r * (0.22f + i * 0.20f)
+                        railScratchRect.set(
+                            cx + r * 0.15f - rr, cy - rr,
+                            cx + r * 0.15f + rr, cy + rr)
+                        canvas.drawArc(railScratchRect, -50f,
+                            100f, false, strokePaint)
+                    }
+                    if (soundMode ==
+                        VoiceGuidancePrefs.SoundMode.ALERT) {
+                        paintRailDot.color = HudTokens.SOUND_ALERT_AMBER_NIGHT
+                        canvas.drawCircle(cx + r * 0.52f,
+                            cy - r * 0.52f, r * 0.14f,
+                            paintRailDot)
+                    }
                 } else {
                     strokePaint.color = 0xFFEA4335.toInt()
                     canvas.drawLine(
