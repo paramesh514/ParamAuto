@@ -2192,6 +2192,9 @@ object NavStateManager {
      * suggestion only. Speed limit stays Local/Bluetooth ungated.
      */
     @Volatile var bogalaConnectEnabled: Boolean = false
+    /** Parallel transports enabled set (all run together). */
+    @Volatile var parallelTransports: Set<ParallelTransport> =
+        ParallelTransport.entries.toSet()
 
     /** Lead-lane threshold mph (Phone data, default 5). */
     @Volatile var leadLaneThresholdMph: Int =

@@ -213,7 +213,9 @@ class CommaClient(private val context: Context) {
         PhoneKeyRelayClient(
             snapshot = {
                 PhoneKeyRelayClient.Snapshot(
-                    bogalaOn = NavStateManager.bogalaConnectEnabled,
+                    bogalaOn = NavStateManager.bogalaConnectEnabled &&
+                        ParallelTransportPolicy.paramConnectEnabled(
+                            NavStateManager.parallelTransports),
                     noComma = Onboarding.savedBranch(context) ==
                         Onboarding.Branch.NO_COMMA ||
                         getConnectionMode() == MODE_PHONE_ONLY
@@ -289,7 +291,9 @@ class CommaClient(private val context: Context) {
                         getLastScannedIp()
                     )
                 ),
-                bogalaConnectOn = NavStateManager.bogalaConnectEnabled
+                bogalaConnectOn = NavStateManager.bogalaConnectEnabled &&
+                    ParallelTransportPolicy.paramLocalEnabled(
+                        NavStateManager.parallelTransports)
             )
         },
         token = { watcherTokenStore.token() },
@@ -379,6 +383,22 @@ class CommaClient(private val context: Context) {
                 "Param Connect (beta) toggle off"
             )
         }
+        wakeWatcherSpeedLimitPoller()
+        NavStateManager.notifyChanged()
+    }
+
+    /** Toggle one parallel transport; others keep running. */
+    @Synchronized fun toggleParallelTransport(transport: ParallelTransport) {
+        val branch = Onboarding.savedBranch(context)
+        val next = ParallelTransportPolicy.toggle(
+            NavStateManager.parallelTransports, transport, branch)
+        NavStateManager.parallelTransports = next
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(
+                KEY_PARALLEL_TRANSPORTS,
+                ParallelTransportPolicy.encode(next)).apply()
+        ConnectionJournal.record(ConnectionJournal.CAT_NAV,
+            ParallelTransportPolicy.journalLine(next, branch))
         wakeWatcherSpeedLimitPoller()
         NavStateManager.notifyChanged()
     }
@@ -1170,6 +1190,10 @@ class CommaClient(private val context: Context) {
         NavStateManager.usePhoneVectorMap = prefs.getBoolean(KEY_USE_PHONE_VECTOR_MAP, false)
         NavStateManager.bogalaConnectEnabled =
             prefs.getBoolean(KEY_BOGALA_CONNECT, false)
+        NavStateManager.parallelTransports =
+            ParallelTransportPolicy.decode(
+                prefs.getString(KEY_PARALLEL_TRANSPORTS, null),
+                Onboarding.savedBranch(context))
         NavStateManager.leadLaneThresholdMph =
             prefs.getInt(
                 KEY_LEAD_LANE_THRESHOLD_MPH,
@@ -6083,6 +6107,7 @@ class CommaClient(private val context: Context) {
         private const val KEY_USE_PHONE_STOPS = "use_phone_stops"
         private const val KEY_USE_PHONE_VECTOR_MAP = "use_phone_vector_map"
         private const val KEY_BOGALA_CONNECT = "bogala_connect"
+        private const val KEY_PARALLEL_TRANSPORTS = "parallel_transports"
         private const val KEY_LEAD_LANE_THRESHOLD_MPH =
             "lead_lane_threshold_mph"
         private const val KEY_GOOGLE_API_KEY = "google_api_key"

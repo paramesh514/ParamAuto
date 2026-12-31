@@ -368,13 +368,11 @@ object AthenaNavSender {
                 true, "galaxy cloud fallback to comma connect"
             )
         }
-        return ConnectivityModePolicy.athenaGate(
-            mode = mode,
+        // Parallel transports: Comma Connect on = athena runs
+        // alongside Galaxy/Param, never blocked by them.
+        return ParallelTransportPolicy.athenaGate(
+            enabled = NavStateManager.parallelTransports,
             branch = Onboarding.savedBranch(context),
-            preference = store.preference(),
-            galaxyFresh = NavStateManager.isConnected &&
-                NavStateManager.activeTransport !=
-                NavStateManager.TransportType.NONE,
             explicitTest = explicitTest
         )
     }
