@@ -130,6 +130,7 @@ object Onboarding {
             .putStringSet(KEY_PROVIDERS, providers)
             .putBoolean(KEY_DONE, true)
             .apply()
+        NavStateManager.noteSavedBranch(branch)
         ConnectionJournal.record(
             ConnectionJournal.CAT_APP,
             "setup flow complete branch=${branch.name} " +
@@ -157,16 +158,21 @@ object Onboarding {
             BleBridgeClient.hasPairingKey(context) ||
             GalaxyCloudSession.hasPassword()
         val athena = AthenaNavStore.create(context).isConfigured()
-        if (!galaxyKnown && !athena) return null
+        val savedMode = commaPrefs.getString("connection_mode", null)
+        val phoneOnly = savedMode == CommaClient.MODE_PHONE_ONLY ||
+            savedMode == "none"
+        if (!galaxyKnown && !athena && !phoneOnly) return null
         val branch = migratedBranch(galaxyKnown, athena,
             commaPrefs.getString("connection_mode", null).orEmpty())
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(KEY_BRANCH, branch.name).putBoolean(KEY_DONE, true).apply()
+        NavStateManager.noteSavedBranch(branch)
         ConnectionJournal.record(ConnectionJournal.CAT_APP,
             "comma software type migrated branch=${branch.name} (was unknown)")
         return branch
     }
 
+    /** Pure read; writes note the branch to NavStateManager. */
     fun savedBranch(context: Context): Branch? =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY_BRANCH, null)
@@ -182,6 +188,7 @@ object Onboarding {
             .putString(KEY_BRANCH, branch.name)
             .putString(KEY_OTHER_NAME, otherName.trim())
             .putBoolean(KEY_DONE, true).apply()
+        NavStateManager.noteSavedBranch(branch)
         ConnectionJournal.record(ConnectionJournal.CAT_APP,
             "comma software type=${branch.name}" +
                 if (branch == Branch.OTHER && otherName.isNotBlank())

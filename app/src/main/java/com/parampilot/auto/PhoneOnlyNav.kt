@@ -39,12 +39,36 @@ object PhoneOnlyNav {
             ConnectivityMatrix.isCommaOffline(commaLink, commaNetwork))
 
     /**
+     * No comma selected (Param, 2026-12-30): connection mode is
+     * comma-related, so its UI/labels hide everywhere — Settings
+     * rows/search and phone/car status. The comma software type
+     * row itself stays, so the user can switch back. Either
+     * signal counts: the saved branch, or the phone-only mode it
+     * sets (covers a stale branch read during the switch).
+     */
+    fun isNoComma(
+        branch: Onboarding.Branch?,
+        connectionMode: String?
+    ): Boolean = branch == Onboarding.Branch.NO_COMMA ||
+        connectionMode == CommaClient.MODE_PHONE_ONLY ||
+        connectionMode == "none"
+
+    fun connectionModeUiVisible(
+        branch: Onboarding.Branch?,
+        connectionMode: String?
+    ): Boolean = !isNoComma(branch, connectionMode)
+
+    /**
      * Comma-specific settings sections show only while a comma
      * is connected (Param, 2026-12-12). Connection setup itself
-     * (connection mode) is NOT comma settings — it stays visible
-     * so a comma can be connected in the first place.
+     * (connection mode) stays visible for comma software so a
+     * comma can be connected in the first place — but never in
+     * No comma mode (above).
      */
-    fun commaSettingsVisible(commaConnected: Boolean): Boolean = commaConnected
+    fun commaSettingsVisible(
+        commaConnected: Boolean,
+        noComma: Boolean = false
+    ): Boolean = !noComma && commaConnected
 
     /** Settings-search ids that are comma-specific. */
     val COMMA_SETTING_IDS: Set<String> = setOf(
@@ -55,8 +79,19 @@ object PhoneOnlyNav {
         "recommended_settings", "spotify_music_pipe", "starpilot_lab"
     )
 
-    fun settingVisible(id: String, commaConnected: Boolean): Boolean =
-        commaConnected || id !in COMMA_SETTING_IDS
+    /** Settings-search ids that are connection-mode UI. */
+    val CONNECTION_MODE_SETTING_IDS: Set<String> = setOf(
+        "connection_mode"
+    )
+
+    fun settingVisible(
+        id: String,
+        commaConnected: Boolean,
+        noComma: Boolean = false
+    ): Boolean =
+        !(noComma && (id in CONNECTION_MODE_SETTING_IDS ||
+            id in COMMA_SETTING_IDS)) &&
+            (commaConnected || id !in COMMA_SETTING_IDS)
 }
 
 /**

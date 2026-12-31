@@ -3043,6 +3043,44 @@ object NavStateManager {
     @Volatile
     var connectionMode: String = "auto"
 
+    /** Saved comma software type, event-updated on every
+     *  branch write (Onboarding) so phone/car status can hide
+     *  connection-mode UI in No comma without prefs I/O on
+     *  render paths (Param, 2026-12-30). */
+    @Volatile
+    var savedBranch: Onboarding.Branch? = null
+        private set
+
+    @Volatile
+    private var branchSyncAttempted: Boolean = false
+    private val branchLock = Any()
+
+    fun noteSavedBranch(branch: Onboarding.Branch?) {
+        val changed = synchronized(branchLock) {
+            val diff = savedBranch != branch
+            savedBranch = branch
+            branchSyncAttempted = true
+            diff
+        }
+        if (changed) notifyChanged()
+    }
+
+    /** Branch for render paths: lazy prefs sync at most once,
+     *  under lock so a stale read never clobbers a concurrent
+     *  branch write; no notify (caller is already drawing). */
+    fun savedBranchOrSync(): Onboarding.Branch? {
+        savedBranch?.let { return it }
+        if (branchSyncAttempted) return savedBranch
+        val ctx = appContext ?: return null
+        return synchronized(branchLock) {
+            if (!branchSyncAttempted) {
+                savedBranch = Onboarding.savedBranch(ctx)
+                branchSyncAttempted = true
+            }
+            savedBranch
+        }
+    }
+
     /** Forced offroad active (drive-state mode=offroad): center
      *  map clear button shows on phone + car. */
     @Volatile var forcedOffroad: Boolean = false

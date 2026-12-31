@@ -237,14 +237,16 @@ object CarControlRail {
 
     private fun collapsedNaturalW(): Float = maxOf(
         STATUS_PILL_W, PRIMARY_BUTTONS.size * PRIMARY_CELL_W)
-    private fun collapsedNaturalH(): Float =
-        STATUS_PILL_H + 4f + BUTTON + LABEL_H
+    private fun collapsedNaturalH(statusVisible: Boolean = true): Float =
+        (if (statusVisible) STATUS_PILL_H + 4f else 0f) +
+            BUTTON + LABEL_H
     private fun collapsedScale(
-        area: CarVisibleArea, minTop: Float
+        area: CarVisibleArea, minTop: Float,
+        statusVisible: Boolean = true
     ): Float {
         val gap = gapRect(area, minTop)
         return minOf(1f, gap.width / collapsedNaturalW(),
-            gap.height / collapsedNaturalH())
+            gap.height / collapsedNaturalH(statusVisible))
             .coerceAtLeast(0.1f)
     }
     /** Top of the collapsed cluster: top-aligned in the gap
@@ -255,9 +257,11 @@ object CarControlRail {
 
     /** Bottom of collapsed cluster (pill+row+labels). */
     fun collapsedBottom(
-        area: CarVisibleArea, minTop: Float = area.top
+        area: CarVisibleArea, minTop: Float = area.top,
+        statusVisible: Boolean = true
     ): Float = collapsedTop(area, minTop) +
-        collapsedNaturalH() * collapsedScale(area, minTop)
+        collapsedNaturalH(statusVisible) *
+        collapsedScale(area, minTop, statusVisible)
 
     /** Warning ribbons in the left gap: first full gap
      *  width below the cluster (fits 800x480 above ETA bar),
@@ -265,15 +269,18 @@ object CarControlRail {
      *  two full-width rows cannot fit the gap height. */
     fun ribbonRect(
         area: CarVisibleArea, index: Int,
-        minTop: Float = area.top
+        minTop: Float = area.top, statusVisible: Boolean = true
     ): CarEtaRect {
         val gap = gapRect(area, minTop)
         if (index > 0) {
-            val top = statusSideSlotTop(area, minTop)
-            return CarEtaRect(statusSideSlotLeft(area, minTop), top,
+            // Hidden status: slot 1 stacks below slot 0.
+            val top = statusSideSlotTop(area, minTop, statusVisible) +
+                if (statusVisible) 0f else index * 34f
+            return CarEtaRect(
+                statusSideSlotLeft(area, minTop, statusVisible), top,
                 gap.right, top + 30f)
         }
-        val top = collapsedBottom(area, minTop) + 4f
+        val top = collapsedBottom(area, minTop, statusVisible) + 4f
         return CarEtaRect(gap.left, top, gap.right, top + 30f)
     }
 
@@ -283,11 +290,12 @@ object CarControlRail {
      *  keeps a 30px notice; null when < NOTICE_MIN_H fits
      *  instead of overlapping the primary row. */
     fun noticeRect(
-        area: CarVisibleArea, minTop: Float = area.top
+        area: CarVisibleArea, minTop: Float = area.top,
+        statusVisible: Boolean = true
     ): CarEtaRect? {
         val gap = gapRect(area, minTop)
         if (gap.width < 80f) return null
-        val top = collapsedBottom(area, minTop) + 4f
+        val top = collapsedBottom(area, minTop, statusVisible) + 4f
         val availH = gap.bottom - top
         if (availH < NOTICE_MIN_H) return null
         return CarEtaRect(gap.left, top, gap.right,
@@ -489,15 +497,24 @@ object CarControlRail {
     /** Shared secondary slot in the gap, right of the
      *  status pill (transient pills, ribbon slot 1). */
     fun statusSideSlotLeft(
-        area: CarVisibleArea, minTop: Float = area.top
-    ): Float = statusPillRect(area, minTop).right + GAP
+        area: CarVisibleArea, minTop: Float = area.top,
+        statusVisible: Boolean = true
+    ): Float = if (statusVisible)
+        statusPillRect(area, minTop).right + GAP
+    else gapRect(area, minTop).left
     fun statusSideSlotTop(
-        area: CarVisibleArea, minTop: Float = area.top
-    ): Float = statusPillRect(area, minTop).top
+        area: CarVisibleArea, minTop: Float = area.top,
+        statusVisible: Boolean = true
+    ): Float = if (statusVisible)
+        statusPillRect(area, minTop).top
+    // Below the primary row: never over Recenter/Mute/More.
+    else collapsedBottom(area, minTop, statusVisible = false) + 4f
     fun statusSideSlotMaxWidth(
-        area: CarVisibleArea, minTop: Float = area.top
+        area: CarVisibleArea, minTop: Float = area.top,
+        statusVisible: Boolean = true
     ): Float = (gapRect(area, minTop).right -
-        statusSideSlotLeft(area, minTop)).coerceAtLeast(0f)
+        statusSideSlotLeft(area, minTop, statusVisible))
+        .coerceAtLeast(0f)
 
     fun panelNaturalWidth(): Float =
         PANEL_COLS * PANEL_CELL_W + 2 * PANEL_PAD
@@ -579,14 +596,15 @@ object CarControlRail {
      */
     fun rects(
         area: CarVisibleArea, navigating: Boolean = false,
-        minTop: Float = area.top, moreExpanded: Boolean = false
+        minTop: Float = area.top, moreExpanded: Boolean = false,
+        statusVisible: Boolean = true
     ): List<CarRailRect> {
         if (moreExpanded) return moreRects(area, navigating, minTop)
-        val scale = collapsedScale(area, minTop)
+        val scale = collapsedScale(area, minTop, statusVisible)
         val gap = gapRect(area, minTop)
         val btn = BUTTON * scale
         val top = collapsedTop(area, minTop) +
-            (STATUS_PILL_H + 4f) * scale
+            (if (statusVisible) STATUS_PILL_H + 4f else 0f) * scale
         return PRIMARY_BUTTONS.mapIndexed { i, button ->
             val cellLeft = gap.left + i * PRIMARY_CELL_W * scale
             val left = cellLeft +

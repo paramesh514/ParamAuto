@@ -95,6 +95,49 @@ class PhoneOnlyNavTest {
         assertTrue(PhoneOnlyNav.shouldUsePhoneOnly("unknown", true, "none"))
         assertFalse(PhoneOnlyNav.shouldUsePhoneOnly("unknown", true, "wifi"))
     }
+    @Test fun noCommaHidesConnectionModeUi() {
+        // Branch signal, mode signal, and both hide it.
+        assertTrue(PhoneOnlyNav.isNoComma(
+            Onboarding.Branch.NO_COMMA, CommaClient.MODE_AUTO))
+        assertTrue(PhoneOnlyNav.isNoComma(
+            Onboarding.Branch.STAR_PILOT, CommaClient.MODE_PHONE_ONLY))
+        assertTrue(PhoneOnlyNav.isNoComma(null, "none"))
+        assertFalse(PhoneOnlyNav.connectionModeUiVisible(
+            Onboarding.Branch.NO_COMMA, CommaClient.MODE_PHONE_ONLY))
+        // Comma software keeps connection mode, connected or not.
+        assertTrue(PhoneOnlyNav.connectionModeUiVisible(
+            Onboarding.Branch.STAR_PILOT, CommaClient.MODE_AUTO))
+        assertTrue(PhoneOnlyNav.connectionModeUiVisible(
+            Onboarding.Branch.OPENPILOT, CommaClient.MODE_COMMA_CONNECT))
+        assertTrue(PhoneOnlyNav.connectionModeUiVisible(null, null))
+        // Search: connection_mode hidden only in No comma;
+        // phone settings stay, comma settings need a comma.
+        assertFalse(PhoneOnlyNav.settingVisible(
+            "connection_mode", commaConnected = false, noComma = true))
+        assertFalse(PhoneOnlyNav.settingVisible(
+            "connection_mode", commaConnected = true, noComma = true))
+        assertTrue(PhoneOnlyNav.settingVisible(
+            "connection_mode", commaConnected = false, noComma = false))
+        assertTrue(PhoneOnlyNav.settingVisible(
+            "phone_data", commaConnected = false, noComma = true))
+        assertFalse(PhoneOnlyNav.settingVisible(
+            "software", commaConnected = false, noComma = true))
+        // Branch alone (mode still auto) hides; simulation
+        // (commaConnected=true) must not leak comma settings.
+        assertFalse(PhoneOnlyNav.connectionModeUiVisible(
+            Onboarding.Branch.NO_COMMA, CommaClient.MODE_AUTO))
+        assertFalse(PhoneOnlyNav.settingVisible(
+            "software", commaConnected = true, noComma = true))
+        assertFalse(PhoneOnlyNav.commaSettingsVisible(
+            commaConnected = true, noComma = true))
+        assertTrue(PhoneOnlyNav.settingVisible(
+            "software_type", commaConnected = false, noComma = true))
+        // Search way-back finds software type, not connection.
+        for (q in listOf("no comma", "phone only")) {
+            val ids = SettingsSearchIndex.search(q).map { it.id }
+            assertTrue(ids.contains("software_type"))
+        }
+    }
     @Test fun commaConnectModeNeverStandalone() {
         // Central gate (review 6): no comma + phone online
         // would standalone in auto, never in comma_connect.
