@@ -77,6 +77,93 @@ object ParallelTransportPolicy {
         ParallelTransport.entries.filter { it in enabled }
             .joinToString(",") { it.stored }
 
+    // ---- User priority order (Paramesh, 2026-12-31) ----
+    // Dragging a connection up/down sets its priority. All enabled
+    // transports still run in parallel; whenever the SAME data can
+    // come over more than one transport, the highest-priority
+    // (earliest in this order) transport that can serve it wins.
+
+    /** Default priority = the order Paramesh listed them. */
+    fun defaultOrder(branch: Onboarding.Branch?): List<ParallelTransport> =
+        available(branch)
+
+    /**
+     * Stored CSV -> priority order for [branch]: known, available,
+     * de-duplicated entries keep their stored position; any
+     * available transport missing from storage (new transport,
+     * software switch) appends in default order. Null = default.
+     */
+    fun decodeOrder(
+        stored: String?, branch: Onboarding.Branch?
+    ): List<ParallelTransport> {
+        if (stored == null) return available(branch)
+        return normalizeOrder(
+            stored.split(',').mapNotNull {
+                ParallelTransport.parse(it.trim())
+            }, branch)
+    }
+
+    fun encodeOrder(order: List<ParallelTransport>): String =
+        order.distinct().joinToString(",") { it.stored }
+
+    /** [order] normalized for [branch]: available, de-duplicated,
+     *  missing available transports appended in default order. */
+    fun normalizeOrder(
+        order: List<ParallelTransport>,
+        branch: Onboarding.Branch?
+    ): List<ParallelTransport> {
+        val avail = available(branch)
+        val seen = LinkedHashSet<ParallelTransport>()
+        order.forEach { if (it in avail) seen.add(it) }
+        avail.forEach { seen.add(it) }
+        return seen.toList()
+    }
+
+    /** Move the entry at [from] to [to] (both clamped); pure. */
+    fun move(
+        order: List<ParallelTransport>, from: Int, to: Int
+    ): List<ParallelTransport> {
+        if (order.isEmpty()) return order
+        val f = from.coerceIn(order.indices)
+        val t = to.coerceIn(order.indices)
+        if (f == t) return order
+        val next = order.toMutableList()
+        next.add(t, next.removeAt(f))
+        return next
+    }
+
+    /**
+     * The one resolver every multi-transport data choice goes
+     * through: earliest in [order] among [candidates], or null
+     * when no candidate can serve. Candidates missing from
+     * [order] rank after every ordered transport, in enum order,
+     * so a stale order can never hide a working transport.
+     */
+    fun highestPriority(
+        order: List<ParallelTransport>,
+        candidates: Collection<ParallelTransport>
+    ): ParallelTransport? =
+        order.firstOrNull { it in candidates }
+            ?: ParallelTransport.entries.firstOrNull { it in candidates }
+
+    /** [candidates] sorted highest-priority first. */
+    fun byPriority(
+        order: List<ParallelTransport>,
+        candidates: Collection<ParallelTransport>
+    ): List<ParallelTransport> {
+        val ranked = order.distinct()
+            .filter { it in candidates }
+        val rest = ParallelTransport.entries
+            .filter { it in candidates && it !in ranked }
+        return ranked + rest
+    }
+
+    /** Galaxy transports in user priority order (Auto routing). */
+    fun galaxyByPriority(
+        order: List<ParallelTransport>
+    ): List<ParallelTransport> =
+        byPriority(order, ParallelTransport.GALAXY)
+
     fun galaxyEnabled(enabled: Set<ParallelTransport>) =
         enabled.any { it.isGalaxy }
     fun commaConnectEnabled(enabled: Set<ParallelTransport>) =

@@ -2196,6 +2196,21 @@ object NavStateManager {
     @Volatile var parallelTransports: Set<ParallelTransport> =
         ParallelTransport.entries.toSet()
 
+    /**
+     * User connection priority (Paramesh, 2026-12-31): drag order
+     * in Connection mode. All enabled transports run in parallel;
+     * when the same data can come over multiple transports, the
+     * earliest in this order that can serve it wins.
+     */
+    @Volatile var parallelTransportOrder: List<ParallelTransport> =
+        ParallelTransport.entries.toList()
+
+    /** Cached enabled-Galaxy modes in priority order, published
+     *  by CommaClient whenever order/enabled set changes, so
+     *  arbitration never recomputes it per event. */
+    @Volatile var galaxyPriorityModes: List<String> =
+        TransportReadiness.DEFAULT_PRIORITY_MODES
+
     /** Lead-lane threshold mph (Phone data, default 5). */
     @Volatile var leadLaneThresholdMph: Int =
         LeadLaneSuggestion.DEFAULT_THRESHOLD_MPH
@@ -3130,7 +3145,8 @@ object NavStateManager {
             source = source,
             previous = previousTransport,
             lastChangeMs = lastTransportChangeMs,
-            nowMs = now
+            nowMs = now,
+            priorityModes = galaxyPriorityModes
         )
         if (!decision.accept) {
             lastTransportRejection = decision.reason

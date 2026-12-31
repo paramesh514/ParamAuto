@@ -140,6 +140,10 @@ class BleBridgeClient(
             val mode = NavStateManager.connectionMode
             if (mode == CommaClient.MODE_LOCAL || mode == CommaClient.MODE_CLOUD ||
             mode == CommaClient.MODE_COMMA_CONNECT) return
+            // Galaxy BLE toggled Off stays off (priority order).
+            if (mode == CommaClient.MODE_AUTO &&
+                ParallelTransport.GALAXY_BLE !in
+                    NavStateManager.parallelTransports) return
             if (!hasPairingKey(context)) return
             if (missingPermissions(context).isNotEmpty()) return
             val appContext = context.applicationContext
@@ -166,7 +170,11 @@ class BleBridgeClient(
                         val mode = NavStateManager.connectionMode
                         if (mode == CommaClient.MODE_LOCAL ||
                             mode == CommaClient.MODE_CLOUD ||
-                            mode == CommaClient.MODE_COMMA_CONNECT
+                            mode == CommaClient.MODE_COMMA_CONNECT ||
+                            (mode == CommaClient.MODE_AUTO &&
+                                ParallelTransport.GALAXY_BLE !in
+                                    NavStateManager
+                                        .parallelTransports)
                         ) {
                             // Mode pinned away from Bluetooth after
                             // we started: stop instead of zombie-

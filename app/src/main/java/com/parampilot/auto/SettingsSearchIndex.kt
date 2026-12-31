@@ -27,55 +27,55 @@ object SettingsSearchIndex {
 
     val entries: List<Entry> = listOf(
         Entry(
-            "software_type", "Comma software type", "Connectivity",
+            "software_type", "Comma software type", "Comma",
             listOf("no comma", "starpilot", "openpilot", "sunnypilot", "software", "branch", "phone only")
         ),
         Entry(
-            "connection_mode", "Connection mode", "Connectivity",
-            listOf("auto", "local", "bluetooth", "cloud", "galaxy", "transport", "connect", "link")
+            "connection_mode", "Connection mode", "Comma",
+            listOf("auto", "local", "bluetooth", "cloud", "galaxy", "transport", "connect", "link", "param connect", "param", "watcher", "priority", "rearrange", "drag", "comma connect")
         ),
         Entry(
-            "wifi_networks", "Wi-Fi networks", "Connectivity",
+            "wifi_networks", "Wi-Fi networks", "Comma",
             listOf("wifi", "hotspot", "cellular", "saved networks", "internet", "wireless")
         ),
         Entry(
-            "bluetooth_devices", "Bluetooth devices", "Connectivity",
+            "bluetooth_devices", "Bluetooth devices", "Comma",
             listOf("bluetooth", "pair", "devices", "uniden", "radar", "detector", "r8", "r4", "lockouts", "scan")
         ),
         Entry(
-            "map_keys", "Map keys & usage", "Maps & navigation",
+            "map_keys", "Map keys & usage", "Maps",
             listOf("mapbox", "google", "api key", "token", "keys", "usage", "key")
         ),
         Entry(
-            "providers", "Providers", "Maps & navigation",
+            "providers", "Providers", "Maps",
             listOf("map provider", "directions", "routing", "sources", "google", "mapbox", "osm", "engine")
         ),
         Entry(
-            "phone_data", "Phone data", "Maps & navigation",
+            "phone_data", "Phone data", "Maps",
             listOf("phone", "fallback", "location", "speed", "traffic", "toggles", "mobile")
         ),
         Entry(
-            "speed_limit", "Speed limit assist", "Maps & navigation",
+            "speed_limit", "Speed limit assist", "Maps",
             listOf("speed", "limit", "offset", "slc", "confirmation", "sign")
         ),
         Entry(
-            "offline_maps", "Maps & offline data", "Maps & navigation",
+            "offline_maps", "Maps & offline data", "Maps",
             listOf("offline", "download", "map pack", "tiles", "no internet")
         ),
         Entry(
-            "map_notifications", "Other map apps", "Maps & navigation",
+            "map_notifications", "Other map apps", "Maps",
             listOf("google maps", "waze", "notification", "notifications", "other maps", "import destination")
         ),
         Entry(
-            "voice_guidance", "Voice guidance", "Maps & navigation",
+            "voice_guidance", "Voice guidance", "Maps",
             listOf("voice", "speak", "spoken", "announce", "tts", "audio directions", "mute")
         ),
         Entry(
-            "usage", "Data & cache usage", "Maps & navigation",
+            "usage", "Data & cache usage", "Maps",
             listOf("cache", "tiles", "storage", "counters", "api usage", "space")
         ),
         Entry(
-            "simulation", "Route simulation", "Maps & navigation",
+            "simulation", "Route simulation", "Maps",
             listOf("simulate", "demo", "test drive", "turn-by-turn", "fake")
         ),
         Entry(

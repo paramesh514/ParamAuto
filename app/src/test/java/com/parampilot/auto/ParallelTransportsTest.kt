@@ -91,4 +91,87 @@ class ParallelTransportsTest {
         assertTrue(ParallelTransportPolicy.paramConnectEnabled(set))
         assertTrue(ParallelTransportPolicy.galaxyEnabled(set))
     }
+
+    @Test fun priorityOrderDefaultsToListedOrder() {
+        assertEquals(
+            ParallelTransport.entries.toList(),
+            ParallelTransportPolicy.decodeOrder(null, star))
+        assertEquals(
+            listOf(ParallelTransport.COMMA_CONNECT,
+                ParallelTransport.PARAM_BLE,
+                ParallelTransport.PARAM_LOCAL,
+                ParallelTransport.PARAM_CONNECT),
+            ParallelTransportPolicy.decodeOrder(
+                null, Onboarding.Branch.OPENPILOT))
+    }
+
+    @Test fun priorityOrderDecodeDedupesAndAppendsMissing() {
+        val order = ParallelTransportPolicy.decodeOrder(
+            "param_local,comma_connect,param_local,bogus", star)
+        assertEquals(ParallelTransport.PARAM_LOCAL, order[0])
+        assertEquals(ParallelTransport.COMMA_CONNECT, order[1])
+        assertEquals(7, order.size)
+        assertEquals(7, order.distinct().size)
+        // Unavailable stored transports dropped on software switch.
+        val nonStar = ParallelTransportPolicy.decodeOrder(
+            "galaxy_ble,param_connect",
+            Onboarding.Branch.OPENPILOT)
+        assertEquals(ParallelTransport.PARAM_CONNECT, nonStar[0])
+        assertFalse(nonStar.any { it.isGalaxy })
+    }
+
+    @Test fun priorityMoveDragReorder() {
+        val order = ParallelTransportPolicy.defaultOrder(star)
+        val moved = ParallelTransportPolicy.move(order, 6, 0)
+        assertEquals(ParallelTransport.PARAM_CONNECT, moved[0])
+        assertEquals(ParallelTransport.COMMA_CONNECT, moved[1])
+        assertEquals(order.toSet(), moved.toSet())
+        // Clamped, never crashes.
+        assertEquals(order,
+            ParallelTransportPolicy.move(order, 0, 0))
+        assertEquals(ParallelTransport.COMMA_CONNECT,
+            ParallelTransportPolicy.move(order, 0, 99).last())
+        assertTrue(ParallelTransportPolicy.move(
+            emptyList(), 0, 1).isEmpty())
+    }
+
+    @Test fun sameDataUsesHighestPriorityTransport() {
+        val order = listOf(
+            ParallelTransport.PARAM_CONNECT,
+            ParallelTransport.GALAXY_CLOUD,
+            ParallelTransport.GALAXY_LOCAL,
+            ParallelTransport.COMMA_CONNECT
+        )
+        // Data available via Cloud + Local: Cloud is higher here.
+        assertEquals(ParallelTransport.GALAXY_CLOUD,
+            ParallelTransportPolicy.highestPriority(order, setOf(
+                ParallelTransport.GALAXY_LOCAL,
+                ParallelTransport.GALAXY_CLOUD)))
+        assertEquals(
+            listOf(ParallelTransport.GALAXY_CLOUD,
+                ParallelTransport.GALAXY_LOCAL),
+            ParallelTransportPolicy.byPriority(order, setOf(
+                ParallelTransport.GALAXY_LOCAL,
+                ParallelTransport.GALAXY_CLOUD)))
+        // Candidate missing from a stale order still serves.
+        assertEquals(ParallelTransport.PARAM_BLE,
+            ParallelTransportPolicy.highestPriority(
+                order, setOf(ParallelTransport.PARAM_BLE)))
+        assertEquals(null,
+            ParallelTransportPolicy.highestPriority(
+                order, emptySet()))
+        // Galaxy routing follows the same drag order.
+        assertEquals(
+            listOf(ParallelTransport.GALAXY_CLOUD,
+                ParallelTransport.GALAXY_LOCAL,
+                ParallelTransport.GALAXY_BLE),
+            ParallelTransportPolicy.galaxyByPriority(order))
+    }
+
+    @Test fun priorityOrderEncodeRoundTrip() {
+        val order = ParallelTransportPolicy.move(
+            ParallelTransportPolicy.defaultOrder(star), 4, 1)
+        assertEquals(order, ParallelTransportPolicy.decodeOrder(
+            ParallelTransportPolicy.encodeOrder(order), star))
+    }
 }
