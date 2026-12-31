@@ -1,0 +1,116 @@
+package com.parampilot.auto
+
+/**
+ * Parallel transports (Paramesh, 2026-12-30): "All transport are
+ * not exclusive, all they run parallely" — his comma has Comma
+ * Connect, Galaxy BLE, Galaxy Local, Galaxy Cloud, Param BLE,
+ * Param Local, Param Connect. Toggling one never deselects or
+ * stops another; each feeds the business layer independently.
+ * No comma: none shown, none run.
+ */
+enum class ParallelTransport(val stored: String, val label: String) {
+    COMMA_CONNECT("comma_connect", "Comma Connect"),
+    GALAXY_BLE("galaxy_ble", "Galaxy BLE"),
+    GALAXY_LOCAL("galaxy_local", "Galaxy Local"),
+    GALAXY_CLOUD("galaxy_cloud", "Galaxy Cloud"),
+    PARAM_BLE("param_ble", "Param BLE"),
+    PARAM_LOCAL("param_local", "Param Local"),
+    PARAM_CONNECT("param_connect", "Param Connect");
+
+    val isGalaxy get() = this in GALAXY
+    val isParam get() = this in PARAM
+    companion object {
+        val GALAXY = setOf(GALAXY_BLE, GALAXY_LOCAL, GALAXY_CLOUD)
+        val PARAM = setOf(PARAM_BLE, PARAM_LOCAL, PARAM_CONNECT)
+        fun parse(stored: String?) = entries.firstOrNull { it.stored == stored }
+    }
+}
+
+object ParallelTransportPolicy {
+    /** Transports a software type can run, all in parallel. */
+    fun available(branch: Onboarding.Branch?): List<ParallelTransport> =
+        when (branch) {
+            Onboarding.Branch.STAR_PILOT -> ParallelTransport.entries
+            Onboarding.Branch.SUNNYPILOT,
+            Onboarding.Branch.OPENPILOT,
+            Onboarding.Branch.OTHER,
+            Onboarding.Branch.NON_STAR_PILOT -> listOf(
+                ParallelTransport.COMMA_CONNECT,
+                ParallelTransport.PARAM_BLE,
+                ParallelTransport.PARAM_LOCAL,
+                ParallelTransport.PARAM_CONNECT
+            )
+            Onboarding.Branch.NO_COMMA -> emptyList()
+            null -> ParallelTransport.entries
+        }
+
+    /** Default: every available transport on (parallel). */
+    fun defaults(branch: Onboarding.Branch?): Set<ParallelTransport> =
+        available(branch).toSet()
+
+    /** Toggle one; others untouched — never exclusive. */
+    fun toggle(
+        enabled: Set<ParallelTransport>,
+        transport: ParallelTransport,
+        branch: Onboarding.Branch?
+    ): Set<ParallelTransport> {
+        if (branch != null && transport !in available(branch)) return enabled
+        return if (transport in enabled) enabled - transport
+        else enabled + transport
+    }
+
+    /** Stored CSV -> enabled set, intersected with availability.
+     *  Null (never saved) = defaults; empty string = all off. */
+    fun decode(
+        stored: String?, branch: Onboarding.Branch?
+    ): Set<ParallelTransport> {
+        if (stored == null) return if (branch == null)
+            ParallelTransport.entries.toSet() else defaults(branch)
+        val avail = if (branch == null) ParallelTransport.entries.toSet()
+            else available(branch).toSet()
+        return stored.split(',').mapNotNull {
+            ParallelTransport.parse(it.trim())
+        }.filter { it in avail }.toSet()
+    }
+
+    fun encode(enabled: Set<ParallelTransport>): String =
+        ParallelTransport.entries.filter { it in enabled }
+            .joinToString(",") { it.stored }
+
+    fun galaxyEnabled(enabled: Set<ParallelTransport>) =
+        enabled.any { it.isGalaxy }
+    fun commaConnectEnabled(enabled: Set<ParallelTransport>) =
+        ParallelTransport.COMMA_CONNECT in enabled
+    fun paramLocalEnabled(enabled: Set<ParallelTransport>) =
+        ParallelTransport.PARAM_LOCAL in enabled
+    fun paramConnectEnabled(enabled: Set<ParallelTransport>) =
+        ParallelTransport.PARAM_CONNECT in enabled
+
+    /**
+     * Athena gate under parallel transports: Comma Connect runs
+     * alongside Galaxy/Param — a Galaxy transport being on never
+     * blocks it. Only its own toggle (or No comma) stops it.
+     */
+    fun athenaGate(
+        enabled: Set<ParallelTransport>,
+        branch: Onboarding.Branch?,
+        explicitTest: Boolean = false
+    ): ConnectivityModePolicy.AthenaGate = when {
+        branch == Onboarding.Branch.NO_COMMA ->
+            ConnectivityModePolicy.AthenaGate(
+                false, "no comma selected (phone-only)")
+        explicitTest -> ConnectivityModePolicy.AthenaGate(
+            true, "explicit Settings test")
+        commaConnectEnabled(enabled) ->
+            ConnectivityModePolicy.AthenaGate(
+                true, "comma connect transport on (parallel)")
+        else -> ConnectivityModePolicy.AthenaGate(
+            false, "comma connect transport toggled off")
+    }
+
+    fun journalLine(
+        enabled: Set<ParallelTransport>, branch: Onboarding.Branch?
+    ): String = "parallel transports software=" +
+        "${branch?.name ?: "unknown"} enabled=" +
+        encode(enabled).ifEmpty { "none" }
+}

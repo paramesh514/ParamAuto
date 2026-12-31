@@ -1,0 +1,94 @@
+package com.parampilot.auto
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** Parallel transports (Paramesh, 2026-12-30): all 7 run together. */
+class ParallelTransportsTest {
+    private val star = Onboarding.Branch.STAR_PILOT
+
+    @Test fun starPilotHasAllSevenNamedTransports() {
+        assertEquals(
+            listOf("Comma Connect", "Galaxy BLE", "Galaxy Local",
+                "Galaxy Cloud", "Param BLE", "Param Local",
+                "Param Connect"),
+            ParallelTransportPolicy.available(star).map { it.label })
+    }
+
+    @Test fun defaultsAllOnParallel() {
+        assertEquals(7, ParallelTransportPolicy.defaults(star).size)
+    }
+
+    @Test fun toggleOneNeverDeselectsOthers() {
+        var enabled = ParallelTransportPolicy.defaults(star)
+        enabled = ParallelTransportPolicy.toggle(
+            enabled, ParallelTransport.GALAXY_BLE, star)
+        assertEquals(6, enabled.size)
+        assertTrue(ParallelTransport.COMMA_CONNECT in enabled)
+        assertTrue(ParallelTransport.PARAM_LOCAL in enabled)
+        enabled = ParallelTransportPolicy.toggle(
+            enabled, ParallelTransport.GALAXY_BLE, star)
+        assertEquals(7, enabled.size)
+    }
+
+    @Test fun noCommaNoneAvailableOrTogglable() {
+        assertTrue(ParallelTransportPolicy.available(
+            Onboarding.Branch.NO_COMMA).isEmpty())
+        assertTrue(ParallelTransportPolicy.toggle(
+            emptySet(), ParallelTransport.COMMA_CONNECT,
+            Onboarding.Branch.NO_COMMA).isEmpty())
+    }
+
+    @Test fun nonStarNoGalaxyButParamAndCommaConnect() {
+        val avail = ParallelTransportPolicy.available(
+            Onboarding.Branch.OPENPILOT)
+        assertFalse(avail.any { it.isGalaxy })
+        assertTrue(ParallelTransport.COMMA_CONNECT in avail)
+        assertTrue(ParallelTransport.PARAM_CONNECT in avail)
+    }
+
+    @Test fun encodeDecodeRoundTripAndAllOff() {
+        val set = setOf(ParallelTransport.COMMA_CONNECT,
+            ParallelTransport.PARAM_LOCAL)
+        assertEquals(set, ParallelTransportPolicy.decode(
+            ParallelTransportPolicy.encode(set), star))
+        assertTrue(ParallelTransportPolicy.decode("", star).isEmpty())
+        assertEquals(7, ParallelTransportPolicy.decode(null, star).size)
+        // Unknown / unavailable stored values dropped, never crash.
+        assertEquals(setOf(ParallelTransport.COMMA_CONNECT),
+            ParallelTransportPolicy.decode(
+                "comma_connect,bogus,galaxy_ble",
+                Onboarding.Branch.OPENPILOT))
+    }
+
+    @Test fun athenaRunsAlongsideGalaxy() {
+        val all = ParallelTransportPolicy.defaults(star)
+        assertTrue(ParallelTransportPolicy.athenaGate(all, star).allowed)
+        val noCommaConnect = all - ParallelTransport.COMMA_CONNECT
+        assertFalse(ParallelTransportPolicy.athenaGate(
+            noCommaConnect, star).allowed)
+        assertFalse(ParallelTransportPolicy.athenaGate(
+            all, Onboarding.Branch.NO_COMMA).allowed)
+    }
+
+    @Test fun nullBranchDefaultsAllAndToggles() {
+        assertEquals(7, ParallelTransportPolicy.decode(null, null).size)
+        assertEquals(setOf(ParallelTransport.COMMA_CONNECT),
+            ParallelTransportPolicy.decode("comma_connect", null))
+        assertEquals(6, ParallelTransportPolicy.toggle(
+            ParallelTransportPolicy.decode(null, null),
+            ParallelTransport.GALAXY_BLE, null).size)
+        assertTrue(ParallelTransportPolicy.athenaGate(
+            emptySet(), null, explicitTest = true).allowed)
+    }
+
+    @Test fun paramGatesIndependent() {
+        val set = ParallelTransportPolicy.defaults(star) -
+            ParallelTransport.PARAM_LOCAL
+        assertFalse(ParallelTransportPolicy.paramLocalEnabled(set))
+        assertTrue(ParallelTransportPolicy.paramConnectEnabled(set))
+        assertTrue(ParallelTransportPolicy.galaxyEnabled(set))
+    }
+}
