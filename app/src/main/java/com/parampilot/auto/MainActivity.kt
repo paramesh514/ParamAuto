@@ -198,6 +198,48 @@ class MainActivity : Activity() {
     // Addendum 133: last reported bottom-dock footprint, so the
     // dropped-pin card can ride above the dock stack.
     private var bottomDockFootprintPx = 0
+    /** Banner/bottom-dock container: MAP only. Search has
+     *  its own container (revealed over CAR on demand).
+     *  Child visibility state is never touched. */
+    private var mapOverlayContainer: FrameLayout? = null
+    private var searchOverlayContainer: FrameLayout? = null
+    private var overlayMode =
+        ParamConnectLayout.OverlayMode.MAP
+
+    /** Single writer: search vs bottom overlay per mode. */
+    private fun shouldCollapseSearch(): Boolean =
+        ::topBar.isInitialized &&
+            (topBar.isShowingSuggestions() ||
+                overlayMode ==
+                    ParamConnectLayout.OverlayMode.CAR_SEARCH)
+
+    private fun applyOverlayMode(
+        mode: ParamConnectLayout.OverlayMode,
+        collapseSearch: Boolean = true
+    ) {
+        val prev = overlayMode
+        overlayMode = mode
+        // No keyboard/suggestions bleed across screens:
+        // MAP->CAR and CAR_SEARCH->MAP collapse search first
+        // (mode already set, so onSearchClosed guard no-ops).
+        if (collapseSearch && prev != mode &&
+            mode != ParamConnectLayout.OverlayMode.CAR_SEARCH &&
+            ::topBar.isInitialized
+        ) {
+            topBar.collapse(activeDestination)
+        }
+        searchOverlayContainer?.visibility = if (
+            ParamConnectLayout.searchVisible(mode)
+        ) View.VISIBLE else View.GONE
+        mapOverlayContainer?.visibility = if (
+            ParamConnectLayout.bottomOverlayVisible(mode)
+        ) View.VISIBLE else View.GONE
+        if (::hud.isInitialized) {
+            hud.setCarScreenAccessibilityHidden(
+                mode == ParamConnectLayout.OverlayMode.CAR_SEARCH
+            )
+        }
+    }
     private var droppedPinLabel: TextView? = null
     private var droppedPinDest: NavDestination? = null
     private val altRouteMarkers = mutableListOf<Marker>()
@@ -4490,7 +4532,8 @@ class MainActivity : Activity() {
     }
 
     private fun showDroppedPinCard() {
-        val root = mapContainer?.parent as? FrameLayout ?: return
+        // Inside bottom overlay: never over the car screen.
+        val root = mapOverlayContainer ?: return
         var card = droppedPinCard
         if (card == null) {
             val density = resources.displayMetrics.density
@@ -5593,7 +5636,8 @@ class MainActivity : Activity() {
         // VI-1: no phone interaction while driving.
         if (drivingLockoutShown) return true
         if (ev.action == MotionEvent.ACTION_DOWN) {
-            if (::topBar.isInitialized && topBar.isShowingSuggestions() && !topBar.isTouchInside(ev.rawX, ev.rawY)) {
+            if (shouldCollapseSearch() &&
+                !topBar.isTouchInside(ev.rawX, ev.rawY)) {
                 topBar.collapse(activeDestination)
                 return true
             }
@@ -5606,7 +5650,7 @@ class MainActivity : Activity() {
     private fun handleBack(): Boolean {
         // Locked: no in-app back actions; Back leaves activity.
         if (drivingLockoutShown) return false
-        if (::topBar.isInitialized && topBar.isShowingSuggestions()) {
+        if (shouldCollapseSearch()) {
             topBar.collapse(activeDestination)
             return true
         }
@@ -5850,7 +5894,63 @@ class MainActivity : Activity() {
             container.addView(iv)
         }
 
-        hud.attachTo(root); topBar.attachTo(root)
+        hud.attachTo(root)
+        fun overlayContainer() = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        // Bottom/banner/dock overlay: MAP only.
+        val mapOverlay = overlayContainer()
+        mapOverlayContainer = mapOverlay
+        root.addView(mapOverlay)
+        // Search overlay: MAP, or revealed over CAR screen.
+        val searchOverlay = overlayContainer()
+        searchOverlayContainer = searchOverlay
+        root.addView(searchOverlay)
+        // Non-map UI (v7): remove search/bottom overlay while
+        // the car screen shows; restore exactly on the map.
+        hud.onCarScreenChanged = { carShowing ->
+            applyOverlayMode(
+                ParamConnectLayout.overlayMode(
+                    if (carShowing)
+                        ParamConnectLayout.Screen.CAR
+                        else ParamConnectLayout.Screen.MAP,
+                    searchRevealed = false
+                )
+            )
+        }
+        hud.onWhereToClick = {
+            applyOverlayMode(
+                ParamConnectLayout.OverlayMode.CAR_SEARCH
+            )
+            topBar.focusSearch()
+        }
+        topBar.onSearchClosed = {
+            if (overlayMode ==
+                ParamConnectLayout.OverlayMode.CAR_SEARCH
+            ) {
+                // Already collapsing: no reentrant 2nd collapse.
+                applyOverlayMode(
+                    ParamConnectLayout.OverlayMode.CAR,
+                    collapseSearch = false
+                )
+            }
+        }
+        topBar.onExternalQuery = {
+            if (hud.isCarScreenShowing()) {
+                applyOverlayMode(
+                    ParamConnectLayout.OverlayMode.CAR_SEARCH
+                )
+            }
+        }
+        topBar.attachTo(searchOverlay)
+        if (hud.isCarScreenShowing()) {
+            applyOverlayMode(
+                ParamConnectLayout.OverlayMode.CAR
+            )
+        }
         // Center-map Clear force offroad button (Param,
         // 2026-12-25): visible only while forced offroad.
         val clearOffroadButton = android.widget.Button(this).apply {
@@ -5880,7 +5980,7 @@ class MainActivity : Activity() {
                 }
             }
         }
-        root.addView(clearOffroadButton)
+        mapOverlay.addView(clearOffroadButton)
         val clearOffroadHandler = android.os.Handler(mainLooper)
         clearOffroadHandlerRef = clearOffroadHandler
         clearOffroadHandler.post(object : Runnable {
@@ -5891,7 +5991,7 @@ class MainActivity : Activity() {
                 clearOffroadHandler.postDelayed(this, 2_000)
             }
         })
-        turnBanner.attachTo(root)
+        turnBanner.attachTo(mapOverlay)
         // Addendum 127: the four bottom notification cards live in one
         // vertical dock anchored at the bottom of the screen, so cards
         // visible at the same time stack instead of overriding each
@@ -5910,7 +6010,7 @@ class MainActivity : Activity() {
                 setMargins(dockDp(12), 0, dockDp(12), dockDp(16))
             }
         }
-        root.addView(bottomDock)
+        mapOverlay.addView(bottomDock)
         tripInfoBar.attachTo(bottomDock); arrivalCard.attachTo(bottomDock); driveSummaryCard.attachTo(bottomDock); turnBanner.attachEndCardTo(bottomDock); lastDriveCard.attachTo(bottomDock)
         bottomDock.viewTreeObserver.addOnGlobalLayoutListener {
             val lp = bottomDock.layoutParams as? FrameLayout.LayoutParams
@@ -5952,7 +6052,7 @@ class MainActivity : Activity() {
             }
             insets
         }
-        root.addView(createMapPickBanner())
+        mapOverlay.addView(createMapPickBanner())
         // VI-1 driving-mode lockout overlay: topmost, opaque,
         // no controls. Touches are also swallowed in
         // dispatchTouchEvent so nothing underneath can act.

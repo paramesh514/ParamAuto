@@ -185,9 +185,10 @@ class HudOverlay(
     private var rav4PopupTelemetry: TextView? = null
 
     // Param Connect (beta) auto car screen (phone, ON only):
-    // full-screen panel added FIRST so every existing HUD /
-    // search / banner control stays visible and tappable
-    // above it; shown automatically, never by a click.
+    // full-screen v7 panel; the map overlay (search/bottom/
+    // speed/routes) is REMOVED while it shows (Paramesh,
+    // 2026-12-30), restored exactly on the map screen.
+    // Shown automatically, never by a click.
     private lateinit var carScreenPanel: LinearLayout
     private lateinit var carScreenTopDown: Rav4TopDownView
     private lateinit var carScreenSummary: TextView
@@ -196,6 +197,30 @@ class HudOverlay(
     private lateinit var carScreenActions: TextView
     private lateinit var carScreenRows: TextView
     private var lastParamScreen: ParamConnectLayout.Screen? = null
+    /** Every map-only HUD view lives in this container so the
+     *  CAR screen removes the whole map overlay (search is in
+     *  MainActivity's twin container) without touching any
+     *  child visibility state — setters keep working while
+     *  hidden and MAP restores the exact prior overlay. */
+    private lateinit var mapOverlayContainer: FrameLayout
+    private var carScreenShowing: Boolean = false
+    /** MainActivity hides/shows its search+bottom containers. */
+    var onCarScreenChanged: ((Boolean) -> Unit)? = null
+    /** "Where to?" tap: reveal search on demand (no trap). */
+    var onWhereToClick: (() -> Unit)? = null
+    fun isCarScreenShowing(): Boolean = carScreenShowing
+    private lateinit var carScreenGear: SettingsGearView
+    /** Search revealed over car screen: hide panel from
+     *  TalkBack so focus cannot land on occluded views. */
+    fun setCarScreenAccessibilityHidden(hidden: Boolean) {
+        if (!::carScreenPanel.isInitialized) return
+        carScreenPanel.importantForAccessibility = if (hidden)
+            View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        carScreenPanel.descendantFocusability = if (hidden)
+            android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            else android.view.ViewGroup.FOCUS_AFTER_DESCENDANTS
+    }
 
     private lateinit var speedCard: LinearLayout
 
@@ -241,21 +266,22 @@ class HudOverlay(
 
         // navigation-bar inset whenever one is reported (Param, 2026-11-02).
 
+        mapOverlayContainer = FrameLayout(context).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        root.addView(mapOverlayContainer)
+        buildBlinkerBsmCorners(mapOverlayContainer)
+        buildBottomLeftCluster(mapOverlayContainer)
+        buildDrivingPill(mapOverlayContainer)
+        buildBottomLeftControls(mapOverlayContainer)
+        buildRoutesBar(mapOverlayContainer)
+        buildSpeedCluster(mapOverlayContainer)
+        buildRecenterButton(mapOverlayContainer)
+        // Car panel last: above the (hidden-on-CAR) overlay.
         buildCarScreen(root)
-
-        buildBlinkerBsmCorners(root)
-
-        buildBottomLeftCluster(root)
-
-        buildDrivingPill(root)
-
-        buildBottomLeftControls(root)
-
-        buildRoutesBar(root)
-
-        buildSpeedCluster(root)
-
-        buildRecenterButton(root)
 
         applyLayoutMode(HudTokens.modernEnabled())
 
@@ -1406,6 +1432,20 @@ class HudOverlay(
             lastNavInsetPx = insets.getInsets(
                 androidx.core.view.WindowInsetsCompat.Type.navigationBars()
             ).bottom
+            // Car panel clears status bar/cutout + nav bar on
+            // every device (no hardcoded 48/16 assumption).
+            if (::carScreenPanel.isInitialized) {
+                val bars = insets.getInsets(
+                    androidx.core.view.WindowInsetsCompat.Type
+                        .systemBars() or
+                        androidx.core.view.WindowInsetsCompat.Type
+                            .displayCutout()
+                )
+                carScreenPanel.setPadding(
+                    bars.left, bars.top + dp(16),
+                    bars.right, bars.bottom + dp(16)
+                )
+            }
             refreshBottomMargins()
             insets
         }
@@ -1417,10 +1457,10 @@ class HudOverlay(
     /**
      * Param Connect (beta) auto car screen: Tesla/sunny
      * inspired full-screen top-down RAV4 + everything else.
-     * Added before all other HUD views so search, status,
-     * settings, speed and every other control render and
-     * tap above it (nothing dropped, user can act anytime:
-     * setting a destination flips back to the map).
+     * Map overlay removed while shown (v7); "Where to?"
+     * reveals search on demand and the gear keeps Settings
+     * reachable, so the user is never trapped. Setting a
+     * destination / driving flips back to the map + overlay.
      * OFF: never visible (legacy unchanged).
      */
     private fun buildCarScreen(root: FrameLayout) {
@@ -1459,7 +1499,35 @@ class HudOverlay(
             setPadding(dp(16), dp(10), dp(16), dp(10))
         }
         val whereTo = TextView(context).apply {
-            text = "⌕  Where to?\nUse search above to set destination"
+            text = "⌕  Where to?\nSearch destination · Home · Work · Recent"
+            isClickable = true; isFocusable = true
+            contentDescription = "Where to? Search destination"
+            foreground = context.obtainStyledAttributes(
+                intArrayOf(
+                    android.R.attr.selectableItemBackground
+                )
+            ).let { ta ->
+                val d = ta.getDrawable(0); ta.recycle(); d
+            }
+            androidx.core.view.ViewCompat
+                .setAccessibilityDelegate(
+                    this,
+                    object : androidx.core.view
+                        .AccessibilityDelegateCompat() {
+                        override fun onInitializeAccessibilityNodeInfo(
+                            host: View,
+                            info: androidx.core.view.accessibility
+                                .AccessibilityNodeInfoCompat
+                        ) {
+                            super.onInitializeAccessibilityNodeInfo(
+                                host, info
+                            )
+                            info.className =
+                                android.widget.Button::class.java.name
+                        }
+                    }
+                )
+            setOnClickListener { onWhereToClick?.invoke() }
             textSize = 18f; typeface = typefaceMediumBold
             setTextColor(HudTokens.TEXT_PRIMARY)
             setPadding(dp(20), dp(16), dp(20), dp(16))
@@ -1511,11 +1579,31 @@ class HudOverlay(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
-            // Clear the search bar above and HUD dock below.
-            setPadding(0, dp(120), 0, dp(110))
-            addView(scroll, LinearLayout.LayoutParams(
+            // v7: no search/bottom overlay to clear; real
+            // system-bar/cutout insets applied in
+            // applySystemBarInsets (48/16 is pre-inset only).
+            setPadding(0, dp(48), 0, dp(16))
+            val frame = FrameLayout(context)
+            frame.addView(scroll, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            ))
+            // Settings stays reachable on the car screen (the
+            // bottom gear is part of the removed map overlay);
+            // no control dropped, user can toggle Param
+            // Connect off from here anytime.
+            carScreenGear = SettingsGearView(context).apply {
+                contentDescription = "Settings"
+                isClickable = true; isFocusable = true
+                setOnClickListener { onSettingsClick() }
+                layoutParams = FrameLayout.LayoutParams(
+                    dp(48), dp(48), Gravity.TOP or Gravity.END
+                ).apply { marginEnd = dp(8) }
+            }
+            frame.addView(carScreenGear)
+            addView(frame, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+                LinearLayout.LayoutParams.MATCH_PARENT
             ))
         }
         root.addView(carScreenPanel)
@@ -1567,21 +1655,24 @@ class HudOverlay(
                     .setDuration(350).start()
             } else carScreenPanel.animate().cancel()
         }
-        // Map-only pill/icon hide on the car screen (their
-        // content lives here now); restored on the map.
-        if (::drivingStateView.isInitialized && showCar &&
-            drivingStateView.visibility == View.VISIBLE
-        ) {
-            drivingStateView.visibility = View.GONE
-            refreshBottomMargins()
-        } else if (!showCar && ::drivingStateView.isInitialized &&
-            drivingStateView.visibility == View.GONE &&
-            NavStateManager.watcherMapLabel() != null) {
-            drivingStateView.visibility = View.VISIBLE
-            refreshBottomMargins()
-        }
+        // Remove/restore the whole map overlay with the
+        // screen (pure policy, unit-tested). Container-only
+        // toggle: child visibility/margins untouched, so MAP
+        // restores search/bottom/speed exactly as they were.
         val applied = if (showCar) ParamConnectLayout.Screen.CAR
             else ParamConnectLayout.Screen.MAP
+        if (::mapOverlayContainer.isInitialized) {
+            val overlayTarget = if (
+                ParamConnectLayout.mapOverlayVisible(applied)
+            ) View.VISIBLE else View.GONE
+            if (mapOverlayContainer.visibility != overlayTarget) {
+                mapOverlayContainer.visibility = overlayTarget
+            }
+        }
+        if (carScreenShowing != showCar) {
+            carScreenShowing = showCar
+            onCarScreenChanged?.invoke(showCar)
+        }
         if (lastParamScreen != applied && NavStateManager.bogalaConnectEnabled) {
             val prev = lastParamScreen
             lastParamScreen = applied
@@ -2214,6 +2305,9 @@ class HudOverlay(
         }
 
         settingsBtn.applyTheme(night)
+        if (::carScreenGear.isInitialized) {
+            carScreenGear.applyTheme(night)
+        }
 
         if (::voltagePill.isInitialized) {
             val currentV = NavStateManager.latestPower?.voltageV
