@@ -3,41 +3,65 @@ package com.parampilot.auto
 import android.content.Context
 import android.content.SharedPreferences
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Phone key relay (Paramesh, 2026-12-30): the phone learns the
- * watcher's own key while it can reach the comma, then uses that
- * same key to read car status from bogala.in when it cannot.
+ * Phone key relay / Param Connect cloud transport
+ * (Paramesh, 2026-12-30): the phone learns the watcher's own
+ * key while it can reach the comma, registers that pairing
+ * with bogala.in, then reads car status from bogala.in with a
+ * short-lived JWT when it cannot reach the comma.
+ *
+ * Layering (Paramesh, 2026-12-30): getting/applying data is
+ * business logic ([PhoneKeyRelayClient]: when to fetch, gates,
+ * episodes/backoff, dongle validation, unwrap + apply); the
+ * transport layer ([ParamConnectHttpTransport]) only fetches
+ * and authenticates — it never applies watcher state, never
+ * journals, and returns raw bodies / typed HTTP failures.
  *
  *   connected:    GET http://<comma>:8080/api/pairing-key
  *                 -> {dongle_id, watcher_secret}
- *   disconnected: GET https://bogala.in/api/mycar/phone-status
- *                 headers X-Dongle-Id + X-Watcher-Secret
+ *                 POST https://bogala.in/api/mycar/register
+ *                 body {dongle_id, watcher_secret}
+ *   disconnected: POST https://bogala.in/api/mycar/token
+ *                 body {dongle_id, watcher_secret, scope:"read"}
+ *                 -> {access_token, expires_in}
+ *                 GET https://bogala.in/api/mycar/phone-status
+ *                 header Authorization: Bearer <JWT> only
  *                 -> {reading: <watcher status>|null, ...}
- *                 (401 wrong/unknown secret, 403 pending/
- *                 rejected device), parsed into the existing
- *                 watcher driving/body state (NavStateManager).
+ *                 (401 auth rejected, 403 pending/rejected
+ *                 device), parsed by the business layer into
+ *                 the existing watcher driving/body state
+ *                 (NavStateManager).
  *
  * Guards (user can do anything at any time):
- * - Bogala Connect toggle is the opt-in: OFF (the default) means
- *   no pairing fetch, no cloud fetch, no secret leaves the phone,
- *   and existing behavior is byte-for-byte unchanged. Toggling
- *   OFF mid-flight drops the in-flight result.
+ * - Param Connect (beta) toggle is the opt-in: OFF (the
+ *   default) means no pairing fetch, no register/token/cloud
+ *   fetch, no secret leaves the phone, and existing behavior
+ *   is unchanged. Toggling OFF mid-flight drops the result.
  * - Phone-only / no-comma: no traffic either way. A previously
- *   stored pairing is kept (mode switches must not destroy a
- *   credential) but never used while no-comma.
- * - The secret is Keystore-encrypted at rest
+ *   stored pairing/JWT is kept (mode switches must not destroy
+ *   a credential) but never used while no-comma.
+ * - The secret and the JWT are Keystore-encrypted at rest
  *   ([PhoneKeyRelayStore], same cipher as the athena JWT /
- *   watcher token), sent only as a header to the fixed HTTPS
- *   bogala.in URL (redirects refused, so it can never ride to a
- *   redirect target), and never logged/journaled — journal lines
- *   carry transitions and HTTP codes only, never the dongle id,
- *   the secret, or a response body. [PhoneKeyRelay.Pairing]
- *   redacts itself in toString.
+ *   watcher token) and never logged/journaled — journal lines
+ *   carry transitions and HTTP codes only, never the dongle
+ *   id, the secret, the JWT, or a response body. [Pairing]
+ *   and [AccessToken] redact themselves in toString, as do
+ *   transport requests (headers/body may carry credentials).
+ * - The secret is sent only in POST bodies to the fixed HTTPS
+ *   bogala.in register/token URLs — never in a header, never
+ *   in a URL/query. Phone-status carries only the Bearer JWT
+ *   (no X-Dongle-Id / X-Watcher-Secret headers). Redirects are
+ *   refused on every credentialed request, so credentials can
+ *   never ride to a redirect target.
+ * - JWT lifecycle is transport auth only: cached (Keystore)
+ *   until near expiry (refresh margin = min(60s, 10% of TTL)),
+ *   refreshed once on a phone-status 401 with one GET retry,
+ *   and re-registered + re-tokened once if the token endpoint
+ *   says the registration is unknown (401/404). No refresh
+ *   timer/polling: refresh happens on the fetch event itself.
  * - The pairing key is fetched only from a proven watcher host
  *   (the 8080 poller just got a valid watcher payload from it)
  *   and only if that host is a private LAN address.
@@ -46,20 +70,23 @@ import java.util.concurrent.atomic.AtomicInteger
  * - Reconnecting mid-relay drops the relay result: the local
  *   8080 reading is fresher and wins.
  *
- * Event-based, no polling: this module owns no timer/thread loop.
- * Pairing is attempted on watcher-connected events (once per
- * host; failure backs off and retries on later connected events,
- * never on a clock). Phone status is attempted once per
- * disconnect episode, plus on explicit wake events (Bogala
- * toggle on, transport/mode/network change via
- * CommaClient.wakeWatcherSpeedLimitPoller), rate-limited so wake
- * spam cannot hammer the radio or bogala.in. Client start needs
- * no wake of its own: the 8080 poller's first tick proves the
- * watcher (pair) or fails/gates away (relay), so the phone never
- * pays a cloud fetch while sitting next to the comma. A fetched
- * snapshot
- * ages out through the existing freshness gates — honest stale,
- * never a fabricated live value. Single-flight throughout.
+ * Event-based, no polling: this module owns no timer/thread
+ * loop. Pairing + registration are attempted on
+ * watcher-connected events (once per host; failure backs off
+ * and retries on later connected events, never on a clock) so
+ * device approval can land while the phone is still home.
+ * Phone status is attempted once per disconnect episode, plus
+ * on explicit wake events (Param Connect toggle on,
+ * transport/mode/network change via
+ * CommaClient.wakeWatcherSpeedLimitPoller), rate-limited so
+ * wake spam cannot hammer the radio or bogala.in. Client start
+ * needs no wake of its own: the 8080 poller's first tick proves
+ * the watcher (pair) or fails/gates away (relay), so the phone
+ * never pays a cloud fetch while sitting next to the comma. A
+ * fetched snapshot ages out through the existing freshness
+ * gates — honest stale, never a fabricated live value.
+ * Single-flight throughout; a cached JWT means the common
+ * relay fetch is one GET, no token round-trip delay.
  *
  * Speed limit is deliberately NOT applied from the relay: the
  * existing rule keeps the speed-limit source local/Bluetooth
@@ -69,8 +96,19 @@ import java.util.concurrent.atomic.AtomicInteger
 object PhoneKeyRelay {
 
     const val PAIRING_PATH = "/api/pairing-key"
+    const val REGISTER_URL =
+        "https://bogala.in/api/mycar/register"
+    const val TOKEN_URL = "https://bogala.in/api/mycar/token"
     const val PHONE_STATUS_URL =
         "https://bogala.in/api/mycar/phone-status"
+    const val TOKEN_SCOPE_READ = "read"
+
+    /** Typed transport failure: message + HTTP code only,
+     *  never a response body (it could echo request data). */
+    class FetchException(
+        message: String,
+        val httpCode: Int = 0
+    ) : Exception(message)
 
     /** Dongle ids are short alphanumeric tokens; anything else
      *  (whitespace, header injection, absurd length) is refused. */
@@ -83,6 +121,17 @@ object PhoneKeyRelay {
             }) {
             return null
         }
+        return clean
+    }
+
+    /** Bearer-safe JWT: printable ASCII, no whitespace (header
+     *  injection), sane length. Opaque to the client — expiry
+     *  comes from the token response, never from parsing the
+     *  JWT payload locally. */
+    fun sanitizeAccessToken(raw: String?): String? {
+        val clean = raw?.trim()?.ifEmpty { null } ?: return null
+        if (clean.length !in 16..8192) return null
+        if (!clean.all { it in '!'..'~' }) return null
         return clean
     }
 
@@ -110,6 +159,29 @@ object PhoneKeyRelay {
             31 * dongleId.hashCode() + secret.hashCode()
 
         override fun toString(): String = "Pairing(redacted)"
+    }
+
+    /**
+     * One bogala.in access token. Not a data class on purpose:
+     * the generated toString would print the JWT into any
+     * log/journal that ever interpolated it. [expiresInSeconds]
+     * is the server TTL (<= 0 = do not cache, use once).
+     */
+    class AccessToken(
+        val value: String,
+        val expiresInSeconds: Long
+    ) {
+        override fun toString(): String = "AccessToken(redacted)"
+    }
+
+    /** A cached JWT plus the wall-clock time at which the
+     *  transport must refresh it (expiry minus margin). */
+    class CachedAccessToken(
+        val value: String,
+        val refreshAtWallMs: Long
+    ) {
+        override fun toString(): String =
+            "CachedAccessToken(redacted)"
     }
 
     private val DONGLE_KEYS =
@@ -253,17 +325,37 @@ object PhoneKeyRelay {
     }
 }
 
-/** Pairing persistence seam (fakeable in tests). */
+/**
+ * Pairing + auth-state persistence seam (fakeable in tests).
+ * The business layer owns the pairing; the transport owns the
+ * registration marker and cached JWT. Saving a *different*
+ * pairing must invalidate both (a JWT/registration for the old
+ * secret must never be reused for a rotated one).
+ */
 interface PhoneKeyRelayPairingStore {
     fun pairing(): PhoneKeyRelay.Pairing?
     fun save(pairing: PhoneKeyRelay.Pairing): Boolean
+    fun isRegistered(pairing: PhoneKeyRelay.Pairing): Boolean
+    fun markRegistered(pairing: PhoneKeyRelay.Pairing): Boolean
+    fun cachedToken(
+        pairing: PhoneKeyRelay.Pairing
+    ): PhoneKeyRelay.CachedAccessToken?
+    fun saveToken(
+        pairing: PhoneKeyRelay.Pairing,
+        token: PhoneKeyRelay.AccessToken,
+        refreshAtWallMs: Long
+    ): Boolean
+    fun clearToken()
 }
 
 /**
- * Pairing store: dongle id in private prefs, secret
+ * Pairing store: dongle id in private prefs, secret and JWT
  * Keystore-encrypted exactly like [WatcherTokenStore], never
- * logged. Decrypted pairing cached so event paths do not pay
- * Keystore Binder IPC repeatedly; invalidated on save.
+ * logged. Decrypted pairing/JWT cached so event paths do not
+ * pay Keystore Binder IPC repeatedly; invalidated on save.
+ * The registration marker and JWT are bound to the dongle id
+ * they were issued for, so a swapped comma can never inherit
+ * the previous comma's auth state.
  */
 class PhoneKeyRelayStore(
     private val prefs: SharedPreferences,
@@ -272,6 +364,10 @@ class PhoneKeyRelayStore(
 
     @Volatile private var cached: PhoneKeyRelay.Pairing? = null
     @Volatile private var cacheLoaded = false
+    @Volatile private var cachedToken:
+        PhoneKeyRelay.CachedAccessToken? = null
+    @Volatile private var cachedTokenDongle: String? = null
+    @Volatile private var tokenCacheLoaded = false
 
     @Synchronized
     override fun pairing(): PhoneKeyRelay.Pairing? {
@@ -300,8 +396,7 @@ class PhoneKeyRelayStore(
                     e is javax.crypto.IllegalBlockSizeException ||
                     e is IllegalArgumentException
             if (definiteLoss) {
-                prefs.edit().remove(KEY_DONGLE)
-                    .remove(KEY_SECRET).apply()
+                wipeAllLocked()
             } else {
                 cacheable = false
             }
@@ -310,8 +405,7 @@ class PhoneKeyRelayStore(
         if (secret == null && cacheable) {
             // Decrypted but invalid (corrupt/short): definite
             // loss, do not leave stale credentials on disk.
-            prefs.edit().remove(KEY_DONGLE)
-                .remove(KEY_SECRET).apply()
+            wipeAllLocked()
         }
         val pairing = secret?.let {
             PhoneKeyRelay.Pairing(dongle, it)
@@ -330,19 +424,177 @@ class PhoneKeyRelayStore(
         } catch (_: Exception) {
             return false
         }
-        prefs.edit()
+        val existing = pairing()
+        val editor = prefs.edit()
             .putString(KEY_DONGLE, pairing.dongleId)
             .putString(KEY_SECRET, encrypted)
-            .apply()
+        if (existing != pairing) {
+            // Rotated secret / different comma: the old
+            // registration + JWT belong to the old pairing.
+            removeAuthLocked(editor)
+        }
+        editor.apply()
         cached = pairing
         cacheLoaded = true
         return true
+    }
+
+    @Synchronized
+    override fun isRegistered(
+        pairing: PhoneKeyRelay.Pairing
+    ): Boolean =
+        // Bind to the full pairing (secret included), not
+        // just the dongle: a rotated secret must never
+        // inherit the old registration/JWT.
+        pairing() == pairing &&
+            prefs.getString(KEY_REGISTERED_DONGLE, null) ==
+            pairing.dongleId
+
+    @Synchronized
+    override fun markRegistered(
+        pairing: PhoneKeyRelay.Pairing
+    ): Boolean {
+        // Only mark the pairing that is actually stored, so a
+        // superseded in-flight registration cannot bless a
+        // newer comma's pairing.
+        if (pairing() != pairing) return false
+        prefs.edit()
+            .putString(KEY_REGISTERED_DONGLE, pairing.dongleId)
+            .apply()
+        return true
+    }
+
+    @Synchronized
+    override fun cachedToken(
+        pairing: PhoneKeyRelay.Pairing
+    ): PhoneKeyRelay.CachedAccessToken? {
+        if (pairing() != pairing) return null
+        if (tokenCacheLoaded) {
+            return cachedToken.takeIf {
+                cachedTokenDongle == pairing.dongleId
+            }
+        }
+        val dongle = prefs.getString(KEY_TOKEN_DONGLE, null)
+        val stored = prefs.getString(KEY_TOKEN, null)
+        val refreshAt = prefs.getLong(KEY_TOKEN_REFRESH_AT, 0L)
+        if (dongle == null || stored == null || refreshAt <= 0L) {
+            cachedToken = null
+            cachedTokenDongle = null
+            tokenCacheLoaded = true
+            return null
+        }
+        var cacheable = true
+        val value = try {
+            PhoneKeyRelay.sanitizeAccessToken(
+                cipher.decrypt(stored)
+            )
+        } catch (e: Exception) {
+            // Same definite-loss rule as the pairing secret,
+            // but only the JWT is wiped — the pairing (and its
+            // registration) survives a corrupt token blob. The
+            // cipher key is shared; never clearCachedKey() here.
+            val definiteLoss =
+                e is javax.crypto.AEADBadTagException ||
+                    e is java.security.UnrecoverableKeyException ||
+                    e is java.security.InvalidKeyException ||
+                    e is javax.crypto.IllegalBlockSizeException ||
+                    e is IllegalArgumentException
+            if (definiteLoss) {
+                removeTokenLocked(prefs.edit()).apply()
+            } else {
+                cacheable = false
+            }
+            null
+        }
+        if (value == null && cacheable) {
+            removeTokenLocked(prefs.edit()).apply()
+        }
+        val token = value?.let {
+            PhoneKeyRelay.CachedAccessToken(it, refreshAt)
+        }
+        if (cacheable) {
+            cachedToken = token
+            cachedTokenDongle = dongle.takeIf { token != null }
+            tokenCacheLoaded = true
+        }
+        return token.takeIf { dongle == pairing.dongleId }
+    }
+
+    @Synchronized
+    override fun saveToken(
+        pairing: PhoneKeyRelay.Pairing,
+        token: PhoneKeyRelay.AccessToken,
+        refreshAtWallMs: Long
+    ): Boolean {
+        if (pairing() != pairing) return false
+        if (PhoneKeyRelay.sanitizeAccessToken(token.value) == null ||
+            refreshAtWallMs <= 0L
+        ) {
+            return false
+        }
+        val encrypted = try {
+            cipher.encrypt(token.value)
+        } catch (_: Exception) {
+            return false
+        }
+        prefs.edit()
+            .putString(KEY_TOKEN_DONGLE, pairing.dongleId)
+            .putString(KEY_TOKEN, encrypted)
+            .putLong(KEY_TOKEN_REFRESH_AT, refreshAtWallMs)
+            .apply()
+        cachedToken = PhoneKeyRelay.CachedAccessToken(
+            token.value, refreshAtWallMs
+        )
+        cachedTokenDongle = pairing.dongleId
+        tokenCacheLoaded = true
+        return true
+    }
+
+    @Synchronized
+    override fun clearToken() {
+        removeTokenLocked(prefs.edit()).apply()
+        cachedToken = null
+        cachedTokenDongle = null
+        tokenCacheLoaded = true
+    }
+
+    /** Caller holds this store's monitor. */
+    private fun removeTokenLocked(
+        editor: SharedPreferences.Editor
+    ): SharedPreferences.Editor = editor
+        .remove(KEY_TOKEN_DONGLE)
+        .remove(KEY_TOKEN)
+        .remove(KEY_TOKEN_REFRESH_AT)
+
+    /** Caller holds this store's monitor. */
+    private fun removeAuthLocked(
+        editor: SharedPreferences.Editor
+    ): SharedPreferences.Editor {
+        cachedToken = null
+        cachedTokenDongle = null
+        tokenCacheLoaded = true
+        return removeTokenLocked(editor)
+            .remove(KEY_REGISTERED_DONGLE)
+    }
+
+    /** Caller holds this store's monitor. */
+    private fun wipeAllLocked() {
+        val editor = prefs.edit()
+            .remove(KEY_DONGLE)
+            .remove(KEY_SECRET)
+        removeAuthLocked(editor).apply()
     }
 
     companion object {
         private const val PREFS = "phone_key_relay"
         private const val KEY_DONGLE = "dongle_id"
         private const val KEY_SECRET = "secret_encrypted"
+        private const val KEY_REGISTERED_DONGLE =
+            "registered_dongle_id"
+        private const val KEY_TOKEN_DONGLE = "token_dongle_id"
+        private const val KEY_TOKEN = "token_encrypted"
+        private const val KEY_TOKEN_REFRESH_AT =
+            "token_refresh_at_wall_ms"
 
         fun create(context: Context): PhoneKeyRelayStore =
             PhoneKeyRelayStore(
@@ -355,10 +607,15 @@ class PhoneKeyRelayStore(
 }
 
 /**
- * Event-driven relay client. All public event methods are
- * non-blocking and cheap (volatile/atomic checks, then at most
- * one launched task); network + store work runs in the launched
- * task. See the file doc for the guard contract.
+ * Event-driven relay client — the business layer. It decides
+ * *when* Param Connect data is fetched (gates, episodes,
+ * backoff, auth-rejection), validates/unwraps what comes back,
+ * and applies it; *how* it is fetched/authenticated is the
+ * transport layer ([PhoneKeyRelayTransport]). All public event
+ * methods are non-blocking and cheap (volatile/atomic checks,
+ * then at most one launched task); network + store work runs
+ * in the launched task. See the file doc for the guard
+ * contract.
  */
 class PhoneKeyRelayClient(
     private val snapshot: () -> Snapshot,
@@ -368,10 +625,8 @@ class PhoneKeyRelayClient(
     private val journal: (String) -> Unit = { line ->
         ConnectionJournal.record(ConnectionJournal.CAT_NAV, line)
     },
-    private val fetchPairing: (host: String, bearer: String?) -> String =
-        { host, token -> httpFetchPairing(host, token) },
-    private val fetchPhoneStatus: (PhoneKeyRelay.Pairing) -> String =
-        { pairing -> httpFetchPhoneStatus(pairing) },
+    private val transport: PhoneKeyRelayTransport =
+        ParamConnectHttpTransport(store),
     private val launch: (() -> Unit) -> Unit = { task ->
         Thread(task, "phone-key-relay").apply {
             isDaemon = true
@@ -381,12 +636,10 @@ class PhoneKeyRelayClient(
     private val nowMs: () -> Long =
         { android.os.SystemClock.elapsedRealtime() }
 ) {
-    data class Snapshot(val bogalaOn: Boolean, val noComma: Boolean)
-
-    class FetchException(
-        message: String,
-        val httpCode: Int = 0
-    ) : Exception(message)
+    data class Snapshot(
+        val paramConnectOn: Boolean,
+        val noComma: Boolean
+    )
 
     /** Guards every state transition below (events, in-flight
      *  claim/kind, pending, backoff/auth, commit-vs-apply).
@@ -396,7 +649,7 @@ class PhoneKeyRelayClient(
      *  synchronous-launch test harness interleaves safely. */
     private val lock = Any()
     private val running = AtomicBoolean(false)
-    /** Bumped on stop / Bogala-off: in-flight results drop. */
+    /** Bumped on stop / Param-Connect-off: in-flight results drop. */
     private val epoch = AtomicInteger(0)
     private val inFlight = AtomicBoolean(false)
     private enum class InFlightKind { NONE, PAIRING, PHONE }
@@ -415,7 +668,7 @@ class PhoneKeyRelayClient(
     @Volatile private var lastPhoneAttemptMs = Long.MIN_VALUE / 2
     @Volatile private var phoneFailureStreak = 0
     @Volatile private var nextPhoneAttemptMs = Long.MIN_VALUE / 2
-    /** Dongle whose secret bogala.in rejected (401/403): no
+    /** Dongle whose pairing bogala.in rejected (401): no
      *  retry until a fresh pairing is stored. */
     @Volatile private var authRejectedDongle: String? = null
     @Volatile private var lastJournalKey: String? = null
@@ -453,10 +706,10 @@ class PhoneKeyRelayClient(
         lastJournalKey = null
     }
 
-    /** Bogala toggled OFF: drop in-flight work, re-arm the
+    /** Param Connect toggled OFF: drop in-flight work, re-arm the
      *  disconnect episode so toggling back ON refetches. The
      *  stored pairing is kept. */
-    fun onBogalaOff() = synchronized(lock) {
+    fun onParamConnectOff() = synchronized(lock) {
         epoch.incrementAndGet()
         phoneEpisodeAttempted = false
         // Toggle back ON must fetch immediately, not wait out
@@ -471,7 +724,7 @@ class PhoneKeyRelayClient(
         pendingPairingHost = null
         journalOnce(
             "off",
-            "phone key relay: bogala connect off, relay idle " +
+            "phone key relay: param connect off, relay idle " +
                 "(pairing kept, no traffic)"
         )
     }
@@ -499,7 +752,7 @@ class PhoneKeyRelayClient(
         }
 
     /**
-     * Explicit wake event (client start, Bogala on, transport /
+     * Explicit wake event (client start, Param Connect on, transport /
      * mode / network change): pair if connected, refresh relay
      * status if not. Rate-limited inside.
      */
@@ -515,7 +768,7 @@ class PhoneKeyRelayClient(
     private fun gatedOff(): Boolean {
         if (!running.get()) return true
         val snap = snapshot()
-        return !snap.bogalaOn || snap.noComma
+        return !snap.paramConnectOn || snap.noComma
     }
 
     private fun attemptPairing(host: String) {
@@ -607,15 +860,17 @@ class PhoneKeyRelayClient(
     }
 
     /** Stale-result guard shared by success and failure paths:
-     *  a result landing after stop / Bogala-off / gate change
+     *  a result landing after stop / Param-Connect-off / gate change
      *  must not mutate backoff/auth state or journal. */
     private fun isStale(taskEpoch: Int): Boolean =
         !running.get() || epoch.get() != taskEpoch || gatedOff()
 
     private fun runPairing(host: String, taskEpoch: Int) {
         val body = try {
-            fetchPairing(host, bearer()?.trim()?.ifEmpty { null })
-        } catch (e: FetchException) {
+            transport.fetchPairingKey(
+                host, bearer()?.trim()?.ifEmpty { null }
+            )
+        } catch (e: PhoneKeyRelay.FetchException) {
             synchronized(lock) {
                 if (!isStale(taskEpoch)) {
                     pairingFailed(e.message ?: "fetch failed")
@@ -645,10 +900,54 @@ class PhoneKeyRelayClient(
             }
         }
         val previous = pairing?.let { store.pairing() }
+        // Re-check staleness immediately before persisting:
+        // a superseded host / toggle-off must not overwrite
+        // (or wipe auth for) the current pairing.
+        synchronized(lock) {
+            if (isStale(taskEpoch)) return
+            if (watcherConnected && lastWatcherHost != host) {
+                return
+            }
+        }
         val stored = pairing != null &&
             (previous == pairing || store.save(pairing))
+        if (stored && pairing != null && previous != pairing) {
+            // Rotated secret stored: a prior 401 rejection of
+            // the OLD secret must not block lazy registration
+            // even if register below fails transiently.
+            synchronized(lock) { authRejectedDongle = null }
+        }
+        // Register with bogala.in while still home so device
+        // approval can land before the phone leaves (transport
+        // no-ops with no traffic when already registered).
+        // Never register for a stale/superseded task: toggling
+        // Param Connect off mid-pairing must stop cloud traffic.
+        var registerError: String? = null
+        if (pairing != null && stored) {
+            val staleBeforeRegister = synchronized(lock) {
+                isStale(taskEpoch) ||
+                    (watcherConnected &&
+                        lastWatcherHost != host)
+            }
+            if (!staleBeforeRegister) {
+                try {
+                    transport.register(pairing) {
+                        synchronized(lock) {
+                            !isStale(taskEpoch) &&
+                                !(watcherConnected &&
+                                    lastWatcherHost != host)
+                        }
+                    }
+                } catch (e: PhoneKeyRelay.FetchException) {
+                    if (e.httpCode == -1) return // cancelled
+                    registerError = e.message ?: "register failed"
+                } catch (e: Exception) {
+                    registerError = e.javaClass.simpleName
+                }
+            }
+        }
         synchronized(lock) {
-        // User did something mid-flight: Bogala off / stopped /
+        // User did something mid-flight: Param Connect off / stopped /
         // a different watcher host proved itself — drop state
         // commit. A plain disconnect keeps the pairing (it is
         // still this comma's key, relay needs it exactly then).
@@ -662,6 +961,16 @@ class PhoneKeyRelayClient(
             pairingFailed("pairing could not be stored")
             return
         }
+        if (registerError != null) {
+            // Pairing is stored (relay can still register
+            // lazily), but do not mark this host paired: a
+            // later connected event retries registration after
+            // backoff instead of silently never registering.
+            pairingFailed(
+                "bogala.in registration failed ($registerError)"
+            )
+            return
+        }
         pairedHost = host
         // A fresh pairing must not wait out a rate-limit stamp
         // left by a pre-pairing wake.
@@ -673,7 +982,8 @@ class PhoneKeyRelayClient(
             "paired:$host",
             "phone key relay: pairing " +
                 (if (previous == pairing) "verified" else "stored") +
-                " from watcher 8080 (secret encrypted, never logged)"
+                " from watcher 8080 and registered with " +
+                "bogala.in (secret encrypted, never logged)"
         )
         }
     }
@@ -701,7 +1011,7 @@ class PhoneKeyRelayClient(
                 "no-pairing",
                 "phone key relay: no stored pairing yet " +
                     "(connect to the comma watcher once with " +
-                    "Bogala Connect on); no cloud fetch"
+                    "Param Connect on); no cloud fetch"
             ) }
             return
         }
@@ -709,8 +1019,13 @@ class PhoneKeyRelayClient(
                 authRejectedDongle == pairing.dongleId
             }) return
         val body = try {
-            fetchPhoneStatus(pairing)
-        } catch (e: FetchException) {
+            transport.fetchPhoneStatus(pairing) {
+                synchronized(lock) {
+                    !isStale(taskEpoch) && !watcherConnected
+                }
+            }
+        } catch (e: PhoneKeyRelay.FetchException) {
+            if (e.httpCode == -1) return // cancelled gate
             synchronized(lock) {
                 if (!isStale(taskEpoch) && !watcherConnected) {
                     phoneFailed(e, pairing)
@@ -721,7 +1036,7 @@ class PhoneKeyRelayClient(
             synchronized(lock) {
                 if (!isStale(taskEpoch) && !watcherConnected) {
                     phoneFailed(
-                        FetchException(e.javaClass.simpleName),
+                        PhoneKeyRelay.FetchException(e.javaClass.simpleName),
                         pairing
                     )
                 }
@@ -760,7 +1075,7 @@ class PhoneKeyRelayClient(
         }
         if (statusJson == null) {
             phoneFailed(
-                FetchException(
+                PhoneKeyRelay.FetchException(
                     "no watcher fields / dongle mismatch"
                 ),
                 pairing
@@ -779,7 +1094,7 @@ class PhoneKeyRelayClient(
     }
 
     private fun phoneFailed(
-        e: FetchException,
+        e: PhoneKeyRelay.FetchException,
         pairing: PhoneKeyRelay.Pairing
     ) {
         if (e.httpCode == 401) {
@@ -794,7 +1109,7 @@ class PhoneKeyRelayClient(
             journalOnce(
                 "relay-auth",
                 "phone key relay: bogala.in rejected the stored " +
-                    "pairing (HTTP 401); will re-pair on next " +
+                    "pairing/JWT (HTTP 401); will re-pair on next " +
                     "watcher connection, no retry loop"
             )
             return
@@ -824,92 +1139,5 @@ class PhoneKeyRelayClient(
         const val MIN_PHONE_INTERVAL_MS = 15_000L
         private const val BACKOFF_BASE_MS = 60_000L
         private const val BACKOFF_CAP_MS = 900_000L
-        private const val PAIRING_TIMEOUT_MS = 1_500
-        private const val PHONE_TIMEOUT_MS = 5_000
-        private const val MAX_PAIRING_BYTES = 16 * 1024
-        private const val MAX_STATUS_BYTES = 256 * 1024
-
-        private fun httpFetchPairing(
-            host: String,
-            bearer: String?
-        ): String = httpGet(
-            PhoneKeyRelay.pairingUrlFor(host),
-            PAIRING_TIMEOUT_MS, MAX_PAIRING_BYTES, "watcher",
-            if (bearer != null) {
-                mapOf("Authorization" to "Bearer $bearer")
-            } else {
-                emptyMap()
-            }
-        )
-
-        private fun httpFetchPhoneStatus(
-            pairing: PhoneKeyRelay.Pairing
-        ): String = httpGet(
-            PhoneKeyRelay.PHONE_STATUS_URL,
-            PHONE_TIMEOUT_MS, MAX_STATUS_BYTES, "bogala.in",
-            mapOf(
-                "X-Dongle-Id" to pairing.dongleId,
-                "X-Watcher-Secret" to pairing.secret
-            )
-        )
-
-        private fun httpGet(
-            url: String,
-            timeoutMs: Int,
-            maxBytes: Int,
-            who: String,
-            headers: Map<String, String>
-        ): String {
-            val conn = URL(url)
-                .openConnection() as HttpURLConnection
-            try {
-                conn.requestMethod = "GET"
-                conn.connectTimeout = timeoutMs
-                conn.readTimeout = timeoutMs
-                // Redirects refused: credentials (Bearer / watcher
-                // secret) must only ever reach the fixed origin.
-                conn.instanceFollowRedirects = false
-                for ((name, value) in headers) {
-                    conn.setRequestProperty(name, value)
-                }
-                conn.setRequestProperty("Accept", "application/json")
-                conn.setRequestProperty("User-Agent", "ParamAuto")
-                return readOrThrow(conn, maxBytes, who)
-            } finally {
-                conn.disconnect()
-            }
-        }
-
-        private fun readOrThrow(
-            conn: HttpURLConnection,
-            maxBytes: Int,
-            who: String
-        ): String {
-            val code = try {
-                conn.responseCode
-            } catch (e: Exception) {
-                throw FetchException(
-                    "${e.javaClass.simpleName} reaching $who"
-                )
-            }
-            if (code != HttpURLConnection.HTTP_OK) {
-                // Drain a bounded prefix; body never journaled
-                // (it could echo request data) — code only.
-                try {
-                    conn.errorStream?.let {
-                        BoundedIo.readTextPrefix(it)
-                    }
-                } catch (_: Exception) {
-                }
-                throw FetchException("HTTP $code from $who", code)
-            }
-            return try {
-                BoundedIo.readText(conn.inputStream, maxBytes)
-            } catch (e: Exception) {
-                throw FetchException(
-                    "${e.javaClass.simpleName} reading $who"
-                )
-            }
-        }
     }
 }
