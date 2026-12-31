@@ -202,6 +202,63 @@ class CommaClient(private val context: Context) {
     private val watcherTokenStore: WatcherTokenStore by lazy {
         WatcherTokenStore.create(context)
     }
+    // Phone key relay (PhoneKeyRelay): pairing learned from the
+    // proven watcher 8080 host, relay status from bogala.in when
+    // the watcher is unreachable. Bogala Connect opt-in only;
+    // event-based, no polling of its own.
+    private val phoneKeyRelayStore: PhoneKeyRelayStore by lazy {
+        PhoneKeyRelayStore.create(context)
+    }
+    private val phoneKeyRelay: PhoneKeyRelayClient =
+        PhoneKeyRelayClient(
+            snapshot = {
+                PhoneKeyRelayClient.Snapshot(
+                    bogalaOn = NavStateManager.bogalaConnectEnabled,
+                    noComma = Onboarding.savedBranch(context) ==
+                        Onboarding.Branch.NO_COMMA ||
+                        getConnectionMode() == MODE_PHONE_ONLY
+                )
+            },
+            store = object : PhoneKeyRelayPairingStore {
+                override fun pairing() = phoneKeyRelayStore.pairing()
+                override fun save(
+                    pairing: PhoneKeyRelay.Pairing
+                ) = phoneKeyRelayStore.save(pairing)
+            },
+            bearer = { watcherTokenStore.token() },
+            applyStatus = { statusJson ->
+                // Existing watcher state, same split as the 8080
+                // poller in Cloud/Comma Connect: driving + body
+                // only, speed-limit source unchanged. Both apply
+                // paths re-check the Bogala toggle + freshness.
+                // Snapshot semantics: a relay payload is the
+                // whole reading, so missing driving/body fields
+                // are unknown and clear, never keep stale. The
+                // driving apply re-checks driving_at freshness
+                // against now, so an old stored reading cannot
+                // pose as live.
+                val now = System.currentTimeMillis()
+                val driving =
+                    WatcherSpeedLimit.parseDriving(statusJson)
+                if (driving != null) {
+                    NavStateManager.applyWatcherDrivingState(
+                        driving, now
+                    )
+                } else {
+                    NavStateManager.clearWatcherDrivingState(
+                        "relay payload has no driving fields"
+                    )
+                }
+                val bodyState = WatcherBodyState.parse(statusJson)
+                if (bodyState != null) {
+                    NavStateManager.applyWatcherBodyState(bodyState)
+                } else {
+                    NavStateManager.clearWatcherBodyState(
+                        "relay payload has no body fields"
+                    )
+                }
+            }
+        )
     @Volatile private var lastWatcherRediscoverMs = 0L
     @Volatile private var watcherRediscoverBackoffMs = 60_000L
     private val watcherRediscoverInFlight =
@@ -239,6 +296,12 @@ class CommaClient(private val context: Context) {
         onHostSuccess = { host ->
             // Watcher 8080 proved this host.
             onProvenLanHost(host, LearnedCommaHost.Source.WATCHER)
+        },
+        onWatcherConnected = { host ->
+            phoneKeyRelay.onWatcherConnected(host)
+        },
+        onWatcherDisconnected = { reason ->
+            phoneKeyRelay.onWatcherDisconnected(reason)
         },
         onAllHostsFailed = {
             val now = android.os.SystemClock.elapsedRealtime()
@@ -281,6 +344,10 @@ class CommaClient(private val context: Context) {
      *  not up to a poll later (review r1). */
     fun wakeWatcherSpeedLimitPoller() {
         watcherSpeedLimitPoller.wake()
+        // Same transport/mode/network event refreshes the relay
+        // (rate-limited inside; no-op while watcher-connected
+        // with pairing verified, or Bogala Connect off).
+        phoneKeyRelay.onWake("transport/mode change")
     }
 
     /**
@@ -297,13 +364,14 @@ class CommaClient(private val context: Context) {
             "Param Connect (beta) toggle " +
                 if (enabled) {
                     "ON: watcher driving state + lane suggestion + " +
-                        "My RAV4 top-down active on learned LAN 8080 (incl. Comma Connect/Cloud)"
+                        "My RAV4 top-down active on learned LAN 8080 + bogala.in phone-status relay when comma unreachable"
                 } else {
                     "OFF: driving state gated off (speed limit " +
                         "still Local/Bluetooth)"
                 }
         )
         if (!enabled) {
+            phoneKeyRelay.onBogalaOff()
             NavStateManager.clearWatcherDrivingState(
                 "Param Connect (beta) toggle off"
             )
@@ -311,7 +379,7 @@ class CommaClient(private val context: Context) {
                 "Param Connect (beta) toggle off"
             )
         }
-        watcherSpeedLimitPoller.wake()
+        wakeWatcherSpeedLimitPoller()
         NavStateManager.notifyChanged()
     }
 
@@ -2057,12 +2125,20 @@ class CommaClient(private val context: Context) {
         // Watcher poller (comma:8080): self-gating by transport;
         // no traffic in Cloud/Comma Connect/phone-only. LAN
         // no-auth; optional token sent when saved.
+        // Relay first: the poller's first tick fires connected/
+        // disconnected events the relay must not drop as
+        // not-running.
+        phoneKeyRelay.start()
         watcherSpeedLimitPoller.start()
+        // No start wake: the poller's first tick proves the
+        // watcher (pair) or fails/gates away (one relay fetch),
+        // so app-open next to the comma pays no cloud fetch.
         triggerStartupConnectionSequence()
     }
 
     fun stop() {
         running.set(false)
+        phoneKeyRelay.stop()
         watcherSpeedLimitPoller.stop()
         // I-13: a stopped client must not hand the next session a
         // stale endpoint classification.
