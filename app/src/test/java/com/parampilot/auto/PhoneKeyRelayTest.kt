@@ -8,9 +8,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Phone key relay: pairing parse/store guards, relay status
- * unwrap, and the event client's dedupe/backoff/drop rules.
- * The secret must never appear in a journal line or toString.
+ * Phone key relay business layer: pairing parse/store guards,
+ * relay status unwrap, and the event client's
+ * dedupe/backoff/drop rules. Fetch/auth itself is covered by
+ * ParamConnectTransportTest. Fake credentials only — this is a
+ * public repo. The secret must never appear in a journal line
+ * or toString.
  */
 class PhoneKeyRelayTest {
 
@@ -103,16 +106,53 @@ class PhoneKeyRelayTest {
     private class FakeStore : PhoneKeyRelayPairingStore {
         var stored: PhoneKeyRelay.Pairing? = null
         var saves = 0
+        var registeredDongle: String? = null
+        var token: PhoneKeyRelay.CachedAccessToken? = null
+        var tokenDongle: String? = null
         override fun pairing() = stored
         override fun save(pairing: PhoneKeyRelay.Pairing): Boolean {
+            if (stored != pairing) {
+                registeredDongle = null
+                token = null
+                tokenDongle = null
+            }
             stored = pairing
             saves++
             return true
         }
+        override fun isRegistered(
+            pairing: PhoneKeyRelay.Pairing
+        ) = registeredDongle == pairing.dongleId
+        override fun markRegistered(
+            pairing: PhoneKeyRelay.Pairing
+        ): Boolean {
+            if (stored != pairing) return false
+            registeredDongle = pairing.dongleId
+            return true
+        }
+        override fun cachedToken(
+            pairing: PhoneKeyRelay.Pairing
+        ) = token.takeIf { tokenDongle == pairing.dongleId }
+        override fun saveToken(
+            pairing: PhoneKeyRelay.Pairing,
+            token: PhoneKeyRelay.AccessToken,
+            refreshAtWallMs: Long
+        ): Boolean {
+            if (stored != pairing) return false
+            this.token = PhoneKeyRelay.CachedAccessToken(
+                token.value, refreshAtWallMs
+            )
+            tokenDongle = pairing.dongleId
+            return true
+        }
+        override fun clearToken() {
+            token = null
+            tokenDongle = null
+        }
     }
 
     private class Harness(
-        var bogalaOn: Boolean = true,
+        var paramConnectOn: Boolean = true,
         var noComma: Boolean = false
     ) {
         val store = FakeStore()
@@ -121,12 +161,14 @@ class PhoneKeyRelayTest {
         var now = 1_000_000L
         var pairingFetches = 0
         var phoneFetches = 0
+        var registerCalls = 0
         var pairingBody =
             """{"dongle_id":"abc123dongle",""" +
                 """"watcher_secret":"watcher-secret-0123456789abcdef"}"""
         var phoneBody: String? = null
         var pairingError: Exception? = null
         var phoneError: Exception? = null
+        var registerError: Exception? = null
         var onFetchPairing: (() -> Unit)? = null
         var onFetchPhone: (() -> Unit)? = null
         lateinit var client: PhoneKeyRelayClient
@@ -134,25 +176,42 @@ class PhoneKeyRelayTest {
         fun build(): PhoneKeyRelayClient {
             client = PhoneKeyRelayClient(
                 snapshot = {
-                    PhoneKeyRelayClient.Snapshot(bogalaOn, noComma)
+                    PhoneKeyRelayClient.Snapshot(paramConnectOn, noComma)
                 },
                 store = store,
                 applyStatus = { applied.add(it) },
                 journal = { journal.add(it) },
-                fetchPairing = { _, _ ->
-                    pairingFetches++
-                    onFetchPairing?.invoke()
-                    pairingError?.let { throw it }
-                    pairingBody
-                },
-                fetchPhoneStatus = { pairing ->
-                    phoneFetches++
-                    onFetchPhone?.invoke()
-                    phoneError?.let { throw it }
-                    phoneBody
-                        ?: """{"dongle_id":"${pairing.dongleId}",""" +
-                            """"driving_at":"2026-12-30T00:00:00Z",""" +
-                            """"indicator_left":false}"""
+                transport = object : PhoneKeyRelayTransport {
+                    override fun fetchPairingKey(
+                        host: String, bearer: String?
+                    ): String {
+                        pairingFetches++
+                        onFetchPairing?.invoke()
+                        pairingError?.let { throw it }
+                        return pairingBody
+                    }
+                    override fun register(
+                        pairing: PhoneKeyRelay.Pairing,
+                        shouldContinue: () -> Boolean
+                    ) {
+                        registerCalls++
+                        registerError?.let { throw it }
+                        store.markRegistered(pairing)
+                    }
+                    override fun fetchPhoneStatus(
+                        pairing: PhoneKeyRelay.Pairing,
+                        shouldContinue: () -> Boolean
+                    ): String {
+                        phoneFetches++
+                        onFetchPhone?.invoke()
+                        phoneError?.let { throw it }
+                        return phoneBody
+                            ?: "{\"dongle_id\":" +
+                                "\"${pairing.dongleId}\"," +
+                                "\"driving_at\":" +
+                                "\"2026-12-30T00:00:00Z\"," +
+                                "\"indicator_left\":false}"
+                    }
                 },
                 launch = { it() },
                 nowMs = { now }
@@ -179,7 +238,9 @@ class PhoneKeyRelayTest {
         c.onWake("again")
         assertEquals(1, h.pairingFetches)
         assertEquals(1, h.store.saves)
+        assertEquals(1, h.registerCalls)
         assertEquals("abc123dongle", h.store.stored?.dongleId)
+        assertEquals("abc123dongle", h.store.registeredDongle)
         // DHCP move / different comma: verify once at new host.
         c.onWatcherConnected("192.168.1.20")
         assertEquals(2, h.pairingFetches)
@@ -189,7 +250,7 @@ class PhoneKeyRelayTest {
     }
 
     @Test fun noTrafficWhenBogalaOffOrNoComma() {
-        val off = Harness(bogalaOn = false)
+        val off = Harness(paramConnectOn = false)
         val c1 = off.build()
         off.store.stored =
             PhoneKeyRelay.Pairing(dongle, secret)
@@ -198,6 +259,7 @@ class PhoneKeyRelayTest {
         c1.onWake("start")
         assertEquals(0, off.pairingFetches)
         assertEquals(0, off.phoneFetches)
+        assertEquals(0, off.registerCalls)
 
         val noComma = Harness(noComma = true)
         val c2 = noComma.build()
@@ -208,6 +270,7 @@ class PhoneKeyRelayTest {
         c2.onWake("start")
         assertEquals(0, noComma.pairingFetches)
         assertEquals(0, noComma.phoneFetches)
+        assertEquals(0, noComma.registerCalls)
     }
 
     @Test fun publicHostNeverPairingFetched() {
@@ -256,8 +319,8 @@ class PhoneKeyRelayTest {
         val c = h.build()
         h.store.stored = PhoneKeyRelay.Pairing(dongle, secret)
         h.onFetchPhone = {
-            h.bogalaOn = false
-            c.onBogalaOff()
+            h.paramConnectOn = false
+            c.onParamConnectOff()
         }
         c.onWatcherDisconnected("gone")
         assertEquals(1, h.phoneFetches)
@@ -281,7 +344,7 @@ class PhoneKeyRelayTest {
         val c = h.build()
         h.store.stored = PhoneKeyRelay.Pairing(dongle, secret)
         h.phoneError =
-            PhoneKeyRelayClient.FetchException("HTTP 401", 401)
+            PhoneKeyRelay.FetchException("HTTP 401", 401)
         c.onWatcherDisconnected("gone")
         assertEquals(1, h.phoneFetches)
         h.now += 3_600_000L
@@ -302,7 +365,7 @@ class PhoneKeyRelayTest {
         val h = Harness()
         val c = h.build()
         h.pairingError =
-            PhoneKeyRelayClient.FetchException("HTTP 404", 404)
+            PhoneKeyRelay.FetchException("HTTP 404", 404)
         c.onWatcherConnected("192.168.1.14")
         c.onWatcherConnected("192.168.1.14")
         assertEquals(1, h.pairingFetches)
@@ -318,7 +381,7 @@ class PhoneKeyRelayTest {
         val c = h.build()
         h.store.stored = PhoneKeyRelay.Pairing(dongle, secret)
         h.phoneError =
-            PhoneKeyRelayClient.FetchException("HTTP 503", 503)
+            PhoneKeyRelay.FetchException("HTTP 503", 503)
         c.onWatcherDisconnected("gone")
         h.now += PhoneKeyRelayClient.MIN_PHONE_INTERVAL_MS + 1
         c.onWake("too soon")
@@ -356,7 +419,7 @@ class PhoneKeyRelayTest {
         val c = h.build()
         h.store.stored = PhoneKeyRelay.Pairing(dongle, secret)
         h.phoneError =
-            PhoneKeyRelayClient.FetchException("HTTP 403", 403)
+            PhoneKeyRelay.FetchException("HTTP 403", 403)
         c.onWatcherDisconnected("gone")
         assertEquals(1, h.phoneFetches)
         // Approved while away: a later wake retries and applies.
@@ -391,7 +454,7 @@ class PhoneKeyRelayTest {
         c.onWatcherConnected("192.168.1.14")
         assertEquals(1, h.pairingFetches)
         h.phoneError =
-            PhoneKeyRelayClient.FetchException("HTTP 401", 401)
+            PhoneKeyRelay.FetchException("HTTP 401", 401)
         h.now += PhoneKeyRelayClient.MIN_PHONE_INTERVAL_MS + 1
         c.onWatcherDisconnected("gone")
         assertEquals(1, h.phoneFetches)
@@ -405,15 +468,15 @@ class PhoneKeyRelayTest {
         assertEquals(1, h.applied.size)
     }
 
-    @Test fun failureAfterBogalaOffMutatesNothing() {
+    @Test fun failureAfterParamConnectOffMutatesNothing() {
         val h = Harness()
         val c = h.build()
         h.store.stored = PhoneKeyRelay.Pairing(dongle, secret)
         h.phoneError =
-            PhoneKeyRelayClient.FetchException("HTTP 401", 401)
+            PhoneKeyRelay.FetchException("HTTP 401", 401)
         h.onFetchPhone = {
-            h.bogalaOn = false
-            c.onBogalaOff()
+            h.paramConnectOn = false
+            c.onParamConnectOff()
         }
         c.onWatcherDisconnected("gone")
         assertEquals(1, h.phoneFetches)
@@ -421,7 +484,7 @@ class PhoneKeyRelayTest {
         // relay works without re-pairing.
         h.onFetchPhone = null
         h.phoneError = null
-        h.bogalaOn = true
+        h.paramConnectOn = true
         h.now += PhoneKeyRelayClient.MIN_PHONE_INTERVAL_MS + 1
         c.onWake("toggle on")
         assertEquals(2, h.phoneFetches)
@@ -443,14 +506,27 @@ class PhoneKeyRelayTest {
             store = store,
             applyStatus = { applied.add(it) },
             journal = {},
-            fetchPairing = { _, _ ->
-                pairingFetches++
-                "{\"dongle_id\":\"$dongle\"," +
-                    "\"watcher_secret\":\"$secret\"}"
-            },
-            fetchPhoneStatus = {
-                phoneFetches++
-                "{\"reading\":$statusJson}"
+            transport = object : PhoneKeyRelayTransport {
+                override fun fetchPairingKey(
+                    host: String, bearer: String?
+                ): String {
+                    pairingFetches++
+                    return "{\"dongle_id\":\"$dongle\"," +
+                        "\"watcher_secret\":\"$secret\"}"
+                }
+                override fun register(
+                    pairing: PhoneKeyRelay.Pairing,
+                    shouldContinue: () -> Boolean
+                ) {
+                    store.markRegistered(pairing)
+                }
+                override fun fetchPhoneStatus(
+                    pairing: PhoneKeyRelay.Pairing,
+                    shouldContinue: () -> Boolean
+                ): String {
+                    phoneFetches++
+                    return "{\"reading\":$statusJson}"
+                }
             },
             launch = { queue.add(it) },
             nowMs = { 1_000_000L }
@@ -515,20 +591,20 @@ class PhoneKeyRelayTest {
         assertNull(PhoneKeyRelay.unwrapStatus(conflict, dongle))
     }
 
-    @Test fun bogalaToggleOffOnClearsBackoff() {
+    @Test fun paramConnectToggleOffOnClearsBackoff() {
         val h = Harness()
         val c = h.build()
         h.store.stored = PhoneKeyRelay.Pairing(dongle, secret)
         h.phoneError =
-            PhoneKeyRelayClient.FetchException("HTTP 503", 503)
+            PhoneKeyRelay.FetchException("HTTP 503", 503)
         c.onWatcherDisconnected("gone")
         assertEquals(1, h.phoneFetches)
         // Toggle OFF then ON inside backoff+rate-limit: the
         // explicit user action refetches immediately.
         h.phoneError = null
-        h.bogalaOn = false
-        c.onBogalaOff()
-        h.bogalaOn = true
+        h.paramConnectOn = false
+        c.onParamConnectOff()
+        h.paramConnectOn = true
         c.onWake("toggle on")
         assertEquals(2, h.phoneFetches)
         assertEquals(1, h.applied.size)
@@ -540,18 +616,29 @@ class PhoneKeyRelayTest {
         val queue = ArrayDeque<() -> Unit>()
         var phoneFetches = 0
         val applied = mutableListOf<String>()
-        var bogalaOn = true
+        var paramConnectOn = true
         val client = PhoneKeyRelayClient(
             snapshot = {
-                PhoneKeyRelayClient.Snapshot(bogalaOn, false)
+                PhoneKeyRelayClient.Snapshot(paramConnectOn, false)
             },
             store = store,
             applyStatus = { applied.add(it) },
             journal = {},
-            fetchPairing = { _, _ -> "{}" },
-            fetchPhoneStatus = {
-                phoneFetches++
-                "{\"reading\":$statusJson}"
+            transport = object : PhoneKeyRelayTransport {
+                override fun fetchPairingKey(
+                    host: String, bearer: String?
+                ) = "{}"
+                override fun register(
+                    pairing: PhoneKeyRelay.Pairing,
+                    shouldContinue: () -> Boolean
+                ) {}
+                override fun fetchPhoneStatus(
+                    pairing: PhoneKeyRelay.Pairing,
+                    shouldContinue: () -> Boolean
+                ): String {
+                    phoneFetches++
+                    return "{\"reading\":$statusJson}"
+                }
             },
             launch = { queue.add(it) },
             nowMs = { 1_000_000L }
@@ -562,13 +649,84 @@ class PhoneKeyRelayTest {
         // Toggle OFF->ON while the fetch is still in flight:
         // its result will drop as stale, so the wake must
         // queue a fresh fetch behind it, not claim its episode.
-        bogalaOn = false
-        client.onBogalaOff()
-        bogalaOn = true
+        paramConnectOn = false
+        client.onParamConnectOff()
+        paramConnectOn = true
         client.onWake("toggle on")
         while (queue.isNotEmpty()) queue.removeFirst()()
         assertEquals(2, phoneFetches)
         assertEquals(1, applied.size)
+    }
+
+    @Test fun registrationFailureRetriesOnLaterConnected() {
+        val h = Harness()
+        val c = h.build()
+        h.registerError =
+            PhoneKeyRelay.FetchException("HTTP 503", 503)
+        c.onWatcherConnected("192.168.1.14")
+        assertEquals(1, h.pairingFetches)
+        assertEquals(1, h.registerCalls)
+        // Pairing stored but host not marked paired; immediate
+        // reconnect is backoff-gated, later one retries.
+        assertNotNull(h.store.stored)
+        c.onWatcherConnected("192.168.1.14")
+        assertEquals(1, h.registerCalls)
+        h.now += 61_000L
+        h.registerError = null
+        c.onWatcherConnected("192.168.1.14")
+        assertEquals(2, h.registerCalls)
+        assertEquals("abc123dongle", h.store.registeredDongle)
+        h.assertSecretNeverJournaled()
+    }
+
+    @Test fun storeAuthStateBoundToPairingAndTokenWipe() {
+        val prefsMap = mutableMapOf<String, Any?>()
+        val prefs = fakePrefs(prefsMap)
+        val store = PhoneKeyRelayStore(
+            prefs, fakeCipher { it.removePrefix("enc:") }
+        )
+        val pairing = PhoneKeyRelay.Pairing(dongle, secret)
+        assertTrue(store.save(pairing))
+        assertTrue(store.markRegistered(pairing))
+        assertTrue(store.isRegistered(pairing))
+        val token = PhoneKeyRelay.AccessToken(
+            "fake-jwt-0123456789abcdef", 3600
+        )
+        assertFalse(token.toString().contains("fake-jwt"))
+        assertTrue(store.saveToken(pairing, token, 123_456L))
+        assertEquals(
+            "fake-jwt-0123456789abcdef",
+            store.cachedToken(pairing)?.value
+        )
+        assertEquals(
+            123_456L, store.cachedToken(pairing)?.refreshAtWallMs
+        )
+        // JWT is encrypted at rest, never plaintext in prefs.
+        assertTrue(
+            prefsMap.values.none {
+                it == "fake-jwt-0123456789abcdef"
+            }
+        )
+        assertTrue(
+            prefsMap["token_encrypted"].toString()
+                .startsWith("enc:")
+        )
+        // Rotated secret: registration + JWT invalidated.
+        val rotated = PhoneKeyRelay.Pairing(
+            dongle, "rotated-secret-0123456789"
+        )
+        assertTrue(store.save(rotated))
+        assertFalse(store.isRegistered(rotated))
+        assertNull(store.cachedToken(rotated))
+        // Corrupt JWT blob wipes only the token, not pairing.
+        assertTrue(store.saveToken(rotated, token, 999L))
+        prefsMap["token_encrypted"] = "enc:short"
+        val corrupt = PhoneKeyRelayStore(
+            prefs, fakeCipher { it.removePrefix("enc:") }
+        )
+        assertNull(corrupt.cachedToken(rotated))
+        assertEquals(rotated, corrupt.pairing())
+        assertFalse(prefsMap.containsKey("token_encrypted"))
     }
 
     @Test fun storeWipesCorruptAndKeepsTransient() {
@@ -616,7 +774,7 @@ class PhoneKeyRelayTest {
                 )
             ) { proxy, method, args ->
                 when (method.name) {
-                    "putString" ->
+                    "putString", "putLong" ->
                         map[args[0] as String] = args[1]
                     "remove" -> map.remove(args[0] as String)
                     "clear" -> map.clear()
@@ -631,6 +789,7 @@ class PhoneKeyRelayTest {
         ) { _, method, args ->
             when (method.name) {
                 "getString" -> map[args[0] as String] ?: args[1]
+                "getLong" -> map[args[0] as String] ?: args[1]
                 "edit" -> chainingEditor
                 "contains" -> map.containsKey(args[0] as String)
                 else -> null
