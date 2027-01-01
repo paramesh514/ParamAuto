@@ -106,6 +106,30 @@ class CarActionIconView(
                 canvas.drawCircle(cx + 10f * u, cy - 9f * u, 3.4f * u, fill)
                 canvas.drawCircle(cx - 10f * u, cy - 9f * u, 3.4f * u, fill)
             }
+            CarIconId.FUEL -> {
+                stroke.color = 0xFFF59E0B.toInt()
+                rect.set(cx - 11f * u, cy - 15f * u, cx + 6f * u, cy + 15f * u)
+                canvas.drawRoundRect(rect, 2f * u, 2f * u, stroke)
+                canvas.drawLine(cx + 6f * u, cy - 8f * u, cx + 13f * u, cy - 14f * u, stroke)
+                canvas.drawLine(cx + 13f * u, cy - 14f * u, cx + 13f * u, cy + 8f * u, stroke)
+                fill.color = 0xFFF59E0B.toInt()
+                canvas.drawCircle(cx - 2.5f * u, cy + 6f * u, 3f * u, fill)
+            }
+            CarIconId.RANGE -> {
+                stroke.color = 0xFF2DD4BF.toInt()
+                rect.set(cx - 15f * u, cy - 15f * u, cx + 15f * u, cy + 15f * u)
+                canvas.drawArc(rect, 150f, 240f, false, stroke)
+                canvas.drawLine(cx, cy + 4f * u, cx + 9f * u, cy - 8f * u, stroke)
+                fill.color = 0xFF2DD4BF.toInt()
+                canvas.drawCircle(cx, cy + 4f * u, 2.6f * u, fill)
+            }
+            CarIconId.TIRES -> {
+                stroke.color = 0xFFF8FAFC.toInt()
+                canvas.drawCircle(cx, cy, 14f * u, stroke)
+                canvas.drawCircle(cx, cy, 6f * u, stroke)
+                fill.color = 0xFF94A3B8.toInt()
+                canvas.drawCircle(cx, cy, 2.4f * u, fill)
+            }
             CarIconId.TELEMETRY -> {
                 stroke.color = 0xFF38BDF8.toInt()
                 path.reset()

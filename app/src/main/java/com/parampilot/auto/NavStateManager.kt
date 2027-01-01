@@ -2260,6 +2260,9 @@ object NavStateManager {
         ) {
             return
         }
+        // Cache AA fuel/DTE/PSI lines on real change only so
+        // AA render frames do zero formatting (review r1/r2).
+        cachedFuelDtePsiLines = CarScreenV7.fuelDtePsiLines(state)
         if (prev == null || prev.allClosed != state.allClosed ||
             prev.lockState != state.lockState ||
             prev.gear != state.gear ||
@@ -2285,6 +2288,7 @@ object NavStateManager {
     private fun clearWatcherBodyStateLocked(reason: String) {
         if (watcherBodyState != null) {
             watcherBodyState = null
+            cachedFuelDtePsiLines = emptyList()
             ConnectionJournal.record(
                 ConnectionJournal.CAT_NAV,
                 "watcher body: cleared ($reason), top-down hidden"
@@ -2305,6 +2309,8 @@ object NavStateManager {
     /** Cached formatted label (render path must not format
      *  per frame, review r2). */
     @Volatile private var cachedDrivingLabel: String? = null
+    @Volatile private var cachedFuelDtePsiLines: List<String> =
+        emptyList()
 
     // Lead-lane suggestion state (shared phone+car decision).
     @Volatile var activeLaneSuggestion: String? = null
@@ -2522,13 +2528,14 @@ object NavStateManager {
                 .filter { it.isNotBlank() }.joinToString("\n").ifBlank { null }
         else watcherMapLabel(nowMs)
 
-    /** One-line body summary for the auto car screen.
+    /** Body summary lines for the auto car screen.
      *  Available data only (Paramesh, 2026-12-31): a field
      *  with no data is omitted, never "unknown"/"?". Null
      *  when nothing is available to show. */
     fun watcherBodySummary(
         nowMs: Long = System.currentTimeMillis()
-    ): String? {
+    ): String? = synchronized(drivingLock) {
+        // Pair read under lock: no torn state/cache (r2).
         val s = watcherBodyStateForDisplay() ?: return null
         val parts = mutableListOf<String>()
         when (s.allClosed) {
@@ -2549,7 +2556,14 @@ object NavStateManager {
             parts += s.ageLabel(nowMs) +
                 if (s.isStale(nowMs)) " · last known" else ""
         }
-        return parts.joinToString(" · ").ifBlank { null }
+        // Fuel / DTE / PSI on the AA car screen too
+        // (Paramesh, 2026-12-31), same shared formatting as
+        // phone; own lines so the pill never ellipsizes them.
+        val lines = mutableListOf<String>()
+        parts.joinToString(" · ").takeIf { it.isNotBlank() }
+            ?.let(lines::add)
+        lines += cachedFuelDtePsiLines
+        return lines.joinToString("\n").ifBlank { null }
     }
 
     /**

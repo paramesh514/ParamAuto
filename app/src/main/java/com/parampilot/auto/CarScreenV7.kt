@@ -3,7 +3,7 @@ package com.parampilot.auto
 import java.util.Locale
 import kotlin.math.roundToInt
 
-enum class CarIconId { CLIMATE, LOCK, DOORS, REFRESH, SERVICE, TELEMETRY }
+enum class CarIconId { CLIMATE, LOCK, DOORS, REFRESH, SERVICE, TELEMETRY, FUEL, RANGE, TIRES }
 
 object CarScreenV7 {
 
@@ -50,7 +50,17 @@ object CarScreenV7 {
     fun rows(s: WatcherBodyState.State): List<Row> {
         // No Service row: odometer already in subline, and
         // no real service-due data source (each fact once).
-        val list = ArrayList<Row>(1)
+        val list = ArrayList<Row>(4)
+        // Fuel / DTE / PSI: available data only (2026-12-31).
+        fuelSub(s)?.let {
+            list += Row(id = CarIconId.FUEL, title = "Fuel", sub = it)
+        }
+        dteSub(s)?.let {
+            list += Row(id = CarIconId.RANGE, title = "Range (DTE)", sub = it)
+        }
+        tiresSub(s)?.let {
+            list += Row(id = CarIconId.TIRES, title = "Tires", sub = it)
+        }
         val telemetry = ArrayList<String>(2)
         cleanText(s.solarLabel)?.let { telemetry += "Solar $it" }
         s.steeringDeg?.takeIf { it.isFinite() }?.let { deg ->
@@ -60,6 +70,52 @@ object CarScreenV7 {
             list += Row(id = CarIconId.TELEMETRY, title = "Telemetry", sub = telemetry.joinToString(" · "))
         }
         return list
+    }
+
+    // Shared phone/car formatting; bounds single-sourced in
+    // WatcherBodyState (review r1).
+    private fun fuelSub(s: WatcherBodyState.State): String? =
+        s.fuelPercent
+            ?.takeIf { it.isFinite() && it in WatcherBodyState.FUEL_PERCENT_RANGE }
+            ?.let { "${it.roundToInt()}%" }
+
+    private fun dteSub(s: WatcherBodyState.State): String? =
+        s.dteMiles
+            ?.takeIf { it.isFinite() && it in WatcherBodyState.DTE_MILES_RANGE }
+            ?.let { "${it.roundToInt()} mi" }
+
+    private fun tiresSub(s: WatcherBodyState.State): String? {
+        val psi = listOf(
+            "FL" to s.psiFl, "FR" to s.psiFr,
+            "RL" to s.psiRl, "RR" to s.psiRr
+        ).mapNotNull { (k, v) ->
+            v?.takeIf { it.isFinite() && it in WatcherBodyState.PSI_RANGE }
+                ?.let { "$k ${it.roundToInt()}" }
+        }
+        return psi.takeIf { it.isNotEmpty() }
+            ?.joinToString(" · ")?.plus(" psi")
+    }
+
+    /**
+     * Android Auto car-screen lines for fuel / DTE / PSI
+     * (Paramesh, 2026-12-31: "Add to car"). Same values and
+     * available-only rules as phone [rows], tight wording so
+     * the AA pill does not ellipsize on compact screens.
+     * NavStateManager caches this on state change; render
+     * frames must not re-format (review r1).
+     */
+    fun fuelDtePsiLines(s: WatcherBodyState.State): List<String> {
+        val lines = ArrayList<String>(2)
+        val fuel = fuelSub(s)
+        val dte = dteSub(s)
+        when {
+            fuel != null && dte != null ->
+                lines += "Fuel $fuel · Range $dte"
+            fuel != null -> lines += "Fuel $fuel"
+            dte != null -> lines += "Range $dte"
+        }
+        tiresSub(s)?.let { lines += "PSI ${it.removeSuffix(" psi")}" }
+        return lines
     }
 
     /** Which door(s)/hatch are open, from individual flags. */

@@ -285,7 +285,13 @@ object PhoneKeyRelay {
         "blindspot_left", "blindspot_right",
         "acceleration_mps2", "deceleration_mps2",
         "lead_present", "lead_speed_mps", "lane_at",
-        "body_frame", "odo_frame", "gear"
+        "body_frame", "odo_frame", "gear",
+        // Fuel/DTE/PSI-only payloads must reach parse (r2).
+        "fuel_est_percent", "fuel_percent_corrected",
+        "fuel_percent", "fuel_dte_remaining_miles",
+        "fuel_dte_manual_remaining", "fuel_dte_miles",
+        "tpms_psi", "tpms_psi_fl", "tpms_psi_fr",
+        "tpms_psi_rl", "tpms_psi_rr"
     )
 
     private fun hasWatcherField(obj: JSONObject): Boolean =
