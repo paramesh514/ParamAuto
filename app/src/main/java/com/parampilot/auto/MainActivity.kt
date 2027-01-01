@@ -5922,6 +5922,14 @@ class MainActivity : Activity() {
                 )
             )
         }
+        hud.onRefreshClick = {
+            // Refresh circle: wake watcher SSE/health now
+            // (event-driven sync, no polling added). False =
+            // no client to wake, UI says Not connected.
+            val client = CommaClient.instance
+            client?.wakeWatcherSpeedLimitPoller()
+            client != null
+        }
         hud.onWhereToClick = {
             applyOverlayMode(
                 ParamConnectLayout.OverlayMode.CAR_SEARCH

@@ -196,12 +196,42 @@ class HudOverlay(
     // 2026-12-30), restored exactly on the map screen.
     // Shown automatically, never by a click.
     private lateinit var carScreenPanel: LinearLayout
-    private lateinit var carScreenTopDown: Rav4TopDownView
-    private lateinit var carScreenSummary: TextView
-    private lateinit var carScreenTelemetry: TextView
+    private lateinit var carScreenHero: CarHeroView
     private lateinit var carScreenTitle: TextView
-    private lateinit var carScreenActions: TextView
-    private lateinit var carScreenRows: TextView
+    private lateinit var carScreenHeadline: TextView
+    private lateinit var carScreenSubline: TextView
+    private lateinit var carScreenActionsRow: LinearLayout
+    private lateinit var carScreenRowsBox: LinearLayout
+    private var carScreenActionIds: List<CarIconId>? = null
+    private var carScreenRowIds: List<CarIconId>? = null
+    private val carActionSubs = mutableMapOf<CarIconId, TextView>()
+    private val carActionBoxes = mutableMapOf<CarIconId, View>()
+    private val carRowSubs = mutableMapOf<CarIconId, TextView>()
+    private val carRowBoxes = mutableMapOf<CarIconId, View>()
+    private var lastRefreshTapMs: Long = -2_000L
+    /** UI-only age tick while car screen shows (no network):
+     *  subline age must advance honestly (review r1). */
+    private val carAgeTick = object : Runnable {
+        override fun run() {
+            if (!carScreenShowing) return
+            if (carScreenPanel.visibility == View.VISIBLE) {
+                refreshCarScreen()
+            }
+            if (carScreenShowing &&
+                carScreenPanel.isAttachedToWindow) {
+                carScreenPanel.removeCallbacks(this)
+                carScreenPanel.postDelayed(this, 30_000L)
+            }
+        }
+    }
+    private val refreshResetTick = Runnable {
+        if (carActionSubs[CarIconId.REFRESH]?.text in
+            listOf("Syncing…", "Not connected")) {
+            carActionSubs[CarIconId.REFRESH]?.text = "Sync"
+            carActionBoxes[CarIconId.REFRESH]
+                ?.contentDescription = "Refresh: Sync"
+        }
+    }
     private var lastParamScreen: ParamConnectLayout.Screen? = null
     /** Every map-only HUD view lives in this container so the
      *  CAR screen removes the whole map overlay (search is in
@@ -214,6 +244,8 @@ class HudOverlay(
     var onCarScreenChanged: ((Boolean) -> Unit)? = null
     /** "Where to?" tap: reveal search on demand (no trap). */
     var onWhereToClick: (() -> Unit)? = null
+    /** Refresh circle tap: wake watcher sync (event, no poll). */
+    var onRefreshClick: (() -> Boolean)? = null
     fun isCarScreenShowing(): Boolean = carScreenShowing
     private lateinit var carScreenGear: SettingsGearView
     /** Search revealed over car screen: hide panel from
@@ -1477,95 +1509,120 @@ class HudOverlay(
      * OFF: never visible (legacy unchanged).
      */
     private fun buildCarScreen(root: FrameLayout) {
-        val widthDp = screenWidthDp()
-        carScreenTopDown = Rav4TopDownView(
-            context,
-            widthDp = minOf(widthDp - 32, 360).coerceAtLeast(176).toFloat(),
-            collapsible = false
-        )
-        carScreenSummary = TextView(context).apply {
-            textSize = 14f
-            typeface = typefaceMediumBold
-            gravity = Gravity.CENTER
-            setTextColor(HudTokens.TEXT_PRIMARY)
-            setPadding(dp(16), dp(10), dp(16), dp(2))
+        // v7 layout (Paramesh, 2026-12-30; gate/data rules
+        // 2026-12-31): car-type title, Parked/Locked headline,
+        // updated/odo subline, hero car, action circles,
+        // Where-to card, available-data rows. No top-down
+        // seat diagram, no duplicated status paragraph, no
+        // Param Connect badge (comma gate, not Param gate).
+        fun centered(sizeSp: Float, bold: Boolean, color: Int) =
+            TextView(context).apply {
+                textSize = sizeSp
+                typeface = if (bold) typefaceBold else typefaceMediumBold
+                gravity = Gravity.CENTER
+                setTextColor(color)
+            }
+        carScreenTitle = centered(20f, true, HudTokens.TEXT_PRIMARY)
+            .apply { setPadding(dp(56), dp(4), dp(56), 0) }
+        carScreenHeadline = centered(34f, true, HudTokens.TEXT_PRIMARY)
+            .apply { setPadding(dp(56), dp(2), dp(56), 0) }
+        carScreenSubline = centered(14f, false, 0xFFA8C3CF.toInt())
+            .apply { setPadding(dp(16), dp(2), dp(16), dp(4)) }
+        carScreenHero = CarHeroView(context).apply {
+            importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        carScreenTelemetry = TextView(context).apply {
-            textSize = 13f
-            fontFeatureSettings = HudTokens.FONT_FEATURE_TABULAR
-            gravity = Gravity.CENTER
-            setTextColor(HudTokens.TEXT_SECONDARY)
-            setPadding(dp(16), dp(2), dp(16), dp(16))
+        carScreenActionsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(12), dp(14), dp(12), dp(6))
         }
-        // v7 (Paramesh approved for now, wow later): title,
-        // hero, actions under car, Where to?, then rows.
-        carScreenTitle = TextView(context).apply {
-            text = "My Car"
-            textSize = 20f; typeface = typefaceBold
-            gravity = Gravity.CENTER
-            setTextColor(HudTokens.TEXT_PRIMARY)
-            setPadding(dp(16), dp(8), dp(16), dp(4))
-        }
-        carScreenActions = TextView(context).apply {
-            textSize = 14f; gravity = Gravity.CENTER
-            setTextColor(HudTokens.TEXT_PRIMARY)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
-        }
-        val whereTo = TextView(context).apply {
-            text = "⌕  Where to?\nSearch destination · Home · Work · Recent"
+        val whereTo = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
             isClickable = true; isFocusable = true
             contentDescription = "Where to? Search destination"
+            importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            setOnClickListener { onWhereToClick?.invoke() }
             foreground = context.obtainStyledAttributes(
-                intArrayOf(
-                    android.R.attr.selectableItemBackground
-                )
+                intArrayOf(android.R.attr.selectableItemBackground)
             ).let { ta ->
                 val d = ta.getDrawable(0); ta.recycle(); d
             }
-            androidx.core.view.ViewCompat
-                .setAccessibilityDelegate(
-                    this,
-                    object : androidx.core.view
-                        .AccessibilityDelegateCompat() {
-                        override fun onInitializeAccessibilityNodeInfo(
-                            host: View,
-                            info: androidx.core.view.accessibility
-                                .AccessibilityNodeInfoCompat
-                        ) {
-                            super.onInitializeAccessibilityNodeInfo(
-                                host, info
-                            )
-                            info.className =
-                                android.widget.Button::class.java.name
-                        }
+            androidx.core.view.ViewCompat.setAccessibilityDelegate(
+                this,
+                object : androidx.core.view.AccessibilityDelegateCompat() {
+                    override fun onInitializeAccessibilityNodeInfo(
+                        host: View,
+                        info: androidx.core.view.accessibility
+                            .AccessibilityNodeInfoCompat
+                    ) {
+                        super.onInitializeAccessibilityNodeInfo(host, info)
+                        info.className =
+                            android.widget.Button::class.java.name
                     }
-                )
-            setOnClickListener { onWhereToClick?.invoke() }
-            textSize = 18f; typeface = typefaceMediumBold
-            setTextColor(HudTokens.TEXT_PRIMARY)
-            setPadding(dp(20), dp(16), dp(20), dp(16))
+                })
+            setPadding(dp(20), dp(14), dp(20), dp(14))
+            clipToOutline = true
             background = GradientDrawable().apply {
                 cornerRadius = dp(24).toFloat()
-                setColor(0xFF16202B.toInt()); setStroke(dp(1), 0xFF2DD4BF.toInt())
+                setColor(0xFF16202B.toInt())
+                setStroke(dp(1), 0xFF2DD4BF.toInt())
             }
+            addView(TextView(context).apply {
+                importantForAccessibility =
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                text = "Where to?"
+                textSize = 24f; typeface = typefaceBold
+                setTextColor(HudTokens.TEXT_PRIMARY)
+            })
+            addView(TextView(context).apply {
+                importantForAccessibility =
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                text = "Search destination"
+                textSize = 14f
+                setTextColor(0xFFA8C3CF.toInt())
+            })
+            addView(TextView(context).apply {
+                importantForAccessibility =
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                text = "Home · Work · Recent in search"
+                textSize = 13f; typeface = typefaceMediumBold
+                setTextColor(HudTokens.TEXT_PRIMARY)
+                setPadding(0, dp(8), 0, 0)
+            })
         }
-        carScreenRows = TextView(context).apply {
-            textSize = 14f; setTextColor(HudTokens.TEXT_SECONDARY)
-            setPadding(dp(20), dp(14), dp(20), dp(16))
+        carScreenRowsBox = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(10), dp(20), dp(16))
         }
         val column = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(16), 0, dp(16), 0)
+            // Adaptive: cap content width on medium/expanded
+            // windows instead of stretching (window size
+            // classes: compact <600dp).
+            val wDp = screenWidthDp()
+            if (wDp > 600) {
+                val side = dp((wDp - 560) / 2)
+                setPadding(side, 0, side, 0)
+            }
             addView(carScreenTitle)
-            addView(carScreenSummary)
-            addView(carScreenTopDown)
-            addView(carScreenActions)
-            addView(whereTo, LinearLayout.LayoutParams(
+            addView(carScreenHeadline)
+            addView(carScreenSubline)
+            addView(carScreenHero, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT))
-            addView(carScreenRows)
-            addView(carScreenTelemetry)
+            addView(carScreenActionsRow, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT))
+            val whereLp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT)
+            whereLp.setMargins(dp(16), dp(10), dp(16), 0)
+            addView(whereTo, whereLp)
+            addView(carScreenRowsBox, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT))
         }
         val scroll = android.widget.ScrollView(context).apply {
             isFillViewport = true
@@ -1579,21 +1636,23 @@ class HudOverlay(
             gravity = Gravity.CENTER
             visibility = View.GONE
             isClickable = true; isFocusable = true
-            // Opaque modern surface: the map is replaced, not
-            // dimmed; controls above stay fully usable.
-            setBackgroundColor(
-                HudTokens.surfacePrimary(isNight, modern = true)
-                    or 0xFF000000.toInt()
+            // Opaque v7 surface: teal-black gradient, the map
+            // is replaced, not dimmed; controls above stay
+            // fully usable.
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0xFF062A30.toInt(), 0xFF05090D.toInt())
             )
+            importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO
             contentDescription =
-                "My RAV4 car screen, shown automatically " +
-                    "while not driving with no destination set"
+                "Car screen, shown automatically while not " +
+                    "driving with no destination set"
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
-            // v7: no search/bottom overlay to clear; real
-            // system-bar/cutout insets applied in
+            // Real system-bar/cutout insets applied in
             // applySystemBarInsets (48/16 is pre-inset only).
             setPadding(0, dp(48), 0, dp(16))
             val frame = FrameLayout(context)
@@ -1603,8 +1662,7 @@ class HudOverlay(
             ))
             // Settings stays reachable on the car screen (the
             // bottom gear is part of the removed map overlay);
-            // no control dropped, user can toggle Param
-            // Connect off from here anytime.
+            // no control dropped.
             carScreenGear = SettingsGearView(context).apply {
                 contentDescription = "Settings"
                 isClickable = true; isFocusable = true
@@ -1619,7 +1677,154 @@ class HudOverlay(
                 LinearLayout.LayoutParams.MATCH_PARENT
             ))
         }
+        carScreenPanel.addOnAttachStateChangeListener(
+            object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    if (carScreenShowing) {
+                        refreshCarScreen()
+                        carScreenPanel.removeCallbacks(carAgeTick)
+                        carScreenPanel.postDelayed(carAgeTick, 30_000L)
+                    }
+                }
+                override fun onViewDetachedFromWindow(v: View) {
+                    carScreenPanel.removeCallbacks(carAgeTick)
+                    carScreenPanel.removeCallbacks(refreshResetTick)
+                    refreshResetTick.run()
+                }
+            })
         root.addView(carScreenPanel)
+    }
+
+    /** One v7 action circle + label + sub (status, except
+     *  Refresh which wakes watcher sync on tap). */
+    private fun carActionView(a: CarScreenV7.Action): View {
+        val box = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            contentDescription = "${a.label}: ${a.sub}"
+            importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            if (a.id == CarIconId.REFRESH) {
+                isClickable = true; isFocusable = true
+                foreground = context.obtainStyledAttributes(
+                    intArrayOf(
+                        android.R.attr.selectableItemBackgroundBorderless)
+                ).let { ta ->
+                    val d = ta.getDrawable(0); ta.recycle(); d
+                }
+                androidx.core.view.ViewCompat.setAccessibilityDelegate(
+                    this,
+                    object : androidx.core.view
+                        .AccessibilityDelegateCompat() {
+                        override fun onInitializeAccessibilityNodeInfo(
+                            host: View,
+                            info: androidx.core.view.accessibility
+                                .AccessibilityNodeInfoCompat
+                        ) {
+                            super.onInitializeAccessibilityNodeInfo(
+                                host, info)
+                            info.className =
+                                android.widget.Button::class.java.name
+                        }
+                    })
+                setOnClickListener {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now - lastRefreshTapMs < 2_000L) {
+                        return@setOnClickListener
+                    }
+                    lastRefreshTapMs = now
+                    // wake() drops+reconnects watcher SSE;
+                    // connect sends a fresh snapshot, so body
+                    // state really re-syncs. No client = honest
+                    // "Not connected", never fake Syncing.
+                    val started = onRefreshClick?.invoke() == true
+                    val label = if (started) "Syncing…" else "Not connected"
+                    carActionSubs[CarIconId.REFRESH]?.text = label
+                    carActionBoxes[CarIconId.REFRESH]
+                        ?.contentDescription = "Refresh: $label"
+                    carActionBoxes[CarIconId.REFRESH]
+                        ?.announceForAccessibility(label)
+                    carScreenPanel.removeCallbacks(refreshResetTick)
+                    carScreenPanel.postDelayed(refreshResetTick, 2_500L)
+                }
+            }
+        }
+        box.addView(CarActionIconView(context, a.id).apply {
+            importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        },
+            LinearLayout.LayoutParams(dp(64), dp(64)))
+        box.addView(TextView(context).apply {
+            importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            text = a.label; textSize = 15f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(2), dp(6), dp(2), 0)
+            typeface = typefaceBold; gravity = Gravity.CENTER
+            setTextColor(HudTokens.TEXT_PRIMARY)
+            setPadding(0, dp(6), 0, 0)
+        })
+        val subView = TextView(context).apply {
+            importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            text = a.sub; textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(0xFFA8C3CF.toInt())
+        }
+        box.addView(subView)
+        carActionSubs[a.id] = subView
+        carActionBoxes[a.id] = box
+        return box
+    }
+
+    /** One v7 available-data row: icon + title/sub.
+     *  Status only — no chevron, nothing tappable faked. */
+    private fun carRowView(r: CarScreenV7.Row): View {
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(10))
+            contentDescription = "${r.title}: ${r.sub}"
+            importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_YES
+        }
+        row.addView(CarActionIconView(context, r.id).apply {
+            importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        },
+            LinearLayout.LayoutParams(dp(40), dp(40)))
+        val texts = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), 0, 0, 0)
+        }
+        texts.addView(TextView(context).apply {
+            importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            text = r.title.uppercase(java.util.Locale.US)
+            textSize = 15f; typeface = typefaceBold
+            setTextColor(HudTokens.TEXT_PRIMARY)
+        })
+        val rowSub = TextView(context).apply {
+            importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            text = r.sub; textSize = 13f
+            setTextColor(0xFFA8C3CF.toInt())
+        }
+        texts.addView(rowSub)
+        carRowSubs[r.id] = rowSub
+        carRowBoxes[r.id] = row
+        row.addView(texts, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        return row
+    }
+
+    private fun setCarText(view: TextView, text: String?) {
+        view.visibility =
+            if (text.isNullOrBlank()) View.GONE else View.VISIBLE
+        if (!text.isNullOrBlank() && view.text?.toString() != text) {
+            view.text = text
+        }
     }
 
     /**
@@ -1636,72 +1841,74 @@ class HudOverlay(
             body != null
         if (showCar) {
             // Car type from comma when available, else
-            // generic image; user color from Settings.
-            val carType = CarImagePolicy.clean(body?.carType)
+            // generic image/title; user color from Settings.
+            val b = body!!
+            val carType = CarImagePolicy.clean(b.carType)
                 ?: NavStateManager.carType
-            carScreenTopDown.carKind =
-                CarImagePolicy.kind(carType)
-            carScreenTopDown.bodyColorArgb =
+            carScreenHero.carKind = CarImagePolicy.kind(carType)
+            carScreenHero.bodyColorArgb =
                 NavStateManager.carColorArgb
-            carScreenTopDown.carTitle = CarImagePolicy.title(carType)
             val title = CarImagePolicy.title(carType)
-            if (carScreenTitle.text?.toString() != title) {
-                carScreenTitle.text = title
-            }
-            carScreenTopDown.state = body
+            carScreenHero.contentLabel = title
+            setCarText(carScreenTitle, title)
             // Available data only: no-data label hidden,
             // never "unknown"/"unavailable"/"?" (2026-12-31).
-            val summary = NavStateManager.watcherBodySummary()
-            carScreenSummary.visibility =
-                if (summary == null) View.GONE else View.VISIBLE
-            if (summary != null &&
-                carScreenSummary.text?.toString() != summary) {
-                carScreenSummary.text = summary
+            val now = System.currentTimeMillis()
+            setCarText(carScreenHeadline, CarScreenV7.headline(b))
+            // Stale headline dimmed: last-known, not current.
+            carScreenHeadline.setTextColor(
+                if (b.isStale(now)) 0xFFCBD5E1.toInt()
+                else HudTokens.TEXT_PRIMARY)
+            setCarText(carScreenSubline, CarScreenV7.subline(b, now))
+            // Rebuild only when the item set changes; text
+            // updates in place so TalkBack focus survives
+            // telemetry jitter (review r1).
+            val actions = CarScreenV7.actions(b)
+            if (actions.map { it.id } != carScreenActionIds) {
+                carScreenActionIds = actions.map { it.id }
+                carActionSubs.clear(); carActionBoxes.clear()
+                carScreenActionsRow.removeAllViews()
+                for (a in actions) {
+                    carScreenActionsRow.addView(
+                        carActionView(a),
+                        LinearLayout.LayoutParams(
+                            0,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            1f))
+                }
+            } else {
+                for (a in actions) {
+                    val sub = carActionSubs[a.id]
+                    val displaySub = if (a.id == CarIconId.REFRESH &&
+                        sub?.text?.toString() in
+                        listOf("Syncing…", "Not connected")) {
+                        sub!!.text.toString()
+                    } else a.sub
+                    if (sub != null &&
+                        sub.text?.toString() != displaySub) {
+                        sub.text = displaySub
+                    }
+                    carActionBoxes[a.id]?.contentDescription =
+                        "${a.label}: $displaySub"
+                }
             }
-            val telemetry = NavStateManager
-                .watcherCarScreenLabel()
-            carScreenTelemetry.visibility =
-                if (telemetry == null) View.GONE else View.VISIBLE
-            if (telemetry != null &&
-                carScreenTelemetry.text?.toString() != telemetry) {
-                carScreenTelemetry.text = telemetry
-            }
-            val b = body!!
-            val actionParts = mutableListOf<String>()
-            val climate = listOfNotNull(
-                CarImagePolicy.clean(b.acDriverLabel),
-                CarImagePolicy.clean(b.acPassengerLabel)
-            ).joinToString(" · ")
-            if (climate.isNotBlank()) {
-                actionParts += "Climate $climate"
-            }
-            CarImagePolicy.cleanLockState(b.lockState)?.let {
-                actionParts += "Lock: $it"
-            }
-            when (b.allClosed) {
-                true -> actionParts += "🚪 Closed"
-                false -> actionParts += "🚪 OPEN"
-                null -> Unit
-            }
-            if (b.capturedAtMs != null) {
-                actionParts +=
-                    "Updated ${b.ageLabel(System.currentTimeMillis())}"
-            }
-            val actions = actionParts.joinToString("    ")
-            carScreenActions.visibility =
-                if (actions.isBlank()) View.GONE else View.VISIBLE
-            if (actions.isNotBlank() &&
-                carScreenActions.text?.toString() != actions) {
-                carScreenActions.text = actions
-            }
-            val rows = b.odometerMiles?.takeIf { it >= 0 }?.let {
-                "⚒ SERVICE\n%,d mi".format(java.util.Locale.US, it)
-            } ?: ""
-            carScreenRows.visibility =
-                if (rows.isBlank()) View.GONE else View.VISIBLE
-            if (rows.isNotBlank() &&
-                carScreenRows.text?.toString() != rows) {
-                carScreenRows.text = rows
+            val rows = CarScreenV7.rows(b)
+            if (rows.map { it.id } != carScreenRowIds) {
+                carScreenRowIds = rows.map { it.id }
+                carRowSubs.clear(); carRowBoxes.clear()
+                carScreenRowsBox.removeAllViews()
+                carScreenRowsBox.visibility =
+                    if (rows.isEmpty()) View.GONE else View.VISIBLE
+                for (r in rows) carScreenRowsBox.addView(carRowView(r))
+            } else {
+                for (r in rows) {
+                    val sub = carRowSubs[r.id]
+                    if (sub != null && sub.text?.toString() != r.sub) {
+                        sub.text = r.sub
+                    }
+                    carRowBoxes[r.id]?.contentDescription =
+                        "${r.title}: ${r.sub}"
+                }
             }
             if (rav4Popup?.isShowing == true) dismissPopups()
         }
@@ -1732,6 +1939,10 @@ class HudOverlay(
         if (carScreenShowing != showCar) {
             carScreenShowing = showCar
             onCarScreenChanged?.invoke(showCar)
+            carScreenPanel.removeCallbacks(carAgeTick)
+            if (showCar) {
+                carScreenPanel.postDelayed(carAgeTick, 30_000L)
+            }
         }
         if (lastParamScreen != applied) {
             val prev = lastParamScreen
@@ -2324,12 +2535,9 @@ class HudOverlay(
 
 
     fun applyTheme(night: Boolean) {
-        if (::carScreenPanel.isInitialized) {
-            carScreenPanel.setBackgroundColor(
-                HudTokens.surfacePrimary(night, modern = true)
-                    or 0xFF000000.toInt()
-            )
-        }
+        // v7 car screen keeps its fixed teal-black gradient
+        // in both map day/night modes (review r2): do not
+        // overwrite carScreenPanel background here.
 
         isNight = night
         val modern = HudTokens.modernEnabled()
@@ -2766,9 +2974,10 @@ class HudOverlay(
         ) {
             updateRav4BodyState()
             rav4PopupView?.invalidate()
-            if (::carScreenTopDown.isInitialized) {
-                carScreenTopDown.invalidate()
-            }
+            // v7 screen re-derives headline/subline/actions
+            // on this existing update event (age stays
+            // honest); signature checks avoid view churn.
+            refreshCarScreen()
         }
     }
 
