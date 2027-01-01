@@ -541,14 +541,12 @@ class TurnBannerView(
                     card.clipChildren = false
                     card.clipToPadding = false
                     val targetScale = if (big) 1.5f else 1f
-                    icon.animate().scaleX(targetScale).scaleY(targetScale)
-                        .setDuration(250L).start()
+                    Motion.stateScale(icon, targetScale, Motion.Mode.DRIVING)
                     if (big) icon.postDelayed({
                         if (!VoiceGuidanceController.bigAlertActive() &&
                             bigAlertUiShown) {
                             bigAlertUiShown = false
-                            icon.animate().scaleX(1f).scaleY(1f)
-                                .setDuration(250L).start()
+                            Motion.stateScale(icon, 1f, Motion.Mode.DRIVING)
                         }
                     }, 2_100L)
                 }

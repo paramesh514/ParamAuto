@@ -280,6 +280,7 @@ object M3Sheet {
             isClickable = true
             isFocusable = true
             setOnClickListener { onClick() }
+            Motion.pressFeedback(this)
         }
     }
 

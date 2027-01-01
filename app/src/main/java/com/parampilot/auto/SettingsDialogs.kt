@@ -79,9 +79,7 @@ class SettingsDialogs(private val activity: Activity) {
     private fun showDialogSafely(dialog: Dialog) {
         if (activity.isFinishing || activity.isDestroyed) return
         // VI-1: no interactive dialog windows while driving.
-        if (NavStateManager.phoneLockoutActive()) return
-        DialogRegistry.register(dialog)
-        dialog.show()
+        DialogRegistry.show(dialog)
     }
 
     private val modelLaboratoryLoading = AtomicBoolean(false)

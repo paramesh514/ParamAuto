@@ -1,6 +1,8 @@
 package com.parampilot.auto
 
 import android.app.Dialog
+import android.util.Log
+import androidx.annotation.MainThread
 import java.util.Collections
 import java.util.WeakHashMap
 
@@ -14,11 +16,31 @@ object DialogRegistry {
             Collections.newSetFromMap(WeakHashMap())
         )
 
+    @MainThread
     fun show(dialog: Dialog): Boolean {
         if (NavStateManager.phoneLockoutActive()) return false
-        dialog.show()
+        // Lockout above = phone dialogs are parked-only.
+        // Register before show: lockout during onShow must
+        // still dismiss this dialog.
         register(dialog)
-        return true
+        return try {
+            Motion.prepareDialog(dialog, Motion.Mode.PARKED)
+            if (NavStateManager.phoneLockoutActive()) {
+                Motion.resetDialog(dialog)
+                synchronized(active) { active.remove(dialog) }
+                return false
+            }
+            dialog.show()
+            Motion.startDialog(dialog, Motion.Mode.PARKED)
+            true
+        } catch (e: Exception) {
+            Log.w("ParamAuto", "dialog show failed", e)
+            if (!dialog.isShowing) {
+                Motion.resetDialog(dialog)
+                synchronized(active) { active.remove(dialog) }
+            }
+            false
+        }
     }
 
     fun register(dialog: Dialog) {

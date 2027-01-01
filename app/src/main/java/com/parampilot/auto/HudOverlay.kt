@@ -1915,12 +1915,9 @@ class HudOverlay(
         val target = if (showCar) View.VISIBLE else View.GONE
         if (carScreenPanel.visibility != target) {
             carScreenPanel.visibility = target
-            if (showCar) { // one-shot GPU fade/slide, then still
-                carScreenPanel.alpha = 0f
-                carScreenPanel.translationY = dp(16).toFloat()
-                carScreenPanel.animate().alpha(1f).translationY(0f)
-                    .setDuration(350).start()
-            } else carScreenPanel.animate().cancel()
+            // Car screen shows parked only (comma gate).
+            if (showCar) Motion.screenEnter(carScreenPanel, Motion.Mode.PARKED)
+            else Motion.cancelTree(carScreenPanel)
         }
         // Remove/restore the whole map overlay with the
         // screen (pure policy, unit-tested). Container-only
