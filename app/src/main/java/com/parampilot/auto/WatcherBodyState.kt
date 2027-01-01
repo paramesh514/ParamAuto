@@ -13,14 +13,30 @@ import org.json.JSONObject
  * presence only — not Param Connect (Paramesh, 2026-12-31).
  *
  * Honest unknowns, never faked:
- * - TPMS psi is NOT on broadcast CAN (bogala.in shows static
- *   dash values dated 2026-12-25); here it stays unknown.
+ * - TPMS psi is NOT on broadcast CAN; shown only when the
+ *   payload carries tpms_psi (bogala manual dash today).
  * - Only the driver (FL) belt is CAN-proven; FR/RL/RM/RR unknown.
  * - AC rear zone + fan level undecoded; front temps calibrated
  *   degF = code + 31 (live 2026-12-26).
  * - Solar level is uncalibrated (same thresholds as bogala.in).
  */
 object WatcherBodyState {
+
+    // Single source for plausibility bounds (review r1);
+    // CarScreenV7 reuses these. PSI 0 = uncalibrated sentinel
+    // from manual dash entry, hidden rather than shown as flat.
+    val FUEL_PERCENT_RANGE = 0.0..100.0
+    val DTE_MILES_RANGE = 0.0..2000.0
+    val PSI_RANGE = 1.0..80.0
+    private val FUEL_KEYS = listOf(
+        "fuel_est_percent", "fuel_percent_corrected", "fuel_percent")
+    private val DTE_KEYS = listOf(
+        "fuel_dte_remaining_miles", "fuel_dte_manual_remaining",
+        "fuel_dte_miles")
+    private val FUEL_KEYS_CALIBRATED = listOf(
+        "fuel_est_percent", "fuel_percent")
+    private val DTE_KEYS_SUPERSEDED = listOf(
+        "fuel_dte_remaining_miles", "fuel_dte_miles")
 
     data class State(
         val capturedAtMs: Long?,
@@ -41,7 +57,13 @@ object WatcherBodyState {
         val acPassengerLabel: String?,
         val solarLabel: String?,
         /** Car type/fingerprint when the payload carries one. */
-        val carType: String? = null
+        val carType: String? = null,
+        /** Fuel % (estimate preferred), DTE miles, tire psi
+         *  per corner — null when payload carries none. */
+        val fuelPercent: Double? = null,
+        val dteMiles: Double? = null,
+        val psiFl: Double? = null, val psiFr: Double? = null,
+        val psiRl: Double? = null, val psiRr: Double? = null
     ) {
         /** All doors+hatch proven closed, any proven open, else null. */
         val allClosed: Boolean?
@@ -80,32 +102,48 @@ object WatcherBodyState {
     }
 
     fun parse(body: String): State? {
-        val root = try {
+        val parsed = try {
             JSONObject(body)
         } catch (_: Exception) {
             return null
         }
-        if (root.optStringOrNull("body_frame") == null &&
-            root.optStringOrNull("odo_frame") == null &&
-            root.optStringOrNull("gear") == null
+        // bogala phone-status envelope {"reading": {...}};
+        // PhoneKeyRelay already unwraps, defensive here too.
+        val root = parsed.optJSONObject("reading") ?: parsed
+        val bodyFrame = root.optStringOrNull("body_frame")
+        val odoFrame = root.optStringOrNull("odo_frame")
+        val gear = root.optStringOrNull("gear")
+        val fuelPercent = parseFuelPercent(root)
+        val dteMiles = parseDteMiles(root)
+        val tpms = root.optJSONObject("tpms_psi")
+        val psiFl = psiCorner(root, tpms, "fl")
+        val psiFr = psiCorner(root, tpms, "fr")
+        val psiRl = psiCorner(root, tpms, "rl")
+        val psiRr = psiCorner(root, tpms, "rr")
+        // JSON null is JSONObject.NULL, not Kotlin null: guard
+        // on parsed values, never root.opt(key) (review r1).
+        if (bodyFrame == null && odoFrame == null && gear == null &&
+            fuelPercent == null && dteMiles == null &&
+            psiFl == null && psiFr == null &&
+            psiRl == null && psiRr == null
         ) {
             return null
         }
-        val doors = parseDoors(root.optStringOrNull("body_frame"))
+        val doors = parseDoors(bodyFrame)
         return State(
             capturedAtMs = WatcherSpeedLimit.parseAtMsPublic(
                 root.opt("captured_at")
             ),
             canAlive = root.optNullableBoolean("can_alive"),
             ignition = root.optNullableBoolean("ignition"),
-            gear = root.optStringOrNull("gear"),
+            gear = gear,
             steeringDeg = root.optNullableDouble("steering_deg"),
             parkingBrake = root.optNullableBoolean("parking_brake"),
             doorFl = doors["door_fl"], doorFr = doors["door_fr"],
             doorRl = doors["door_rl"], doorRr = doors["door_rr"],
             doorHatch = doors["door_hatch"],
             lockState = parseLock(root.optStringOrNull("lock_frame")),
-            odometerMiles = parseOdo(root.optStringOrNull("odo_frame")),
+            odometerMiles = parseOdo(odoFrame),
             seatbeltFlUnlatched =
                 root.optNullableBoolean("seatbelt_unlatched"),
             blindspotLeft = root.optNullableBoolean("blindspot_left"),
@@ -113,6 +151,9 @@ object WatcherBodyState {
             acDriverLabel = acLabel(root.optStringOrNull("ac_frame"), 0),
             acPassengerLabel = acLabel(root.optStringOrNull("ac_frame"), 1),
             solarLabel = solarLabel(root.optStringOrNull("solar_frame")),
+            fuelPercent = fuelPercent,
+            dteMiles = dteMiles,
+            psiFl = psiFl, psiFr = psiFr, psiRl = psiRl, psiRr = psiRr,
             carType = listOf(
                 "car_type", "carType", "car_name", "vehicle",
                 "fingerprint", "car_fingerprint"
@@ -120,6 +161,41 @@ object WatcherBodyState {
                 CarImagePolicy.clean(root.optStringOrNull(it))
             }
         )
+    }
+
+    private fun parseFuelPercent(root: JSONObject): Double? {
+        // Calibrated: raw fuel_percent is truth, corrected must
+        // not outrank it (rav4.py precedence, review r1).
+        val keys = if (root.optNullableBoolean("fuel_calibrated") == true)
+            FUEL_KEYS_CALIBRATED
+        else FUEL_KEYS
+        return keys.firstNotNullOfOrNull {
+            root.optNullableDouble(it)?.takeIf { v -> v in FUEL_PERCENT_RANGE }
+        }
+    }
+
+    private fun parseDteMiles(root: JSONObject): Double? {
+        val keys =
+            if (root.optNullableBoolean("fuel_dte_manual_superseded") == true)
+                DTE_KEYS_SUPERSEDED
+            else DTE_KEYS
+        return keys.firstNotNullOfOrNull {
+            root.optNullableDouble(it)?.takeIf { v -> v in DTE_MILES_RANGE }
+        }
+    }
+
+    // tpms_psi {fl,fr,rl,rr} (bogala manual dash today,
+    // automated later); flat tpms_psi_fl also accepted.
+    private fun psiCorner(
+        root: JSONObject, tpms: JSONObject?, corner: String
+    ): Double? {
+        // Validate before fallback so an out-of-range nested
+        // value cannot shadow a valid flat one (review r1).
+        val nested = tpms?.optNullableDouble(corner)
+            ?.takeIf { it in PSI_RANGE }
+        val flat = root.optNullableDouble("tpms_psi_$corner")
+            ?.takeIf { it in PSI_RANGE }
+        return nested ?: flat
     }
 
     private fun frameBytes(hex: String?): ByteArray? {
