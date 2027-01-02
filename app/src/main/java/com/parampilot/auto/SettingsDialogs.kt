@@ -8219,7 +8219,8 @@ visibility = View.GONE
                 enabled && auto ->
                     "On. Google Maps destinations are shared to " +
                         "the comma automatically when ParamAuto " +
-                        "has no destination. Waze and other map " +
+                        "has no destination. On the comma, set " +
+                        "Navigation to Nav share first. Waze and other map " +
                         "apps only offer their destination here — " +
                         "nothing is sent until you accept. Only " +
                         "map apps' navigation notifications are read."
@@ -8249,8 +8250,9 @@ visibility = View.GONE
             SettingsIconView.Kind.MAP,
             "Auto-share Google Maps destination",
             "On: send it to the comma automatically when " +
-                "ParamAuto has no destination. Off: ask here " +
-                "first, like Waze and other map apps.",
+                "ParamAuto has no destination (comma " +
+                "Navigation must be set to Nav share). " +
+                "Off: ask here first, like Waze and other map apps.",
             autoShare, pal, subtitleMaxLines = 4
         ) { on ->
             ExternalMapAutoSharePrefs.setEnabled(activity, on)
