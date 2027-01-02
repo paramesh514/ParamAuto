@@ -8253,7 +8253,7 @@ visibility = View.GONE
                 "ParamAuto has no destination (comma " +
                 "Navigation must be set to Nav share). " +
                 "Off: ask here first, like Waze and other map apps.",
-            autoShare, pal, subtitleMaxLines = 4
+            autoShare, pal, subtitleMaxLines = Int.MAX_VALUE
         ) { on ->
             ExternalMapAutoSharePrefs.setEnabled(activity, on)
             summaryView.text = summary(on)

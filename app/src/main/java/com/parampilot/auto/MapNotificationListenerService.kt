@@ -16,20 +16,51 @@ import android.service.notification.StatusBarNotification
  */
 class MapNotificationListenerService : NotificationListenerService() {
 
-    override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        val pkg = sbn?.packageName ?: return
-        if (pkg !in MapNotificationParser.MAP_PACKAGES) return
+    private fun isLiveMapNotification(sbn: StatusBarNotification): Boolean {
+        if (sbn.packageName !in MapNotificationParser.MAP_PACKAGES) return false
         // Only live navigation (r4 HIGH): ongoing or
         // navigation-category notifications. Review prompts,
         // offline-map downloads and traffic alerts from the same
         // packages must never pop a "Navigate to …?" dialog.
-        val notification = sbn.notification ?: return
+        val notification = sbn.notification ?: return false
         if (notification.flags and
             Notification.FLAG_GROUP_SUMMARY != 0
-        ) return // summary duplicate, not a session
-        if (!sbn.isOngoing &&
-            notification.category != Notification.CATEGORY_NAVIGATION
-        ) return
+        ) return false // summary duplicate, not a session
+        return sbn.isOngoing ||
+            notification.category == Notification.CATEGORY_NAVIGATION
+    }
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        val active = try {
+            activeNotifications
+        } catch (_: Exception) {
+            null
+        } ?: return
+        val liveMapSbns = active.filter { isLiveMapNotification(it) }
+        val liveSessions = liveMapSbns.mapNotNull { sbn ->
+            sbn.key?.let { sbn.packageName to it }
+        }.toSet()
+        if (ExternalMapNav.reconcileActiveSessions(liveSessions)) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "external map listener connected: purged stale sessions " +
+                    "(live=${liveSessions.size})"
+            )
+        }
+        for (sbn in liveMapSbns) {
+            handleNotification(sbn)
+        }
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        if (sbn != null) handleNotification(sbn)
+    }
+
+    private fun handleNotification(sbn: StatusBarNotification) {
+        if (!isLiveMapNotification(sbn)) return
+        val pkg = sbn.packageName
+        val notification = sbn.notification ?: return
         val extras = notification.extras ?: return
         val parsed = MapNotificationParser.parse(
             packageName = pkg,
@@ -73,7 +104,12 @@ class MapNotificationListenerService : NotificationListenerService() {
     }
 
     override fun onListenerDisconnected() {
-        ExternalMapNav.clearAll()
+        if (ExternalMapNav.clearPendingOnDisconnect()) {
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "external map listener disconnected: dropped pending offer"
+            )
+        }
         super.onListenerDisconnected()
     }
 
@@ -117,12 +153,22 @@ object ExternalMapAutoSharePrefs {
     private const val KEY_AUTO_SHARE_GOOGLE_MAPS =
         "auto_share_google_maps_destination"
 
-    fun isEnabled(context: Context): Boolean =
-        context.applicationContext
+    // In-memory cache avoids a SharedPreferences lookup on every
+    // ~1 Hz map notification repost; updated atomically in setEnabled.
+    @Volatile
+    private var cachedEnabled: Boolean? = null
+
+    fun isEnabled(context: Context): Boolean {
+        cachedEnabled?.let { return it }
+        val value = context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean(KEY_AUTO_SHARE_GOOGLE_MAPS, true)
+        cachedEnabled = value
+        return value
+    }
 
     fun setEnabled(context: Context, enabled: Boolean) {
+        cachedEnabled = enabled
         context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_AUTO_SHARE_GOOGLE_MAPS, enabled)

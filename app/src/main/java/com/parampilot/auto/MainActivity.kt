@@ -280,9 +280,12 @@ class MainActivity : Activity() {
     // flight, identified by query; offer consumed only at
     // dispatch so destroy mid-search cannot lose it.
     private var pendingAutoShare: ExternalMapNav.Offer? = null
-    private var autoShareBlockedJournaled: String? = null
+    private var autoShareBlockedDest: String? = null
+    private var autoShareBlockedReason: ShareBlock? = null
     private var userSearchInFlight: Int = 0
     private var autoShareRetryNotBeforeMs: Long = 0L
+    private var autoShareRetryOffer: ExternalMapNav.Offer? = null
+    private var externalNavDialogOffer: ExternalMapNav.Offer? = null
     private var lastCommaPlacesSig: String = ""
 
     /**
@@ -503,13 +506,19 @@ class MainActivity : Activity() {
         }
         if (SimulationEngine.isSimulating) return ShareBlock.SIMULATING
         // Cleared-by-user blocks only the still-live external
-        // session that was shared; a new trip (shared tracking
-        // cleared on session end) is new intent.
+        // session and destination that were shared (matched via
+        // dispatched name at commit so geocoding expansion never
+        // defeats it); a new trip or destination change is new intent.
         if (NavStateManager.navClearedByUser &&
-            matches(NavStateManager.clearedDestination) &&
-            ExternalMapNav.isClearedSession(sessionKey)
+            ExternalMapNav.isClearedSession(sessionKey, dest)
         ) return ShareBlock.CLEARED_BY_USER
         return null
+    }
+
+    private fun deferAutoShareRetry(offer: ExternalMapNav.Offer) {
+        autoShareRetryOffer = offer
+        autoShareRetryNotBeforeMs =
+            android.os.SystemClock.elapsedRealtime() + 30_000L
     }
 
     /**
@@ -522,17 +531,38 @@ class MainActivity : Activity() {
      */
     private fun maybeOfferExternalMapNav() {
         if (NavStateManager.navClearedByUser) {
-            NavStateManager.clearedDestination?.let { cleared ->
+            val cleared = NavStateManager.clearedDestination
+            if (cleared != null &&
                 ExternalMapNav.noteClearedSharedDestination(
-                    cleared.name
+                    cleared.name, cleared.placeName
                 )
-                cleared.placeName?.let {
-                    ExternalMapNav.noteClearedSharedDestination(it)
-                }
+            ) {
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "phone nav auto-share marked cleared by user: " +
+                        cleared.name
+                )
             }
         }
-        val offer = ExternalMapNav.peekOffer() ?: return
-        if (!activityResumed || isFinishing || isDestroyed) return
+        if (isFinishing || isDestroyed) return
+        val offer = ExternalMapNav.peekOffer()
+        // Dismiss a stale offer dialog if the external app ended
+        // navigation or switched destinations while it was open.
+        if (externalNavDialog?.isShowing == true &&
+            !ExternalMapNav.sameIdentity(offer, externalNavDialogOffer)
+        ) {
+            val staleDest = externalNavDialogOffer?.destination
+            externalNavDialog?.dismiss()
+            externalNavDialog = null
+            externalNavDialogOffer = null
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "external map dialog dismissed (offer ended/changed): " +
+                    staleDest
+            )
+        }
+        if (offer == null) return
+        if (!activityResumed) return
         val dest = offer.destination
         if (offer.autoShare &&
             ExternalMapAutoSharePrefs.isEnabled(this)
@@ -542,17 +572,23 @@ class MainActivity : Activity() {
             if (topBar.isSearchInProgress() ||
                 userSearchInFlight > 0
             ) return // user search owns the search state
-            if (android.os.SystemClock.elapsedRealtime() <
-                autoShareRetryNotBeforeMs
-            ) return // transient-failure backoff
+            if (ExternalMapNav.sameIdentity(offer, autoShareRetryOffer)) {
+                if (android.os.SystemClock.elapsedRealtime() <
+                    autoShareRetryNotBeforeMs
+                ) return // transient-failure backoff for same offer
+            } else if (autoShareRetryOffer != null) {
+                autoShareRetryOffer = null
+                autoShareRetryNotBeforeMs = 0L
+            }
             val block = externalShareBlockReason(dest, offer.sessionKey)
             if (block != null) {
                 if (block.isSameDestination) {
                     ExternalMapNav.markSharedIfMatches(offer)
-                } else if (autoShareBlockedJournaled !=
-                    "$dest|${block.logLabel}"
+                } else if (autoShareBlockedDest != dest ||
+                    autoShareBlockedReason != block
                 ) {
-                    autoShareBlockedJournaled = "$dest|${block.logLabel}"
+                    autoShareBlockedDest = dest
+                    autoShareBlockedReason = block
                     ConnectionJournal.record(
                         ConnectionJournal.CAT_NAV,
                         "phone nav auto-share blocked: ${block.logLabel} " +
@@ -561,7 +597,13 @@ class MainActivity : Activity() {
                 }
                 return
             }
-            autoShareBlockedJournaled = null
+            autoShareBlockedDest = null
+            autoShareBlockedReason = null
+            if (externalNavDialog?.isShowing == true) {
+                externalNavDialog?.dismiss()
+                externalNavDialog = null
+                externalNavDialogOffer = null
+            }
             pendingAutoShare = offer
             ConnectionJournal.record(
                 ConnectionJournal.CAT_NAV,
@@ -597,6 +639,7 @@ class MainActivity : Activity() {
                 offer.packageName, offer.sessionKey
             )
         }
+        externalNavDialogOffer = offer
         externalNavDialog = AlertDialog.Builder(this)
             .setTitle("From ${ExternalMapNav.appName(offer.packageName)}")
             .setMessage("Navigate to $dest in ParamAuto?")
@@ -644,7 +687,94 @@ class MainActivity : Activity() {
                 )
                 topBar.submitExternalQuery(dest)
             }
-            .create().also { DialogRegistry.show(it) }
+            .create().also { dialog ->
+                dialog.setOnDismissListener {
+                    if (ExternalMapNav.sameIdentity(
+                            externalNavDialogOffer, offer
+                        )
+                    ) {
+                        externalNavDialogOffer = null
+                    }
+                }
+                DialogRegistry.show(dialog)
+            }
+    }
+
+    /**
+     * Shared gate before resolving or dispatching an armed
+     * auto-share: toggle, active typing, and active-route
+     * blockers (including same-as-active/queued parity).
+     */
+    private fun canProceedAutoShare(
+        offer: ExternalMapNav.Offer
+    ): Boolean {
+        if (!ExternalMapAutoSharePrefs.isEnabled(this)) {
+            // Toggled off mid-search/resolve: leave pending,
+            // dialog path takes it on the next cycle.
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "phone nav auto-share aborted, toggle off: " +
+                    offer.destination
+            )
+            return false
+        }
+        if (topBar.isSearchInProgress() || userSearchInFlight > 0) {
+            // User started typing mid-search/resolve: leave
+            // pending so the next cycle re-arms when free.
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "phone nav auto-share deferred, user searching: " +
+                    offer.destination
+            )
+            return false
+        }
+        val block = externalShareBlockReason(
+            offer.destination, offer.sessionKey
+        )
+        if (block != null) {
+            if (block.isSameDestination) {
+                ExternalMapNav.markSharedIfMatches(offer)
+                return false
+            }
+            // Leave pending: re-arms when blocker clears and
+            // Maps is still navigating.
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "phone nav auto-share dropped at pick: ${block.logLabel} " +
+                    "dest=${offer.destination}"
+            )
+            return false
+        }
+        return true
+    }
+
+    /** Atomic commit + dispatch for direct and resolved auto-share hits. */
+    private fun commitAndDispatchAutoShare(
+        offer: ExternalMapNav.Offer,
+        dest: NavDestination,
+        sourceLabel: String
+    ) {
+        if (!ExternalMapNav.commitAutoShare(
+                offer, dest.name, dest.placeName
+            )
+        ) {
+            // Destination changed / session ended / toggle
+            // flipped mid-search: never dispatch stale.
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "phone nav auto-share aborted at commit: " +
+                    offer.destination
+            )
+            return
+        }
+        autoShareRetryOffer = null
+        autoShareRetryNotBeforeMs = 0L
+        ConnectionJournal.record(
+            ConnectionJournal.CAT_NAV,
+            "phone nav auto-share picked ($sourceLabel): ${dest.name} " +
+                "for ${offer.destination}"
+        )
+        handleDestinationSelected(dest)
     }
 
     /**
@@ -672,10 +802,11 @@ class MainActivity : Activity() {
             // Transient failure retries with backoff; empty
             // success consumes.
             if (searchFailed) {
-                autoShareRetryNotBeforeMs =
-                    android.os.SystemClock.elapsedRealtime() + 30_000L
+                deferAutoShareRetry(offer)
             } else {
                 ExternalMapNav.consumeIfMatches(offer)
+                autoShareRetryOffer = null
+                autoShareRetryNotBeforeMs = 0L
             }
             ConnectionJournal.record(
                 ConnectionJournal.CAT_NAV,
@@ -684,70 +815,29 @@ class MainActivity : Activity() {
             )
             return
         }
-        if (!ExternalMapAutoSharePrefs.isEnabled(this)) {
-            // Toggled off mid-search: leave pending, dialog
-            // path takes it on the next ticker cycle.
-            ConnectionJournal.record(
-                ConnectionJournal.CAT_NAV,
-                "phone nav auto-share aborted, toggle off: " +
-                    offer.destination
-            )
-            return
-        }
-        if (topBar.isSearchInProgress() || userSearchInFlight > 0) {
-            // User started typing mid-search: leave pending,
-            // ticker re-arms when search state is free.
-            ConnectionJournal.record(
-                ConnectionJournal.CAT_NAV,
-                "phone nav auto-share deferred, user searching: " +
-                    offer.destination
-            )
-            return
-        }
-        val block = externalShareBlockReason(
-            offer.destination, offer.sessionKey
-        )
-        if (block != null) {
-            if (block.isSameDestination) {
-                ExternalMapNav.markSharedIfMatches(offer)
+        if (!canProceedAutoShare(offer)) return
+        // Honor the #1 ranked result: check in-memory resolved
+        // cache first, else resolve off-thread instead of skipping
+        // to a lower-ranked coordinate-bearing hit.
+        val top = SearchCache.applyResolved(results.first())
+        if (!top.hasCoordinates && top.source != "comma") {
+            if (!ConnectivityMatrix.searchAllowed(
+                    ConnectivityMatrix.current()
+                )
+            ) {
+                deferAutoShareRetry(offer)
+                ConnectionJournal.record(
+                    ConnectionJournal.CAT_NAV,
+                    "phone nav auto-share deferred offline before " +
+                        "resolve: ${offer.destination}"
+                )
                 return
             }
-            // Leave pending: ticker re-arms when the blocker
-            // clears and Maps is still navigating.
-            ConnectionJournal.record(
-                ConnectionJournal.CAT_NAV,
-                "phone nav auto-share dropped at pick: ${block.logLabel} " +
-                    "dest=${offer.destination}"
-            )
-            return
-        }
-        // Google/Mapbox suggestions carry no coordinates:
-        // resolve the top candidate off-thread, then commit
-        // only if the offer is still exactly this one.
-        val best = results.firstOrNull {
-            it.hasCoordinates || it.source == "comma"
-        }
-        if (best == null) {
             pendingAutoShare = offer // single-flight in resolve
-            resolveAutoShareCandidate(offer, results.first())
+            resolveAutoShareCandidate(offer, top)
             return
         }
-        if (!ExternalMapNav.commitAutoShare(offer)) {
-            // Destination changed / session ended / toggle
-            // flipped mid-search: never dispatch stale.
-            ConnectionJournal.record(
-                ConnectionJournal.CAT_NAV,
-                "phone nav auto-share aborted at commit: " +
-                    offer.destination
-            )
-            return
-        }
-        ConnectionJournal.record(
-            ConnectionJournal.CAT_NAV,
-            "phone nav auto-share picked: ${best.name} " +
-                "source=${best.source} for ${offer.destination}"
-        )
-        handleDestinationSelected(best)
+        commitAndDispatchAutoShare(offer, top, "source=${top.source}")
     }
 
     /** Bug 128: comma-external destination confirmation.
@@ -3384,13 +3474,14 @@ class MainActivity : Activity() {
         if (!ConnectivityMatrix.searchAllowed(scenario)) {
             if (!isAutoShare) topBar.setSearchLoading(false)
             val armedOffline = pendingAutoShare
-            if (armedOffline != null &&
+            if (isAutoShare && armedOffline != null &&
                 query.equals(armedOffline.destination, ignoreCase = true)
             ) {
-                if (localMatches.any { it.hasCoordinates }) {
+                val localWithCoords = localMatches.filter { it.hasCoordinates }
+                if (localWithCoords.isNotEmpty()) {
                     // Offline but a local place resolves it.
                     deliverSearchResults(
-                        query, ordered(localMatches),
+                        query, ordered(localWithCoords),
                         isAutoShare = true
                     )
                     return
@@ -3398,8 +3489,7 @@ class MainActivity : Activity() {
                 // Dead zone: keep the offer, ticker retries
                 // when connectivity returns. No driving toast.
                 pendingAutoShare = null
-                autoShareRetryNotBeforeMs =
-                    android.os.SystemClock.elapsedRealtime() + 30_000L
+                deferAutoShareRetry(armedOffline)
                 ConnectionJournal.record(
                     ConnectionJournal.CAT_NAV,
                     "phone nav auto-share deferred offline: $query"
@@ -3410,7 +3500,9 @@ class MainActivity : Activity() {
                 query, ordered(localMatches),
                 isAutoShare = isAutoShare
             )
-            Toast.makeText(this, CarScreenNotice.NO_INTERNET_CONNECTIVITY, Toast.LENGTH_LONG).show()
+            if (!isAutoShare) {
+                Toast.makeText(this, CarScreenNotice.NO_INTERNET_CONNECTIVITY, Toast.LENGTH_LONG).show()
+            }
             return
         }
 
@@ -3445,10 +3537,8 @@ class MainActivity : Activity() {
                 if (commaEndpoint.isNullOrBlank()) {
                     source = "failed" // comma not connected yet
                     emptyList()
-                } else if (!commaEndpoint.isNullOrBlank()) {
-                    navManager.searchPlacesCommaSg(query, SgGalaxyClient.baseUrlFor(commaEndpoint))
                 } else {
-                    emptyList()
+                    navManager.searchPlacesCommaSg(query, SgGalaxyClient.baseUrlFor(commaEndpoint))
                 }
             } else {
                 // Google first when the phone Google key may be used
@@ -3555,7 +3645,7 @@ class MainActivity : Activity() {
                     val token = client?.mapboxToken
                         ?: NavStateManager.mapboxToken
                     val googleKey = PhoneGoogle.effectiveGoogleKey()
-                    try {
+                    val fetched = try {
                         if (candidate.googlePlaceId != null &&
                             googleKey != null
                         ) {
@@ -3568,10 +3658,19 @@ class MainActivity : Activity() {
                     } catch (e: Exception) {
                         null
                     }
+                    if (fetched != null && fetched.hasCoordinates) {
+                        // Persist off the UI thread (matches
+                        // handleDestinationSelected).
+                        SearchCache.putResolved(this, fetched)
+                    }
+                    fetched
                 }
             runOnUiThread {
-                val stillCurrent = pendingAutoShare == offer
+                val stillCurrent = ExternalMapNav.sameIdentity(
+                    pendingAutoShare, offer
+                )
                 if (stillCurrent) pendingAutoShare = null
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 if (!stillCurrent) {
                     // Superseded by a user search mid-resolve.
                     ConnectionJournal.record(
@@ -3581,7 +3680,6 @@ class MainActivity : Activity() {
                     )
                     return@runOnUiThread
                 }
-                if (isFinishing || isDestroyed) return@runOnUiThread
                 if (resolved == null || !resolved.hasCoordinates) {
                     // Transient resolve failure retries with
                     // backoff; only a candidate with no id to
@@ -3589,11 +3687,11 @@ class MainActivity : Activity() {
                     if (candidate.googlePlaceId != null ||
                         candidate.mapboxId != null
                     ) {
-                        autoShareRetryNotBeforeMs =
-                            android.os.SystemClock
-                                .elapsedRealtime() + 30_000L
+                        deferAutoShareRetry(offer)
                     } else {
                         ExternalMapNav.consumeIfMatches(offer)
+                        autoShareRetryOffer = null
+                        autoShareRetryNotBeforeMs = 0L
                     }
                     ConnectionJournal.record(
                         ConnectionJournal.CAT_NAV,
@@ -3602,35 +3700,8 @@ class MainActivity : Activity() {
                     )
                     return@runOnUiThread
                 }
-                if (topBar.isSearchInProgress() ||
-                    userSearchInFlight > 0 ||
-                    !ExternalMapAutoSharePrefs.isEnabled(this) ||
-                    externalShareBlockReason(
-                        offer.destination, offer.sessionKey
-                    ) != null
-                ) {
-                    ConnectionJournal.record(
-                        ConnectionJournal.CAT_NAV,
-                        "phone nav auto-share deferred after " +
-                            "resolve: ${offer.destination}"
-                    )
-                    return@runOnUiThread
-                }
-                if (!ExternalMapNav.commitAutoShare(offer)) {
-                    ConnectionJournal.record(
-                        ConnectionJournal.CAT_NAV,
-                        "phone nav auto-share aborted at commit: " +
-                            offer.destination
-                    )
-                    return@runOnUiThread
-                }
-                SearchCache.putResolved(this, resolved)
-                ConnectionJournal.record(
-                    ConnectionJournal.CAT_NAV,
-                    "phone nav auto-share picked (resolved): " +
-                        "${resolved.name} for ${offer.destination}"
-                )
-                handleDestinationSelected(resolved)
+                if (!canProceedAutoShare(offer)) return@runOnUiThread
+                commitAndDispatchAutoShare(offer, resolved, "resolved")
             }
         }.start()
     }
