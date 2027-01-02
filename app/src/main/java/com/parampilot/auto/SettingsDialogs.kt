@@ -8207,37 +8207,97 @@ visibility = View.GONE
      * state, failure shows the comma's own error and changes nothing.
      */
     /** Permission flow for reading other map apps' navigation
-     *  notifications. Only map packages are read (privacy). */
+     *  notifications. Only map packages are read (privacy).
+     *  Google Maps destination auto-shares to the comma when
+     *  ParamAuto has no destination (toggle, default on);
+     *  other map apps only offer their destination here. */
     fun showMapNotificationsDialog() {
         val enabled = MapNotificationListenerService.isEnabled(activity)
-        android.app.AlertDialog.Builder(activity)
-            .setTitle("Other map apps")
-            .setMessage(
-                if (enabled) {
-                    "On. ParamAuto reads navigation notifications from " +
-                        "Google Maps/Waze only, and offers their destination here. " +
-                        "No other app's notifications are read."
-                } else {
-                    "Let ParamAuto pick up the destination/instruction from " +
-                        "Google Maps or Waze notifications. Only map apps are " +
-                        "read; nothing else. Android will ask you to allow " +
-                        "notification access for ParamAuto."
-                }
+        val autoShare = ExternalMapAutoSharePrefs.isEnabled(activity)
+        val (dialog, body, pal) = createM3Dialog("Other map apps")
+        fun summary(auto: Boolean): String = when {
+                enabled && auto ->
+                    "On. Google Maps destinations are shared to " +
+                        "the comma automatically when ParamAuto " +
+                        "has no destination. Waze and other map " +
+                        "apps only offer their destination here — " +
+                        "nothing is sent until you accept. Only " +
+                        "map apps' navigation notifications are read."
+                enabled ->
+                    "On. Destinations from Google Maps, Waze and " +
+                        "other map apps are offered here; nothing " +
+                        "is shared until you accept. Only map " +
+                        "apps' navigation notifications are read."
+                else ->
+                    "Let ParamAuto pick up the destination from " +
+                        "Google Maps or Waze notifications. Only " +
+                        "map apps are read; nothing else. Android " +
+                        "will ask you to allow notification access " +
+                        "for ParamAuto. Auto-share below takes " +
+                        "effect only after you allow access, and " +
+                        "only for Google Maps."
+        }
+        val summaryView = TextView(activity).apply {
+            text = summary(autoShare)
+            dpText(14f)
+            setTextColor(pal.textSecondary)
+            setPadding(dp(4), 0, dp(4), 0)
+        }
+        body.addView(summaryView)
+        val card = createGroupCard(pal)
+        card.addView(createSwitchRow(
+            SettingsIconView.Kind.MAP,
+            "Auto-share Google Maps destination",
+            "On: send it to the comma automatically when " +
+                "ParamAuto has no destination. Off: ask here " +
+                "first, like Waze and other map apps.",
+            autoShare, pal, subtitleMaxLines = 4
+        ) { on ->
+            ExternalMapAutoSharePrefs.setEnabled(activity, on)
+            summaryView.text = summary(on)
+            ConnectionJournal.record(
+                ConnectionJournal.CAT_NAV,
+                "phone nav auto-share toggle: $on"
             )
-            .setNegativeButton("Close", null)
-            .setPositiveButton(if (enabled) "Manage" else "Allow") { _, _ ->
-                try {
-                    activity.startActivity(
-                        Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")
-                    )
-                } catch (e: Exception) {
-                    Toast.makeText(
-                        activity, "Open Settings > Notifications > Device & app notifications",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
+        })
+        body.addView(card)
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(24), 0, 0) }
+        }
+        row.addView(createTonalButton("Close", pal) {
+            dialog.dismiss()
+        })
+        row.addView(createPrimaryButton(
+            if (enabled) "Manage" else "Allow", pal
+        ) {
+            dialog.dismiss()
+            try {
+                activity.startActivity(
+                    Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")
+                )
+            } catch (e: Exception) {
+                Toast.makeText(
+                    activity, "Open Settings > Notifications > Device & app notifications",
+                    Toast.LENGTH_LONG
+                ).show()
             }
-            .create().also { DialogRegistry.show(it) }
+        }.apply {
+            (layoutParams as? LinearLayout.LayoutParams)
+                ?.setMargins(dp(8), 0, 0, 0)
+                ?: run {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { setMargins(dp(8), 0, 0, 0) }
+                }
+        })
+        body.addView(row)
+        showDialogSafely(dialog)
     }
 
     /**

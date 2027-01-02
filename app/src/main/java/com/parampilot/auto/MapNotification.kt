@@ -29,7 +29,9 @@ object MapNotificationParser {
          *  guard instead of seeding search (Param, 2026-12-21). */
         val rejectedStatusDestination: Boolean = false,
         /** Field whose status-line candidate was rejected. */
-        val rejectedSource: String? = null
+        val rejectedSource: String? = null,
+        /** Terminal arrival instruction: never share/offer. */
+        val arrived: Boolean = false
     )
 
     private val ETA_REGEX = Regex(
@@ -143,12 +145,14 @@ object MapNotificationParser {
                 }
             }
         }
+        val arrived = normTitle != null &&
+            ARRIVED_REGEX.matches(normTitle)
         if (destination == null && instruction == null && eta == null &&
-            !rejectedStatus
+            !rejectedStatus && !arrived
         ) return null
         return Parsed(
             destination, instruction, eta, destinationSource,
-            rejectedStatus, rejectedSource
+            rejectedStatus, rejectedSource, arrived = arrived
         )
     }
 
@@ -276,24 +280,51 @@ object MapNotificationParser {
         )
 }
 
-/** Pending external-map destination for MainActivity. */
+/**
+ * External phone navigation sharing (Paramesh, 2027-01-01):
+ * Galaxy-style — when ParamAuto has no destination, a Google
+ * Maps destination is shared to the comma once. Turns are
+ * never prepared as destinations: instruction/ETA updates
+ * only prove the session is live. Other map apps keep the
+ * offer dialog. One live session at a time; a second map app
+ * cannot hijack it.
+ */
 object ExternalMapNav {
-    /** Destination + source app as one atomic unit (r4 HIGH): a
-     *  later notification from another app can never relabel a
-     *  pending offer, and readers never see a torn pair. */
+    /** Destination + source app as one atomic unit (r4 HIGH). */
     data class Offer(
         val destination: String,
         val packageName: String,
         /** Notification field the destination came from. */
-        val source: String? = null
-    )
+        val source: String? = null,
+        /** Notification session (sbn.key, stable across reposts); null in
+         *  legacy/test calls, where cooldowns are time-based. */
+        val sessionKey: String? = null,
+        /** Auto-share (Google Maps + toggle on) vs offer dialog. */
+        val autoShare: Boolean = false,
+        /** Consecutive destination-bearing observations. Auto
+         *  share requires [AUTO_SHARE_STABLE] so an inferred
+         *  subText destination must repeat before it is sent. */
+        val stableCount: Int = 1
+    ) {
+        val readyToShare: Boolean
+            get() = autoShare && stableCount >= AUTO_SHARE_STABLE
+    }
+
+    const val AUTO_SHARE_STABLE = 2
+    const val DISMISS_COOLDOWN_MS = 10 * 60_000L
 
     private var pendingOffer: Offer? = null
+    private var sharedOffer: Offer? = null
     private var lastOfferedDestination: String? = null
+    private var lastOfferedPackage: String? = null
+    private var lastOfferedSessionKey: String? = null
     private var lastOfferedAtMs: Long = 0L
+    // Session-scoped dismissals: pkg|session|dest (no expiry
+    // while the session lives; cleared when it ends), plus a
+    // time-based fallback keyed pkg|dest without a session.
+    private val dismissedSessions = mutableSetOf<String>()
     private val dismissedUntilMs = mutableMapOf<String, Long>()
     private val rejectedStatusJournaledAtMs = mutableMapOf<String, Long>()
-    const val DISMISS_COOLDOWN_MS = 10 * 60_000L
 
     fun appName(packageName: String?): String = when (packageName) {
         "com.google.android.apps.maps" -> "Google Maps"
@@ -305,39 +336,139 @@ object ExternalMapNav {
         else -> "maps app"
     }
 
+    private val MULTI_SPACE_REGEX = Regex("\\s+")
+    private fun key(dest: String) =
+        dest.trim().lowercase().replace(MULTI_SPACE_REGEX, " ")
+
+    private fun liveOffer(): Offer? = pendingOffer ?: sharedOffer
+
+    /**
+     * Record one notification observation. True only when a
+     * NEW destination became pending (journal-worthy); reposts,
+     * turn-only updates and same-destination updates return
+     * false and never resend. [nowMs] is monotonic at the
+     * call site (elapsedRealtime); tests inject their own.
+     */
     @Synchronized
-    fun note(parsed: MapNotificationParser.Parsed, packageName: String,
-             nowMs: Long = System.currentTimeMillis()): Boolean {
+    fun note(
+        parsed: MapNotificationParser.Parsed,
+        packageName: String,
+        nowMs: Long,
+        sessionKey: String? = null,
+        autoShare: Boolean = false
+    ): Boolean {
         pruneDismissed(nowMs)
-        // Only an accepted offer records its package: a
-        // destination-less notification must not relabel a
-        // pending offer from another app (r4 HIGH).
+        if (parsed.arrived) {
+            clearPendingFromPackage(packageName, sessionKey)
+            return false
+        }
+        // Turn-only: never a destination, never relabels.
         val dest = parsed.destination ?: return false
-        val key = dest.lowercase()
-        if ((dismissedUntilMs[key] ?: 0L) > nowMs) return false
-        // Reposts (~1Hz) of the offered destination never re-offer;
-        // a different destination is offered immediately.
-        if (dest.equals(lastOfferedDestination, ignoreCase = true) &&
-            nowMs - lastOfferedAtMs < DISMISS_COOLDOWN_MS) return false
-        if (dest.equals(pendingOffer?.destination, ignoreCase = true)) return false
-        pendingOffer = Offer(dest, packageName, parsed.destinationSource)
+        val live = liveOffer()
+        if (live != null && live.packageName != packageName) {
+            return false // other session live; no hijack
+        }
+        if (isDismissed(packageName, sessionKey, dest, nowMs)) {
+            return false
+        }
+        // Already shared this destination: updates are no-ops.
+        // A pending different destination is superseded by
+        // reverting to the shared one (stability resets).
+        if (sharedOffer != null &&
+            key(sharedOffer!!.destination) == key(dest) &&
+            sharedOffer!!.packageName == packageName
+        ) return false
+        val pending = pendingOffer
+        if (pending != null &&
+            pending.packageName == packageName &&
+            key(pending.destination) == key(dest)
+        ) {
+            // Same destination again: stability accrues, and a
+            // toggle flip to auto-share is adopted.
+            if (pending.sessionKey != null && sessionKey != null &&
+                pending.sessionKey != sessionKey
+            ) return false // group summary / other notification
+            pendingOffer = pending.copy(
+                sessionKey = sessionKey ?: pending.sessionKey,
+                autoShare = autoShare,
+                stableCount = pending.stableCount + 1
+            )
+            return false
+        }
+        // Repost suppression for the legacy no-session path:
+        // a consumed offer does not re-offer within cooldown.
+        // A live session with a changed destination is new
+        // intent and always replaces the pending offer.
+        if (pending == null &&
+            packageName == lastOfferedPackage &&
+            lastOfferedDestination != null &&
+            key(dest) == key(lastOfferedDestination!!) &&
+            (if (sessionKey != null &&
+                lastOfferedSessionKey != null
+            ) sessionKey == lastOfferedSessionKey
+            else nowMs - lastOfferedAtMs < DISMISS_COOLDOWN_MS)
+        ) return false
+        // New destination supersedes the shared one.
+        sharedOffer = null
+        pendingOffer = Offer(
+            dest, packageName, parsed.destinationSource,
+            sessionKey, autoShare, stableCount = 1
+        )
         lastOfferedDestination = dest
+        lastOfferedPackage = packageName
+        lastOfferedSessionKey = sessionKey
         lastOfferedAtMs = nowMs
         return true
     }
 
+    private fun isDismissed(
+        pkg: String, sessionKey: String?, dest: String, nowMs: Long
+    ): Boolean {
+        if (sessionKey != null &&
+            "$pkg|$sessionKey|${key(dest)}" in dismissedSessions
+        ) return true
+        return (dismissedUntilMs["$pkg|${key(dest)}"] ?: 0L) > nowMs
+    }
+
     @Synchronized
-    fun dismiss(dest: String, nowMs: Long = System.currentTimeMillis()) {
+    fun dismiss(
+        dest: String,
+        nowMs: Long,
+        packageName: String? = null,
+        sessionKey: String? = null
+    ) {
         pruneDismissed(nowMs)
-        dismissedUntilMs[dest.lowercase()] = nowMs + DISMISS_COOLDOWN_MS
-        if (pendingOffer?.destination.equals(dest, ignoreCase = true)) {
+        // A stale dialog after the session ended must not
+        // poison dismissals for a reused notification key.
+        val pendingNow = pendingOffer
+        if (pendingNow == null ||
+            key(pendingNow.destination) != key(dest) ||
+            (packageName != null &&
+                pendingNow.packageName != packageName) ||
+            (sessionKey != null &&
+                pendingNow.sessionKey != sessionKey)
+        ) return
+        val pkg = packageName ?: pendingOffer?.packageName
+        val session = sessionKey ?: pendingOffer?.sessionKey
+        if (pkg != null && session != null) {
+            dismissedSessions.add("$pkg|$session|${key(dest)}")
+        } else if (pkg != null) {
+            dismissedUntilMs["$pkg|${key(dest)}"] =
+                nowMs + DISMISS_COOLDOWN_MS
+        }
+        val pending = pendingOffer
+        if (pending != null && key(pending.destination) == key(dest) &&
+            (pkg == null || pending.packageName == pkg)
+        ) {
             pendingOffer = null
+        }
+        // Bound dismissal memory (defense in depth).
+        while (dismissedSessions.size > 64) {
+            dismissedSessions.remove(dismissedSessions.first())
         }
     }
 
-    /** The pending offer without consuming it: the dialog keeps
-     *  it until the user chooses, so rotation/pause cannot lose
-     *  it (r4 HIGH). */
+    /** Pending offer without consuming it (r4 HIGH). */
     @Synchronized fun peekOffer(): Offer? = pendingOffer
 
     @Synchronized
@@ -347,29 +478,113 @@ object ExternalMapNav {
         return offer
     }
 
-    /** External app cancelled its navigation: drop its unconsumed
-     *  offer so a stale dialog never appears (r4 HIGH). */
+    @Synchronized fun sharedDestination(): String? =
+        sharedOffer?.destination
+
+    private var clearedSessionKey: String? = null
+
+    /** User cleared the shared destination: this session
+     *  must not re-share it; a new session is new intent. */
     @Synchronized
-    fun clearPendingFromPackage(packageName: String): Boolean {
-        if (pendingOffer?.packageName != packageName) return false
+    fun noteClearedSharedDestination(destName: String) {
+        val shared = sharedOffer ?: return
+        if (key(shared.destination) == key(destName)) {
+            clearedSessionKey = shared.sessionKey
+        }
+    }
+
+    @Synchronized
+    fun isClearedSession(sessionKey: String?): Boolean =
+        sessionKey != null && sessionKey == clearedSessionKey
+
+    /** Listener unbound/revoked: no session can end cleanly. */
+    @Synchronized fun clearAll() = resetForTest()
+
+    /**
+     * Atomic auto-share commit: succeeds only if the pending
+     * offer is still exactly the armed one (destination not
+     * changed, session not ended, toggle not flipped during
+     * the search). Caller must not dispatch on false.
+     */
+    private fun Offer.matchesIdentity(other: Offer): Boolean =
+        packageName == other.packageName &&
+            sessionKey == other.sessionKey &&
+            key(destination) == key(other.destination)
+
+    @Synchronized
+    fun commitAutoShare(expected: Offer): Boolean {
+        val current = pendingOffer ?: return false
+        if (!current.autoShare || !current.matchesIdentity(expected)) {
+            return false
+        }
+        pendingOffer = null
+        sharedOffer = current
+        return true
+    }
+
+    /** Atomic pending -> shared (same-as-active path). */
+    @Synchronized
+    fun markSharedIfMatches(expected: Offer): Boolean {
+        val current = pendingOffer ?: return false
+        if (!current.matchesIdentity(expected)) return false
+        pendingOffer = null
+        sharedOffer = current
+        return true
+    }
+
+    /** Consume only if pending is still the expected offer. */
+    @Synchronized
+    fun consumeIfMatches(expected: Offer): Boolean {
+        val current = pendingOffer ?: return false
+        if (!current.matchesIdentity(expected)) return false
         pendingOffer = null
         return true
     }
 
-    /** True once per package per cooldown when the status guard
-     *  rejects an ETA line as a destination, so the journal
-     *  proves the guard ran without flooding at the ~1 Hz
-     *  notification repost rate. */
+    /**
+     * External app ended navigation: drop its pending/shared
+     * tracking so a later trip to the same place re-offers.
+     * Ending after a share does NOT clear the comma
+     * destination — arrival/cancel stays user/comma-owned.
+     */
     @Synchronized
-    fun noteRejectedStatus(
+    fun clearPendingFromPackage(
         packageName: String,
-        // Monotonic clock (SystemClock.elapsedRealtime at the
-        // call site); no wall-clock default to mix domains.
-        nowMs: Long
+        sessionKey: String? = null
     ): Boolean {
-        // Defensive only: elapsedRealtime is monotonic, but a
-        // synthetic/legacy timestamp must not lock the journal
-        // out past the cooldown.
+        var cleared = false
+        fun matches(offer: Offer?): Boolean =
+            offer != null && offer.packageName == packageName &&
+                (sessionKey == null || offer.sessionKey == null ||
+                    offer.sessionKey == sessionKey)
+        if (matches(pendingOffer)) { pendingOffer = null; cleared = true }
+        if (matches(sharedOffer)) { sharedOffer = null; cleared = true }
+        // Unconditional: a dismissed/consumed offer leaves no
+        // pending/shared, but its dismissal + last-offered
+        // suppression must still die with the session, or a
+        // reused notification key stays dismissed forever.
+        if (cleared || (packageName == lastOfferedPackage &&
+                (sessionKey == null ||
+                    lastOfferedSessionKey == null ||
+                    sessionKey == lastOfferedSessionKey))
+        ) {
+            lastOfferedDestination = null
+            lastOfferedPackage = null
+            lastOfferedSessionKey = null
+        }
+        val prefix = if (sessionKey != null) {
+            "$packageName|$sessionKey|"
+        } else "$packageName|"
+        dismissedSessions.removeIf { it.startsWith(prefix) }
+        if (clearedSessionKey != null &&
+            (sessionKey == null || sessionKey == clearedSessionKey)
+        ) clearedSessionKey = null
+        return cleared
+    }
+
+    /** True once per package per cooldown (journal guard). */
+    @Synchronized
+    fun noteRejectedStatus(packageName: String, nowMs: Long): Boolean {
         rejectedStatusJournaledAtMs.entries.removeIf {
             nowMs < it.value ||
                 nowMs - it.value >= DISMISS_COOLDOWN_MS
@@ -381,14 +596,16 @@ object ExternalMapNav {
         return true
     }
 
-    // Expired dismissals never accumulate (r4 medium).
     private fun pruneDismissed(nowMs: Long) {
         dismissedUntilMs.entries.removeIf { it.value <= nowMs }
     }
 
     @Synchronized fun resetForTest() {
-        pendingOffer = null; lastOfferedDestination = null
-        lastOfferedAtMs = 0L; dismissedUntilMs.clear()
+        pendingOffer = null; sharedOffer = null
+        lastOfferedDestination = null; lastOfferedPackage = null
+        lastOfferedSessionKey = null; lastOfferedAtMs = 0L
+        dismissedSessions.clear(); dismissedUntilMs.clear()
+        clearedSessionKey = null
         rejectedStatusJournaledAtMs.clear()
     }
 }
