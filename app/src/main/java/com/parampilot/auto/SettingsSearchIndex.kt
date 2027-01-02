@@ -64,7 +64,7 @@ object SettingsSearchIndex {
         ),
         Entry(
             "map_notifications", "Other map apps", "Maps",
-            listOf("google maps", "waze", "notification", "notifications", "other maps", "import destination")
+            listOf("google maps", "waze", "notification", "notifications", "other maps", "import destination", "auto share", "auto-share", "share destination", "send to comma", "automatic")
         ),
         Entry(
             "voice_guidance", "Voice guidance", "Maps",
